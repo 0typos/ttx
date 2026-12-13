@@ -452,6 +452,8 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         );
     }
     // Programs taken over from an earlier start were loaded at another level, perhaps.
+    // A previous daemon may have stopped partway through resuming.
+    cap.arm_resume(false)?;
     match cap.set_level(settings.level) {
         Ok(detached) => settings.detached = detached,
         Err(error) => {
@@ -635,12 +637,21 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     )?;
     eprintln!("ttxd: {} terminals to resume", store.bindings());
     // Terminal rules' processes from before this start: their spans open again.
-    stored(&mut store, |s| {
-        s.reopen_spans(&cap.rule_tasks(), &mut totals)
-    })
-    .context("reopen the spans of held processes")?;
+    let held = cap.rule_tasks()?;
+    stored(&mut store, |s| s.reopen_spans(&held, &mut totals))
+        .context("reopen the spans of held processes")?;
 
     let mut daemon = Daemon {
+        evidence: Evidence {
+            storage,
+            boot: boot_id,
+            object: format!(
+                "{:016x}",
+                ttx_bpf::loader::object_id(ttx_bpf_object::object())
+            ),
+            previous: Sample::read(&cap, &totals),
+            sampled: Instant::now(),
+        },
         run: Loop {
             cap,
             store,
@@ -889,6 +900,7 @@ fn resume_drops(
 /// groups, drop counts and notices, and sync clocks. Fields drop in order: the loop first, the
 /// pin lock after what was taken under it.
 struct Daemon {
+    evidence: Evidence,
     /// The rings, store, and live model.
     run: Loop,
     /// Timed pauses still running.
@@ -973,6 +985,93 @@ struct Daemon {
     rules_changed: bool,
 }
 
+/// Sampling stays off the hot drain path. Never block capture on a status reader.
+struct Evidence {
+    storage: Arc<Mutex<ttx_api::v1::StorageStatus>>,
+    boot: String,
+    object: String,
+    sampled: Instant,
+    previous: Option<Sample>,
+}
+
+struct Sample {
+    at: u64,
+    counters: [u64; ttx_bpf_event::STAT_COUNT as usize],
+    skipped: u64,
+}
+
+impl Sample {
+    fn read(cap: &Capture, totals: &Written) -> Option<Self> {
+        let mut counters = [0; ttx_bpf_event::STAT_COUNT as usize];
+        for i in [
+            ttx_bpf_event::STAT_PTY_CALLS,
+            ttx_bpf_event::STAT_UNTRACKED,
+            STAT_BYTE_DROP,
+            STAT_LOST_OUTPUT_BYTES,
+            STAT_META_DROP,
+            STAT_ARGS_DROP,
+            STAT_OUT_UNFOLLOWED,
+            ttx_bpf_event::STAT_OUT_DROP,
+            ttx_bpf_event::STAT_OUT_LOST_BYTES,
+            ttx_bpf_event::STAT_OUT_LIMIT_BYTES,
+        ] {
+            counters[i as usize] = cap.stat(i).ok()?;
+        }
+        Some(Self {
+            at: health::unix_ns() / 1_000_000,
+            counters,
+            skipped: totals.skipped,
+        })
+    }
+
+    fn since(&self, before: &Self) -> Option<ttx_api::v1::CaptureWindow> {
+        use ttx_bpf_event as k;
+        let delta = |i: u32| self.counters[i as usize].checked_sub(before.counters[i as usize]);
+        (self.at > before.at).then_some(ttx_api::v1::CaptureWindow {
+            from_ms: before.at,
+            to_ms: self.at,
+            pty_calls: delta(k::STAT_PTY_CALLS)?,
+            untracked_calls: delta(k::STAT_UNTRACKED)?,
+            incomplete_calls: delta(STAT_BYTE_DROP)?,
+            missing_pty_bytes: delta(STAT_LOST_OUTPUT_BYTES)?,
+            lost_metadata: delta(STAT_META_DROP)?,
+            lost_arguments: delta(STAT_ARGS_DROP)?,
+            unfollowed_commands: delta(STAT_OUT_UNFOLLOWED)?,
+            lost_output_records: delta(k::STAT_OUT_DROP)?,
+            missing_output_bytes: delta(k::STAT_OUT_LOST_BYTES)?,
+            limited_output_bytes: delta(k::STAT_OUT_LIMIT_BYTES)?,
+            skipped_records: self.skipped.checked_sub(before.skipped)?,
+            ..Default::default()
+        })
+    }
+}
+
+impl Evidence {
+    fn publish(&mut self, run: &Loop) {
+        if self.sampled.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        self.sampled = Instant::now();
+        let next = Sample::read(&run.cap, &run.totals);
+        let Ok(mut storage) = self.storage.try_lock() else {
+            return;
+        };
+        storage.capture = next
+            .as_ref()
+            .zip(self.previous.as_ref())
+            .and_then(|(now, old)| now.since(old))
+            .map(|mut sample| {
+                sample.boot.clone_from(&self.boot);
+                sample.object.clone_from(&self.object);
+                sample.byte_map = run.cap.byte_map_id();
+                sample.acknowledged_cursor = run.store.acknowledged();
+                sample.synced_ms = (!run.store.in_outage()).then_some(sample.to_ms);
+                sample
+            });
+        self.previous = next;
+    }
+}
+
 impl Daemon {
     /// One pass of the capture loop: wait for the rings, answer what the server queued, drain,
     /// account for losses, and flush and sync when due.
@@ -980,7 +1079,7 @@ impl Daemon {
         let ready = self.wait()?;
         self.write_audits()?;
         // Here, in order, so the kernel, the store and the saved settings agree.
-        self.apply_levels();
+        self.apply_levels()?;
         self.apply_tracking();
         if self.run.meta_drops != self.told_meta {
             self.timed.clear();
@@ -1079,8 +1178,22 @@ impl Daemon {
     }
 
     /// Apply the queued recording-level changes and answer each.
-    fn apply_levels(&mut self) {
+    fn apply_levels(&mut self) -> anyhow::Result<()> {
         while let Ok(req) = self.levels.try_recv() {
+            let resuming = req.level.is_some_and(|l| l != Level::Shells)
+                && self.run.cap.configured_level()? == Level::Shells;
+            if resuming {
+                // Retire old holds only once the pre-shell bytes have drained.
+                // Any hold starting during hook attachment queues its own exec.
+                while self.run.drain()? {}
+                lock(&self.run.live)?.lose_metadata(monotonic_ns());
+                self.run.cap.arm_resume(true)?;
+                let held = self.run.cap.rule_tasks()?;
+                self.run
+                    .store
+                    .resume_spans(&held, &mut self.run.totals)
+                    .context("restore terminal exclusions before resuming recording")?;
+            }
             let answer = apply_level(
                 &req,
                 &mut self.run.cap,
@@ -1088,8 +1201,19 @@ impl Daemon {
                 &self.run.live,
                 &self.settings,
             );
+            if resuming {
+                self.run.cap.arm_resume(false)?;
+                // A missing task may still have bytes queued before its exit.
+                // Open any new spans now, but let the ordered exit close them.
+                let held = self.run.cap.rule_tasks()?;
+                self.run
+                    .store
+                    .reopen_spans(&held, &mut self.run.totals)
+                    .context("recheck terminal exclusions on resume")?;
+            }
             let _ = req.done.send(answer.map_err(|e| format!("{e:#}")));
         }
+        Ok(())
     }
 
     /// Apply the queued tracking requests, answer each, and set or end its terminal's timer.
@@ -1372,6 +1496,14 @@ impl Daemon {
             &mut self.byte_drops,
             &mut self.output_drops,
         )?;
+        let skipped = std::mem::take(&mut self.run.store.runs.skipped);
+        if skipped != 0 {
+            self.health.emit(
+                "run-capacity",
+                skipped,
+                "Command starts omitted to preserve active writers at the per-user run limit",
+            );
+        }
         if self.byte_drops > self.told_bytes {
             let n = self.byte_drops - self.told_bytes;
             self.health.emit(
@@ -1421,6 +1553,7 @@ impl Daemon {
             self.spoken = ready > 0;
         }
         if self.last_sync.elapsed() >= SYNC_EVERY {
+            self.run.cap.finish_writes()?;
             if self.run.store.in_outage() {
                 match recover_store(&mut self.run.store, &mut self.run.totals, &self.deleter) {
                     Ok(Some(lost)) => {
@@ -1467,6 +1600,7 @@ impl Daemon {
                 }
             }
             self.last_sync = Instant::now();
+            self.evidence.publish(&self.run);
         }
         // A directory changing as a package manager writes it is looked at no more than four
         // times a second.
@@ -1705,7 +1839,8 @@ fn account_meta_loss(
         live.lose_metadata(through);
         stored(store, |s| s.meta_gap(meta - *meta_drops, through, totals))?;
         // A held program's exec may have been among what was lost.
-        stored(store, |s| s.reopen_spans(&cap.rule_tasks(), totals))?;
+        let held = cap.rule_tasks()?;
+        stored(store, |s| s.reopen_spans(&held, totals))?;
         if let Some(set) = untracked {
             store.reconcile_dark(set.all());
         }
@@ -1921,7 +2056,9 @@ fn write_items(
             return Ok(true);
         }
         pieces.clear();
-        pieces.push((pos, len));
+        // Advance over the whole reserved record, but receipt only its payload.
+        let mut last = (pos, len);
+        pieces.push((pos, data.len()));
         let mut written = h;
         if uncertain {
             store.at_ring(pos);
@@ -1958,7 +2095,8 @@ fn write_items(
                     joined.extend_from_slice(more);
                     written.len += next.len;
                     written.total = written.total.saturating_add(next.total);
-                    pieces.push((at, next_len));
+                    last = (at, next_len);
+                    pieces.push((at, more.len()));
                     at = receipts::ByteRing::after(at, next_len);
                     budget -= 1;
                 }
@@ -1971,8 +2109,7 @@ fn write_items(
             let bytes = if joined.is_empty() { data } else { &joined };
             write_byte(&written, bytes, store, live, totals)?;
         }
-        let &(last, last_len) = pieces.last().expect("the item itself");
-        ring.consume(last, last_len);
+        ring.consume(last.0, last.1);
         totals.byte_items += pieces.len() as u64;
         batch += pieces.len() as u32;
         if batch >= RECEIPT_BATCH {
@@ -2148,23 +2285,28 @@ fn store_discard(
 /// read: a session leader that has yet to become the shell (sshd's child,
 /// `su`, sudo's monitor) still has the environment of whoever started it,
 /// which belongs to another user's session. None for a private shell.
-fn environment_of(pid: u32) -> Option<String> {
+fn environment_of(dir: File) -> Option<String> {
+    let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     use std::io::Read;
     const MAX_ENVIRONMENT_BYTES: u64 = 1 << 17;
     let shell = || {
-        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        std::fs::read_to_string(root.join("comm"))
             .ok()
             .filter(|comm| live::SHELLS.contains(&comm.trim()))
     };
     let before = shell()?;
+    let start = live::read_start_ticks(&root.join("stat"))?;
     let mut raw = Vec::new();
-    std::fs::File::open(format!("/proc/{pid}/environ"))
+    std::fs::File::open(root.join("environ"))
         .ok()?
         .take(MAX_ENVIRONMENT_BYTES + 1)
         .read_to_end(&mut raw)
         .ok()?;
     // The private marker may be beyond the read limit.
-    if raw.len() as u64 > MAX_ENVIRONMENT_BYTES || shell()? != before {
+    if raw.len() as u64 > MAX_ENVIRONMENT_BYTES
+        || shell()? != before
+        || live::read_start_ticks(&root.join("stat"))? != start
+    {
         return None;
     }
     if raw
@@ -2198,7 +2340,7 @@ fn write_byte(
     }
     // A recording about to begin opens with the environment its shell started in.
     let environment = (store.opens(h.tty_ptr) && !already_in_outage)
-        .then(|| live.session_leader(h.tty_ptr).and_then(environment_of))
+        .then(|| live.shell_directory(h.tty_ptr).and_then(environment_of))
         .flatten();
     stored(store, |s| {
         s.bytes_from(h, data, environment.as_deref(), totals)
@@ -2211,7 +2353,7 @@ fn write_byte(
     // Begun before its shell was there to ask (a login's banner, a daemon that had only just
     // started): look again as the terminal speaks.
     if !store.in_outage() && store.wants_environment(h.tty_ptr) {
-        let found = live.session_leader(h.tty_ptr).and_then(environment_of);
+        let found = live.shell_directory(h.tty_ptr).and_then(environment_of);
         stored(store, |s| s.environment(h, found.as_deref(), totals))
             .context("write environment frame")?;
     }
@@ -3528,7 +3670,6 @@ fn apply_level(
             drop(s);
             {
                 let mut live = lock(live)?;
-                live.lose_metadata(monotonic_ns());
                 live.census(Path::new("/proc"));
             }
             s = settings
@@ -3575,6 +3716,28 @@ fn install_signals() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_windows_measure_deltas_and_discard_clock_or_counter_resets() {
+        let sample = |at, n| super::Sample {
+            at,
+            counters: [n; ttx_bpf_event::STAT_COUNT as usize],
+            skipped: n,
+        };
+        let old = sample(30, 11);
+        let window = sample(40, 14).since(&old).unwrap();
+        assert_eq!(
+            (
+                window.from_ms,
+                window.to_ms,
+                window.pty_calls,
+                window.skipped_records
+            ),
+            (30, 40, 3, 3)
+        );
+        assert!(sample(29, 14).since(&old).is_none());
+        assert!(sample(40, 9).since(&old).is_none());
+    }
+
     use super::{HoldStep, hold_done, hold_step};
 
     #[test]
@@ -3941,7 +4104,7 @@ mod tests {
             BufReader::new(child.stdout.take().expect("shell output"))
                 .read_line(&mut ready)
                 .expect("shell readiness");
-            let environment = environment_of(child.id());
+            let environment = environment_of(File::open(format!("/proc/{}", child.id())).unwrap());
             drop(child.stdin.take());
             assert!(child.wait().expect("reap shell").success());
             assert_eq!(ready, "ready\n");
@@ -4191,6 +4354,71 @@ mod tests {
         ring.write_all_at(&(at as usize).to_ne_bytes(), page)
             .expect("producer");
         (ring, size as u32)
+    }
+
+    #[test]
+    fn joined_short_payloads_survive_both_sides_of_ring_acknowledgement() {
+        let mut f = Fixture::new();
+        let item = |ts, len| ByteHeader {
+            len,
+            total: len,
+            ..byte(10, 3, PTY_TYPE_SLAVE, ts, 7)
+        };
+        let mut hello = [0; ttx_bpf_event::SMALL];
+        hello[..5].copy_from_slice(b"hello");
+        let mut end = [0; ttx_bpf_event::SMALL];
+        end[..2].copy_from_slice(b"\r\n");
+        let (file, size) = ring_of(&[(item(1, 5), &hello), (item(2, 2), &end)]);
+        let fd = file.as_raw_fd();
+        let mut ring = receipts::ByteRing::map(fd, size, Vec::new()).unwrap();
+        let path = f.root.path().join("journal");
+        let log = receipts::Receipts::start(
+            &path,
+            7,
+            receipts::Cursor::map(fd).unwrap(),
+            0,
+            f.store.journal(),
+        )
+        .unwrap();
+        f.store.set_receipts(log, 7).unwrap();
+        write_items(
+            &mut ring,
+            &mut f.store,
+            &mut f.live,
+            &mut f.totals,
+            &mut 0,
+            u64::MAX,
+            2,
+        )
+        .unwrap();
+        f.store.flush().unwrap();
+        assert_eq!(
+            receipts::recover(&path, f.root.path(), 7, 0)
+                .unwrap()
+                .duplicates
+                .len(),
+            2
+        );
+        f.store.settle(&mut ring).unwrap();
+        let at = receipts::Cursor::map(fd).unwrap().read();
+        assert_eq!(at, 288);
+        assert_eq!(
+            receipts::recover(&path, f.root.path(), 7, at)
+                .unwrap()
+                .bytes,
+            0
+        );
+        fs::rename(
+            f.root.path().join("terminals"),
+            f.root.path().join("missing"),
+        )
+        .unwrap();
+        assert_eq!(
+            receipts::recover(&path, f.root.path(), 7, at)
+                .unwrap()
+                .bytes,
+            7
+        );
     }
 
     #[test]
@@ -4465,10 +4693,45 @@ mod tests {
     }
 
     /// A shell that lives until its input closes, and its process id.
-    fn shell() -> (std::process::Child, u32) {
+    fn shell() -> (std::process::Child, u32, std::os::fd::OwnedFd, i32) {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::{fs::MetadataExt, process::CommandExt};
+        let (mut master, mut slave) = (0, 0);
+
+        // SAFETY: writable descriptors and no optional outputs.
+        let opened = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0);
+
+        // SAFETY: both descriptors are freshly owned here.
+        let (master, slave) = unsafe {
+            (
+                OwnedFd::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+            )
+        };
+        let index = i32::try_from(libc::minor(slave.metadata().unwrap().rdev())).unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+
+        // SAFETY: only session and tty syscalls before exec. Keep the parent test's tty untouched.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 || libc::ioctl(slave.as_raw_fd(), libc::TIOCSCTTY, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         use std::io::{BufRead, BufReader};
-        use std::process::{Command, Stdio};
-        let mut child = Command::new("/bin/sh")
+        use std::process::Stdio;
+        let mut child = command
             .args(["-c", "printf 'ready\\n'; IFS= read -r line || :"])
             .env_clear()
             .env("HOME", "/fixture")
@@ -4481,7 +4744,7 @@ mod tests {
             .read_line(&mut ready)
             .expect("shell readiness");
         let pid = child.id();
-        (child, pid)
+        (child, pid, master, index)
     }
 
     fn environments(frames: &[ttx_frame::v1::Frame]) -> Vec<usize> {
@@ -4496,7 +4759,8 @@ mod tests {
     #[test]
     fn a_recording_opens_with_its_shells_environment_or_gains_it_at_a_later_look() {
         let mut f = Fixture::new();
-        let (mut child, pid) = shell();
+        let (mut child, pid, _master, index) = shell();
+        let uid = live::uid_of(pid).unwrap();
         let terminals = f.root.path().join("terminals");
         let only = |terminals: &Path| {
             let mut dirs: Vec<_> = std::fs::read_dir(terminals)
@@ -4507,8 +4771,12 @@ mod tests {
             dirs.remove(0)
         };
 
-        f.live.meta(&event(KIND_EXEC, pid, 1, 10, "sh"));
-        f.write(&byte(10, 3, PTY_TYPE_SLAVE, 2, 1), b"$ ");
+        f.live.meta(&MetaEvent {
+            tty_index: index,
+            uid,
+            ..event(KIND_EXEC, pid, 1, 10, "sh")
+        });
+        f.write(&byte(10, index, PTY_TYPE_SLAVE, 2, 1), b"$ ");
         let known = only(&terminals);
         let frames = f.frames(&known);
         let output = frames
@@ -4522,16 +4790,17 @@ mod tests {
         std::fs::remove_dir_all(&known).expect("set the first recording aside");
 
         // Begun before its shell is known: one look fails, and the next waits its turn.
-        f.write(&byte(20, 4, PTY_TYPE_SLAVE, 3, 1), b"login: ");
+        f.write(&byte(20, index, PTY_TYPE_SLAVE, 3, 1), b"login: ");
         f.live.meta(&MetaEvent {
-            tty_index: 4,
+            tty_index: index,
+            uid,
             ..event(KIND_EXEC, pid, 1, 20, "sh")
         });
-        f.write(&byte(20, 4, PTY_TYPE_SLAVE, 4, 1), b"$ ");
+        f.write(&byte(20, index, PTY_TYPE_SLAVE, 4, 1), b"$ ");
         let late = only(&terminals);
         assert!(environments(&f.frames(&late)).is_empty());
         std::thread::sleep(Duration::from_millis(520));
-        f.write(&byte(20, 4, PTY_TYPE_SLAVE, 5, 1), b"ls");
+        f.write(&byte(20, index, PTY_TYPE_SLAVE, 5, 1), b"ls");
         assert_eq!(environments(&f.frames(&late)).len(), 1);
         drop(child.stdin.take());
         child.wait().expect("reap shell");

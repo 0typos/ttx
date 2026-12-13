@@ -395,6 +395,11 @@ impl Receipts {
         self.last_cursor == Some(self.at)
     }
 
+    /// Absolute byte ring position already returned to the kernel.
+    pub fn acknowledged(&self) -> u64 {
+        self.cursor.read()
+    }
+
     pub fn window(&self) -> Id {
         self.window
     }

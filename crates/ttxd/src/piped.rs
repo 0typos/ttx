@@ -353,6 +353,10 @@ impl Piped {
         self.tail_held += dest.charge();
     }
 
+    pub(crate) fn active_dirs(&self) -> impl Iterator<Item = &std::path::Path> {
+        self.cmds.values().map(|cmd| cmd.dir.as_path())
+    }
+
     /// The run directory command `cid`'s output goes to, and the command, while it is followed.
     pub(crate) fn run_of(&self, cid: u64) -> Option<(&std::path::Path, u32)> {
         self.cmds.get(&cid).map(|cmd| (cmd.dir.as_path(), cmd.tgid))
@@ -480,7 +484,7 @@ impl Piped {
     ) {
         self.tail_held -= dest.charge();
         let half = self.max / 2;
-        let mut confirmed = seen.unwrap_or_default().max(dest.next);
+        let confirmed = seen.unwrap_or_default().max(dest.next);
         let end = |offset| Record {
             ts_unix_ns,
             offset,
@@ -490,26 +494,66 @@ impl Piped {
         let filled = dest
             .held
             .take()
-            .and_then(|(held, start)| read_back(&held, uid, start, half))
-            .filter(|(region, _)| *region >= confirmed && (dest.gaps || *region > dest.next));
-        let attempted = filled.is_some();
-        if let Some((region, parts)) = filled {
-            let records = parts
-                .into_iter()
-                .map(|(offset, data)| Record {
-                    ts_unix_ns,
-                    offset,
-                    kind: Kind::File,
-                    data,
-                })
-                .chain([end(region)]);
-            if replace(dir, cid, slot, records).is_ok() {
-                return;
+            .filter(|_| seen.is_some() && (dest.gaps || confirmed > dest.next))
+            .and_then(|(held, start)| read_back(&held, uid, start, half, confirmed));
+        let mut failed = false;
+        if let Some(parts) = filled {
+            let head = if dest.out.is_some() {
+                piped::read(&piped::path(dir, cid, slot))
+            } else {
+                Ok(piped::Piped::default())
+            };
+            if let Ok(mut captured) = head {
+                captured
+                    .records
+                    .extend(dest.tail.iter().map(|(_, r)| r.clone()));
+                // Overlapping reports must not consume the budget twice.
+                let mut records = captured.records;
+                records.sort_by_key(|r| r.offset);
+                let mut through = 0u64;
+                let mut room = self.max;
+                records.retain_mut(|r| {
+                    let skip = through.saturating_sub(r.offset).min(r.data.len() as u64);
+                    r.offset += skip;
+                    r.data.drain(..skip as usize);
+                    through = through.max(r.offset + r.data.len() as u64);
+                    room = room.saturating_sub(r.data.len() as u64);
+                    !r.data.is_empty()
+                });
+                let mut holes = Vec::new();
+                let mut at = 0;
+                for record in records.iter().chain([&end(confirmed)]) {
+                    if at < record.offset {
+                        for (start, bytes) in &parts {
+                            let lo = at.max(*start);
+                            let hi = record
+                                .offset
+                                .min(start + bytes.len() as u64)
+                                .min(lo.saturating_add(room));
+                            if lo < hi {
+                                room -= hi - lo;
+                                holes.push(Record {
+                                    ts_unix_ns,
+                                    offset: lo,
+                                    kind: Kind::File,
+                                    data: bytes[(lo - start) as usize..(hi - start) as usize]
+                                        .to_vec(),
+                                });
+                            }
+                        }
+                    }
+                    at = at.max(record.offset + record.data.len() as u64);
+                }
+                if !holes.is_empty() {
+                    let combined = records.into_iter().chain(holes).chain([end(confirmed)]);
+                    if replace(dir, cid, slot, combined).is_ok() {
+                        return;
+                    }
+                    failed = true;
+                }
+            } else {
+                failed = true;
             }
-
-            // If staging failed, finish what we already captured.
-            confirmed = region;
-            self.failed += 1;
         }
         let records: Vec<_> = std::mem::take(&mut dest.tail)
             .into_iter()
@@ -521,7 +565,7 @@ impl Piped {
             [end] if dest.out.is_none() => end_alone(dir, cid, slot, end),
             _ => write(&mut dest, dir, cid, slot, &records),
         };
-        if wrote.is_err() && !attempted {
+        if failed || wrote.is_err() {
             self.failed += 1;
         }
     }
@@ -612,7 +656,7 @@ type Part = (u64, Vec<u8>);
 
 /// The bytes a command added to the file `held`, from `start` on: how many, and the first
 /// and last `half` of them by offset (one part where they all fit).
-fn read_back(held: &File, uid: u32, start: u64, half: u64) -> Option<(u64, Vec<Part>)> {
+fn read_back(held: &File, uid: u32, start: u64, half: u64, confirmed: u64) -> Option<Vec<Part>> {
     use std::os::unix::fs::MetadataExt;
     let mut file = File::open(format!("/proc/self/fd/{}", held.as_raw_fd())).ok()?;
     let meta = file.metadata().ok()?;
@@ -623,6 +667,9 @@ fn read_back(held: &File, uid: u32, start: u64, half: u64) -> Option<(u64, Vec<P
     }
     let size = meta.len();
     let region = size.checked_sub(start)?;
+    if region != confirmed {
+        return None;
+    }
     let mut read = |from: u64, n: u64| -> Option<Vec<u8>> {
         file.seek(SeekFrom::Start(start + from)).ok()?;
         let mut data = vec![0; n as usize];
@@ -640,7 +687,7 @@ fn read_back(held: &File, uid: u32, start: u64, half: u64) -> Option<(u64, Vec<P
         return None;
     }
     parts.retain(|(_, data)| !data.is_empty());
-    Some((region, parts))
+    Some(parts)
 }
 
 #[cfg(test)]
@@ -927,7 +974,7 @@ mod tests {
         );
         piped.data(1, 5, 0, 0, b"abcd");
         fs::create_dir(run.path().join(READBACK)).expect("prevent staging");
-        piped.end(2, 5, 0, 4);
+        piped.end(2, 5, 0, 8);
         let p = kept(run.path(), 5, 0);
         assert_eq!(p.text(|n| format!("[{n}]").into_bytes()), b"abcd[4]");
         assert_eq!(piped.failed, 1);
@@ -958,9 +1005,38 @@ mod tests {
         piped.data(1, 5, 0, 0, b"0123");
         piped.end(2, 5, 0, 4);
         let p = kept(run.path(), 5, 0);
-        assert!(p.records.iter().all(|r| r.kind == Kind::File));
-        assert_eq!(p.text(|n| format!("[{n}]").into_bytes()), b"012[4]789");
-        assert_eq!(p.seen(), Some(10));
+        assert!(p.records.iter().all(|r| r.kind == Kind::Data));
+        assert_eq!(p.text(|_| vec![]), b"0123");
+        assert_eq!(p.seen(), Some(4));
+
+        // A full observed tail leaves no room, even when the file grew more.
+        piped.follow(
+            8,
+            (80, own()),
+            run.path().into(),
+            std::slice::from_ref(&file),
+            [Some(File::open(out.path()).unwrap()), None],
+        );
+        piped.data(1, 8, 0, 0, b"abcdef");
+        piped.end(2, 8, 0, 10);
+        let capped = kept(run.path(), 8, 0);
+        assert_eq!(capped.kept(), 6);
+        assert_eq!(capped.text(|n| format!("[{n}]").into_bytes()), b"abcdef[4]");
+
+        // A matching final count corroborates a gap, never an overwrite.
+        piped.follow(
+            6,
+            (60, own()),
+            run.path().into(),
+            std::slice::from_ref(&file),
+            [Some(File::open(out.path()).unwrap()), None],
+        );
+        piped.data(1, 6, 0, 0, b"AB");
+        piped.data(2, 6, 0, 9, b"Z");
+        piped.end(3, 6, 0, 10);
+        let p = kept(run.path(), 6, 0);
+        assert_eq!(p.text(|n| format!("[{n}]").into_bytes()), b"AB2[4]78Z");
+        assert_eq!(p.records.iter().filter(|r| r.kind == Kind::File).count(), 2);
         // Another user's file is not read back: what the kernel saw is all that is kept.
         let held = OpenOptions::new()
             .read(true)

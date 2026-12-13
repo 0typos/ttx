@@ -115,7 +115,8 @@ static USER_SLICE: u64 = 0;
 /// What is recorded, as the daemon sets it while the programs run ([`LEVEL_PTYS`],
 /// [`LEVEL_PIPES`]; 0, only `ttx shell` sessions, which the kernel takes no part in).
 #[map]
-static SETTINGS: Array<u64> = Array::with_max_entries(1, 0);
+// Slot 1 arms terminal-rule events before enabling any output on resume.
+static SETTINGS: Array<u64> = Array::with_max_entries(2, 0);
 /// Set once when a privacy mark fails. Pinned with the marks across upgrades.
 #[map]
 static PRIVACY_STOP: Array<u32> = Array::with_max_entries(1, 0);
@@ -531,8 +532,8 @@ const SPLICE_BUFS: u32 = 16;
 static OUT_BUDGET: HashMap<[u64; 2], OutBudget> =
     HashMap::with_max_entries(16384, BPF_F_NO_PREALLOC);
 /// How many budgets [`OUT_BUDGET`] holds. While none, no write is a followed command's,
-/// whatever [`CMD_OF`] still holds, and the write hooks return before looking. Not pinned: it
-/// lives and ends with the budgets it counts.
+/// whatever [`CMD_OF`] still holds, and the write hooks return before looking. Pinned only for the lifetime
+/// of the loaded programs, so a successor knows when the write hooks can detach.
 #[map]
 static OUT_LIVE: Array<u64> = Array::with_max_entries(1, 0);
 /// A single exit witness per group on kernels without the tracepoint's group-dead flag.
@@ -804,6 +805,7 @@ fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
     };
     if n < ret {
         add_stat(STAT_OUT_LOST_BYTES, ret - n);
+        add_stat(ttx_bpf_event::STAT_OUT_LIMIT_BYTES, ret - n);
     }
     (n > 0).then_some(Out {
         ts_ns: now,
@@ -1338,6 +1340,32 @@ struct Meta {
     reserved: u16,
 }
 
+/// Preserve the length and line breaks the daemon counts without putting
+/// raw keyboard data in the ring. A withheld input is just a marker.
+#[inline(always)]
+fn mask_input(dst: *mut u8, src: *const u8, len: u32, lflag: u32) -> bool {
+    use ttx_bpf_event::{ECHO, ICANON};
+    let withheld = lflag & (ICANON | ECHO) == ICANON;
+    let mut keys = core::mem::MaybeUninit::<[u64; 8]>::uninit();
+    // SAFETY: initialize all eight lanes including the padding of a short final
+    // piece. Volatile keeps this a fixed series of stores instead of a memset loop.
+    unsafe {
+        let ptr = keys.as_mut_ptr().cast::<u64>();
+        for i in 0..8 {
+            ptr.add(i).write_volatile(0);
+        }
+        if !withheld && generated::bpf_probe_read_kernel(ptr.cast(), len, src.cast()) != 0 {
+            return false;
+        }
+        for i in 0..8 {
+            dst.cast::<u64>()
+                .add(i)
+                .write(ttx_bpf_event::masked_keys(ptr.add(i).read()));
+        }
+    }
+    true
+}
+
 /// Reserve a byte event of payload class `N`, fill it in place, submit it.
 ///
 /// Never inlined and carrying its own length guard: the compiler proved the
@@ -1345,7 +1373,7 @@ struct Meta {
 /// saw an unbounded copy into the reservation. A volatile read hides the
 /// call-site knowledge so the compare survives right before the copy (E2).
 #[inline(never)]
-fn emit<const N: usize>(m: &Meta, src: *const u8, seq: u32, len: u32) -> bool {
+fn emit<const N: usize, const INPUT: bool>(m: &Meta, src: *const u8, seq: u32, len: u32) -> bool {
     let len = unsafe { read_volatile(&len) };
     if len == 0 || len > N as u32 {
         return false;
@@ -1372,8 +1400,13 @@ fn emit<const N: usize>(m: &Meta, src: *const u8, seq: u32, len: u32) -> bool {
         (&raw mut (*h).cols).write(m.cols);
         generated::bpf_get_current_comm((&raw mut (*h).comm).cast(), 16);
 
-        let dst = (&raw mut (*slot).data).cast();
-        if generated::bpf_probe_read_kernel(dst, len, src.cast()) != 0 {
+        let dst = (&raw mut (*slot).data).cast::<u8>();
+        let ok = if INPUT {
+            N == SMALL && mask_input(dst, src, len, m.lflag)
+        } else {
+            generated::bpf_probe_read_kernel(dst.cast(), len, src.cast()) == 0
+        };
+        if !ok {
             stat(STAT_BYTE_READ_ERR);
             entry.discard(0);
             return false;
@@ -1400,17 +1433,15 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
     }
     let side = pty(tty);
     let pid_tgid = bpf_get_current_pid_tgid();
-    let output = side.subtype == PTY_TYPE_SLAVE;
     let Some(meta) = write_meta(tty, total, side, pid_tgid, slot) else {
-        if output && let Some(slot) = unsafe { slot.as_mut() } {
+        if let Some(slot) = unsafe { slot.as_mut() } {
             slot.live = 0;
         }
         return 0;
     };
     match meta.subtype {
         // Snapshot the input modes before these keys wake the reader.
-        PTY_TYPE_MASTER => capture_write(meta, buf, total),
-        PTY_TYPE_SLAVE => match unsafe { slot.as_mut() } {
+        PTY_TYPE_MASTER | PTY_TYPE_SLAVE => match unsafe { slot.as_mut() } {
             Some(slot) => {
                 slot.meta = meta;
                 slot.tty = tty as u64;
@@ -1495,7 +1526,7 @@ pub fn on_pty_output(ctx: FExitContext) -> u32 {
         stat(STAT_UNTRACKED);
         return 0;
     }
-    // Short writes can be retried. Record only what reached the master.
+    // Short writes can be retried in either direction. Record the accepted prefix.
     let accepted = (accepted as u64).min(ctx.arg(2));
     meta.total = accepted.min(u64::from(u32::MAX)) as u32;
     capture_write(meta, buf, accepted);
@@ -1546,9 +1577,51 @@ fn write_meta(
     })
 }
 
+struct Input {
+    meta: Meta,
+    buf: *const u8,
+    offset: u32,
+}
+
+extern "C" fn input_piece(seq: u32, ctx: &mut Input) -> i64 {
+    let at = seq * SMALL as u32;
+    let len = ctx.meta.total.saturating_sub(at).min(SMALL as u32);
+    if !emit::<SMALL, true>(&ctx.meta, ctx.buf.wrapping_add(at as usize), seq, len) {
+        return 1;
+    }
+    ctx.offset = at + len;
+    i64::from(len < SMALL as u32)
+}
+
 #[inline(always)]
 fn capture_write(m: Meta, buf: *const u8, total: u64) {
     let mut offset: u32 = 0;
+    // A bounded stack scratch area is enough for one masked input piece.
+    // Keep the same maximum accepted write size for input and output.
+    if m.subtype == PTY_TYPE_MASTER {
+        let mut ctx = Input {
+            meta: m,
+            buf,
+            offset: 0,
+        };
+        if total <= SMALL as u64 {
+            input_piece(0, &mut ctx);
+        } else {
+            // SAFETY: synchronous callback, private stack context lives for the entire loop.
+            unsafe {
+                generated::bpf_loop(
+                    MAX_CHUNKS * (LARGE / SMALL) as u32,
+                    input_piece as *mut _,
+                    (&raw mut ctx).cast(),
+                    0,
+                );
+            }
+        }
+        if u64::from(ctx.offset) < total {
+            stat(STAT_BYTE_DROP);
+        }
+        return;
+    }
     for seq in 0..MAX_CHUNKS {
         if offset >= m.total {
             break;
@@ -1561,11 +1634,11 @@ fn capture_write(m: Meta, buf: *const u8, total: u64) {
         };
         let src = buf.wrapping_add(offset as usize);
         let ok = if len <= SMALL as u32 {
-            emit::<SMALL>(&m, src, seq, len)
+            emit::<SMALL, false>(&m, src, seq, len)
         } else if len <= MID as u32 {
-            emit::<MID>(&m, src, seq, len)
+            emit::<MID, false>(&m, src, seq, len)
         } else {
-            emit::<LARGE>(&m, src, seq, len)
+            emit::<LARGE, false>(&m, src, seq, len)
         };
         if !ok {
             break;
@@ -1648,12 +1721,19 @@ macro_rules! meta_init {
     }};
 }
 
+#[inline(always)]
+fn resuming_rule(rules: u32) -> bool {
+    rules & ttx_bpf_event::RULE_TERMINAL != 0
+        && SETTINGS.get(1).copied() == Some(1)
+        && !privacy_stopped()
+}
+
 #[tracepoint(category = "sched", name = "sched_process_exec")]
 pub fn on_exec(_ctx: TracePointContext) -> u32 {
     // Track privacy even if recording is disabled or the metadata ring is full.
     mark_at_exec();
     let rules = rules_at_exec();
-    if level() < LEVEL_PTYS {
+    if level() < LEVEL_PTYS && !resuming_rule(rules) {
         return 0;
     }
     stat(STAT_EXEC);
@@ -1913,7 +1993,9 @@ pub fn on_exit(ctx: TracePointContext) -> u32 {
     }
     end_out(tgid, 0);
     stat(STAT_EXIT);
-    if level() < LEVEL_PTYS {
+    if level() < LEVEL_PTYS
+        && !resuming_rule(unsafe { RULE_TASKS.get(&tgid) }.copied().unwrap_or(0))
+    {
         return 0;
     }
     if let Some((entry, slot)) = meta_init!(META, KIND_EXIT) {

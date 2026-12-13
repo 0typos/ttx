@@ -37,7 +37,7 @@ use ttx_id::Id;
 pub use crc32c::crc32c;
 pub use index::{Index, IndexWriter};
 pub use rotating::{Rotating, parse_segment_selection, retained_segments, segment_id};
-pub use sealed::{Sealing, logical_len, unseal, unwritten};
+pub use sealed::{Sealing, lease as read_lease, logical_len, unseal, unwritten};
 
 const MAGIC: &[u8; 6] = b"TTXSEG";
 const VERSION: u16 = 1;

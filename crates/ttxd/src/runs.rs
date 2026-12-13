@@ -58,11 +58,20 @@ struct Run {
     commands: usize,
 }
 
+impl Run {
+    fn full(&self) -> bool {
+        self.bytes >= RUN_BYTES || self.commands >= RUN_COMMANDS || self.opened.elapsed() >= RUN_AGE
+    }
+}
+
 pub(crate) struct Runs {
+    pub(crate) skipped: u64,
     root: PathBuf,
     boot_id: String,
     open: HashMap<Key, Run>,
-    /// `open`'s runs, shared for listings: changed only with it.
+    /// Retired for new commands, still accepting exits and outstanding writes.
+    draining: HashMap<Id, (Key, Run)>,
+    /// Both sets, shared for listings.
     listed: crate::server::OpenRuns,
     /// Commands still running, by tgid: where each one's exit is to be recorded.
     commands: Commands,
@@ -97,7 +106,7 @@ type Start = (u64, ttx_log::unsearchable::At, PathBuf);
 /// only together.
 #[derive(Default)]
 struct Commands {
-    of: HashMap<u32, Key>,
+    of: HashMap<u32, (Key, Id)>,
     shared: crate::server::RunMembers,
     /// Where each one's first argument frame is, with its kernel id and its run's directory: a
     /// rule found at a later exec in place keeps the command out of search from its start.
@@ -106,20 +115,20 @@ struct Commands {
 
 impl Commands {
     fn get(&self, tgid: u32) -> Option<&Key> {
-        self.of.get(&tgid)
+        self.of.get(&tgid).map(|(key, _)| key)
     }
 
     /// Command `tgid` has an argument frame, `start`, in the run `key` names. Returns the
     /// command's first: an exec in place is the command it was.
     fn insert(&mut self, tgid: u32, key: Key, run: Id, start: Start) -> Start {
-        if self.of.insert(tgid, key) != Some(key) {
+        if self.of.insert(tgid, (key, run)) != Some((key, run)) {
             self.starts.remove(&tgid);
         }
         self.shared().insert(tgid, (key.0, run));
         self.starts.entry(tgid).or_insert(start).clone()
     }
 
-    fn remove(&mut self, tgid: u32) -> Option<Key> {
+    fn remove(&mut self, tgid: u32) -> Option<(Key, Id)> {
         self.shared().remove(&tgid);
         self.starts.remove(&tgid);
         self.of.remove(&tgid)
@@ -131,9 +140,9 @@ impl Commands {
         self.shared().clear();
     }
 
-    /// Forget the commands of the run `key` names: it is sealed.
-    fn forget_run(&mut self, key: Key) {
-        self.of.retain(|_, of| *of != key);
+    /// Forget only this generation of the launcher.
+    fn forget_run(&mut self, id: Id) {
+        self.of.retain(|_, (_, of)| *of != id);
         let of = &self.of;
         self.starts.retain(|tgid, _| of.contains_key(tgid));
         self.shared().retain(|tgid, _| of.contains_key(tgid));
@@ -180,9 +189,11 @@ impl Runs {
             }
         }
         Ok(Runs {
+            skipped: 0,
             root,
             boot_id,
             open: HashMap::new(),
+            draining: HashMap::new(),
             listed: Default::default(),
             commands: Commands::default(),
             last: HashMap::new(),
@@ -252,21 +263,56 @@ impl Runs {
         }
         // A launcher that cannot be told from another of its number, or one too many for
         // this user, shares the user's catch-all: its frames still say whose commands they are.
+        let draining = self.draining.values().filter(|(k, _)| k.0 == uid).count();
         let crowded = !self.open.contains_key(&key)
-            && (self.open.keys().filter(|k| k.0 == uid).count() >= RUNS_PER_UID
+            && (self.open.keys().filter(|k| k.0 == uid).count() + draining >= RUNS_PER_UID
                 || self.opened.get(&uid).is_some_and(|n| *n >= OPENED_PER_SYNC));
         if h.ppid == 0 || h.parent_start_ns == 0 || crowded {
             key = (uid, 0, 0);
         }
-        if self.open.get(&key).is_some_and(|run| {
-            run.bytes >= RUN_BYTES
-                || run.commands >= RUN_COMMANDS
-                || run.opened.elapsed() >= RUN_AGE
-                || tombstone::is_tombstoned(&self.dir(uid, run.id))
-        }) {
+        // An exec in place belongs to the first frame, across rotation too.
+        let prior = self
+            .commands
+            .of
+            .get(&h.tgid)
+            .copied()
+            .filter(|(k, id)| k.0 == uid && !tombstone::is_tombstoned(&self.dir(uid, *id)));
+        if let Some((original, id)) = prior {
+            key = original;
+            // Exec in place must stay with its original command for privacy
+            // and exit attribution. At the bound, still honor a stricter rule.
+            if self
+                .draining
+                .get(&id)
+                .map(|(_, run)| run)
+                .or_else(|| self.open.get(&key))
+                .is_some_and(Run::full)
+            {
+                self.skipped += 1;
+                if let Some((cid, start, dir)) = self.commands.starts.get(&h.tgid) {
+                    if h.rules & RULE_NOT_SEARCHABLE != 0 {
+                        ttx_log::unsearchable::command(dir, *cid, *start)?;
+                        self.noted.insert(dir.clone());
+                    }
+                    if h.rules & RULE_NO_OUTPUT != 0
+                        && let Some(piped) = &mut self.piped
+                    {
+                        piped.forget(*cid, dir);
+                        forget_packed(dir, *cid, *start, time.unix_ns)?;
+                    }
+                }
+                return Ok(0);
+            }
+        } else if let Some(run) = self.open.get(&key)
+            && (run.full() || tombstone::is_tombstoned(&self.dir(uid, run.id)))
+        {
+            if draining >= RUNS_PER_UID && self.still_writing(uid, run.id) {
+                self.skipped += 1;
+                return Ok(0);
+            }
             self.seal(key)?;
         }
-        let frames = if self.open.contains_key(&key) {
+        let frames = if prior.is_some() || self.open.contains_key(&key) {
             0
         } else {
             self.start_run(key, time, fresh, launcher)?;
@@ -291,7 +337,10 @@ impl Runs {
                 .filter(|_| fresh && follow_output)
                 .and_then(|one| crate::piped::hold(&format!("/proc/{}/fd/{}", h.tgid, one.fd), one))
         });
-        let run = self.open.get_mut(&key).expect("opened above");
+        let run = prior
+            .and_then(|(_, id)| self.draining.get_mut(&id).map(|(_, run)| run))
+            .or_else(|| self.open.get_mut(&key))
+            .expect("opened above");
         let run_id = run.id;
         let frame = v1::Frame {
             time: Some(time),
@@ -463,12 +512,13 @@ impl Runs {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .exited(process.tgid);
         }
-        if let Some(key) = self.commands.remove(process.tgid)
-            && !self
-                .open
-                .get(&key)
-                .is_some_and(|run| tombstone::is_tombstoned(&self.dir(key.0, run.id)))
-            && let Some(run) = self.open.get_mut(&key)
+        if let Some((key, id)) = self.commands.remove(process.tgid)
+            && !tombstone::is_tombstoned(&self.dir(key.0, id))
+            && let Some(run) = self
+                .draining
+                .get_mut(&id)
+                .map(|(_, run)| run)
+                .or_else(|| self.open.get_mut(&key).filter(|run| run.id == id))
         {
             append(
                 run,
@@ -547,16 +597,35 @@ impl Runs {
         Ok(())
     }
 
+    fn still_writing(&self, uid: u32, id: Id) -> bool {
+        let dir = self.dir(uid, id);
+        !tombstone::is_tombstoned(&dir)
+            && dir.is_dir()
+            && (self.commands.of.values().any(|(_, of)| *of == id)
+                || self
+                    .piped
+                    .as_ref()
+                    .is_some_and(|p| p.active_dirs().any(|d| d == dir)))
+    }
+
     fn seal(&mut self, key: Key) -> io::Result<()> {
-        let Some(mut run) = self.open.remove(&key) else {
+        let Some(run) = self.open.remove(&key) else {
             return Ok(());
         };
+        self.last.insert(key, (run.id, Instant::now()));
+        if self.still_writing(key.0, run.id) {
+            self.draining.insert(run.id, (key, run));
+            return Ok(());
+        }
+        self.finish_run(key, run)
+    }
+
+    fn finish_run(&mut self, key: Key, mut run: Run) -> io::Result<()> {
         self.listed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&(key.0, run.id));
-        self.commands.forget_run(key);
-        self.last.insert(key, (run.id, Instant::now()));
+        self.commands.forget_run(run.id);
         let dir = self.dir(key.0, run.id);
         // A run deleted while open has its tombstone and nothing else; one removed by hand
         // has not even that, and is not a reason to stop recording terminals.
@@ -591,6 +660,27 @@ impl Runs {
         for key in old {
             self.seal(key)?;
         }
+        if !self.draining.is_empty() {
+            let live: std::collections::HashSet<Id> =
+                self.commands.of.values().map(|&(_, id)| id).collect();
+            let pending: std::collections::HashSet<_> =
+                self.piped.iter().flat_map(|p| p.active_dirs()).collect();
+            let done: Vec<_> = self
+                .draining
+                .iter()
+                .filter_map(|(&id, (key, _))| {
+                    let dir = self.dir(key.0, id);
+                    (tombstone::is_tombstoned(&dir)
+                        || !dir.is_dir()
+                        || (!live.contains(&id) && !pending.contains(dir.as_path())))
+                    .then_some(id)
+                })
+                .collect();
+            for id in done {
+                let (key, run) = self.draining.remove(&id).expect("selected above");
+                self.finish_run(key, run)?;
+            }
+        }
         // Notes before the segments. Writeback may still make a frame durable before its note:
         // the frame says it is unsearchable itself, except an exec in place's first, whose
         // command only the note hides until the frame that marks it is read. One that fails is
@@ -605,7 +695,11 @@ impl Runs {
         if let Some(e) = failed {
             return Err(e);
         }
-        for run in self.open.values_mut() {
+        for run in self
+            .open
+            .values_mut()
+            .chain(self.draining.values_mut().map(|(_, run)| run))
+        {
             run.segment.sync()?;
         }
         Ok(())
@@ -895,12 +989,13 @@ mod tests {
             && e.process.as_ref().is_some_and(|p| p.tgid == 10)));
         assert!(dirs.iter().all(|dir| !dir.join(CLOSED).exists()));
 
-        // The launcher exits: its runs are sealed, both the processes of that number.
+        // The launcher exits, but its outstanding commands still own their exits.
         runs.exit(time(50), &process(5), 0).expect("exit");
-        assert!(dirs[0].join(CLOSED).is_file() && dirs[2].join(CLOSED).is_file());
+        assert!(!dirs[0].join(CLOSED).exists() && !dirs[2].join(CLOSED).exists());
         assert!(!dirs[1].join(CLOSED).exists());
-        // A command of a sealed run that exits later is recorded nowhere.
-        assert_eq!(runs.exit(time(51), &process(11), 0).expect("exit"), 0);
+        assert_eq!(runs.exit(time(51), &process(11), 0).expect("exit"), 1);
+        runs.sync().unwrap();
+        assert!(dirs[0].join(CLOSED).is_file());
         // The same launcher again (it had not exited after all): another run, naming the last.
         assert_eq!(args(&mut runs, 12, 5, 77, b"make\0"), 2);
         runs.sync().expect("sync");
@@ -1413,6 +1508,13 @@ mod tests {
         runs.sync().expect("sync");
         let both = runs_of(root.path(), 1000, (5, 77));
         assert_eq!(both.len(), 2);
+        assert!(both.iter().all(|dir| !dir.join(CLOSED).exists()));
+        assert_eq!(runs.exit(time(3000), &process(1000), 9).unwrap(), 1);
+        for n in 1..RUN_COMMANDS as u32 {
+            runs.gone(1000 + n).unwrap();
+        }
+        runs.sync().unwrap();
+        assert!(matches!(frames(&both[0]).last(), Some(Body::Exit(e)) if e.exit_code == 9));
         assert!(both[0].join(CLOSED).is_file() && !both[1].join(CLOSED).exists());
         // Not there to ask in a test, the launcher goes by its number; it had no terminal, and
         // its program is not known; then the boot and its start, for a mute to match on.
@@ -1420,6 +1522,34 @@ mod tests {
             fs::read_to_string(both[0].join(LAUNCHER)).expect("launcher"),
             "5\n\n\nboot 77\n"
         );
+    }
+
+    #[test]
+    fn a_full_run_cannot_grow_on_exec_or_under_writer_pressure() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runs = Runs::open(root.path(), "boot".into()).unwrap();
+        let key = (1000, 0, 0);
+        for n in 0..=RUNS_PER_UID as u32 {
+            runs.args(time(1), &header(1000 + n, 0, 0), b"", false, None)
+                .unwrap();
+            runs.open.get_mut(&key).unwrap().commands = RUN_COMMANDS;
+        }
+        let active = 1000 + RUNS_PER_UID as u32;
+        for pid in [active, active + 1] {
+            assert_eq!(
+                runs.args(time(2), &header(pid, 0, 0), b"", false, None)
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(runs.skipped, 2);
+        assert_eq!(runs.exit(time(3), &process(active), 0).unwrap(), 1);
+        assert_eq!(
+            runs.args(time(4), &header(active + 2, 0, 0), b"", false, None)
+                .unwrap(),
+            2
+        );
+        assert_eq!(runs.draining.len(), RUNS_PER_UID);
     }
 
     #[test]
@@ -1560,7 +1690,8 @@ mod tests {
         runs.args(time(2), &header(20, 6, 88), b"", false, None)
             .expect("args");
         runs.sync().expect("sync");
-        // A launcher gone with no exit event to record seals its run all the same.
+        // The launcher and command are both gone.
+        runs.gone(20).unwrap();
         runs.gone(6).expect("gone");
         let of = |launcher| runs_of(root.path(), 1000, launcher);
         assert!(of((6, 88))[0].join(CLOSED).is_file());
@@ -1630,7 +1761,7 @@ mod tests {
         assert_eq!(
             runs.exit(time(3), &process(10), 0)
                 .expect("old command exit"),
-            0
+            1
         );
         assert_eq!(
             runs.exit(time(4), &process(11), 0)
@@ -1779,17 +1910,17 @@ mod tests {
         assert!(listed_matches_disk(), "two runs open");
         runs.exit(time(30), &process(11), 0).expect("exit");
         assert_eq!(members(), [10, 20]);
-        // A run sealed full: its running commands are no run's, the next is the new run's.
+        // Full runs retain live members while new commands go to a successor.
         let full = run_of(20);
         for n in 0..RUN_COMMANDS as u32 {
             args(&mut runs, 1000 + n, 6, 88);
         }
         assert_ne!(run_of(1000 + RUN_COMMANDS as u32 - 1), full);
-        assert!(!members().contains(&20));
+        assert_eq!(run_of(20), full);
         assert!(listed_matches_disk(), "a run sealed full and its successor");
-        // A sealed run's commands are no run's members, and lost events forget them all.
+        // A launcher's death does not lose its children. Lost events invalidate all routes.
         runs.gone(5).expect("launcher gone");
-        assert!(!members().contains(&10));
+        assert!(members().contains(&10));
         assert!(listed_matches_disk(), "a launcher gone");
         runs.interrupt();
         assert!(members().is_empty());

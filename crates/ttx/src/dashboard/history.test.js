@@ -13,7 +13,7 @@ function page(names, overrides = {}) {
     return controls.get(id);
   };
   const context = vm.createContext({
-    URLSearchParams, AbortController, TextEncoder, byId, listingWindowed: false, watched: [], outputPanels: new Map(),
+    URLSearchParams, AbortController, TextEncoder, byId, listedSessions: new Map(), listingWindowed: false, watched: [], outputPanels: new Map(),
     label(id, text) { byId(id).textContent = text; },
     ...overrides,
   });
@@ -143,7 +143,7 @@ test("paging remains available during a slow invocation lookup", async () => {
 });
 
 test("an incomplete session search never claims there are no matches", async () => {
-  const p = page("refreshRecordings", {
+  const p = page("refreshRecordings moreSessions", { sessionSearch: null,
     key: "signed in", recordingFilter: { query: "find" }, recordingRequest: 0, recordingRefreshAt: 0,
     cabinetFilters: { span: () => [] }, recordingRows: [], listingVersion: null, renderRecordings() {},
     api: async () => ({ sessions: [], complete: false }),
@@ -154,7 +154,7 @@ test("an incomplete session search never claims there are no matches", async () 
 
 test("a session start window narrows both endpoints before the page limit", async () => {
   const urls = [];
-  const p = page("refreshRecordings", {
+  const p = page("refreshRecordings moreSessions", { sessionSearch: null,
     key: "signed in", recordingFilter: null, recordingRequest: 0, recordingRefreshAt: 0, recordingsEarly: 0,
     cabinetFilters: { span: () => [100, 199] }, recordingRows: [], listingVersion: "old", renderRecordings() {},
     api: async url => { urls.push(url); return { recordings: [], sessions: [], complete: true }; },
@@ -163,10 +163,10 @@ test("a session start window narrows both endpoints before the page limit", asyn
   p.recordingFilter = { query: "find" };
   await p.refreshRecordings(true);
   assert.equal(urls[0], "/api/recordings?started_since_ms=100&started_before_ms=200");
-  assert.equal(urls[1], "/api/sessions?query=find&since_ms=100&before_ms=200");
+  assert.equal(urls[1], "/api/sessions?query=find&since_ms=100&before_ms=200&source=commands");
   p.cabinetFilters.span = () => [-100, -50];
   await p.refreshRecordings(true);
-  assert.equal(urls[2], "/api/sessions?query=find&since_ms=0&before_ms=0");
+  assert.equal(urls[4], "/api/sessions?query=find&since_ms=0&before_ms=0&source=commands");
 });
 
 test("a stuck cursor stops and a cancelled page cannot add stale results", async () => {

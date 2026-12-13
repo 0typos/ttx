@@ -4,11 +4,11 @@
 #   pipes  fresh pinned daemon at --level pipes
 #   pipesf the same with one command followed (a session leader in the user's cgroup, its
 #          output a file): the write hooks then look every writer up
-#   fptys  a fresh pinned daemon at --level ptys, the default
-#   ptys   the same daemon switched to ptys (same programs attached; only the map's level)
+#   fptys  a fresh pinned daemon at --level ptys, without write links
+#   ptys   the same daemon switched to ptys after its last budget retired
 #   shells the same daemon switched to shells (a fresh daemon detaches the recording hooks)
 #   tpipes a second daemon taking over the pinned set at pipes
-#   lvl0   that daemon switched to shells: a taken-over set stays attached, level() returns 0
+#   lvl0   that daemon switched to shells: the write links should be gone
 # Then bpf_stats on, per-program ns for pipes and lvl0; with perf (TTX_KVM_PERF=1), whole-guest
 # self time under base, pipes and lvl0.
 # `TTX_KVM_TIMEOUT=900 [TTX_KVM_PERF=1] scripts/kvm/run.sh bench-writetax`. Not a gate.

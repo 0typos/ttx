@@ -46,20 +46,39 @@ const IDLE_CLOSE: Duration = Duration::from_secs(600);
 /// Projects the kernel's monotonic stamps onto the wall clock.
 #[derive(Debug, Clone, Copy)]
 pub struct Clock {
-    /// `CLOCK_REALTIME - CLOCK_MONOTONIC` at daemon start, in ns.
+    /// Current wall-clock correlation and the previous drain boundary.
     offset_ns: i128,
+    sampled: u64,
+    previous: Option<(u64, i128)>,
 }
 
 impl Clock {
     pub fn now() -> Clock {
+        let sampled = clock_ns(libc::CLOCK_MONOTONIC);
         Clock {
-            offset_ns: i128::from(clock_ns(libc::CLOCK_REALTIME))
-                - i128::from(clock_ns(libc::CLOCK_MONOTONIC)),
+            offset_ns: i128::from(clock_ns(libc::CLOCK_REALTIME)) - i128::from(sampled),
+            sampled,
+            previous: None,
         }
     }
 
+    /// A suspend or a wall-clock step changes the offset. Retain the previous
+    /// mapping for older events still queued when the change was detected.
+    fn sample(&mut self, mono: u64, wall: u64) {
+        let offset = i128::from(wall) - i128::from(mono);
+        if offset.abs_diff(self.offset_ns) > 10_000_000 {
+            self.previous = Some((self.sampled, self.offset_ns));
+            self.offset_ns = offset;
+        }
+        self.sampled = mono;
+    }
+
     pub fn time(&self, mono_ns: u64) -> v1::Time {
-        let unix = i128::from(mono_ns) + self.offset_ns;
+        let offset = match self.previous {
+            Some((boundary, old)) if mono_ns <= boundary => old,
+            _ => self.offset_ns,
+        };
+        let unix = i128::from(mono_ns) + offset;
         v1::Time {
             mono_ns,
             unix_ns: u64::try_from(unix).unwrap_or(0),
@@ -216,6 +235,8 @@ pub struct Store {
     /// Processes the kernel holds to a terminal rule whose exec this daemon did not see, by the
     /// pts index /proc gives: a span opens on the first terminal of that index to speak.
     spans_by_index: HashMap<u32, i32>,
+    /// While an index is ambiguous, each candidate must withhold its text.
+    tentative: HashMap<(u32, u64), Id>,
     /// What each live tty's events say of who it belongs to, written as an
     /// `Owner` frame when it is released.
     owners: HashMap<u64, Owners>,
@@ -332,6 +353,10 @@ pub struct Written {
 }
 
 impl Store {
+    pub fn acknowledged(&self) -> Option<u64> {
+        self.receipts.as_ref().map(Receipts::acknowledged)
+    }
+
     pub fn open(root: &Path, boot_id: String, clock: Clock) -> io::Result<Store> {
         // One directory per boot: a restart replays only this boot's host
         // segments, the only ones whose bindings can still hold.
@@ -355,6 +380,7 @@ impl Store {
             spans: HashMap::new(),
             noted: HashSet::new(),
             spans_by_index: HashMap::new(),
+            tentative: HashMap::new(),
             owners: HashMap::new(),
             // Resumed recordings saw execs this run did not.
             ownerless: known.keys().copied().collect(),
@@ -651,6 +677,11 @@ impl Store {
     /// A drain pass begins: the moment terminals written in it are seen at.
     pub fn begin_pass(&mut self) {
         self.pass_began = Instant::now();
+        let mono = clock_ns(libc::CLOCK_MONOTONIC);
+        let wall = clock_ns(libc::CLOCK_REALTIME);
+        if clock_ns(libc::CLOCK_MONOTONIC).saturating_sub(mono) < 1_000_000 {
+            self.clock.sample(mono, wall);
+        }
     }
 
     /// The receipts' queue, for [`Receipts::start`].
@@ -827,6 +858,19 @@ impl Store {
         self.ensure_terminal(h, &time, environment, w)?;
         if !self.spans_by_index.is_empty() {
             self.bind_waiters(None);
+            let due: Vec<_> = self
+                .spans_by_index
+                .iter()
+                .filter(|(_, index)| **index == h.tty_index)
+                .map(|(&pid, _)| pid)
+                .collect();
+            let id = self.terminals[&h.tty_ptr].id;
+            for pid in due {
+                if self.tentative.get(&(pid, h.tty_ptr)) != Some(&id) {
+                    self.mark_span(h.tty_ptr, pid, true, time, w)?;
+                    self.tentative.insert((pid, h.tty_ptr), id);
+                }
+            }
         }
         if !self.spans.is_empty() {
             self.open_spans(h.tty_ptr, time, w)?;
@@ -1173,15 +1217,11 @@ impl Store {
             }
             // Sent once the whole process has exited, by whichever thread was last.
             ttx_bpf_event::KIND_EXIT => {
-                self.spans_by_index.remove(&ev.tgid);
-                if let Some((tty, Some(id))) = self.spans.remove(&ev.tgid)
-                    && self.terminals.get(&tty).is_some_and(|t| t.id == id)
-                {
-                    self.mark_span(tty, ev.tgid, false, self.clock.time(ev.ts_ns), w)?;
-                }
+                self.close_spans(ev.tgid, self.clock.time(ev.ts_ns), w)?;
             }
             ttx_bpf_event::KIND_RELEASE => {
                 self.spans.retain(|_, (tty, _)| *tty != ev.tty_ptr);
+                self.tentative.retain(|(_, tty), _| *tty != ev.tty_ptr);
                 // One terminal fewer of its index: a wait may be told apart now. A wait is never
                 // dropped here, or a held process's own terminal would go unmarked.
                 self.bind_waiters(Some(ev.tty_ptr));
@@ -1371,6 +1411,51 @@ impl Store {
         Ok(())
     }
 
+    /// End exclusions whose exit was missed at the lower level, and start
+    /// those created meanwhile. Only a complete kernel snapshot can end one.
+    pub fn resume_spans(&mut self, tasks: &[(u32, u32)], w: &mut Written) -> io::Result<()> {
+        let held: HashSet<_> = tasks
+            .iter()
+            .filter(|(_, bits)| bits & ttx_bpf_event::RULE_TERMINAL != 0)
+            .map(|&(pid, _)| pid)
+            .collect();
+        let gone: Vec<_> = self
+            .spans
+            .keys()
+            .chain(self.spans_by_index.keys())
+            .filter(|pid| !held.contains(*pid))
+            .copied()
+            .collect();
+        for pid in gone {
+            self.close_spans(pid, self.clock.current(), w)?;
+        }
+        self.reopen_spans(tasks, w)
+    }
+
+    /// Close only markers belonging to the same recording generation.
+    fn close_spans(&mut self, pid: u32, time: v1::Time, w: &mut Written) -> io::Result<()> {
+        self.spans_by_index.remove(&pid);
+        if let Some((tty, Some(id))) = self.spans.remove(&pid)
+            && self.terminals.get(&tty).is_some_and(|t| t.id == id)
+        {
+            self.mark_span(tty, pid, false, time, w)?;
+        }
+        if !self.tentative.is_empty() {
+            let candidates: Vec<_> = self
+                .tentative
+                .iter()
+                .filter_map(|(&(p, tty), &id)| (p == pid).then_some((tty, id)))
+                .collect();
+            for (tty, id) in candidates {
+                if self.terminals.get(&tty).is_some_and(|t| t.id == id) {
+                    self.mark_span(tty, pid, false, time, w)?;
+                }
+                self.tentative.remove(&(pid, tty));
+            }
+        }
+        Ok(())
+    }
+
     /// The terminals known to be live with pts index `index`, but `except`. A pts index names a
     /// terminal only where one has it: two are another devpts's, or one released and not yet
     /// drained.
@@ -1408,7 +1493,8 @@ impl Store {
             .collect();
         for (tgid, tty) in bound {
             self.spans_by_index.remove(&tgid);
-            self.spans.entry(tgid).or_insert((tty, None));
+            let opened = self.tentative.remove(&(tgid, tty));
+            self.spans.entry(tgid).or_insert((tty, opened));
         }
     }
 
@@ -1739,7 +1825,12 @@ impl Store {
         let mut idle = Vec::new();
         for (ptr, terminal) in &mut self.terminals {
             terminal.segment.sync()?;
-            if now.duration_since(terminal.last_seen) >= IDLE_CLOSE {
+            // A close marker must go into this same recording even if
+            // the held program has been quiet for the entire idle interval.
+            if now.duration_since(terminal.last_seen) >= IDLE_CLOSE
+                && !self.spans.values().any(|(_, id)| *id == Some(terminal.id))
+                && !self.tentative.values().any(|id| *id == terminal.id)
+            {
                 idle.push(*ptr);
             }
         }
@@ -2954,8 +3045,16 @@ mod tests {
         use std::os::unix::fs::FileExt;
 
         let root = tempfile::tempdir().expect("store");
-        let mut store =
-            Store::open(root.path(), "boot".into(), Clock { offset_ns: 0 }).expect("open");
+        let mut store = Store::open(
+            root.path(),
+            "boot".into(),
+            Clock {
+                offset_ns: 0,
+                sampled: 0,
+                previous: None,
+            },
+        )
+        .expect("open");
         let cursor_file = tempfile::tempfile().expect("cursor backing file");
         cursor_file
             .set_len(size_of::<usize>() as u64)
@@ -3368,7 +3467,16 @@ mod tests {
             .expect("bytes");
         store.sync().expect("sync");
         assert_eq!(span_marks(root.path(), new), [format!("{MARK_OPEN} 7")]);
-        assert!(span_marks(root.path(), old).is_empty());
+        assert_eq!(span_marks(root.path(), old), [format!("{MARK_OPEN} 7")]);
+        store.terminals.get_mut(&0xb).unwrap().last_seen = Instant::now() - IDLE_CLOSE;
+        store.sync().unwrap();
+        store.resume_spans(&[], &mut w).unwrap();
+        store.sync().unwrap();
+        assert_eq!(
+            span_marks(root.path(), new).len(),
+            2,
+            "end while detached closes the hold"
+        );
     }
 
     #[test]
@@ -3541,6 +3649,22 @@ mod tests {
         let payload = reader.next().expect("frame").expect("ok");
         let frame = ttx_frame::decode(&payload).expect("decode");
         assert!(matches!(&frame.body, Some(Body::State(_))));
+    }
+
+    #[test]
+    fn a_sleep_does_not_age_fresh_output_or_redate_the_old_queue() {
+        let mut clock = Clock {
+            offset_ns: 200,
+            sampled: 100,
+            previous: None,
+        };
+        let sleep = 28_800_000_000_000;
+        clock.sample(150, 350 + sleep);
+        assert_eq!(clock.time(99).unix_ns, 299);
+        assert_eq!(clock.time(120).unix_ns, 320 + sleep);
+        clock.sample(200, 400);
+        assert_eq!(clock.time(150).unix_ns, 350 + sleep);
+        assert_eq!(clock.time(201).unix_ns, 401);
     }
 
     #[test]

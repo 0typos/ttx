@@ -75,6 +75,10 @@ struct Open {
 }
 
 pub fn run(args: &[String]) -> anyhow::Result<()> {
+    if args == ["--schema-version"] {
+        println!("{}", ttx_index::SCHEMA_VERSION);
+        return Ok(());
+    }
     let [data] = args else {
         anyhow::bail!("usage: ttx __indexd <data dir>");
     };
@@ -470,6 +474,17 @@ fn pass(
             Ok(()) => {}
             Err(e) => {
                 open.remove(&dir);
+                // Failure can precede the renderer (e.g. a corrupt pack).
+                // No failed pass may authorize the deletion of the last raw copy.
+                if let Some(text) = text_dir(data, &dir)
+                    && ttx_log::tombstone::no_links(data, &text)
+                    && let Err(error) = revoke_rendered(&text)
+                {
+                    eprintln!(
+                        "ttx indexd: cannot revoke watermark for {}: {error}",
+                        dir.display()
+                    );
+                }
                 eprintln!("ttx indexd: {}: {e:#}", dir.display());
                 if let Err(e) = forget_stale(data, &dir, idx, &owed) {
                     eprintln!("ttx indexd: cannot withdraw {}: {e:#}", dir.display());
@@ -716,8 +731,15 @@ fn one(
     // What the ledger says was removed from the run's commands: the first word on their
     // output, whatever of it the files or the text log still hold.
     let without = removed_output(dir);
+    let policy = if run {
+        ", output v2"
+    } else if dir.join("unsearchable").exists() {
+        ", spans v2"
+    } else {
+        ""
+    };
     let source = format!(
-        "rules {}, facts {} to {}, assertions {}, expired {expired:?}, text expired {text_expired}, output {outputs:?}{without}, {}{closure}",
+        "rules {}, facts {} to {}, assertions {}, expired {expired:?}, text expired {text_expired}, output {outputs:?}{without}, {}{closure}{policy}",
         ttx_model::RULE_VERSION,
         facts.len(),
         facts.last().map_or(0, |(t, _)| *t),
@@ -733,7 +755,20 @@ fn one(
             .join(",")
     );
     let ingested = idx.ingested(&key)?;
-    if ingested.as_deref() == Some(source.as_str()) {
+    // A torn terminal tail only changes when its source changes. Run
+    // destinations, in contrast, have their own time-based deadline.
+    if !run
+        && ended
+        && ingested
+            .as_deref()
+            .and_then(|s| s.strip_suffix(", pending"))
+            == Some(&source)
+    {
+        return Ok(());
+    }
+    let needs_marker =
+        !segments.is_empty() && (ended || segments.len() > 1) && !text.join(RENDERED).is_file();
+    if ingested.as_deref() == Some(source.as_str()) && !needs_marker {
         if !observed
             && let Some(stamp) = stamp
             && [Some(stamp.0), stamp.1]
@@ -831,14 +866,23 @@ fn index_one(
         }
         o.seen = Instant::now();
         o.session.feed(segments, expired, facts)?;
-        o.session.piped(dir);
+        o.session.piped(dir)?;
     }
     if ttx_log::tombstone::is_tombstoned(dir) {
         open.remove(dir);
         return Ok(());
     }
     let mut ended_log;
-    let mut pending = None;
+    let mut pending = open[dir]
+        .session
+        .unresolved(segments.last().and_then(|s| segment_id(s)));
+    let provisional;
+    let source = if pending.is_some() {
+        provisional = format!("{source}, pending");
+        provisional.as_str()
+    } else {
+        source
+    };
     let finals;
     let incremental =
         !ended && expired.is_empty() && text_expired == 0 && !key.starts_with("runs/");
@@ -893,7 +937,7 @@ fn index_one(
         }
         let d = o.session.snapshot(facts, indexed)?;
         o.log.chunks(o.session.final_chunks(), false)?;
-        pending = o.session.pending_segment();
+        pending = pending.into_iter().chain(o.session.pending_segment()).min();
         finals = o.session.final_chunks().len();
         (d, &mut o.log)
     };
@@ -924,31 +968,28 @@ fn index_one(
     }
     log.records(&derived.submissions, &derived.commands)?;
     log.sync()?;
-    // Rendered and logged: every segment of an ended terminal; of a live
-    // one, those before its newest and before the text still pending.
-    let done = if ended {
-        segments.last()
-    } else {
-        segments[..segments.len().saturating_sub(1)]
-            .iter()
-            .rev()
-            .find(|p| {
-                let id = p
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.parse::<Id>().ok());
-                match (id, pending) {
-                    (Some(id), Some(pending)) => id < Id::from_bytes(pending),
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                }
-            })
+    // Closing a recording does not complete outstanding destinations.
+    let eligible = segments.len().saturating_sub(usize::from(!ended));
+    let done = {
+        segments[..eligible].iter().rev().find(|p| {
+            let id = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<Id>().ok());
+            match (id, pending) {
+                (Some(id), Some(pending)) => id < Id::from_bytes(pending),
+                (Some(_), None) => true,
+                (None, _) => false,
+            }
+        })
     };
     if let Some(seg) = done {
         let name = seg.file_name().unwrap_or_default().to_string_lossy();
         // With no derived records the text log has not created its directory.
         fs::create_dir_all(text)?;
         write_atomic(&text.join(RENDERED), name.as_bytes())?;
+    } else if pending.is_some() {
+        revoke_rendered(text)?;
     }
     let mut chunks = if !expired.is_empty() {
         log.text(derived.chunks, finals)
@@ -959,7 +1000,12 @@ fn index_one(
     if key.starts_with("runs/") {
         let derived_piped: HashSet<_> = chunks
             .iter()
-            .filter(|(seen, _)| seen.kind == ttx_index::PIPED)
+            .filter(|(seen, _)| {
+                matches!(
+                    seen.kind.as_str(),
+                    ttx_index::PIPED | ttx_index::LEGACY_PIPED
+                )
+            })
             .map(|(seen, _)| (seen.from, seen.to))
             .collect();
         chunks.extend(
@@ -973,9 +1019,12 @@ fn index_one(
         );
         // Nor what the ledger says was removed, by where its command starts: the log may
         // still hold it, from a pass that crossed the removal.
-        chunks.retain(|(seen, _)| {
-            seen.kind != ttx_index::PIPED
-                || !seen
+        chunks.retain(|(seen, text)| {
+            !matches!(
+                seen.kind.as_str(),
+                ttx_index::PIPED | ttx_index::LEGACY_PIPED
+            ) || !text.is_empty()
+                && !seen
                     .from
                     .is_some_and(|from| removed.values().any(|at| *at == from))
         });
@@ -1017,6 +1066,13 @@ fn index_one(
             .with_context(|| format!("index terminal {key}"))?;
     }
     Ok(())
+}
+
+fn revoke_rendered(text: &Path) -> std::io::Result<()> {
+    match fs::remove_file(text.join(RENDERED)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -1862,7 +1918,7 @@ mod tests {
         };
         for frame in [
             output(1, lines("beforeword").as_bytes()),
-            output(1, b"$ echo shownquery"),
+            output(1, b"visiblebeforehold\r\n$ echo shownquery"),
             enter(1),
             output(1, b"\r\n"),
             marker(2, unsearchable::MARK_OPEN),
@@ -1881,6 +1937,7 @@ mod tests {
         let mut idx = ingest::open(&db).expect("index");
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
         assert!(hits(&idx, "beforeword") > 0);
+        assert!(hits(&idx, "visiblebeforehold") > 0);
         assert!(hits(&idx, "afterword") > 0);
         assert_eq!(hits(&idx, "secretword"), 0);
         assert_eq!(hits(&idx, "lastsecretword"), 0);
@@ -2286,6 +2343,49 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_torn_tail_is_provisional_and_repair_with_the_old_stamp_restores_progress() {
+        let data = tempfile::tempdir().unwrap();
+        let key = format!("owned/1000/{}", Id::from_u128(1));
+        let dir = data.path().join(&key);
+        fs::create_dir_all(&dir).unwrap();
+        let raw = segment(&dir, 1_000, "intact");
+        let good = fs::read(&raw).unwrap();
+        fs::write(dir.join(PRIVATE_CLOSED), b"").unwrap();
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        let marker = text_dir(data.path(), &dir).unwrap().join(RENDERED);
+        let mut open = HashMap::new();
+        let mut torn = good.clone();
+        torn.extend_from_slice(&[1, 0, 0]);
+        fs::write(&raw, torn).unwrap();
+        pass(data.path(), &db, &mut idx, &mut open).unwrap();
+        assert!(!marker.exists());
+        assert!(idx.ingested(&key).unwrap().unwrap().ends_with(", pending"));
+        let logged = || {
+            fs::read_dir(marker.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().metadata().unwrap().len())
+                .sum::<u64>()
+        };
+        let once = logged();
+        pass(data.path(), &db, &mut idx, &mut open).unwrap();
+        assert_eq!(logged(), once);
+        fs::write(&raw, &good).unwrap();
+        pass(data.path(), &db, &mut idx, &mut open).unwrap();
+        assert!(marker.exists());
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        bad.push(0);
+        fs::write(&raw, bad).unwrap();
+        pass(data.path(), &db, &mut idx, &mut open).unwrap();
+        assert!(!marker.exists());
+        fs::write(&raw, good).unwrap();
+        pass(data.path(), &db, &mut idx, &mut open).unwrap();
+        assert!(marker.exists());
+        assert!(hits(&idx, "intact") > 0);
+    }
+
+    #[test]
     fn closing_an_unchanged_managed_recording_preserves_its_final_screen() {
         let data = tempfile::tempdir().expect("tempdir");
         let dir = data
@@ -2573,6 +2673,10 @@ mod tests {
         pass(data.path(), &db, &mut idx, &mut open).expect("other recordings still index");
         assert_eq!(hits(&idx, "oldword"), old_hits);
         assert_eq!(idx.ingested(&id).unwrap(), source);
+        assert!(
+            !text.join(RENDERED).exists(),
+            "archive cannot authorize expiry"
+        );
 
         fs::write(&log, good).expect("repair");
         pass(data.path(), &db, &mut idx, &mut open).expect("retry");
@@ -2726,7 +2830,7 @@ mod tests {
         w.append(&ttx_frame::encode(&v1::Frame {
             time: Some(v1::Time {
                 mono_ns: S,
-                unix_ns: S,
+                unix_ns: crate::now_unix_ns(),
             }),
             body: Some(Body::Args(args)),
         }))
@@ -2750,7 +2854,7 @@ mod tests {
         .flat_map(Record::encode)
         .collect();
         let loose = ttx_log::piped::path(&dir, 1, 0);
-        fs::write(&loose, &records).expect("output");
+
         // And one that expired as a file.
         let marker = dir.join("2-0.expired");
         fs::write(&marker, "retention: over the cap\n").expect("marker");
@@ -2759,8 +2863,17 @@ mod tests {
         fs::create_dir_all(data.path().join("index")).expect("mkdir");
         let mut idx = ingest::open(&db).expect("index");
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
-        assert_eq!(hits(&idx, "packedword"), 1);
         let key = format!("runs/1000/{run}");
+        let rendered = text_dir(data.path(), &dir).unwrap().join(RENDERED);
+        assert!(!rendered.exists());
+        assert!(idx.ingested(&key).unwrap().unwrap().ends_with(", pending"));
+        assert_eq!(hits(&idx, "packedword"), 0);
+
+        // The launcher has closed but a pipe can still finish later.
+        fs::write(&loose, &records).unwrap();
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        assert!(rendered.exists());
+        assert_eq!(hits(&idx, "packedword"), 1);
         let source = idx.ingested(&key).expect("ingested");
         assert!(
             source
@@ -2771,6 +2884,14 @@ mod tests {
         let moved = ttx_log::packs::pack(&dir, soon, &mut Default::default()).expect("pack");
         assert_eq!(moved, (2, false));
         assert!(!loose.exists() && !marker.exists());
+        let (pack, _) = ttx_log::packs::place(&dir).unwrap();
+        let good = fs::read(&pack).unwrap();
+        fs::write(&pack, b"not sqlite").unwrap();
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        assert!(!rendered.exists());
+        fs::write(&pack, good).unwrap();
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        assert!(rendered.exists());
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
         assert_eq!(idx.ingested(&key).expect("ingested"), source);
         // And an index made from nothing finds it where it now is.

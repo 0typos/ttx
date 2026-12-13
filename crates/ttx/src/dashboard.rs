@@ -1432,6 +1432,24 @@ fn parse_id(id: &str) -> Result<Vec<u8>, (StatusCode, String)> {
 }
 
 fn command_json(command: &StoreCommand) -> Value {
+    let piped = command.method == "kernel-argv";
+    // A closure timestamp alone says nothing about the process exit.
+    let end_reason = match (command.end_ns, command.exit) {
+        (None, _) => "open",
+        (Some(_), None) => "unknown",
+        (_, Some(_)) if piped => "process-exit",
+        (_, Some(_)) if command.method == "osc133" => "shell-status",
+        _ => "status-recorded",
+    };
+    let availability = if command.output.as_deref().is_some_and(|s| !s.is_empty()) {
+        "indexed-preview"
+    } else if command.output_bytes == Some(0) {
+        "empty"
+    } else if command.end_ns.is_none() {
+        "open"
+    } else {
+        "unknown"
+    };
     json!({
         "id": id_string(&command.id), "recording": command.recording,
         "command": command.text, "directory": command.cwd, "exit": command.exit,
@@ -1441,6 +1459,8 @@ fn command_json(command: &StoreCommand) -> Value {
         "ended": command.end_ns.is_some(), "method": command.method, "output": command.output,
         "pid": command.pid, "ppid": command.ppid, "stdio": command.stdio, "cid": command.cid.map(|cid| cid.to_string()),
         "output_bytes": command.output_bytes,
+        "end_reason": end_reason, "availability": availability,
+        "output_count_source": command.output_bytes.map(|_| if piped { "destination-ends" } else { "terminal-bounds" }),
     })
 }
 
@@ -1946,6 +1966,20 @@ async fn apply_config(Json(form): Json<Value>) -> Reply {
     Ok(Json(json!({ "restart": restart })))
 }
 
+/// Do not send a destructive request without a selection from a compatible daemon.
+fn preview_selection(form: &Value) -> Result<String, (StatusCode, String)> {
+    form["selection"]
+        .as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Preview this selection again before deleting.".into(),
+            )
+        })
+}
+
 /// Reset the daemon's store, once `reset the store` is typed: everything recorded goes and
 /// the daemon starts itself again. It answers before it stops.
 async fn reset(
@@ -1966,6 +2000,7 @@ async fn reset(
         )
     })?;
     let request = ResetStoreRequest {
+        preview_selection: preview_selection(&form)?,
         dashboard_login: Some(login),
         approver_login_uid: approver,
     };
@@ -2034,6 +2069,12 @@ async fn prune(
     let preview = form["preview"].as_bool() == Some(true);
     let request = PruneRecordingsRequest {
         delete: !preview,
+        preview_reset: preview && form["reset"].as_bool() == Some(true),
+        preview_selection: if preview {
+            String::new()
+        } else {
+            preview_selection(&form)?
+        },
         filters: Some(Default::default()),
         started_since_ms: since,
         started_before_ms: Some(before),
@@ -2052,6 +2093,7 @@ async fn prune(
             .await
             .map_err(gateway)?
             .into_inner();
+        let mut selection = String::new();
         let (mut deleted, mut refused, mut still_written) = (0u64, 0u64, 0usize);
         // Of what went or would go: its size, and how many of each kind by where it is kept.
         let (mut bytes, mut shells, mut runs) = (0u64, 0u64, 0u64);
@@ -2066,13 +2108,14 @@ async fn prune(
                 Some(prune_event::Event::Recording(_)) => refused += 1,
                 Some(prune_event::Event::Summary(summary)) => {
                     still_written = summary.still_written.len();
+                    selection = summary.selection;
                 }
                 _ => {}
             }
         }
         Ok(Json(json!({
             "deleted": deleted, "refused": refused, "still_written": still_written,
-            "preview": preview, "bytes": bytes.to_string(), "shells": shells, "runs": runs,
+            "preview": preview, "selection": selection, "bytes": bytes.to_string(), "shells": shells, "runs": runs,
             "terminals": deleted - shells - runs,
         })))
     })
@@ -2264,6 +2307,8 @@ mod tests {
         assert_eq!(running["started_ns"], "1762345678901234567");
         assert_eq!(running["started_ms"], 1_762_345_678_901u64);
         assert_eq!(running["ended"], false);
+        assert_eq!(running["end_reason"], "open");
+        assert!(running["output_count_source"].is_null());
         assert!(running["ended_ms"].is_null());
         assert!(running["output_bytes"].is_null(), "not known");
 
@@ -2271,6 +2316,9 @@ mod tests {
         command.output_bytes = Some(0);
         let finished = command_json(&command);
         assert_eq!(finished["ended"], true);
+        assert_eq!(finished["end_reason"], "unknown");
+        assert_eq!(finished["availability"], "empty");
+        assert_eq!(finished["output_count_source"], "terminal-bounds");
         assert_eq!(finished["output_bytes"], 0, "wrote nothing");
         assert_eq!(finished["ended_ms"], 1_762_345_678_902u64);
     }

@@ -1540,7 +1540,7 @@ from `ttx index commands --store`. Run the correction as root against the store
 index. The daemon applies it on its next index pass.
 
 ```sh
-sudo "$PWD/target/release/ttx" assert --db /var/lib/ttx/index/index.sqlite reject COMMAND_ID
+sudo "$PWD/target/release/ttx" index assert --db /var/lib/ttx/index/index.sqlite reject COMMAND_ID
 ```
 
 To undo it, use `retract ASSERTION_ID` with the same `--db` path and the

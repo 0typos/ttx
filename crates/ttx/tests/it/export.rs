@@ -158,7 +158,7 @@ fn observed_export_matches_reference_playback_and_marks_loss() {
     let cast = tmp.path().join("observed.cast");
     let reference = tmp.path().join("reference.cast");
     let expected = concat!(
-        "{\"version\": 2, \"width\": 20, \"height\": 6, \"timestamp\": 1}\n",
+        "{\"version\": 2, \"width\": 20, \"height\": 6, \"timestamp\": 1, \"ttx_start_ms\": 1000}\n",
         "[0.000000, \"o\", \"hello \"]\n",
         "[1.000000, \"r\", \"24x7\"]\n",
         "[2.000000, \"o\", \"é\\r\\n\"]\n",

@@ -720,6 +720,35 @@ pub struct Listed {
     pub doc: String,
 }
 
+/// Overlay only settings that can change without starting a new process.
+pub(crate) fn effective(rows: &mut [Listed], status: &ttx_api::v1::StorageStatus) {
+    let policy = retention_policy::Policy::of(status);
+    for row in rows {
+        let value = match row.key.as_str() {
+            "level" => {
+                row.value.clone_from(&status.level);
+                continue;
+            }
+            "allow_input" => {
+                row.value = status.input.to_string();
+                continue;
+            }
+            RAW_CAP_KEY => show_size(policy.raw_cap),
+            TEXT_CAP_KEY => show_size(policy.text_cap),
+            key => {
+                if let Some(k) = KIND_CAP_KEYS.iter().position(|&s| s == key) {
+                    show_size(policy.kind_caps[k])
+                } else if let Some(k) = KIND_AGE_KEYS.iter().position(|&s| s == key) {
+                    show_age(policy.kind_max_ages[k])
+                } else {
+                    continue;
+                }
+            }
+        };
+        row.value = value.as_str().expect("formatted value").to_owned();
+    }
+}
+
 /// What this process started with, as [`Options::listing`] had it then.
 static RUNNING: std::sync::OnceLock<Vec<Listed>> = std::sync::OnceLock::new();
 
@@ -1735,6 +1764,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn running_settings_report_live_overrides_without_changing_startup_values() {
+        let mut rows = parse(&[], "").unwrap().listing();
+        effective(
+            &mut rows,
+            &ttx_api::v1::StorageStatus {
+                level: "shells".into(),
+                input: true,
+                raw_cap_bytes: 1 << 30,
+                ..Default::default()
+            },
+        );
+        let value = |key| rows.iter().find(|r| r.key == key).unwrap().value.clone();
+        assert_eq!(value("level"), "shells");
+        assert_eq!(value("allow_input"), "true");
+        assert_eq!(value(RAW_CAP_KEY), show_size(1 << 30).as_str().unwrap());
     }
 
     #[test]

@@ -185,3 +185,7 @@ storage-smoke:
 # Rewrite the shipped ttxd.toml.example from the daemon's table of settings.
 config-example:
     TTX_WRITE_EXAMPLE=1 cargo test -p ttxd --bin ttxd -- config::tests::the_example_file_is_written_from_the_settings
+
+# Run the real page against intercepted fixture responses with local Chrome and playwright-core.
+check-dashboard-browser:
+    node --test scripts/dashboard.test.cjs

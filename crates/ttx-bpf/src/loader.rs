@@ -249,17 +249,22 @@ pub fn user_slice_id() -> u64 {
 
 /// The level, as the programs read it. Pinned with the set, so a daemon taking it over can set it.
 const SETTINGS_MAP: &str = "SETTINGS";
+const LIVE_MAP: &str = "OUT_LIVE";
+const WRITES: [&str; 2] = ["on_ksys_write_ret", "on_do_writev_ret"];
+
+fn write_program(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("prog-{name}"))
+}
 /// What records, by program: detached at [`Level::Shells`] and attached again above it. The
 /// rest keep private and dark processes marked, and terminals' owners known, whatever the
 /// level, so a level raised again finds them right.
-/// `on_exec` is not among them: it marks a private tree's first process, and one on a dark
-/// terminal, at every level, and sends nothing below [`Level::Ptys`]. Loaded again, a program
+/// Exec and exit stay attached so terminal-rule lifetimes are continuous while resuming.
+/// Neither sends events at a steady [`Level::Shells`]. Loaded again, a program
 /// finds its maps by the descriptors fixed when the object was loaded: every map these use
 /// must stay open in the object or in [`Capture`] (the rings, the counters, the level, the
 /// dark and untracked sets, the followed commands' `CMD_OF`, `OUT_BUDGET` and `OUT_LIVE`),
 /// which `PROBE` and `PTY_OWNERS`, used only by hooks that stay, need not.
-const RECORDING: [&str; 5] = [
-    "on_exit",
+const RECORDING: [&str; 4] = [
     "on_ksys_write_ret",
     "on_do_writev_ret",
     "on_pty_write",
@@ -379,6 +384,9 @@ pub struct Capture {
     /// The level the programs read.
     settings: Option<Array<MapData, u64>>,
     privacy_stop: Option<Array<MapData, u32>>,
+    /// The budget counter and program pins share the lifetime of this object generation.
+    out_live: Option<Array<MapData, u64>>,
+    draining_writes: bool,
     pins: Option<PathBuf>,
     /// The splice hooks attached: (entry, exit, function).
     spliced: Vec<(&'static str, &'static str, &'static str)>,
@@ -577,6 +585,7 @@ impl Capture {
                 RULE_TASKS_MAP,
                 ARGS_MAP,
                 OUT_MAP,
+                LIVE_MAP,
                 SETTINGS_MAP,
                 PRIVACY_STOP_MAP,
             ]) {
@@ -667,7 +676,11 @@ impl Capture {
             .ok()
             .and_then(|map| HashMap::try_from(map).ok());
 
+        let out_live = Array::try_from(take_map(&mut ebpf, LIVE_MAP)?)
+            .map_err(|e| LoadError::Map(LIVE_MAP, e))?;
         let mut capture = Capture {
+            out_live: Some(out_live),
+            draining_writes: false,
             _ebpf: Some(ebpf),
             bytes,
             byte_map_id,
@@ -688,7 +701,7 @@ impl Capture {
             spliced,
             detached: false,
         };
-        if level == Level::Shells
+        if level != Level::Pipes
             && let Err(e) = capture.set_level(level)
         {
             // The map says it: what is still attached records nothing.
@@ -705,9 +718,12 @@ impl Capture {
     /// Set what is recorded, while the programs run. Between [`Level::Ptys`] and
     /// [`Level::Pipes`] it is one value the programs read; at [`Level::Shells`] the recording
     /// hooks are detached as well, and attached again on the way back up. Programs taken over
-    /// from an earlier start stay attached, reading the level and doing nothing. Returns
+    /// from an earlier start keep their lifecycle hooks. Write links can be shed independently. Returns
     /// whether the recording hooks are now detached.
     pub fn set_level(&mut self, level: Level) -> Result<bool, LoadError> {
+        if level == Level::Pipes {
+            self.write_links(true)?;
+        }
         let settings = self
             .settings
             .as_mut()
@@ -719,10 +735,14 @@ impl Capture {
         };
         let Some(ebpf) = self._ebpf.as_mut() else {
             set(level)?;
+            self.lower_writes(level)?;
             return Ok(false);
         };
         let pins = self.pins.as_deref();
-        let mut hooks: Vec<&'static str> = RECORDING.to_vec();
+        let mut hooks: Vec<_> = RECORDING
+            .into_iter()
+            .filter(|name| !WRITES.contains(name))
+            .collect();
         for (entry, exit, _) in &self.spliced {
             hooks.extend([*entry, *exit]);
         }
@@ -762,7 +782,84 @@ impl Capture {
         if level != Level::Shells {
             set(level)?;
         }
+        self.lower_writes(level)?;
         Ok(self.detached)
+    }
+
+    fn lower_writes(&mut self, level: Level) -> Result<(), LoadError> {
+        self.draining_writes = level != Level::Pipes && self.out_live.is_some();
+        self.finish_writes()
+    }
+
+    /// A downgrade stops starting commands. Keep following existing destinations until
+    /// the last budget retires. No map reads in steady state.
+    pub fn finish_writes(&mut self) -> Result<(), LoadError> {
+        if self.draining_writes
+            && let Some(live) = &self.out_live
+            && live.get(&0, 0).map_err(|e| LoadError::Map(LIVE_MAP, e))? == 0
+        {
+            self.write_links(false)?;
+            self.draining_writes = false;
+        }
+        Ok(())
+    }
+
+    /// Keep a loaded program separate from the attachment. A daemon taking over
+    /// the pins can attach the very same program with the very same maps.
+    fn write_links(&mut self, enable: bool) -> Result<(), LoadError> {
+        if self.out_live.is_none() {
+            return Ok(());
+        }
+        let Some(dir) = self.pins.as_deref() else {
+            let Some(ebpf) = self._ebpf.as_mut() else {
+                return Ok(());
+            };
+            for name in WRITES {
+                if enable && !loaded(ebpf, name) {
+                    let btf = AyaBtf::from_sys_fs().map_err(LoadError::KernelBtf)?;
+                    reattach(ebpf, &btf, None, name, &self.spliced).inspect_err(|_| {
+                        if loaded(ebpf, name) {
+                            let _ = unload(ebpf, name);
+                        }
+                    })?;
+                } else if !enable {
+                    detach(ebpf, None, name)?;
+                }
+            }
+            return Ok(());
+        };
+        for name in WRITES {
+            let path = link_pin(dir, name);
+            if enable {
+                if !path
+                    .try_exists()
+                    .map_err(|e| LoadError::PinDir(path.clone(), e))?
+                {
+                    let mut prog = FExit::from_pin(write_program(dir, name))
+                        .map_err(|e| LoadError::Program(name, e))?;
+                    let id = prog.attach().map_err(|e| LoadError::Program(name, e))?;
+                    let link = prog
+                        .take_link(id)
+                        .map_err(|e| LoadError::Program(name, e))?;
+                    pin_link(link.into(), &path)?;
+                }
+            } else if let Err(e) = fs::remove_file(&path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(LoadError::PinDir(path, e));
+            }
+        }
+        Ok(())
+    }
+
+    /// Queue terminal-rule lifetime events across the gap between taking
+    /// the rule snapshot and attaching all recording hooks.
+    pub fn arm_resume(&mut self, armed: bool) -> Result<(), LoadError> {
+        self.settings
+            .as_mut()
+            .ok_or(LoadError::MissingMap(SETTINGS_MAP))?
+            .set(1, u64::from(armed), 0)
+            .map_err(|error| LoadError::Map(SETTINGS_MAP, error))
     }
 
     /// Read the configured level after a partially completed hook transition.
@@ -789,6 +886,15 @@ impl Capture {
         let stats = PerCpuArray::try_from(pinned_map(pins, "STATS")?)
             .map_err(|e| LoadError::Map("STATS", e))?;
         Ok(Capture {
+            out_live: if pins.join(LIVE_MAP).exists() {
+                Some(
+                    Array::try_from(pinned_map(pins, LIVE_MAP)?)
+                        .map_err(|e| LoadError::Map(LIVE_MAP, e))?,
+                )
+            } else {
+                None
+            },
+            draining_writes: false,
             settings: pinned_map(pins, SETTINGS_MAP)
                 .ok()
                 .and_then(|map| Array::try_from(map).ok()),
@@ -820,9 +926,18 @@ impl Capture {
             rules: pinned_map(pins, RULE_FILES_MAP)
                 .ok()
                 .and_then(|map| HashMap::try_from(map).ok()),
-            rule_tasks: pinned_map(pins, RULE_TASKS_MAP)
-                .ok()
-                .and_then(|map| HashMap::try_from(map).ok()),
+            rule_tasks: if pins
+                .join(RULE_TASKS_MAP)
+                .try_exists()
+                .map_err(|error| LoadError::PinDir(pins.join(RULE_TASKS_MAP), error))?
+            {
+                Some(
+                    HashMap::try_from(pinned_map(pins, RULE_TASKS_MAP)?)
+                        .map_err(|error| LoadError::Map(RULE_TASKS_MAP, error))?,
+                )
+            } else {
+                None
+            },
             stats,
             untracked: Capture::pinned_untracked(pins),
             owners: link_pin(pins, OWNER_HOOK.0)
@@ -844,7 +959,11 @@ impl Capture {
 
     /// Whether the core pins are complete enough to drain, including legacy builds.
     pub fn pins_complete(pins: &Path) -> bool {
-        MAPS.iter().all(|m| pins.join(m).exists()) && programs().all(|p| link_pin(pins, p).exists())
+        MAPS.iter().all(|m| pins.join(m).exists())
+            && programs().all(|p| {
+                link_pin(pins, p).exists()
+                    || (WRITES.contains(&p) && write_program(pins, p).exists())
+            })
     }
 
     /// Pins added after the core set, with optional splice hooks installed in pairs.
@@ -854,6 +973,9 @@ impl Capture {
             && pins.join(OUT_MAP).exists()
             && pins.join(SETTINGS_MAP).exists()
             && pins.join(PRIVACY_STOP_MAP).exists()
+            && pins.join(RULE_TASKS_MAP).exists()
+            && pins.join(LIVE_MAP).exists()
+            && WRITES.iter().all(|name| write_program(pins, name).exists())
             && link_pin(pins, OUTPUT_HOOK.0).exists()
             && TASK_HOOKS.iter().all(|(p, _)| link_pin(pins, p).exists())
             && SPLICE_HOOKS.iter().all(|(entry, exit, _)| {
@@ -894,6 +1016,7 @@ impl Capture {
                 &OWNERS_MAP,
                 &ARGS_MAP,
                 &OUT_MAP,
+                &LIVE_MAP,
                 &SETTINGS_MAP,
                 &RULE_FILES_MAP,
             ])
@@ -908,6 +1031,7 @@ impl Capture {
         }
         paths.extend(TASK_HOOKS.iter().map(|(p, _)| link_pin(pins, p)));
         paths.extend(programs().map(|p| link_pin(pins, p)));
+        paths.extend(WRITES.map(|p| write_program(pins, p)));
         paths.extend(RETIRED.iter().map(|name| pins.join(name)));
         paths.push(link_pin(pins, OWNER_HOOK.0));
         paths.push(link_pin(pins, OUTPUT_HOOK.0));
@@ -1018,10 +1142,13 @@ impl Capture {
     }
 
     /// The processes root's rules hold now, with their bits.
-    pub fn rule_tasks(&self) -> Vec<(u32, u32)> {
-        self.rule_tasks
-            .as_ref()
-            .map_or_else(Vec::new, |map| map.iter().filter_map(Result::ok).collect())
+    pub fn rule_tasks(&self) -> Result<Vec<(u32, u32)>, LoadError> {
+        let Some(map) = &self.rule_tasks else {
+            return Ok(Vec::new());
+        };
+        map.iter()
+            .collect::<Result<_, _>>()
+            .map_err(|e| LoadError::Map(RULE_TASKS_MAP, e))
     }
 
     /// The ring of what programs were started with; none on a set pinned before there was one.
@@ -1246,6 +1373,12 @@ fn attach_fexit(
 ) -> Result<(), LoadError> {
     let f: &mut FExit = program(ebpf, prog)?;
     f.load(func, btf).map_err(|e| LoadError::Program(prog, e))?;
+    if let Some(dir) = pins
+        && WRITES.contains(&prog)
+    {
+        let path = write_program(dir, prog);
+        f.pin(&path).map_err(|e| LoadError::Pin(path, e))?;
+    }
     let id = f.attach().map_err(|e| LoadError::Program(prog, e))?;
     if let Some(dir) = pins {
         let link: FdLink = f
@@ -1565,6 +1698,15 @@ mod tests {
         fs::write(dir.path().join(SETTINGS_MAP), b"").expect("settings");
         assert!(!Capture::current_pins(dir.path()));
         fs::write(dir.path().join(PRIVACY_STOP_MAP), b"").expect("privacy stop");
+        assert!(!Capture::current_pins(dir.path()));
+        fs::write(dir.path().join(LIVE_MAP), b"").unwrap();
+        for name in WRITES {
+            fs::write(write_program(dir.path(), name), b"").unwrap();
+            fs::remove_file(link_pin(dir.path(), name)).unwrap();
+        }
+        assert!(Capture::pins_complete(dir.path()));
+        assert!(!Capture::current_pins(dir.path()));
+        fs::write(dir.path().join(RULE_TASKS_MAP), b"").unwrap();
         assert!(Capture::current_pins(dir.path()));
         for (entry, exit, _) in SPLICE_HOOKS {
             let entry = link_pin(dir.path(), entry);

@@ -308,7 +308,12 @@ enum SearchReplay {
 impl From<Hit> for SearchResult {
     fn from(h: Hit) -> Self {
         // What a run's command wrote is not in the run's frames: its own export has it.
-        let from = h.seen.from.filter(|_| h.seen.kind != ttx_index::PIPED);
+        let from = h.seen.from.filter(|_| {
+            !matches!(
+                h.seen.kind.as_str(),
+                ttx_index::PIPED | ttx_index::LEGACY_PIPED
+            )
+        });
         let replay = from.map(|(start, offset)| {
             let start = Id::from_bytes(start);
             let dir = format!("<dir>/{}", h.seen.terminal);
@@ -357,7 +362,7 @@ impl From<StoreHit> for SearchResult {
                     .ok()
                     .map(|id| Id::from_bytes(id).to_string())
             });
-        let replay = if h.kind == ttx_index::PIPED {
+        let replay = if matches!(h.kind.as_str(), ttx_index::PIPED | ttx_index::LEGACY_PIPED) {
             None
         } else if h.raw_expired {
             Some(SearchReplay::Expired)
@@ -989,7 +994,7 @@ pub(crate) fn read_assertions(dir: &Path) -> Assertions {
             *n += 1;
             let last = <[u8; 16]>::try_from(a.id.as_slice())
                 .map_or_else(|_| "-".to_owned(), |b| Id::from_bytes(b).to_string());
-            made.insert(t, format!("{n} to {last}"));
+            made.insert(t, format!("{n} to {last} v2"));
         }
     }
     let superseded = superseded_assertions(&all);
@@ -1320,7 +1325,7 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
             Ok((i64::try_from(page.start_ns)?, page.id.as_slice()))
         })
         .transpose()?;
-    let rows = idx.page_commands(
+    let rows = idx.ordered_commands(
         (!req.all).then_some(req.keys.as_slice()),
         req.all && req.terminals_only,
         if id.is_some() { 1 } else { limit },
@@ -1328,8 +1333,10 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
         id,
         &filters,
         position,
+        req.oldest_first,
     )?;
     let reply = ttx_api::v1::ListStoreCommandsReply {
+        oldest_first: req.oldest_first,
         commands: rows
             .into_iter()
             .map(|c| {

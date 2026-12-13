@@ -310,6 +310,7 @@ as that terminal's `managed_store`.
     "pipes_max_age_secs": null,
     "filesystem_available_bytes": null,
     "filesystem_total_bytes": null,
+    "capture": null,
     "sampled": null,
     "error": "root's: `ttx status --storage` asks sudo for it"
   }
@@ -350,7 +351,13 @@ Otherwise its `status` is `available`, with the command to run, or
 ```
 
 `sudo ttx store status --json`: the retention targets and the last sample.
-A `_bytes` key without a sample is `null`, and so is `sampled`.
+A retention `_bytes` key without a sample is `null`, and so is `sampled`.
+`capture` is independently sampled every ten seconds and is null until
+two readings agree on time order and counter continuity. Its deltas cover
+the host for one boot and byte ring. Limited bytes are included in missing
+output bytes. Acknowledgement is a decimal ring cursor on pinned captures.
+A sync timestamp records the last successful store sync at sampling time.
+Neither value establishes completeness for an individual recording.
 
 ```json
 {
@@ -380,6 +387,26 @@ A `_bytes` key without a sample is `null`, and so is `sampled`.
   "pipes_max_age_secs": 90,
   "filesystem_available_bytes": 128849018880,
   "filesystem_total_bytes": 536870912000,
+  "capture": {
+    "boot": "boot-id",
+    "byte_map": 45,
+    "object": "1234567890abcdef",
+    "from_ms": 1795645970000,
+    "to_ms": 1795645980000,
+    "pty_calls": 12,
+    "untracked_calls": 2,
+    "incomplete_calls": 0,
+    "missing_pty_bytes": 0,
+    "lost_metadata": 0,
+    "lost_arguments": 0,
+    "unfollowed_commands": 0,
+    "lost_output_records": 0,
+    "missing_output_bytes": 24,
+    "limited_output_bytes": 24,
+    "skipped_records": 0,
+    "acknowledged_cursor": null,
+    "synced_ms": 1795645980000
+  },
   "sampled": "2026-11-25T22:33:00.000000000Z"
 }
 ```

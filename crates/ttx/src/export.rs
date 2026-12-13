@@ -297,27 +297,48 @@ fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> 
     let mut events: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut notes = Vec::new();
     let mut kept = false;
+    let mut pending_output = false;
     for (slot, name) in [(0u8, "its output"), (1, "its error")] {
         match piped::find(dir, cid, slot) {
             Found::Piped(p) => {
                 kept = true;
                 let (parts, after) = p.parts();
+                let mut at = 0;
                 for (r, bytes, missing) in parts {
+                    // File repairs are timestamped at the end. Preserve offset
+                    // order within each destination when merging both streams.
+                    at = at.max(r.ts_unix_ns);
                     if missing > 0 {
-                        events.push((r.ts_unix_ns, gap(missing)));
+                        events.push((at, gap(missing)));
                     }
-                    events.push((r.ts_unix_ns, lines(bytes)));
+                    if r.kind == Kind::File {
+                        events.push((
+                            at,
+                            format!(
+                                "\r\n[… file snapshot, {} bytes, writer unknown …]\r\n",
+                                bytes.len()
+                            )
+                            .into_bytes(),
+                        ));
+                    }
+                    events.push((at, lines(bytes)));
+                    if r.kind == Kind::File {
+                        events.push((at, b"\r\n[... end file snapshot ...]\r\n".to_vec()));
+                    }
                 }
                 match &p.end {
                     Some(end) => {
                         if after > 0 {
-                            events.push((end.ts_unix_ns, gap(after)));
+                            events.push((at.max(end.ts_unix_ns), gap(after)));
                         }
                         if end.kind == Kind::Cut {
                             notes.push(format!("{name} was not followed to its end"));
                         }
                     }
-                    None => notes.push(format!("{name} is still being written")),
+                    None => {
+                        pending_output = true;
+                        notes.push(format!("{name} is still being written"));
+                    }
                 }
             }
             Found::Expired => {
@@ -341,6 +362,7 @@ fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> 
         events.push((last, format!("\r\n[{}]\r\n", notes.join("; ")).into_bytes()));
     }
     let mut cast = Cast {
+        pending_output,
         partial: Some("partial recording: what a command without a terminal wrote"),
         ..Cast::default()
     };
@@ -551,6 +573,7 @@ fn cast(
 struct Cast {
     /// Whether the session's starting environment is to be in the cast.
     env_wanted: bool,
+    pending_output: bool,
     started: bool,
     partial: Option<&'static str>,
     start_ns: u64,
@@ -578,7 +601,7 @@ impl Cast {
     /// Use one clock for elapsed time. Older frames may only have wall time.
     fn frame_time(&mut self, time: Option<Time>) -> u64 {
         if let Some(t) = time.filter(|t| t.mono_ns != 0 || t.unix_ns != 0) {
-            if self.timestamp == 0 {
+            if !self.started && t.unix_ns != 0 {
                 self.timestamp = t.unix_ns;
             }
             let at = if *self.monotonic.get_or_insert(t.mono_ns != 0) {
@@ -602,7 +625,15 @@ impl Cast {
             "{{\"version\": 2, \"width\": {cols}, \"height\": {rows}"
         )?;
         if self.timestamp != 0 {
-            write!(out, ", \"timestamp\": {}", self.timestamp / 1_000_000_000)?;
+            write!(
+                out,
+                ", \"timestamp\": {}, \"ttx_start_ms\": {}",
+                self.timestamp / 1_000_000_000,
+                self.timestamp / 1_000_000
+            )?;
+        }
+        if self.pending_output {
+            write!(out, ", \"ttx_pending\": true")?;
         }
         if let Some(env) = &self.env {
             let pairs: Vec<String> = env
@@ -1198,7 +1229,7 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "{\"version\": 2, \"width\": 100, \"height\": 30, \"timestamp\": 1}",
+                "{\"version\": 2, \"width\": 100, \"height\": 30, \"timestamp\": 1, \"ttx_start_ms\": 1000}",
                 "[0.000000, \"o\", \"a\u{e9}\"]",
                 "[0.500000, \"o\", \"b\"]",
                 "[1.000000, \"r\", \"120x40\"]",

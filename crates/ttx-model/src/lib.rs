@@ -116,11 +116,11 @@ pub enum Method {
     /// agent-owned terminal): text, start, and exit are exact.
     ExecArgv,
     /// The kernel saw the program started, with what it was started with (a run: a command
-    /// with no terminal): text, start, and exit are exact, and it has no output on record.
+    /// with no terminal): arguments and start are observed. Exit and output can arrive later.
     KernelArgv,
     FgShellCr,
     Osc133,
-    /// A human said so (`ttx index assert split`).
+    /// A human changed the boundaries with `ttx index assert`.
     Asserted,
 }
 
@@ -726,7 +726,9 @@ impl Deriver {
                 let prev = &mut self.commands[i - 1];
                 prev.end_ns = c.end_ns;
                 prev.output = None;
-                prev.exit = c.exit.or(prev.exit);
+                prev.output_bytes = None;
+                prev.method = Method::Asserted;
+                prev.exit = c.exit;
                 if let Some(t) = c.text {
                     let joined = prev.text.take().map_or(t.clone(), |p| format!("{p}\n{t}"));
                     prev.text = Some(joined);
@@ -761,6 +763,8 @@ impl Deriver {
                         let taken = (c.end_ns, c.exit, c.cwd.clone());
                         c.end_ns = Some(sub.unix_ns);
                         c.output = None;
+                        c.output_bytes = None;
+                        c.method = Method::Asserted;
                         c.exit = None;
                         taken
                     }
@@ -1140,9 +1144,6 @@ mod tests {
     fn assertions_reject_merge_and_split_by_coordinate() {
         let run = |asserts: &[Assert]| {
             let mut d = Deriver::new(Id::from_u128(1));
-            for a in asserts {
-                d.assert(*a);
-            }
             d.enter(at(1), 10);
             d.submitted_line("$ make");
             d.mark(
@@ -1164,7 +1165,11 @@ mod tests {
                 },
             );
             d.mark(at(6), 40, Mark::Finished { exit: Some(1) });
-            d.finish().1
+            let (subs, mut cmds) = d.finish();
+            for c in &mut cmds {
+                c.output_bytes = Some(0);
+            }
+            Deriver::asserted(Id::from_u128(1), subs, cmds, asserts).1
         };
         let texts = |cmds: &[Command]| -> Vec<String> {
             cmds.iter()
@@ -1179,6 +1184,11 @@ mod tests {
         let split = run(&[Assert::Split(at(3))]);
         assert_eq!(texts(&split), vec!["make", "y", "ls"]);
         assert_eq!(split[0].end_ns, Some(15));
+        for c in [&merged[0], &split[0], &split[1]] {
+            assert_eq!(c.output_bytes, None);
+            assert_eq!(c.method, Method::Asserted);
+        }
+        assert_eq!(split[2].output_bytes, Some(0));
         assert_eq!(
             (split[1].method, split[1].end_ns),
             (Method::Asserted, Some(20))

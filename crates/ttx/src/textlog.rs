@@ -16,7 +16,9 @@ use std::sync::mpsc;
 use anyhow::Context;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
-use ttx_index::{COMMAND_SCREEN, PIPED, Seen};
+use ttx_index::{COMMAND_SCREEN, LEGACY_PIPED, PIPED, Seen};
+
+pub const PRE_HOLD: &str = "pre-hold-screen";
 use ttx_log::{ReadError, Reader, Rotating};
 use ttx_model::{Command, Coord, Method, OutputBounds, Submission};
 
@@ -36,6 +38,7 @@ pub struct TextLog {
     /// flushed, so a replay re-renders them and only later ones are new.
     last_chunk: Option<ChunkKey>,
     command_screens: HashSet<CommandScreenKey>,
+    destinations: HashMap<CommandScreenKey, usize>,
     unmatched_alternate_screens: HashMap<([u8; 16], u64), Vec<usize>>,
     /// How many of this session's final chunks were handled already: the
     /// log opens with a session, and is fed its whole list each time.
@@ -83,6 +86,7 @@ impl TextLog {
             changed: false,
             last_chunk: None,
             command_screens: HashSet::new(),
+            destinations: HashMap::new(),
             unmatched_alternate_screens: HashMap::new(),
             fed: 0,
             fed_key: None,
@@ -161,9 +165,12 @@ impl TextLog {
                     Some(Body::Chunk(c)) => {
                         let seen = seen_of(terminal, &c);
                         let (seg, off) = seen.to.unwrap_or(([0; 16], 0));
-                        if seen.kind == COMMAND_SCREEN || seen.kind == PIPED {
+                        if matches!(seen.kind.as_str(), PIPED | LEGACY_PIPED) {
+                            log.replace_destination(seen, c.text);
+                            continue;
+                        } else if seen.kind == COMMAND_SCREEN {
                             log.command_screens.extend(seen.from.zip(seen.to));
-                        } else if seen.kind == ALTERNATE_SCREEN
+                        } else if matches!(seen.kind.as_str(), ALTERNATE_SCREEN | PRE_HOLD)
                             && let Some(at) = seen.to
                         {
                             log.unmatched_alternate_screens
@@ -213,6 +220,18 @@ impl TextLog {
         Ok(())
     }
 
+    /// The last record for a destination stands, including a retraction.
+    fn replace_destination(&mut self, seen: Seen, text: String) {
+        if let Some(key) = seen.from.zip(seen.to) {
+            let i = *self.destinations.entry(key).or_insert(self.chunks.len());
+            if i < self.chunks.len() {
+                self.chunks[i] = (seen, text);
+                return;
+            }
+        }
+        self.chunks.push((seen, text));
+    }
+
     /// Log the session's final chunks not handled yet. A session replaying
     /// retained raw (after a restart, or an idle drop) produces logged text
     /// again, cut elsewhere: a chunk cut in a frame before the last logged
@@ -226,18 +245,27 @@ impl TextLog {
             let command_screen = seen
                 .from
                 .zip(seen.to)
-                .filter(|_| seen.kind == COMMAND_SCREEN || seen.kind == PIPED);
-            let alternate_screen = seen.to.filter(|_| seen.kind == ALTERNATE_SCREEN);
-            let skip = if let Some(screen) = command_screen {
+                .filter(|_| seen.kind == COMMAND_SCREEN);
+            let alternate_screen = seen
+                .to
+                .filter(|_| matches!(seen.kind.as_str(), ALTERNATE_SCREEN | PRE_HOLD));
+            let skip = if seen.kind == PIPED {
+                seen.from
+                    .zip(seen.to)
+                    .and_then(|k| self.destinations.get(&k))
+                    .map_or(text.is_empty(), |&i| {
+                        self.chunks[i].0 == *seen && self.chunks[i].1 == *text
+                    })
+            } else if let Some(screen) = command_screen {
                 self.command_screens.contains(&screen)
             } else if let Some(at) = alternate_screen {
                 // One raw frame can close the same screen more than once.
                 self.unmatched_alternate_screens
                     .get_mut(&at)
                     .is_some_and(|indices| {
-                        if let Some(matched) =
-                            indices.iter().position(|&i| self.chunks[i].1 == *text)
-                        {
+                        if let Some(matched) = indices.iter().position(|&i| {
+                            self.chunks[i].0.kind == seen.kind && self.chunks[i].1 == *text
+                        }) {
                             indices.swap_remove(matched);
                             true
                         } else {
@@ -271,13 +299,18 @@ impl TextLog {
                 to_segment,
                 to_offset,
                 ordinal: key.2,
+                observed_only: seen.kind == PIPED,
             }))?;
+            if seen.kind == PIPED {
+                self.replace_destination(seen.clone(), text.clone());
+            } else {
+                self.chunks.push((seen.clone(), text.clone()));
+            }
             if let Some(screen) = command_screen {
                 self.command_screens.insert(screen);
-            } else if alternate_screen.is_none() {
+            } else if alternate_screen.is_none() && seen.kind != PIPED {
                 self.last_chunk = Some(key);
             }
-            self.chunks.push((seen.clone(), text.clone()));
             self.fed += 1;
             self.fed_key = Some(key);
         }
@@ -358,14 +391,21 @@ impl TextLog {
     /// chunk being filled: provisional). Its final chunks were just logged,
     /// or skipped as already there.
     pub fn text(&self, derived: Vec<(Seen, String)>, finals: usize) -> Vec<(Seen, String)> {
-        let mut out = self.chunks.clone();
+        let mut out: Vec<_> = self
+            .chunks
+            .iter()
+            .filter(|(_, text)| !text.is_empty())
+            .cloned()
+            .collect();
         out.extend(derived.into_iter().skip(finals));
         out
     }
 
     /// What commands wrote, as logged: kept here past their files (decision 33).
     pub fn piped(&self) -> impl Iterator<Item = &(Seen, String)> {
-        self.chunks.iter().filter(|(seen, _)| seen.kind == PIPED)
+        self.chunks.iter().filter(|(seen, text)| {
+            matches!(seen.kind.as_str(), PIPED | LEGACY_PIPED) && !text.is_empty()
+        })
     }
 
     /// How many bytes the command logged as starting at `start` wrote, as logged: kept past
@@ -465,7 +505,11 @@ fn coord_of(c: Option<&v1::Coord>) -> Option<Coord> {
 fn seen_of(terminal: &str, c: &v1::Chunk) -> Seen {
     Seen {
         terminal: terminal.to_owned(),
-        kind: c.kind.clone(),
+        kind: if c.kind == PIPED && !c.observed_only {
+            LEGACY_PIPED.into()
+        } else {
+            c.kind.clone()
+        },
         first_unix_ns: c.first_unix_ns,
         last_unix_ns: c.last_unix_ns,
         from: <[u8; 16]>::try_from(if c.from_segment.is_empty() {
@@ -675,6 +719,44 @@ mod tests {
     }
 
     #[test]
+    fn corrected_destinations_supersede_archived_snapshots_even_after_raw_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = Id::from_u128(1).to_bytes();
+        let mut old = TextLog::open(dir.path(), "t").unwrap();
+        old.append(Body::Chunk(v1::Chunk {
+            kind: PIPED.into(),
+            text: "unverified snapshot".into(),
+            from_segment: seg.to_vec(),
+            to_segment: seg.to_vec(),
+            from_offset: 1,
+            to_offset: 1,
+            ..Default::default()
+        }))
+        .unwrap();
+        old.sync().unwrap();
+        drop(old);
+        let seen = Seen {
+            kind: PIPED.into(),
+            ..seen(1, seg)
+        };
+        for (was, text) in [(LEGACY_PIPED, "observed bytes"), (PIPED, "")] {
+            let mut log = TextLog::open(dir.path(), "t").unwrap();
+            assert_eq!(log.piped().next().unwrap().0.kind, was);
+            log.chunks(&[(seen.clone(), text.into())], true).unwrap();
+            log.sync().unwrap();
+            drop(log);
+            let reopened = TextLog::open(dir.path(), "t").unwrap();
+            let expected = if text.is_empty() {
+                vec![]
+            } else {
+                vec![(seen.clone(), text.to_string())]
+            };
+            assert_eq!(reopened.text(Vec::new(), 0), expected);
+            assert_eq!(reopened.piped().cloned().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
     fn an_existing_archive_backfills_screen_snapshots_once_before_eviction() {
         let dir = tempfile::tempdir().expect("archive");
         let segment = Id::from_u128(1).to_bytes();
@@ -701,7 +783,15 @@ mod tests {
             },
             "editor contents".into(),
         );
+        let visible = (
+            Seen {
+                kind: PRE_HOLD.into(),
+                ..seen(46, segment)
+            },
+            "before hold".to_string(),
+        );
         let replay = [
+            visible.clone(),
             screen.clone(),
             alternate.clone(),
             alternate.clone(),
@@ -716,7 +806,7 @@ mod tests {
         let expired = TextLog::open(dir.path(), "t").expect("text log");
         assert_eq!(
             expired.text(Vec::new(), 0),
-            [old, screen, alternate.clone(), alternate]
+            [old, visible, screen, alternate.clone(), alternate]
         );
         assert_eq!(expired.last_chunk.map(|(_, offset, _)| offset), Some(90));
     }

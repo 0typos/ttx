@@ -115,7 +115,16 @@ impl Piped {
     /// with the bytes not kept before it: writers on two processors can send out of order,
     /// and a tail can begin inside the head. Then the bytes not kept after the last.
     pub fn parts(&self) -> (Vec<Part<'_>>, u64) {
-        let mut ordered: Vec<&Record> = self.records.iter().collect();
+        self.selected_parts(|_| true)
+    }
+
+    /// Only writes seen at capture time. File snapshots are not evidence of who wrote them.
+    pub fn observed_parts(&self) -> (Vec<Part<'_>>, u64) {
+        self.selected_parts(|r| r.kind == Kind::Data)
+    }
+
+    fn selected_parts(&self, include: impl Fn(&Record) -> bool) -> (Vec<Part<'_>>, u64) {
+        let mut ordered: Vec<&Record> = self.records.iter().filter(|r| include(r)).collect();
         ordered.sort_by_key(|r| r.offset);
         let mut at = 0u64;
         let mut parts = Vec::with_capacity(ordered.len());
@@ -168,7 +177,8 @@ pub fn decode(bytes: &[u8]) -> Piped {
         };
         rest = &rest[HEADER + len..];
         if kind.ends() {
-            piped.end = Some(record);
+            piped.end = rest.is_empty().then_some(record);
+            break;
         } else {
             piped.records.push(record);
         }
@@ -227,7 +237,8 @@ fn find_file(run: &Path, cid: u64, slot: u8) -> Found {
     match read(&file) {
         Ok(piped) => Found::Piped(piped),
         Err(_) if crate::tombstone::expired_marker(&file).exists() => Found::Expired,
-        Err(_) => Found::None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Found::None,
+        Err(_) => Found::Unreadable,
     }
 }
 
@@ -240,6 +251,7 @@ const END_LINE: usize = 32;
 /// its own. Read once by a reader that looks up many of a run's destinations.
 #[derive(Debug, Default)]
 pub struct Ends {
+    unreadable: bool,
     ends: HashMap<(u64, u8), Record>,
     /// The run's commands whose output was removed on purpose, as the ledger had them.
     removed: HashSet<u64>,
@@ -252,7 +264,11 @@ impl Ends {
     /// Read a run's ends: every whole line, the first for a destination standing. A run
     /// with none, or whose file cannot be read, has no ends.
     pub fn read(run: &Path) -> Ends {
-        let bytes = fs::read(run.join(ENDS)).unwrap_or_default();
+        let read = fs::read(run.join(ENDS));
+        let unreadable = read
+            .as_ref()
+            .is_err_and(|e| e.kind() != io::ErrorKind::NotFound);
+        let bytes = read.unwrap_or_default();
         let mut ends = HashMap::new();
         for line in bytes.as_chunks::<END_LINE>().0 {
             let word = |at: usize| u64::from_le_bytes(line[at..at + 8].try_into().expect("8"));
@@ -267,6 +283,7 @@ impl Ends {
             });
         }
         Ends {
+            unreadable,
             ends,
             removed: crate::removals::removed_commands(run).into_keys().collect(),
             pack: crate::packs::Pack::open(run).transpose(),
@@ -316,6 +333,7 @@ impl Ends {
             (found, _) => found,
         };
         match packed(find_file(run, cid, slot)) {
+            Found::None if self.unreadable => Found::Unreadable,
             Found::None => self.found(cid, slot),
             found => found,
         }

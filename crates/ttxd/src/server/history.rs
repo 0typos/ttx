@@ -36,13 +36,17 @@ impl Unsearchables {
 
     /// Whether a hit, by where its lines began, is one the rules keep out.
     fn hides_hit(&mut self, data: &Path, hit: &ttx_api::v1::StoreHit) -> bool {
-        let at = <[u8; 16]>::try_from(hit.segment.as_slice())
-            .ok()
-            .zip(hit.offset);
+        let start = match hit.segment_range.as_deref() {
+            Some(range) => ttx_log::parse_segment_selection(range).map(|ids| *ids.start()),
+            None => <[u8; 16]>::try_from(hit.segment.as_slice())
+                .ok()
+                .map(Id::from_bytes),
+        };
+        let at = start.zip(hit.offset);
         let u = self.of(data, &hit.recording);
         // A hit that says not where it began cannot be told apart in a recording with a note.
         match at {
-            Some((segment, offset)) => u.hides((Id::from_bytes(segment), offset)),
+            Some(coordinate) => u.hides(coordinate),
             None => !u.is_empty(),
         }
     }
@@ -261,6 +265,7 @@ pub(super) fn commands_child(
         command_id: req.command_id.clone(),
         filters: req.filters.clone(),
         page_before: req.page_before.clone(),
+        oldest_first: req.oldest_first,
         ..Default::default()
     };
     // A caller that may read every recording, asking of them all: the worker reads the
@@ -319,6 +324,7 @@ pub(super) fn commands_child(
         return Ok(ListStoreCommandsReply {
             filters_applied: req.filters.is_some() || windowed,
             page_applied: req.page_before.is_some(),
+            oldest_first: req.oldest_first,
             ..Default::default()
         });
     }
@@ -336,6 +342,11 @@ pub(super) fn commands_child(
             "update ttx to apply command metadata filters",
         ));
     }
+    if req.oldest_first != reply.oldest_first {
+        return Err(Status::failed_precondition(
+            "update ttx to list oldest commands first",
+        ));
+    }
     if req.page_before.is_some() && !reply.page_applied {
         return Err(Status::failed_precondition(
             "update ttx to page command listings",
@@ -350,10 +361,13 @@ pub(super) fn commands_child(
             && !(req.terminals_only
                 && req.recording.is_none()
                 && row.recording.starts_with("runs/"))
-            && req
-                .page_before
-                .as_ref()
-                .is_none_or(|page| (row.start_ns, &row.id) < (page.start_ns, &page.id))
+            && req.page_before.as_ref().is_none_or(|page| {
+                if req.oldest_first {
+                    (row.start_ns, &row.id) > (page.start_ns, &page.id)
+                } else {
+                    (row.start_ns, &row.id) < (page.start_ns, &page.id)
+                }
+            })
     });
     // Advance over a recording that expired after the worker took its scoped snapshot.
     let next_page_before = reply
@@ -381,6 +395,7 @@ pub(super) fn commands_child(
         filters_applied: req.filters.is_some() || windowed,
         page_applied: req.page_before.is_some(),
         next_page_before,
+        oldest_first: req.oldest_first,
         all_applied: false,
     })
 }

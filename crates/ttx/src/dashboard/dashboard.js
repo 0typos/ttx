@@ -54,6 +54,7 @@ let forceOutputRefresh = false;
 let liveTerminals = new Map();
 // The names given to sessions, by each key a session is kept under.
 const labels = new Map();
+let listedSessions = new Map();
 let recordingRows = [];
 // The version of the whole listing those rows are, which the server then sends by what changed.
 let listingVersion = null;
@@ -64,6 +65,7 @@ let shownSessions = null;
 // agent starts them, whose launcher has not exited.
 let openRuns = new Map();
 let recordingFilter = null;
+let sessionSearch = null;
 let recordingRequest = 0;
 let recordingRefreshAt = 0;
 // When the page, already signed in, asked for the cabinet before the first report came.
@@ -357,6 +359,15 @@ try { noticesCleared = Number(localStorage.getItem("ttx-notices-cleared")) || 0;
 // keeping to its limits: listed apart, and not counted on the Storage tab. A kind not here is
 // shown as the daemon worded it, and counted.
 const noticeKinds = {
+  "private-quota": { title: "A private upload is waiting for space",
+    means: "This user is near the byte or file limit. The recorder has kept the remaining unsent data in its spool.",
+    act: "Check indexing progress and the oldest retained sessions before freeing space." },
+  "retention-text-protected": { title: "Searchable text is above its limit",
+    means: "The remaining text still has raw recordings or belongs to active sessions.",
+    act: "Review raw retention and indexing progress. The next sweep will retry." },
+  "run-capacity": { title: "Some command starts were omitted",
+    means: "A full run still has live writers. Their remaining output and exits take priority.",
+    act: "Check for long-running background processes and repeated launches." },
   "retention-output": { routine: true, title: "Old command output removed",
     means: "A user's kept command output (what commands started without a terminal wrote) reached its cap, so the oldest was removed. The commands are still listed; their output says it expired.",
     act: "Nothing, if the cap suits you. To keep more, raise retention.output_cap on the Configuration page (4G by default) and restart the daemon." },
@@ -471,8 +482,34 @@ function clearNotices(upTo) {
   renderNotices();
 }
 
+function renderCapture(sample) {
+  const rows = byId("capture-counters");
+  if (!sample) {
+    label("capture-interval", "· Waiting for a complete sample");
+    rows.replaceChildren();
+    return;
+  }
+  const c = sample;
+  label("capture-interval", `· ${timestamp(c.from_ms)} – ${clock(c.to_ms)}`);
+  const entries = [
+    ["PTY calls", `${c.pty_calls} calls · ${c.untracked_calls} skipped by policy`],
+    ["Terminal loss", `${c.incomplete_calls} incomplete writes · ${c.missing_pty_bytes} output bytes missed`],
+    ["Process tracking", `${c.lost_metadata} metadata events lost · ${c.lost_arguments} argument lists missed`],
+    ["Command output", `${c.unfollowed_commands} commands unfollowed · ${c.lost_output_records} records lost`],
+    ["Unsent bytes", `${c.missing_output_bytes} total · ${c.limited_output_bytes} outside the capture budget`],
+    ["Daemon", `${c.skipped_records} records skipped · ${c.synced_ms == null ? "sync unconfirmed" : "synced " + timestamp(c.synced_ms)}`],
+    ["Ring cursor", c.acknowledged_cursor == null ? "Unavailable without pinned receipts" : `${c.acknowledged_cursor} acknowledged`],
+    ["Generation", `Boot ${c.boot} · ring ${c.byte_map} · eBPF ${c.object}`],
+  ];
+  rows.replaceChildren(...entries.flatMap(([name, value]) => [
+    Object.assign(document.createElement("dt"), { textContent: name }),
+    Object.assign(document.createElement("dd"), { textContent: value }),
+  ]));
+}
+
 function renderStorage(storage) {
   latest = storage;
+  renderCapture(storage.capture);
   label("store-path", latest.data_dir);
   const stamp = latest.sampled_unix_ns;
   label("sample-time", stamp ? `Sampled ${new Date(Number(BigInt(stamp) / 1000000n)).toLocaleTimeString()}` : "First retention sweep pending");
@@ -645,16 +682,21 @@ function rowTable(host, columns, heads, rows, none) {
 // from. Those the page may set are fields for a sign-in that may manage; what the daemon is
 // running with is said where it differs, since nothing takes effect before a restart.
 let configRows = [];
-async function loadConfig() {
+let configRequest = 0;
+async function loadConfig(preserve = false) {
+  const request = ++configRequest;
   try {
     const { rows, error } = await api("/api/config");
+    if (request !== configRequest || !key) return;
+    const edits = preserve ? configEdits() : {};
     configRows = rows;
     // The rules in force come with the access listing.
     loadAccess();
     byId("config-error").hidden = !error;
     label("config-error", error ? `The configuration does not read as it is now, so the daemon would not start by it and a restart is refused: ${error}` : "");
-    showConfig();
+    showConfig(edits);
   } catch (error) {
+    if (request !== configRequest) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
     byId("config-error").hidden = false;
     label("config-error", error.message);
@@ -723,9 +765,9 @@ function configList(key, text, field) {
   }
   return fold;
 }
-function showConfig() {
+function showConfig(edits = {}) {
   const span = (className, text) => Object.assign(document.createElement("span"), { className, textContent: text });
-  const draw = (host, listed, none) => rowTable(host, "minmax(0, 2.2fr) minmax(0, 1.2fr) minmax(0, 1.6fr) 7rem", ["Setting", "Current", "Configured", "From"],
+  const draw = (host, listed, none) => rowTable(host, "minmax(0, 2.2fr) minmax(0, 1.2fr) minmax(0, 1.6fr) 7rem", ["Setting", "Effective now", "Saved", "From"],
     listed.flatMap((row, at) => {
       // Rows under the heading of the table the file would have them in.
       const [table, name] = configTable(row.key);
@@ -736,11 +778,11 @@ function showConfig() {
       const list = configIsList(row.key);
       const value = document.createElement("span");
       if (row.settable && manageRetention) {
-        const field = Object.assign(document.createElement("input"), { type: list ? "hidden" : "text", value: row.value, maxLength: 4096, spellcheck: false, autocomplete: "off" });
+        const field = Object.assign(document.createElement("input"), { type: list ? "hidden" : "text", value: edits[row.key] ?? row.value, maxLength: 4096, spellcheck: false, autocomplete: "off" });
         field.dataset.key = row.key;
         field.setAttribute("aria-label", row.key);
         value.append(field);
-        if (list) value.append(configList(row.key, row.value, field));
+        if (list) value.append(configList(row.key, field.value, field));
         if (row.source === "saved in store") {
           const unset = button("Unset", () => saveConfig({ [row.key]: null }));
           unset.title = "Leave this to the file and the flags again";
@@ -750,7 +792,7 @@ function showConfig() {
         value.append(list ? configList(row.key, row.value) : row.value || "(none)");
       }
       const differs = row.running !== row.value;
-      if (differs) value.append(span("meta pending", "Applies at the next restart."));
+      if (differs) value.append(span("meta pending", configOnStorage(row.key) ? "Live value differs. Check Storage." : "Applies at the next restart."));
       const running = list ? configList(`${row.key} now`, row.running) : row.running || "(none)";
       return [...heading, { cells: [key, running, value, row.source], className: differs ? "differs" : "" }];
     }), none);
@@ -759,10 +801,10 @@ function showConfig() {
   draw(byId("config-storage-rows"), elsewhere, "");
   byId("config-storage").hidden = !elsewhere.length;
   label("config-storage-count", `· ${count(elsewhere.length, "setting")}`);
-  const waiting = configRows.filter(row => row.running !== row.value).length;
-  label("config-pending", waiting ? `${count(waiting, "setting")} saved ${waiting === 1 ? "differs" : "differ"} from what the daemon is running with. Restart it to apply.` : "The daemon is running with what is shown.");
+  const waiting = configRows.filter(row => !configOnStorage(row.key) && row.running !== row.value).length;
+  label("config-pending", waiting ? `${count(waiting, "setting")} saved ${waiting === 1 ? "differs" : "differ"} from what the daemon is running with. Restart it to apply.` : "No restart required for saved settings.");
   byId("config-scope").hidden = manageRetention;
-  byId("config-save").disabled = true;
+  byId("config-save").disabled = !Object.keys(configEdits()).length;
   byId("config-restart").disabled = !manageRetention || !byId("config-error").hidden;
 }
 for (const link of byId("config-storage").querySelectorAll("a[data-pane]")) link.addEventListener("click", () => storagePane(link.dataset.pane));
@@ -905,7 +947,7 @@ function accessOverview() {
   byId("access-tiles").replaceChildren(tile("issuers", keys.length, keys.length === 1 ? "issuer" : "issuers"),
     tile("issuers", soon.length, `${soon.length === 1 ? "expires" : "expire"} within a week`, soon.length > 0),
     tile("tokens", tokens.length, `active ${tokens.length === 1 ? "token" : "tokens"}`),
-    tile("signins", sessions.length, `signed in · ${count(passkeys.length, "passkey")}`));
+    accessData.signins ? tile("signins", sessions.length, `signed in · ${count(passkeys.length, "passkey")}`) : tile("signins", "—", "Not listed in this mode"));
   // What could not be listed wants looking at as much as what is about to lapse.
   const unlisted = [["keys", "Issuers"], ["tokens", "Tokens"]].filter(([name]) => !Array.isArray(accessData[name]));
   rowTable(byId("access-attention"), "minmax(0, 1fr) 6rem minmax(0, 1.4fr) auto", ["What", "Kind", "Why", ""], [
@@ -1686,7 +1728,7 @@ function sessionKind(item) {
 // headings, and what the viewer has added to a session.
 let cabinetFilters = null;
 const cabinetFields = {
-  name: { type: "text", loose: true, get: item => labelOf(item.recording) ?? "" },
+  name: { type: "text", loose: true, get: item => item.label || labelOf(item.recording) || "" },
   tag: { type: "text", many: true, get: item => tagsOf(item.recording).filter(tag => tag !== HIDE && tag !== HIGHLIGHT) },
   mark: { type: "text", get: item => hasTag(item.recording, HIGHLIGHT) ? "starred" : hasTag(item.recording, HIDE) ? "hidden" : "none" },
   origin: { type: "text", get: item => originOf(item) },
@@ -1706,7 +1748,10 @@ const cabinetFields = {
 // `ttx exec` at a terminal is kept as a `ttx shell` session is, and is listed with them.
 function originOf(item) {
   if (item.recording.startsWith("owned/")) return "ttx shell";
-  if (isRun(item)) return sessionKind(item) === "ttx" ? "ttx exec" : "no terminal";
+  if (isRun(item)) {
+    const known = item.launcher ? item : listedSessions.get(item.recording);
+    return !known?.launcher ? "unknown launcher" : sessionKind(known) === "ttx" ? "ttx exec" : "no terminal";
+  }
   return "terminals";
 }
 
@@ -1714,7 +1759,7 @@ function originOf(item) {
 // A terminal is interactive where the daemon traced what held it out to a program someone sits
 // at: an emulator, a multiplexer, or sshd. One a program opened for itself is not, and one
 // recorded before what held a terminal was recorded is not judged: it is with the rest.
-const cabinetTypes = ["ttx shell", "ttx exec", "interactive terminals", "terminals", "no terminal", "no commands"];
+const cabinetTypes = ["ttx shell", "ttx exec", "interactive terminals", "terminals", "no terminal", "unknown launcher", "no commands"];
 function typeOf(item) {
   const origin = originOf(item);
   if (origin === "no terminal") return origin;
@@ -1749,7 +1794,7 @@ function renderRecordings() {
   byId("recording-filter-empty").hidden = !base.length || Boolean(listed.length);
   const { key: order, down } = sessionSort;
   const by = sessionKeys[order];
-  const rows = listed.toSorted((a, b) => {
+  const rows = found ? listed : listed.toSorted((a, b) => {
     const [x, y] = [by(a), by(b)];
     const way = typeof x === "string" ? x.localeCompare(y) : x - y;
     // Ties keep the newest first, whichever way the column runs.
@@ -1866,6 +1911,10 @@ async function refreshRecordings(force = false) {
     recordingsEarly = 0;
     return;
   }
+  if (recordingFilter && !force && sessionSearch) return;
+  sessionSearch?.abort.abort();
+  sessionSearch = null;
+  byId("more-sessions").hidden = true;
   const request = ++recordingRequest;
   recordingRefreshAt = Date.now() + 15000;
   const filter = recordingFilter;
@@ -1877,19 +1926,24 @@ async function refreshRecordings(force = false) {
   if (Number.isFinite(before)) params.set(filter ? "before_ms" : "started_before_ms", Math.max(0, Math.floor(before) + 1));
   if (!filter && !listingWindowed && listingVersion !== null) params.set("version", listingVersion);
   try {
-    const data = await api(filter ? `/api/sessions?${params}` : `/api/recordings?${params}`);
+    if (filter) {
+      listingVersion = null;
+      const sources = ["commands", "output", "names"];
+      sessionSearch = { params, request, abort: new AbortController(), rows: new Map(),
+        pages: new Map(sources.map(source => [source, null])) };
+      return await moreSessions();
+    }
+    const data = await api(`/api/recordings?${params}`);
     if (request !== recordingRequest) return;
     if (data.delta) {
       const rows = new Map(recordingRows.map(item => [item.recording, item]));
       for (const gone of data.removed) rows.delete(gone);
       for (const item of data.recordings) rows.set(item.recording, item);
       recordingRows = [...rows.values()];
-    } else recordingRows = filter ? data.sessions : data.recordings;
-    listingVersion = filter || listingWindowed ? null : data.version ?? null;
-    label("recording-status", filter && !data.complete && !recordingRows.length
-      ? "No matches so far. Search is incomplete. Narrow the session start range to look further."
-      : !recordingRows.length ? (filter || listingWindowed ? "No sessions match." : "No recorded sessions yet.")
-      : filter ? `${count(recordingRows.length, "session")}${data.complete ? "" : " · incomplete. Narrow the session start range to look further."}`
+    } else recordingRows = data.recordings;
+    listedSessions = new Map(recordingRows.map(item => [item.recording, item]));
+    listingVersion = listingWindowed ? null : data.version ?? null;
+    label("recording-status", !recordingRows.length ? (listingWindowed ? "No sessions match." : "No recorded sessions yet.")
       : [true, false].some(run => recordingRows.filter(item => item.commands !== 0 && isRun(item) === run).length >= data.limit) ? `Showing the newest ${data.limit} sessions with commands. Find by text for older ones.` : "");
     renderRecordings();
   } catch (error) {
@@ -1899,6 +1953,59 @@ async function refreshRecordings(force = false) {
     if (error.status === 401) return lock("The session expired. Sign in again.");
     label("recording-status", error.message);
   }
+}
+
+// Let each source publish matches independently. A retry advances only the
+// cursors still outstanding and never counts an already delivered page twice.
+async function moreSessions() {
+  const search = sessionSearch;
+  if (!search || search.busy) return;
+  const { params, abort: { signal }, pages, rows } = search;
+  const button = byId("more-sessions");
+  button.disabled = search.busy = true;
+  let failure = "";
+  await Promise.all([...pages].map(async ([source, cursor]) => {
+    const query = new URLSearchParams(params);
+    query.set("source", source);
+    if (cursor) query.set(source === "commands" ? "before" : "cursor", cursor);
+    try {
+      const data = await api(`/api/sessions?${query}`, { signal });
+      if (signal.aborted || search !== sessionSearch) return;
+      if (cursor && data.next === cursor) throw new Error("Session search could not advance.");
+      if (data.next) pages.set(source, data.next);
+      else {
+        pages.delete(source);
+        search.partial ||= !data.complete;
+      }
+      for (const item of data.sessions) {
+        const old = rows.get(item.recording);
+        if (!old) {
+          const known = listedSessions.get(item.recording);
+          rows.set(item.recording, { ...known, ...item, label: item.label ?? known?.label });
+        }
+        else {
+          old.commands += item.commands;
+          old.hits += item.hits;
+          old.label ??= item.label;
+          if (item.sample && (!old.sample || item.last_ms > old.last_ms)) old.sample = item.sample;
+          old.last_ms = Math.max(old.last_ms, item.last_ms);
+        }
+      }
+      recordingRows = [...rows.values()].sort((a,b) => b.last_ms - a.last_ms || a.recording.localeCompare(b.recording));
+      renderRecordings();
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.status === 401) return lock("The session expired. Sign in again.");
+      failure = error.message;
+    }
+  }));
+  if (signal.aborted || search !== sessionSearch) return;
+  button.disabled = search.busy = false;
+  button.hidden = pages.size === 0;
+  button.textContent = failure ? "Retry unfinished searches" : "Find more sessions";
+  const incomplete = pages.size || search.partial;
+  label("recording-status", [rows.size ? count(rows.size, "session") : incomplete ? "No matches so far." : "No sessions match.",
+    failure || (search.partial ? "Incomplete results. Narrow the session start range." : pages.size ? "More results available" : "")].filter(Boolean).join(" · "));
 }
 
 // The side-by-side preference shouldn't leave the commands covered on a smaller screen.
@@ -1981,7 +2088,7 @@ function commandEntries(id, commands, keepExpanded = false) {
             if (id === "terminal-commands" && !automatic) showInReplay(item.recording, item.started_ms, false, key);
           }
           else if (row.hasAttribute("data-rotated")) {
-            outputPanels.delete(fold);
+            removeOutput(fold);
             row.remove();
             list.querySelector("summary")?.focus();
           }
@@ -2021,7 +2128,7 @@ function commandEntries(id, commands, keepExpanded = false) {
     if (keepExpanded && fold?.open) {
       row.setAttribute("data-rotated", "");
     } else {
-      outputPanels.delete(fold);
+      removeOutput(fold);
       row.remove();
     }
   }
@@ -2335,6 +2442,11 @@ function loadTerminalPage(terminal) {
 // and a session beside it is fetched when its tab is first wanted.
 function startReplay(terminal, at = null) {
   if (terminal.recording.startsWith("runs/")) return;
+  if (at === null && !replayDock.open && !replayDock.pinned) {
+    replayShell(terminal.recording);
+    if (!replay) focusReplay(terminal.recording);
+    return;
+  }
   if (at === null && replay && !replay.shell) return void replayShell(terminal.recording);
   return showInReplay(terminal.recording, at, at !== null);
 }
@@ -2430,7 +2542,7 @@ async function loadWhole(fresh = false) {
     label("whole-status", [
       !whole.raw ? noOutput(notice)
         : !whole.text.trim() ? "No visible text remains. Choose raw to inspect control characters and whitespace." : "",
-      cut ? `The first ${size(outputLimit)} is shown. Use the replay or ttx store export for the rest.` : "",
+      cut ? "Partial preview · showing the beginning. Use replay or export for the rest." : "",
       whole.raw.includes("\x1b[?1049h") ? "A full-screen program drew here: its screens do not read as lines. Use the replay for those." : "",
     ].filter(Boolean).join(" "));
     drawWhole();
@@ -2609,10 +2721,10 @@ const searchFields = {
   env: { type: "text", get: () => null, missing: "environment variables are not indexed yet" },
 };
 // Where something found came from. What was found names its recording but not what launched it:
-// a run this page has no listing for could be either kind of run, and is taken for both.
+// Missing launcher metadata cannot satisfy either specific origin.
 function foundOrigin(recording) {
   const listed = recordingRows.find(row => row.recording === recording);
-  return recording.startsWith("runs/") && !listed?.launcher ? ["ttx exec", "no terminal"] : originOf(listed ?? { recording });
+  return originOf(listed ?? { recording });
 }
 
 // The conditions the server can answer itself: `asked` as its search takes them, and `sent` the
@@ -2685,7 +2797,7 @@ function renderFound() {
     lines.get(id).push(hit.match);
   }
   const all = [...commands.values()].filter(row => !query || lines.has(invocation(row)) || Filters.hasWords(row.command ?? "", query));
-  const shown = all.filter(item => searchFilters.pass(item)).sort(sorts.newest);
+  const shown = all.filter(item => searchFilters.pass(item)).sort(found.oldest ? sorts.oldest : sorts.newest);
   searchFilters.note(searchFilters.active() ? `${shown.length} of ${count(all.length, "loaded command")}` : "");
   commandEntries("history-commands", shown, true);
   let matches = loose.length;
@@ -2705,7 +2817,7 @@ function renderFound() {
     matches || (!empty && !found.loading && !found.error) ? count(matches, "output match", "es") : "",
     found.error || (found.loading ? "Searching output…" : found.next ? "More output available" : ""),
     found.lookupError ? "Some command details were unavailable. Their output is listed separately." : "",
-    Object.keys(found.filter).some(key => key !== "kind" && key !== "query") ? "Command filters exclude output without an identified command." : "",
+    Object.keys(found.filter).some(key => key !== "kind" && key !== "query" && key !== "oldest_first") ? "Command filters exclude output without an identified command." : "",
     loose.length && searchFilters.conditions().some(cond => !sent.has(cond) && untold(cond)) ? "Exit and duration filters cannot be checked on unassigned output." : "",
   ];
   label("search-status", query ? notice.filter(Boolean).join(" · ") : "");
@@ -2728,11 +2840,11 @@ function renderLoose(loose) {
     return [head, ...hits.map(item => {
       const row = document.createElement("li");
       const meta = Object.assign(document.createElement("span"), { className: "meta" });
-      meta.textContent = [clock(item.time_ms), item.kind, item.command, item.directory].filter(Boolean).join(" · ");
+      meta.textContent = [clock(item.time_ms), item.kind === "piped-legacy" ? "Legacy text · writer unverified" : item.kind, item.command, item.directory].filter(Boolean).join(" · ");
       const tools = Object.assign(document.createElement("div"), { className: "toolbar" });
       tools.append(button("Open session", () => openSession(item.recording)));
       // What a command without a terminal wrote is in its own fold, not in a replay.
-      if (item.kind !== "piped") tools.append(button("Replay from here", () => openSession(item.recording, true, item.time_ms)));
+      if (item.kind !== "piped" && item.kind !== "piped-legacy") tools.append(button("Replay from here", () => openSession(item.recording, true, item.time_ms)));
       row.append(matchLine(item.match, found.terms), meta, tools);
       return row;
     })];
@@ -2763,8 +2875,10 @@ function searchHistory(query) {
 
   const { asked, sent } = searchNarrow();
   const abort = new AbortController();
-  const filter = { ...(query && { query }), ...asked };
-  found = { query, filter, sent, abort, hits: [], details: new Map(), terms: query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean) };
+  const oldest = byId("search-order").value === "oldest";
+  const filter = { ...(query && { query }), ...asked, ...(oldest && { oldest_first: true }) };
+  byId("older-history").textContent = oldest ? "Load newer commands" : "Load older commands";
+  found = { query, oldest, filter, sent, abort, hits: [], details: new Map(), terms: query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean) };
   let pages = 0;
   const page = commandPage("older-history", filter, false, () => {
     const shown = renderFound();
@@ -2846,10 +2960,18 @@ async function loadOutput() {
     if (!signal.aborted) {
       button.disabled = search.loading = false;
       button.hidden = !search.next && !search.error;
-      button.textContent = search.error ? "Retry output search" : "Load older output";
+      button.textContent = search.error ? "Retry output search" : search.oldest ? "Load newer output" : "Load older output";
       renderFound();
     }
   }
+}
+
+function removeOutput(fold) {
+  const panel = outputPanels.get(fold);
+  panel?.read?.abort();
+  panel?.download?.abort();
+  panel?.detail?.abort();
+  outputPanels.delete(fold);
 }
 
 function openCommand(item, fold) {
@@ -2877,7 +2999,7 @@ function openCommand(item, fold) {
     open.hidden = Boolean(fold.closest("#terminal-commands"));
     open.onclick = () => openSession(panel.item.recording);
     for (const el of element.querySelectorAll("[data-copy]")) el.onclick = () => copy(el, {
-      command: panel.item.command ?? "", output: (panel.view === "raw" ? panel.raw : null) ?? panel.shown ?? panel.text ?? "",
+      command: panel.item.command ?? "", output: element.querySelector(".command-output").textContent,
       export: `ttx store export --store ${panel.item.recording} --command ${panel.item.id} > command.cast`,
     }[el.dataset.copy]);
     fold.append(element);
@@ -2901,7 +3023,8 @@ async function refreshCommand(panel) {
   const { element, item } = panel;
   const status = element.querySelector(".command-status");
   try {
-    const detail = await api(commandPath(item.id, item.recording));
+    panel.detail = new AbortController();
+    const detail = await api(commandPath(item.id, item.recording), { signal: panel.detail.signal });
     if (outputPanels.get(panel.fold) !== panel) return;
     panel.item = detail;
     panel.loaded = true;
@@ -2914,7 +3037,7 @@ async function refreshCommand(panel) {
         status.textContent = "Ran without a terminal: what it writes is shown once it ends.";
         element.querySelector(".command-output").hidden = true;
       } else if (panel.full === undefined) {
-        loadPiped(panel);
+        loadPiped(panel, panel.tail);
       }
       return showFacts(panel);
     }
@@ -2994,17 +3117,37 @@ function rendition(pen, params) {
 
 // Terminal bytes as they were displayed: the text plainText leaves, in the colours and weight it had.
 function styledText(raw, from = 0, to = Infinity) {
+  // Most logs never overwrite an earlier column. Keep entire runs of text
+  // together, reserving cell editing for carriage returns and backspaces.
+  raw = raw.replace(/\r\n/g, "\n");
+  // Only expand a line into cells if an overwrite actually occurs on it.
+  let cells = false;
   const lines = [[]];
   let [column, pen] = [0, {}];
-  for (const [whole, params, final] of raw.matchAll(/\x1b\[([0-?]*)[ -\/]*([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[()][0-9A-Za-z]|\x1b[@-Z\\^_=>]|[^]/gu)) {
+  const tokens = /\x1b\[([0-?]*)[ -\/]*([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[()][0-9A-Za-z]|\x1b[@-Z\\^_=>]|[\t\x20-\u{10ffff}]+|[^]/gu;
+  for (const [whole, params, final] of raw.matchAll(tokens)) {
     const line = lines.at(-1);
     if (final === "m") pen = rendition(pen, params);
     else if (final === "K" && /^[02]?$/.test(params)) line.length = Math.min(line.length, column);
     else if (whole.length > 1 && whole[0] === "\x1b") continue;
-    else if (whole === "\n") column = (lines.push([]), 0);
-    else if (whole === "\r") column = 0;
-    else if (whole === "\b") column = Math.max(0, column - 1);
-    else if (whole >= " " || whole === "\t") line[column++] = [whole, pen];
+    else if (whole === "\n") {
+      lines.push([]);
+      column = 0;
+      cells = false;
+    } else if (whole === "\r" || whole === "\b") {
+      if (!cells) {
+        const expanded = [];
+        for (const [run, style] of line) for (const char of run) expanded.push([char, style]);
+        lines[lines.length - 1] = expanded;
+        column = expanded.length;
+        cells = true;
+      }
+      column = whole === "\r" ? 0 : Math.max(0, column - 1);
+    }
+    else if (whole >= " " || whole[0] === "\t") {
+      if (cells) for (const char of whole) line[column++] = [char, pen];
+      else line[column++] = [whole, pen];
+    }
   }
   // Only the lines asked for, less any left empty at the end.
   lines.splice(Math.min(to, lines.length));
@@ -3102,6 +3245,13 @@ function showFacts(panel) {
   const { element, item } = panel;
   const env = replays.get(item.recording)?.env;
   const names = Object.keys(env ?? {}).sort();
+  const endedBy = { open: "Still open", unknown: "End recorded without exit status",
+    "process-exit": "Process exit", "shell-status": "Shell status", "status-recorded": "Status recorded" };
+  const bytes = item.output_bytes == null ? "Output size unknown" : `${size(item.output_bytes)} recorded`;
+  const countSource = { "destination-ends": "followed streams", "terminal-bounds": "terminal output bounds" };
+  const evidence = element.querySelector(".output-evidence");
+  const method = item.method === "kernel-argv" ? "Process capture" : item.method === "osc133" ? "Shell markers" : item.method;
+  evidence.textContent = [bytes, method, item.end_reason === "unknown" ? "Exit unknown" : ""].filter(Boolean).join(" · ");
   const facts = [
     ["Command", item.command],
     ["Prompt", panel.prompt ? styledText(panel.prompt) : panel.typed],
@@ -3109,6 +3259,9 @@ function showFacts(panel) {
     ["Ended", item.ended_ms == null ? null : timestamp(item.ended_ms)],
     ["Took", item.ended_ms == null ? null : span(item.ended_ms - item.started_ms)],
     ["Exit", exitOf(item)],
+    ["End evidence", endedBy[item.end_reason] ?? (item.ended ? "Unknown" : "Still open")],
+    ["Output count", [bytes, countSource[item.output_count_source]].filter(Boolean).join(" · ")],
+    ["Index", { "indexed-preview": "Text preview available", empty: "No bytes counted", open: "Command still open", unknown: "No indexed preview" }[item.availability]],
     ["Directory", item.directory],
     ["Session", item.recording],
     ["Command id", item.id],
@@ -3134,7 +3287,7 @@ function showFacts(panel) {
 // Stream a cast and keep its output events between the bounds `range` derives from the header.
 // Output before `counted` is only lead-in for finding a command, so just its tail is kept.
 // With `recording`, the session's cast is read from the copy its replay keeps, when it has one.
-async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity], recording = null, signal) {
+async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity], recording = null, signal, tail = false) {
   // A cast already here whole is read from memory; otherwise the read stops at the range's end.
   const kept = recording && castKept(recording);
   const response = kept ? new Response(kept.text) : await fetch(path, { headers: { "X-Ttx-Access": key }, cache: "no-store", signal });
@@ -3143,31 +3296,66 @@ async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity], 
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   const events = [];
-  let notice;
+  let notice, pending = false;
   let [from, to, counted] = range({});
   let rest = "";
-  let lead = 0;
-  let length = 0;
-  read: for (let chunk; length <= outputLimit && !(chunk = await reader.read()).done;) {
-    const lines = (rest + chunk.value).split("\n");
-    rest = lines.pop();
-    for (const line of lines) {
-      const event = JSON.parse(line);
-      if (!Array.isArray(event)) [from, to, counted] = range(event);
-      else if (event[0] > to) break read;
-      else if (event[1] === "m" && interruption(event[2])) notice ??= event[2];
-      else if (event[1] !== "o" || event[0] < from) continue;
-      else if (event[0] >= counted) length += events[events.push(event) - 1][2].length;
-      else for (lead += events[events.push(event) - 1][2].length; lead > 1 << 18 && events.length > 1;) lead -= events.shift()[2].length;
+  let lead = 0, length = 0, keptLength = 0, dropped = 0;
+  // Discarding a prefix by index avoids shifting the array on every tiny write.
+  const drop = () => {
+    const n = events[dropped][2].length;
+    events[dropped++] = null;
+    if (dropped > 256 && dropped * 2 >= events.length) {
+      events.splice(0, dropped);
+      dropped = 0;
     }
+    return n;
+  };
+  try {
+    read: for (;;) {
+      const { done, value } = await reader.read();
+      const lines = (rest + (value ?? "")).split("\n");
+      rest = done ? "" : lines.pop();
+      for (const line of lines) {
+        if (!line) continue;
+        const event = JSON.parse(line);
+        if (!Array.isArray(event)) {
+          pending = event.ttx_pending === true;
+          [from, to, counted] = range(event);
+          continue;
+        }
+        if (event[0] > to) break read;
+        if (event[1] === "m" && interruption(event[2])) notice ??= event[2];
+        if (event[1] !== "o" || event[0] < from) continue;
+        if (event[0] < counted) {
+          events.push(event);
+          lead += event[2].length;
+          while (lead > 1 << 18 && events.length - dropped > 1) lead -= drop();
+          continue;
+        }
+        length += event[2].length;
+        if (!tail) {
+          events.push(event);
+          if (length > outputLimit) break read;
+          continue;
+        }
+        // A tail preview has no time-based slicing. Pack small writes into blocks.
+        const last = events.at(-1);
+        if (last && last[2].length < 65536) last[2] += event[2];
+        else events.push(event);
+        keptLength += event[2].length;
+        while (keptLength - events[dropped][2].length >= outputLimit) keptLength -= drop();
+      }
+      if (done) break;
+    }
+  } finally {
+    await reader.cancel();
   }
-  await reader.cancel();
-  return { events, cut: length > outputLimit, notice };
+  return { events: dropped ? events.slice(dropped) : events, cut: length > outputLimit, notice, pending };
 }
 
 // Cut one command's output out of its session's events, for commands the daemon cannot export alone.
 // `start` and `end` are the clock's estimate in cast seconds, which runs up to `clockLate` late.
-function commandSlice(events, command, start, end) {
+function commandSlice(events, command, start, end, slack = clockLate) {
   const text = data => data.map(event => event[2]).join("");
   // The shell echoed the command line as it ran. One echo ending in reach of the estimate is the command.
   const head = text(events.filter(event => event[0] <= start + .05));
@@ -3176,7 +3364,7 @@ function commandSlice(events, command, start, end) {
     const stop = match.index + match[0].length;
     let seen = 0;
     return [stop, events.find(event => (seen += event[2].length) >= stop)[0]];
-  }).filter(([, time]) => time >= start - clockLate) : [];
+  }).filter(([, time]) => time >= start - slack) : [];
   if (echoes.length === 1) {
     const [[stop, echoed]] = echoes;
     const raw = text(events.filter(event => event[0] <= echoed + end - start + .05));
@@ -3184,7 +3372,7 @@ function commandSlice(events, command, start, end) {
     const prompt = raw.slice(raw.lastIndexOf("\n", stop - 2) + 1, stop).replace(/\r$/, "");
     return { raw: raw.slice(stop).replace(/^\n/, ""), exact: true, prompt };
   }
-  return { raw: text(events.filter(event => event[0] >= start - clockLate && event[0] <= end)), exact: false };
+  return { raw: text(events.filter(event => event[0] >= start - slack && event[0] <= end)), exact: false };
 }
 
 // A shell that marks its commands marks its prompt too: from the last prompt mark before the command
@@ -3208,18 +3396,48 @@ function markedPrompt(events, command, start) {
   return text.slice(at, stop).replace(/[\r\n]+$/, "") + (command ?? "").trim().split("\n")[0];
 }
 
+async function downloadOutput(panel) {
+  const { item, element, fold } = panel;
+  const download = panel.download = new AbortController();
+  const current = () => outputPanels.get(fold) === panel && !download.signal.aborted;
+  const button = element.querySelector(".preview-export");
+  button.disabled = true;
+  try {
+    const response = await fetch(`${replayPath(item.recording)}?${new URLSearchParams({ command: item.id })}`,
+      { headers: { "X-Ttx-Access": key }, cache: "no-store", signal: download.signal });
+    if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
+    const blob = await response.blob();
+    if (!current()) return;
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = `${item.id}.cast`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  } catch (error) {
+    if (current()) element.querySelector(".command-status").textContent = `Partial preview · export failed. ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 // What a command with no terminal wrote, from its own export: kept bytes, and a line where some were not.
-async function loadPiped(panel) {
+async function loadPiped(panel, tail = false) {
+  panel.tail = tail;
+  panel.read?.abort();
+  const read = panel.read = new AbortController();
   const { element, item, fold } = panel;
   const status = element.querySelector(".command-status");
-  const current = () => outputPanels.get(fold) === panel;
+  const current = () => outputPanels.get(fold) === panel && panel.read === read && !read.signal.aborted;
   panel.full = null;
+  const tools = element.querySelector(".preview-tools");
+  tools.hidden = true;
+  status.textContent = tail ? "Reading the end of the retained output…" : "Reading retained output…";
   try {
     let found;
     // The server streams two casts at a time, so a busy reply is worth waiting out.
     for (let attempt = 0; ; attempt++) {
       try {
-        found = await castEvents(`${replayPath(item.recording)}?${new URLSearchParams({ command: item.id })}`);
+        found = await castEvents(`${replayPath(item.recording)}?${new URLSearchParams({ command: item.id })}`, undefined, null, read.signal, tail);
         break;
       } catch (error) {
         if (error.status !== 429 || attempt === 5 || !current() || !fold.open) throw error;
@@ -3227,22 +3445,40 @@ async function loadPiped(panel) {
       }
     }
     if (!current()) return;
-    panel.raw = found.events.map(event => event[2]).join("").slice(0, outputLimit);
+    const raw = found.events.map(event => event[2]).join("");
+    panel.raw = tail ? raw.slice(-outputLimit).replace(/^[\uDC00-\uDFFF]/, "") : raw.slice(0, outputLimit).replace(/[\uD800-\uDBFF]$/, "");
+    panel.source = "Retained stdout and stderr · file snapshots are marked separately";
     panel.exact = true;
     panel.full = plainText(panel.raw);
     showOutput(panel, panel.full);
     status.textContent = panel.full.trim() ? "" : panel.raw ? "No visible text. Choose raw to inspect the bytes."
       : item.output_bytes === 0 ? "This command wrote nothing." : "No captured output is available for this command.";
+    if (found.cut) {
+      status.textContent = `Partial preview · showing the ${tail ? "end" : "beginning"} of retained output. Export for the full recording.`;
+      tools.hidden = false;
+      const side = tools.querySelector(".preview-side");
+      side.textContent = tail ? "Show beginning" : "Show tail";
+      side.onclick = () => loadPiped(panel, !tail);
+      tools.querySelector(".preview-copy").onclick = () => element.querySelector("[data-copy=output]").click();
+      tools.querySelector(".preview-export").onclick = () => downloadOutput(panel);
+    } else if (panel.full.trim()) {
+      status.textContent = "Retained output shown in full · gaps and snapshots are marked inline";
+    }
+    const output = element.querySelector(".command-output");
+    output.scrollTop = tail ? output.scrollHeight : 0;
     // Ended, but its end not yet kept: asked again on the next refresh.
-    if (panel.raw.includes("is still being written]")) panel.full = undefined;
+    if (found.pending) {
+      panel.full = undefined;
+      status.textContent = `${found.cut ? "Partial preview · " : ""}Still recording output. This preview will refresh.`;
+    }
   } catch (error) {
-    if (error.status === 429 || error.status === 401 || !error.status) panel.full = undefined;
     if (!current()) return;
+    if (error.status === 429 || error.status >= 500 || !error.status) panel.full = undefined;
     element.querySelector(".command-output").hidden = true;
-    status.textContent = error.status && error.status !== 429 && error.status !== 401
+    status.textContent = error.status === 404
       ? `Ran without a terminal, and nothing it wrote is kept: ${error.message}`
       : `What it wrote is unavailable for now: ${error.message}`;
-    panel.source = "None kept";
+    panel.source = error.status === 404 ? "No retained export" : "Export unavailable";
   } finally {
     if (current()) showFacts(panel);
   }
@@ -3252,13 +3488,15 @@ async function loadPiped(panel) {
 async function loadFullOutput(panel) {
   const { element, item, fold } = panel;
   const status = element.querySelector(".command-status");
-  const current = () => outputPanels.get(fold) === panel;
+  panel.read?.abort();
+  const read = panel.read = new AbortController();
+  const current = () => outputPanels.get(fold) === panel && panel.read === read && !read.signal.aborted;
   const path = replayPath(item.recording);
   // The server streams two casts at a time, so a busy reply is worth waiting out.
-  const stream = async (...request) => {
+  const stream = async (url, range, recording) => {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await castEvents(...request);
+        return await castEvents(url, range, recording, read.signal);
       } catch (error) {
         if (error.status !== 429 || attempt === 5 || !current() || !fold.open) throw error;
         await new Promise(resolve => setTimeout(resolve, 1500));
@@ -3276,13 +3514,13 @@ async function loadFullOutput(panel) {
         found = await stream(`${path}?${new URLSearchParams({ command: item.id })}`);
         found.raw = found.events.map(event => event[2]).join("");
       } catch (error) {
-        if (error.status === 429 || error.status === 401) throw error;
+        if (!current() || error.status === 429 || error.status === 401) throw error;
       }
       // Its own export starts after the prompt, which is in the session's cast just before it.
       if (found) try {
         let base;
         const lead = await stream(path, header => {
-          base = header.timestamp;
+          base = header.ttx_start_ms != null ? header.ttx_start_ms / 1000 : header.timestamp;
           const start = item.started_ms / 1000 - base;
           return [start - 60, start + .05, Infinity];
         }, item.recording);
@@ -3292,14 +3530,15 @@ async function loadFullOutput(panel) {
     panel.exact = Boolean(found);
     if (!found) {
       // Others are cut from the session's cast, with a minute of lead-in to find the typed line.
-      let base;
+      let base, slack;
       found = await stream(path, header => {
-        base = header.timestamp;
+        slack = header.ttx_start_ms != null ? .05 : clockLate;
+        base = header.ttx_start_ms != null ? header.ttx_start_ms / 1000 : header.timestamp;
         const start = item.started_ms / 1000 - base;
-        return [start - 60, item.ended_ms / 1000 - base + .05, start - clockLate];
+        return [start - 60, item.ended_ms / 1000 - base + .05, start - slack];
       }, item.recording);
       if (!base) throw new Error("the recording has no start time");
-      const slice = commandSlice(found.events, item.command, item.started_ms / 1000 - base, item.ended_ms / 1000 - base);
+      const slice = commandSlice(found.events, item.command, item.started_ms / 1000 - base, item.ended_ms / 1000 - base, slack);
       found.raw = slice.raw;
       panel.prompt = slice.prompt;
       panel.source = slice.exact ? "Cut from the session after this command's echo" : "Cut from the session by time";
@@ -3321,7 +3560,7 @@ async function loadFullOutput(panel) {
     }
     panel.full = plainText(panel.raw);
     showOutput(panel, panel.full);
-    status.textContent = found.cut ? `First ${size(outputLimit)} shown. Use the replay or ttx store export for the rest.`
+    status.textContent = found.cut ? "Partial preview · showing the beginning. Use replay or export for the rest."
       : panel.shown.trim() ? note : panel.raw ? "No visible command text. Choose raw to inspect the bytes."
         : item.output_bytes === 0 ? "This command printed nothing." : "No output could be isolated for this command.";
   } catch (error) {
@@ -3341,6 +3580,8 @@ function plainText(raw) {
   return raw.replace(/\x1b\[[02]?K/g, "\0")
     .replace(/\x1b(?:\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[()][0-9A-Za-z]|[@-Z\\^_=>])/g, "")
     .split("\n").map(line => {
+      if (!/[\x00-\x08\x0b-\x1f]/.test(line)) return line;
+      if (!/[\x00-\x08\x0b-\x1f]/.test(line.slice(0, -1)) && line.endsWith("\r")) return line.slice(0, -1);
       const cells = [];
       let column = 0;
       for (const char of line) {
@@ -3350,7 +3591,7 @@ function plainText(raw) {
         else if (char >= " " || char === "\t") cells[column++] = char;
       }
       return Array.from(cells, cell => cell ?? " ").join("");
-    }).join("\n").replace(/\s+$/, "");
+    }).join("\n").trimEnd();
 }
 
 async function refreshOutputs(force) {
@@ -3362,7 +3603,8 @@ async function refreshOutputs(force) {
       const refreshAll = forceOutputRefresh;
       forceOutputRefresh = false;
       for (const panel of [...outputPanels.values()]) {
-        if (panel.fold.open && (refreshAll || (!panel.fold.closest("[hidden]") && (!panel.loaded || !panel.item.ended)))) {
+        const waiting = !panel.loaded || !panel.item.ended || panel.full === undefined;
+        if (panel.fold.open && (refreshAll || (waiting && !panel.fold.closest("[hidden]")))) {
           await refreshCommand(panel);
         }
       }
@@ -3415,6 +3657,7 @@ async function refresh() {
     // The stream leaves out what it has sent, which this answer may have drawn over: it sends all again.
     if (socket?.readyState === WebSocket.OPEN) socket.send("whole");
     if (document.body.dataset.view === "access") loadAccess();
+    if (document.body.dataset.view === "config") loadConfig(true);
     await refreshDetails(true);
   } catch (error) {
     if (version !== mutation) return;
@@ -3466,6 +3709,8 @@ function lock(message = "") {
   liveSeen.clear();
   reportsSince = null;
   recordingFilter = null;
+  sessionSearch?.abort.abort();
+  sessionSearch = null;
   recordingRows = [];
   listingVersion = null;
   shownSessions = null;
@@ -3473,10 +3718,11 @@ function lock(message = "") {
   setDrawer(false, false);
   liveTerminals.clear();
   labels.clear();
+  listedSessions.clear();
   byId("sessions").replaceChildren();
   delete byId("sessions").dataset.snapshot;
   renderRecordings();
-  outputPanels.clear();
+  for (const fold of outputPanels.keys()) removeOutput(fold);
   for (const id of ["terminal-commands", "commands"]) commandEntries(id, []);
   byId("dashboard").hidden = true;
   byId("dashboard-nav").hidden = true;
@@ -3628,7 +3874,15 @@ function showInReplay(recording, ms, play = false, row = null, fresh = true) {
   // A run has nothing to replay.
   if (recording.startsWith("runs/")) return;
   // Asked to play, the replay comes out; only seeking to a command leaves it where it is.
-  if (play && !replayDock.pinned && !replayDock.open) setReplay({ open: true });
+  if (!replayDock.pinned && !replayDock.open) {
+    if (!play) {
+      const tab = replayShell(recording);
+      Object.assign(tab, { at: ms, row });
+      focusReplay(recording);
+      return;
+    }
+    setReplay({ open: true, explicit: true });
+  }
   const state = replays.get(recording);
   // Reading a command's output does not leave a live view; asking to play does.
   if (state?.live && !play) return focusReplay(recording);
@@ -3686,7 +3940,12 @@ function updateReplayControls() {
 function focusReplay(recording) {
   for (const [name, state] of replays) {
     const front = name === recording;
-    if (!front && !state.box.hidden) state.player?.pause();
+    if (!front && !state.box.hidden) {
+      state.player?.pause();
+      clearInterval(state.watch);
+      state.watch = null;
+    }
+    if (front && !byId("replay").inert && state.poll && !state.watch) state.watch = setInterval(state.poll, 400);
     state.box.hidden = !front;
     state.tab.setAttribute("aria-pressed", String(front));
   }
@@ -3783,7 +4042,8 @@ async function fillReplay(current) {
     current.fetched = cast.date || current.fetched;
     const lines = cast.text.split(/(?<=\n)/);
     const header = JSON.parse(lines[0]);
-    current.base = header.timestamp;
+    current.base = header.ttx_start_ms != null ? header.ttx_start_ms / 1000 : header.timestamp;
+    current.precise = header.ttx_start_ms != null;
     current.env = header.env ?? lateEnvironment(lines);
     if (replay === current) showEnvironment();
     // Repeat the player's idle compression so cast moments map onto its timeline.
@@ -3839,9 +4099,10 @@ async function fillReplay(current) {
     // Follow the replay wherever it is played or dragged to, and show its command in the list.
     // Rows loaded since the replay opened are placed as they are first seen.
     const placed = new Map();
-    current.watch = setInterval(async () => {
+    current.poll = async () => {
+      if (replay !== current || current.abort.signal.aborted) return;
       const time = await current.player.getCurrentTime();
-      if (replay !== current) return;
+      if (replay !== current || current.abort.signal.aborted) return;
       let at = null;
       for (const item of tapeRows()) {
         const row = invocation(item);
@@ -3851,7 +4112,8 @@ async function fillReplay(current) {
         if (start !== null && start <= time + .01 && (!at || start > at[0] || (start === at[0] && row === current.chosen))) at = [start, row];
       }
       if (at) markPlaying(at[1]);
-    }, 400);
+    };
+    if (replay === current) current.watch = setInterval(current.poll, 400);
     replayNote(current, "");
     await seekReplay(current, current.at ?? 0, current.play, current.row);
   } catch (error) {
@@ -3979,16 +4241,25 @@ function showLive(recording) {
 }
 
 // Player seconds for a wall-clock moment, or null when the cast does not cover it.
-function castTime({ base, times, cuts, starts }, ms) {
-  // The header's start is in whole seconds and precedes the first event, so this estimate runs late.
-  const late = ms / 1000 - base + .05;
-  if (!base || !times.length || late < 0 || late > times.at(-1) + clockLate) return null;
-  // The shell marks each command start (OSC 133 C). The last one in reach of the estimate is exact.
+function castTime(state, ms) {
+  const { base, times, cuts, starts, precise } = state;
+  const target = ms / 1000 - base;
+  const slack = precise ? .05 : clockLate;
+  state.exactSeek = false;
+  if (!base || !times.length || target < -.05 || target > times.at(-1) + slack) return null;
+  // Use the nearest shell mark. The old seconds-only origin is approximate.
   let event = -1;
+  let distance = slack;
   for (const index of starts) {
-    if (times[index] > late) break;
-    if (times[index] >= late - clockLate) event = index;
+    const delta = times[index] - target;
+    if (delta > .05) break;
+    if (Math.abs(delta) <= distance) {
+      event = index;
+      distance = Math.abs(delta);
+    }
   }
+  state.exactSeek = precise && event >= 0;
+  const late = target + .05;
   if (event < 0) {
     // No mark: aim two seconds early and take the last event before that.
     let high = times.length;
@@ -4009,6 +4280,8 @@ async function seekReplay(state, ms, play, row = null) {
   const time = ms === 0 ? 0 : ms === null ? null : castTime(state, ms);
   replayNote(state, ms && time === null ? "The retained recording does not cover this moment."
     : state.firstText == null ? "Only control characters or whitespace were recorded. Choose raw under All output as text." : "");
+  if (ms && time === null) return;
+  if (ms && !state.exactSeek) replayNote(state, "Approximate position · no matching shell marker.");
   if (time !== null || !play) {
     // The player trims idle time in milliseconds. Aim a microsecond past the first
     // visible event so rounding cannot leave a paused preview on the blank frame.
@@ -4045,14 +4318,17 @@ async function playStream() {
     const state = replays.get(item.recording);
     if (streaming !== token) return;
     if (!state?.player) continue;
-    const start = await state.player.getCurrentTime();
+    const player = state.player;
+    const start = await player.getCurrentTime();
+    if (streaming !== token || replay !== state || state.player !== player) return;
     // Its turn ends at this session's next command, or shortly after its own end.
     const end = Math.min(state.marks.find(mark => mark[0] > start + .01)?.[0] ?? Infinity,
       start + (item.ended_ms == null ? 5 : (item.ended_ms - item.started_ms) / 1000 + 1));
     // A replay the viewer paused, or one that ran out, stops advancing: move on.
     for (let still = 0, last = start; streaming === token && replay === state && still < 6;) {
       await new Promise(resolve => setTimeout(resolve, 250));
-      const time = await state.player.getCurrentTime();
+      if (streaming !== token || replay !== state || state.player !== player) return;
+      const time = await player.getCurrentTime();
       if (time >= end) break;
       still = time === last ? still + 1 : 0;
       last = time;
@@ -4079,7 +4355,8 @@ function markPlaying(key) {
 // whether it is out, are the viewer's own and stay in this browser.
 let replayDock = { pinned: false, open: false };
 try { replayDock = { ...replayDock, ...JSON.parse(localStorage.getItem("ttx-replay-dock")) }; } catch {}
-function setReplay(change = {}) {
+function setReplay({ explicit = false, ...change } = {}) {
+  const opening = !replayDock.pinned && !replayDock.open;
   replayDock = { ...replayDock, ...change };
   try { localStorage.setItem("ttx-replay-dock", JSON.stringify(replayDock)); } catch {}
   const pane = byId("replay"), toggle = byId("replay-toggle"), { pinned, open } = replayDock;
@@ -4097,6 +4374,18 @@ function setReplay(change = {}) {
   pane.hidden = bare;
   toggle.setAttribute("aria-expanded", String(open));
   if (inside && pane.inert) toggle.focus({ preventScroll: true });
+  if (pane.inert) {
+    stopStream();
+    if (replay && !replay.shell) {
+      const { recording, box, tab, env } = replay;
+      haltReplay(replay);
+      replay = { recording, box, tab, env, shell: true, abort: new AbortController() };
+      replays.set(recording, replay);
+    }
+    markPlaying(null);
+  } else if (opening && replay?.shell && !explicit) {
+    showInReplay(replay.recording, replay.at ?? null, false, replay.row);
+  }
   fitReplay();
 }
 
@@ -4483,7 +4772,7 @@ function restOn(next) {
   next.scrollIntoView({ block: "nearest" });
   clearTimeout(stepping?.timer);
   stepping = { timer: setTimeout(() => {
-    if (next.isConnected) next.click();
+    if (next.isConnected && document.activeElement === next && !byId("drawer").inert && !document.querySelector("dialog[open]")) next.click();
     stepping = null;
   }, 180) };
 }
@@ -4491,6 +4780,7 @@ function restOn(next) {
 document.addEventListener("keydown", (event) => {
   const open = byId("drawer").hasAttribute("data-open");
   if (event.isComposing || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || byId("dashboard").hidden) return;
+  if (event.key === "Escape") { clearTimeout(stepping?.timer); stepping = null; }
   if (event.key === "Escape" && event.target.closest?.("#drawer")) return setDrawer(false);
   // Single-key shortcuts never act from a field.
   if (event.target.matches?.("input, select, textarea")) return;
@@ -4585,6 +4875,7 @@ function findSessions(filter) {
   label("recording-status", filter ? "Finding sessions…" : "Loading recorded sessions…");
   refreshRecordings(true);
 }
+byId("more-sessions").onclick = moreSessions;
 byId("recording-search").addEventListener("submit", event => {
   event.preventDefault();
   const query = byId("recording-query").value.trim();
@@ -4652,6 +4943,7 @@ document.querySelector(".brand").addEventListener("click", event => {
   byId("drawer-toggle").click();
 });
 byId("drawer-close").addEventListener("click", () => setDrawer(false));
+byId("search-order").onchange = () => searchHistory(byId("search-query").value.trim());
 byId("older-output").onclick = loadOutput;
 byId("search-query").addEventListener("keydown", event => {
   if (event.isComposing) return;
@@ -4779,6 +5071,12 @@ const clearWays = {
 };
 // What is asked once the words are typed.
 let clearing = null;
+function clearReady() {
+  return Boolean(clearing?.body.selection) && byId("clear-confirm").value.trim() === clearing.phrase;
+}
+function updateClearButton() {
+  byId("clear-go").disabled = !clearReady();
+}
 async function askClear(way) {
   const day = byId("clear-day").value;
   if (way === "day" && !day) {
@@ -4790,7 +5088,8 @@ async function askClear(way) {
   const [year, month, date] = day.split("-").map(Number);
   const body = way === "day" ? { day, since_ms: new Date(year, month - 1, date).getTime(), before_ms: new Date(year, month - 1, date + 1).getTime() }
     : way === "all" ? { all: true } : {};
-  clearing = { way, body, phrase: said.phrase(day) };
+  const request = { way, body, phrase: said.phrase(day) };
+  clearing = request;
   label("clear-title", said.title(day));
   label("clear-phrase", clearing.phrase);
   label("clear-go", said.go);
@@ -4807,8 +5106,11 @@ async function askClear(way) {
   // The daemon lists what the same choosing would take, deleting nothing.
   try {
     const found = await api("/api/prune", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...(way === "reset" ? { all: true } : body), preview: true }) });
-    if (clearing?.way !== way) return;
+      body: JSON.stringify({ ...(way === "reset" ? { all: true, reset: true } : body), preview: true }) });
+    if (clearing !== request) return;
+    if (!found.preview || !/^[a-f0-9]{64}$/.test(found.selection)) throw new Error("Update the daemon to verify the preview.");
+    if (found.deleted > 0 || (way === "reset" && found.still_written > 0)) body.selection = found.selection;
+    updateClearButton();
     const kinds = [[found.shells, "ttx shell"], [found.terminals, "terminal"], [found.runs, "without a terminal"]]
       .filter(([n]) => n).map(([n, name]) => `${n} ${name}`).join(", ");
     const open = found.still_written;
@@ -4817,16 +5119,18 @@ async function askClear(way) {
       : found.deleted ? `This deletes ${count(found.deleted, "session")}, ${size(found.bytes)}${kinds ? `: ${kinds}` : ""}. ${open ? `${count(open, "session")} still being written ${open === 1 ? "is" : "are"} left.` : "None is still being written."}`
         : `Nothing to delete: no finished session matches.${open ? ` ${count(open, "session")} still being written would be left.` : ""}`);
   } catch (error) {
+    if (clearing !== request) return;
     if (error.status === 401) { byId("clear-dialog").close(); return lock("The session expired. Sign in again."); }
-    if (clearing?.way === way) label("clear-count", `What this would delete could not be counted: ${error.message}`);
+    label("clear-count", `What this would delete could not be counted: ${error.message}`);
   }
 }
 for (const button of document.querySelectorAll("[data-clear]")) button.addEventListener("click", () => askClear(button.dataset.clear));
-byId("clear-confirm").addEventListener("input", event => { byId("clear-go").disabled = event.target.value.trim() !== clearing?.phrase; });
+byId("clear-confirm").addEventListener("input", updateClearButton);
 byId("clear-dialog").addEventListener("close", event => {
-  const asked = clearing;
+  if (event.target.open) return;
+  const asked = clearReady() ? clearing : null;
   clearing = null;
-  if (event.target.returnValue !== "go" || !asked || byId("clear-confirm").value.trim() !== asked.phrase) return;
+  if (event.target.returnValue !== "go" || !asked) return;
   clearRecordings({ ...asked.body, confirm: asked.phrase }, asked.way === "reset" ? "/api/reset" : "/api/prune");
 });
 // Swap a session's label between the text it is shown as and the field it is changed in.

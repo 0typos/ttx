@@ -309,6 +309,23 @@ fn du(dir: &Path) -> (u64, u64) {
 }
 
 /// Inventory a UID's files using the requested per-file byte measure.
+pub(crate) fn charged_size(m: &fs::Metadata) -> u64 {
+    m.len().max(m.blocks().saturating_mul(512))
+}
+
+pub(crate) fn private_charge(m: &fs::Metadata) -> u64 {
+    charged_size(m).saturating_add(PER_FILE)
+}
+
+/// Reserve a full commit, three new files and their allocation overhead.
+pub(crate) fn needs_room(bytes: u64, files: u64) -> bool {
+    bytes > CAP - BUDGET - 3 * (PER_FILE + 4096) - 8192 || files > MAX_FILES - 3
+}
+
+pub(crate) fn private_usage(dir: &Path) -> (u64, u64) {
+    spool_usage(dir, charged_size)
+}
+
 fn spool_usage(dir: &Path, size: impl Fn(&fs::Metadata) -> u64) -> (u64, u64) {
     let Ok(terminals) = fs::read_dir(dir) else {
         return (0, 0);
@@ -772,13 +789,20 @@ pub(crate) fn commit_private(
     let new_files = u64::from(existing_owner.is_none())
         + u64::from(seg_have.is_none() && seg_growth > 0)
         + u64::from(idx_have.is_none() && idx_growth > 0);
-    let (held, files) = spool_usage(&user_dir, |m| m.len().max(m.blocks().saturating_mul(512)));
+    let (held, files) = private_usage(&user_dir);
     let overhead = new_files * (PER_FILE + 4096) + 8192;
     let budget = BUDGET.min(CAP.saturating_sub(held).saturating_sub(overhead));
     if files.saturating_add(new_files) > MAX_FILES
         || (budget == 0 && (new_files > 0 || seg_growth > 0 || idx_growth > 0))
     {
-        return Err(io::Error::from(io::ErrorKind::QuotaExceeded));
+        return Err(io::Error::new(
+            io::ErrorKind::QuotaExceeded,
+            format!(
+                "private recording quota reached ({} bytes and {} files available). Waiting for retention or space to be freed",
+                CAP.saturating_sub(held),
+                MAX_FILES.saturating_sub(files)
+            ),
+        ));
     }
     if existing_owner.is_none() {
         bind_private(&dir, owner)?;

@@ -207,8 +207,19 @@ const SESSION_PAGES: usize = 3;
 #[derive(Deserialize)]
 pub(super) struct Sessions {
     query: Option<String>,
+    source: Option<SessionSource>,
+    before: Option<String>,
+    cursor: Option<String>,
     since_ms: Option<u64>,
     before_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum SessionSource {
+    Commands,
+    Output,
+    Names,
 }
 
 /// One recording's share of a session search.
@@ -233,6 +244,8 @@ impl Found {
 
 /// Find sessions started in a window by their commands, output or names.
 pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
+    let start = find.before.as_deref().map(position).transpose()?;
+    let cursor = output_cursor(find.cursor.as_deref())?;
     let _turn = turn().await;
     let query = find.query.unwrap_or_default();
     let started_since_unix_ns = find.since_ms.map(|ms| ms.saturating_mul(1_000_000));
@@ -241,15 +254,22 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
     dashboard_call(async {
         let mut daemon = connect().await?;
         let mut found = HashMap::<String, Found>::new();
-        let mut page_before = None;
-        let mut complete = false;
-        for _ in 0..SESSION_PAGES {
+        let mut page_before = start;
+        let mut next = None;
+        let mut complete = true;
+        let pages = match find.source {
+            None => SESSION_PAGES,
+            Some(SessionSource::Commands) => 1,
+            _ => 0,
+        };
+        for _ in 0..pages {
+            let resumed = page_before.is_some();
             let reply = daemon
                 .list_store_commands(ListStoreCommandsRequest {
                     query: query.clone(),
                     started_since_unix_ns,
                     started_before_unix_ns,
-                    page_before,
+                    page_before: page_before.clone(),
                     limit: RECORDINGS,
                     ..Default::default()
                 })
@@ -257,12 +277,19 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
             // A later page that fails leaves the earlier pages as a partial answer.
             let reply = match reply {
                 Ok(reply) => reply.into_inner(),
-                Err(_) if !found.is_empty() => break,
+                Err(_) if !found.is_empty() => {
+                    complete = false;
+                    break;
+                }
                 Err(error) => return Err(error.into()),
             };
             anyhow::ensure!(
                 !windowed || reply.filters_applied,
                 "update ttxd to search sessions"
+            );
+            anyhow::ensure!(
+                !resumed || reply.page_applied,
+                "update ttxd to continue session search"
             );
             for row in reply.commands {
                 let entry = found.entry(row.recording).or_default();
@@ -271,14 +298,21 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
             }
             page_before = reply.next_page_before;
             if page_before.is_none() {
-                complete = true;
                 break;
             }
         }
-        if !query.is_empty() {
+        if let Some(position) = page_before {
+            complete = false;
+            if let Some(id) = super::id_string(&position.id) {
+                next = Some(format!("{}-{id}", position.start_ns));
+            }
+        }
+        if !query.is_empty() && matches!(find.source, None | Some(SessionSource::Output)) {
+            let resumed = !cursor.is_empty();
             let hits = daemon
                 .search_store(SearchStoreRequest {
                     query: fts_query(std::slice::from_ref(&query)),
+                    cursor,
                     limit: RECORDINGS,
                     started_since_unix_ns,
                     started_before_unix_ns,
@@ -290,7 +324,14 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
                 !windowed || hits.filters_applied,
                 "update ttxd to search sessions"
             );
+            anyhow::ensure!(
+                !resumed || hits.paged,
+                "update ttxd to continue output search"
+            );
             let (hits, more) = (hits.hits, hits.next_cursor);
+            if !more.is_empty() {
+                next = Some(URL_SAFE_NO_PAD.encode(&more));
+            }
             complete &= hits.len() < RECORDINGS as usize && more.is_empty();
             for hit in hits {
                 let entry = found.entry(hit.recording).or_default();
@@ -298,7 +339,7 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
                 entry.note(hit.last_unix_ns, Some(&hit.snippet));
             }
         }
-        if !query.is_empty() {
+        if !query.is_empty() && matches!(find.source, None | Some(SessionSource::Names)) {
             // A session is also found by the name it was given, within the window by when it began.
             let named = daemon
                 .list_store_commands(ListStoreCommandsRequest {
@@ -348,7 +389,7 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
         let mut sessions = found.into_iter().collect::<Vec<_>>();
         sessions.sort_by(|a, b| b.1.last_ms.cmp(&a.1.last_ms).then_with(|| a.0.cmp(&b.0)));
         let sessions = sessions.into_iter().map(session_json).collect::<Vec<_>>();
-        Ok(json!({ "sessions": sessions, "complete": complete }))
+        Ok(json!({ "sessions": sessions, "complete": complete, "next":next }))
     })
     .await
 }
@@ -365,6 +406,8 @@ fn session_json((recording, found): (String, Found)) -> Value {
 /// narrowed by what the daemon's command filters can answer.
 #[derive(Deserialize)]
 pub(super) struct History {
+    #[serde(default)]
+    oldest_first: bool,
     recording: Option<String>,
     query: Option<String>,
     before: Option<String>,
@@ -384,21 +427,25 @@ pub(super) struct History {
     kind: Option<String>,
 }
 
+fn output_cursor(token: Option<&str>) -> Result<Vec<u8>, (StatusCode, String)> {
+    let Some(token) = token else {
+        return Ok(Vec::new());
+    };
+    URL_SAFE_NO_PAD
+        .decode(token)
+        .ok()
+        .filter(|bytes| bytes.len() == 44)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid output search cursor".into(),
+            )
+        })
+}
+
 impl History {
     fn output_cursor(&self) -> Result<Vec<u8>, (StatusCode, String)> {
-        let Some(token) = &self.cursor else {
-            return Ok(Vec::new());
-        };
-        URL_SAFE_NO_PAD
-            .decode(token)
-            .ok()
-            .filter(|bytes| bytes.len() == 44)
-            .ok_or_else(|| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "invalid output search cursor".into(),
-                )
-            })
+        output_cursor(self.cursor.as_deref())
     }
 
     /// The daemon's filters for what was asked, or none where nothing narrows the search: an
@@ -429,6 +476,7 @@ pub(super) async fn commands(Query(filter): Query<History>) -> Reply {
                 recording: filter.recording.clone(),
                 query: filter.query.unwrap_or_default(),
                 page_before: page_before.clone(),
+                oldest_first: filter.oldest_first,
                 filters: filters.clone(),
                 limit: PAGE,
                 ..Default::default()
@@ -438,6 +486,10 @@ pub(super) async fn commands(Query(filter): Query<History>) -> Reply {
         anyhow::ensure!(
             filters.is_none() || reply.filters_applied,
             "update ttxd to filter commands"
+        );
+        anyhow::ensure!(
+            filter.oldest_first == reply.oldest_first,
+            "update ttxd to list oldest commands first"
         );
         anyhow::ensure!(
             page_before.is_none() || reply.page_applied,
@@ -504,7 +556,7 @@ pub(super) async fn search(Query(filter): Query<History>) -> Reply {
                 recording: filter.recording,
                 filters: filters.clone(),
                 cursor,
-                oldest_first: false,
+                oldest_first: filter.oldest_first,
                 ..Default::default()
             })
             .await?

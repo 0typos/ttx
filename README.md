@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Every terminal on the host, remembered.</strong><br>
-  eBPF capture, lossless proxy recording, searchable history and asciinema replay.
+  eBPF capture, managed proxy recording, searchable history and asciinema replay.
 </p>
 
 <p align="center">
@@ -28,9 +28,9 @@
 
 A root daemon, `ttxd`, watches every PTY and process on the host from the
 kernel with eBPF. A transparent proxy, `ttx shell`, records the terminals it
-runs losslessly and lets agents type into them under a human's control. Bytes
-and kernel events are kept as evidence; commands, exits and output are derived
-from that evidence with their provenance attached. History is searchable across
+runs and lets agents type into them under a human's control. Bytes
+and kernel events are kept as evidence. Commands include their detection
+method. Exit status and output size can be unknown. History is searchable across
 every terminal, and any recording plays back through asciinema.
 
 It is a single-host beta that supports daily capture, search, live viewing
@@ -190,8 +190,9 @@ reads as `TTX_ISSUER_FILE`. Sessions join groups with `ttx shell --group`. See
 
 - Linux only, with a root daemon that loads eBPF programs (`CAP_SYS_ADMIN`
   and a kernel with BTF). One host; there is no fleet view.
-- Only `ttx shell` sessions are lossless. Observed terminals are captured
-  from the kernel and mark any gap a burst caused.
+- Managed sessions record the proxy stream. A full writer queue can refuse
+  frames and reports a gap. Kernel capture can lose events across terminals.
+  A recording size alone cannot establish continuity or visible output.
 - Without shell integration (OSC 133), command boundaries are inferred, and
   a command's output is cut from the session by its echoed line or by time.
 - Output that commands `splice`, `sendfile` or `copy_file_range` is kept on
@@ -218,7 +219,7 @@ between the beta and that.
 | Commands started without a terminal | ✅ Done | Level `pipes`, with what they write |
 | Store, retention per kind, delete and prune | ✅ Done | Raw segments are not compressed yet |
 | Ledger of removals, keep and remove marks, removing one run command's output | ✅ Done | A deleted recording keeps no directory; [positions](docs/POSITIONS.md) P11 to P21 |
-| Search, derived commands, corrections | ✅ Done | With provenance on every derived field |
+| Search, derived commands, corrections | ✅ Done | Command detection method and evidence coordinates |
 | Replay and asciicast export | ✅ Done | A whole recording, a range, or one command |
 | Agent access: tokens, locks, issuers, groups | ✅ Done | |
 | gRPC API and `--json` contract | ✅ Done | [docs/api.md](docs/api.md) |
@@ -232,7 +233,7 @@ between the beta and that.
 | Removing a command inside a terminal recording; the `input`, `command` and `all` levels | 📋 Planned | After compressed cold storage |
 | Reviewing recordings: suggestions, keep and remove decisions | 🚧 In progress | Designed, not built |
 | Archives, restoring to view, a daemon that serves a store without capturing | 🚧 In progress | `ttxd --view` is built, not merged |
-| Filtering commands by whether they wrote anything | ⬜ Not started | Sessions only today, with `output:0` |
+| Filtering commands by whether they wrote anything | ✅ Done | Known output counts distinguish zero from unknown |
 | What metadata outlives content, planned clean-up, re-compaction commands | ⬜ Not started | |
 | Shell history search with hints from what was recorded | ⬜ Not started | |
 | Packages and prebuilt binaries | ⬜ Not started | Build from source today |

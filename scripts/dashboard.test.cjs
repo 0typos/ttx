@@ -1,0 +1,158 @@
+// Headless, synthetic data only. Intercept every request, including the initial document.
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const { chromium } = require("playwright-core");
+
+function fixture() {
+  sessionStorage.setItem("ttx-access", "fixture");
+  const now = Date.now();
+  const recording = "0195a83d-678b-7043-87ac-000000254102";
+  const row = { recording, label: "Build log", created_ms: now - 8000, ended_ms: now - 1000, bytes: 12288, commands: 1, shell: "bash" };
+  const item = { recording, id: "c1", command: "make test", started_ms: now - 6000, ended_ms: now - 4000,
+    started_ns: String(BigInt(now - 6000) * 1000000n), exit: 0, ended: true, method: "shell", output: "ok", output_bytes: 4 };
+  const report = { history: true, sessions: [], commands: [item], running: [], notices: [],
+    storage: { data_dir: "/fixture", level: "pipes", raw_bytes: "12345", text_bytes: "456", raw_cap_bytes: "102400", text_cap_bytes: "409600" } };
+  window.WebSocket = class extends EventTarget {
+    constructor() { super(); setTimeout(() => this.dispatchEvent(new Event("open")), 20); }
+    send() { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ report, manage: false }) })); }
+    close() {}
+  };
+  window.fetch = async (url, options = {}) => {
+    if (options.method === "POST") throw new Error("Unexpected write");
+    const endpoint = url.split("?")[0].split("/")[2];
+    if (endpoint === "replay") {
+      return new Response(JSON.stringify({ version: 2, width: 80, height: 24, ttx_start_ms: now - 7000 }) + '\n[1,"o","ok"]\n');
+    }
+    const result = { status: report, recordings: { recordings: [row], limit: 100 }, history: { commands: [item] },
+      commands: item, groups: { groups: [] }, access: { keys: [], tokens: [], rules: [] }, search: { hits: [] } };
+    return Response.json(result[endpoint] ?? {});
+  };
+}
+
+test("the dashboard keeps the transcript independent and binds confirmation to one preview", async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME || "/usr/bin/google-chrome", args: ["--disable-background-networking"] });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  page.setDefaultTimeout(6000);
+  await page.addInitScript(fixture);
+  await page.route("**/*", route => {
+    const file = new URL(route.request().url()).pathname.slice(1) || "index.html";
+    const player = { "player.js": "asciinema-player.min.js", "player.css": "asciinema-player.css" }[file];
+    if (player) return route.fulfill({ path: path.resolve(__dirname, "../crates/ttx/src/dashboard/player", player) });
+    if (!["index.html", "filters.js", "dashboard.css", "dashboard.js", "favicon.svg"].includes(file)) return route.abort();
+    return route.fulfill({ path: path.resolve(__dirname, "../crates/ttx/src/dashboard", file) });
+  });
+  await page.goto("http://127.0.0.1/");
+  const row = page.locator("#recordings .session-row").filter({ hasText: "Build log" }).first();
+  await row.evaluate(el => {
+    for (let p = el.parentElement; p; p = p.parentElement) if (p.tagName === "DETAILS") p.open = true;
+    el.click();
+  });
+  await page.waitForFunction(() => replay && document.querySelector("#terminal-commands details[open] .command-output"));
+  await page.setViewportSize({ width: 390, height: 844 });
+  const initial = await page.evaluate(() => ({
+    player: Boolean(replay.player || replay.watch),
+    selected: document.querySelectorAll("#terminal-commands [aria-current]").length,
+    overflow: document.documentElement.scrollWidth > innerWidth,
+    times: [1, 1.25, 1.5].map(sec => castTime({ base: 100.75, precise: true,
+      times: [1, 1.25, 1.5], cuts: [0, 0, 0], starts: [0, 1, 2] }, 100750 + 1000 * sec)),
+  }));
+  assert.deepEqual(initial, { player: false, selected: 0, overflow: false, times: [.999, 1.249, 1.499] });
+
+  await page.locator("#replay-toggle").click();
+  await page.waitForFunction(() => replay?.player && Boolean(replay.watch));
+  await page.evaluate(() => { streaming = {}; });
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => streaming), null);
+  await page.waitForFunction(() => replay?.shell && !replay.player && !replay.watch);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "replay-toggle");
+  const preview = await page.evaluate(async () => {
+    const requests = [], original = window.fetch;
+    window.fetch = (url, options) => {
+      if (url !== "/api/prune") return original(url, options);
+      if (!JSON.parse(options.body).preview) throw new Error("Unexpected deletion");
+      return new Promise(resolve => requests.push(resolve));
+    };
+    const day = byId("clear-day"), dialog = byId("clear-dialog"), button = byId("clear-go");
+    day.value = "2026-12-07";
+    const first = askClear("day");
+    await new Promise(resolve => { dialog.addEventListener("close", resolve, { once: true }); dialog.close(); });
+    day.value = "2026-12-08";
+    const second = askClear("day");
+    byId("clear-confirm").value = clearing.phrase;
+    byId("clear-confirm").dispatchEvent(new Event("input"));
+    const blocked = button.disabled;
+    requests[1](Response.json({ preview: true, selection: "b".repeat(64), deleted: 72, bytes: 720, still_written: 0, terminals: 72 }));
+    await second;
+    const caption = byId("clear-count").textContent;
+    requests[0](Response.json({ preview: true, selection: "a".repeat(64), deleted: 0, bytes: 0, still_written: 0 }));
+    await first;
+    const current = !button.disabled && clearing.body.selection === "b".repeat(64) && byId("clear-count").textContent === caption;
+    dialog.close();
+    window.fetch = original;
+    return { blocked, current };
+  });
+  assert.deepEqual(preview, { blocked: true, current: true });
+
+  const result = await page.evaluate(async () => {
+    const panel = outputPanels.get(document.querySelector("#terminal-commands details[open]"));
+    const original = window.fetch;
+    const log = "東京 " + "x".repeat(5 << 20) + "ERROR\n";
+    window.fetch = async () => new Response('{}\n' + JSON.stringify([1, "o", log]) + '\n');
+    await loadPiped(panel);
+    const tools = panel.element.querySelector(".preview-tools");
+    const partial = !tools.hidden && !panel.shown.includes("ERROR") && panel.element.querySelector(".command-status").textContent.includes("Partial");
+    await tools.querySelector(".preview-side").onclick();
+    window.fetch = original;
+    return { partial, tail: panel.shown.endsWith("ERROR"), styled: styledText(panel.raw).textContent.endsWith("ERROR") };
+  });
+  assert.deepEqual(result, { partial: true, tail: true, styled: true });
+  const evidence = await page.evaluate(() => {
+    renderCapture({ from_ms: 1000, to_ms: 2000, pty_calls: 42, untracked_calls: 7, incomplete_calls: 1,
+      missing_pty_bytes: 9, lost_metadata: 0, lost_arguments: 0, unfollowed_commands: 1,
+      lost_output_records: 3, missing_output_bytes: 17, limited_output_bytes: 4, skipped_records: 0,
+      boot: "fixture", byte_map: 11, object: "test", acknowledged_cursor: "12345678901234567890", synced_ms: null });
+    return byId("capture-counters").textContent;
+  });
+  for (const text of ["9 output bytes", "4 outside", "12345678901234567890", "sync unconfirmed"]) assert.ok(evidence.includes(text));
+
+  const origins = await page.evaluate(() => {
+    const run = { recording: "runs/1000/" + replay.recording, commands: 1, created_ms: Date.now(), label: "Unidentified job" };
+    recordingRows = [run];
+    renderRecordings();
+    const visible = byId("recordings").textContent.includes(run.label);
+    listedSessions.set(run.recording, { ...run, launcher: "ttx 42" });
+    return { visible, origin: originOf(run) };
+  });
+  assert.deepEqual(origins, { visible: true, origin: "ttx exec" });
+
+  const progressive = await page.evaluate(async () => {
+    const original = window.fetch, previous = recordingFilter;
+    const slow = [];
+    const row = { recording: replay.recording, last_ms: Date.now(), label: "Fast match", commands: 1, hits: 0, sample: "build" };
+    window.fetch = (url, opts) => {
+      if (!url.startsWith("/api/sessions?")) return original(url, opts);
+      const q = new URL(url, location.href).searchParams;
+      if (q.get("query") === "next") return Response.json({ sessions: [], complete: true });
+      if (q.get("source") === "commands") return Response.json({ sessions: [row], next: "more", complete: false });
+      return new Promise(resolve => slow.push({ resolve, signal: opts.signal }));
+    };
+    recordingFilter = { query: "first" };
+    const first = refreshRecordings(true);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const early = recordingRows[0]?.label === row.label && sessionSearch.busy;
+    recordingFilter = { query: "next" };
+    await refreshRecordings(true);
+    for (const delayed of slow) delayed.resolve(Response.json({ sessions: [row], complete: true }));
+    await first;
+    recordingFilter = previous;
+    window.fetch = original;
+    return { early, cancelled: slow.filter(delayed => delayed.signal.aborted).length, rows: recordingRows.length };
+  });
+  assert.deepEqual(progressive, { early: true, cancelled: 2, rows: 0 });
+  assert.deepEqual(errors, []);
+});

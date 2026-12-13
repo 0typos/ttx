@@ -492,6 +492,31 @@ message StorageStatus {
   optional uint64 shells_bytes = 23;
   optional uint64 ptys_bytes = 24;
   optional uint64 pipes_bytes = 25;
+  // Root only, measured independently of retention sweeps.
+  CaptureWindow capture = 27;
+}
+
+// Host-wide deltas between two samples of the same generation. A missing
+// sample is unknown. A zero counter never proves one recording is complete.
+message CaptureWindow {
+  string boot = 1;
+  uint32 byte_map = 2;
+  string object = 3;
+  uint64 from_ms = 4;
+  uint64 to_ms = 5;
+  uint64 pty_calls = 6;
+  uint64 untracked_calls = 7;
+  uint64 incomplete_calls = 8;
+  uint64 missing_pty_bytes = 9;
+  uint64 lost_metadata = 10;
+  uint64 lost_arguments = 11;
+  uint64 unfollowed_commands = 12;
+  uint64 lost_output_records = 13;
+  uint64 missing_output_bytes = 14;
+  uint64 limited_output_bytes = 15;
+  uint64 skipped_records = 16;
+  optional uint64 acknowledged_cursor = 17;
+  optional uint64 synced_ms = 18;
 }
 
 message FinishPrivateRecordingRequest {
@@ -578,9 +603,10 @@ message ListStoreCommandsRequest {
   // says it was. With recordings_only, command filters are still refused.
   optional uint64 started_since_unix_ns = 11;
   optional uint64 started_before_unix_ns = 12;
+  bool oldest_first = 13;
 }
 
-// Exclusive position in the descending command listing.
+// Exclusive position, after this tuple in the requested order.
 message CommandPageBefore {
   uint64 start_ns = 1;
   bytes id = 2;
@@ -624,7 +650,7 @@ message LiveOutput {
 }
 
 message ListStoreCommandsReply {
-  // Newest first.
+  // Newest first unless oldest_first was requested.
   repeated StoreCommand commands = 1;
   // Present for a recordings_only query, even if it returned zero rows.
   optional StoreRecordings recordings = 2;
@@ -635,6 +661,7 @@ message ListStoreCommandsReply {
   optional CommandPageBefore next_page_before = 5;
   // From the daemon's worker to the daemon only: it read every recording, as asked.
   bool all_applied = 6;
+  bool oldest_first = 7;
 }
 
 message StoreRecordings {
@@ -983,6 +1010,10 @@ message PruneRecordingsRequest {
   // From the dashboard only, as in DeleteRecordingRequest: on record beside the caller.
   optional string dashboard_login = 10;
   optional uint32 approver_login_uid = 11;
+  // Required when deleting from the dashboard. Rechecked before the first batch.
+  string preview_selection = 12;
+  // Preview the whole store, including recordings still being written.
+  bool preview_reset = 13;
 }
 
 message PrunedRecording {
@@ -1001,6 +1032,8 @@ message PruneSummary {
   repeated string still_written = 1;
   // Matching but not yet taken in by the index, which a command filter needs.
   uint64 not_indexed = 2;
+  // Fingerprint of the selected recording keys for dashboard confirmation.
+  string selection = 3;
 }
 
 message PruneEvent {
@@ -1063,6 +1096,7 @@ message ResetStoreRequest {
   // From the dashboard only, as in DeleteRecordingRequest: on the journal beside the caller.
   optional string dashboard_login = 1;
   optional uint32 approver_login_uid = 2;
+  string preview_selection = 3;
 }
 
 message ResetStoreReply {}

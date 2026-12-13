@@ -94,8 +94,8 @@ pub struct Process {
     pub pgid: u32,
     pub sid: u32,
     pub comm: String,
-    /// Real UID observed alongside this startup census entry.
-    census_uid: Option<u32>,
+    /// Real UID observed at exec, terminal acquisition or the census.
+    uid: Option<u32>,
     /// Controlling tty as a kernel object when an event told us, else 0.
     pub tty_ptr: u64,
     /// Controlling pts index, or -1.
@@ -196,7 +196,7 @@ impl Live {
             };
             if let Some(mut p) = parse_stat(pid, &stat) {
                 if p.tty_index >= 0 {
-                    p.census_uid = read_uid(&proc_entry.join("status"));
+                    p.uid = read_uid(&proc_entry.join("status"));
                 }
                 self.processes.insert(pid, p);
             }
@@ -239,7 +239,7 @@ impl Live {
                         pgid: ev.pgid,
                         sid: ev.sid,
                         comm: comm(&ev.comm),
-                        census_uid: None,
+                        uid: Some(ev.uid),
                         tty_ptr: ev.tty_ptr,
                         tty_index: ev.tty_index,
                         tpgid: 0,
@@ -488,7 +488,7 @@ impl Live {
                 };
                 (t.index, p.tty_ptr, 0)
             } else {
-                if p.tty_index < 0 || p.sid == 0 || (uid != 0 && p.census_uid != Some(uid)) {
+                if p.tty_index < 0 || p.sid == 0 || (uid != 0 && p.uid != Some(uid)) {
                     continue;
                 }
                 // A lone index match is a display fallback until an event names the object.
@@ -560,21 +560,6 @@ impl Live {
                 row
             })
             .collect()
-    }
-
-    /// Processes whose controlling terminal this is.
-    fn on<'a>(&'a self, ptr: u64, t: &'a Terminal) -> impl Iterator<Item = &'a Process> {
-        self.processes
-            .values()
-            .filter(move |p| self.is_on(p, ptr, t))
-    }
-
-    fn is_on(&self, p: &Process, ptr: u64, t: &Terminal) -> bool {
-        if p.tty_ptr != 0 {
-            p.tty_ptr == ptr
-        } else {
-            p.tty_index >= 0 && p.tty_index == t.index && !self.index_is_ambiguous(t.index)
-        }
     }
 
     fn relay(
@@ -743,7 +728,27 @@ impl Live {
     /// The session leader on this terminal, if the model knows it.
     pub fn session_leader(&self, tty_ptr: u64) -> Option<u32> {
         let t = self.terminals.get(&tty_ptr)?;
-        self.on(tty_ptr, t).find(|p| p.pid == p.sid).map(|p| p.pid)
+        let mut leaders = self.processes.values().filter(|p| {
+            tty_ptr != 0 && p.tty_ptr == tty_ptr && p.tty_index == t.index && p.pid == p.sid
+        });
+        let pid = leaders.next()?.pid;
+        leaders.next().is_none().then_some(pid)
+    }
+
+    /// Resolve the leader against a single open proc directory. A display-only
+    /// guess by pts number must never supply another recording's environment.
+    pub fn shell_directory(&self, tty: u64) -> Option<fs::File> {
+        let pid = self.session_leader(tty)?;
+        let p = self.processes.get(&pid)?;
+        let dir = fs::File::open(format!("/proc/{pid}")).ok()?;
+        let root = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        let stat = fs::read_to_string(format!("{root}/stat")).ok()?;
+        let current = parse_stat(pid, &stat)?;
+        (current.sid == pid
+            && current.tty_index == p.tty_index
+            && current.comm == p.comm
+            && read_uid(&Path::new(&root).join("status"))? == p.uid?)
+            .then_some(dir)
     }
 
     pub fn has(&self, tty_ptr: u64) -> bool {
@@ -892,10 +897,6 @@ impl Live {
         let (&ptr, _) = found.next()?;
         found.next().is_none().then_some(ptr)
     }
-
-    fn index_is_ambiguous(&self, index: i32) -> bool {
-        self.terminals.values().filter(|t| t.index == index).count() > 1
-    }
 }
 
 /// From the last handoff, else from the census.
@@ -1006,7 +1007,7 @@ fn parse_stat(pid: u32, stat: &str) -> Option<Process> {
         pgid,
         sid,
         comm,
-        census_uid: None,
+        uid: None,
         tty_ptr: 0,
         tty_index,
         tpgid,
@@ -1674,6 +1675,18 @@ mod tests {
         assert_eq!(live.relay_partners(0xa), vec![(0xb, 16)]);
         assert_eq!(live.ctty_of(300), Some((0xa, 11)));
         assert_eq!(live.ctty_of(200), None);
+    }
+
+    #[test]
+    fn a_census_match_by_index_is_not_an_observed_leader() {
+        let mut live = Live::default();
+        live.learn(101, "101 (bash) S 1 101 101 34819 101");
+        live.meta(&meta(KIND_EXEC, 202, 1, 200, 200, 0xba, 3));
+        assert_eq!(live.session_leader(0xba), None);
+        live.meta(&meta(KIND_EXEC, 200, 1, 200, 200, 0xba, 3));
+        assert_eq!(live.session_leader(0xba), Some(200));
+        live.meta(&meta(KIND_EXEC, 300, 1, 300, 300, 0xba, 3));
+        assert_eq!(live.session_leader(0xba), None);
     }
 
     #[test]

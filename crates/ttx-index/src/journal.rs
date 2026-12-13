@@ -16,7 +16,7 @@ const KEEP: i64 = 4096;
 const STATE: &str = "
     SELECT c.id, c.start_segment, c.start_offset, c.start_byte,
            c.start_ns, c.end_ns, c.text, c.exit, c.cwd, c.method, c.submission, c.principal,
-           c.output_bytes,
+           c.pid, c.ppid, c.stdio, c.cid, c.output_bytes,
            b.from_segment, b.from_offset, b.from_byte, b.to_segment, b.to_offset, b.to_byte,
            b.first_witness, b.last_witness
     FROM commands c LEFT JOIN command_output_bounds b ON c.id = b.id";
@@ -225,10 +225,22 @@ pub(super) fn open(tx: &Transaction<'_>) -> Result<(), Error> {
         )?;
     }
     reset_if_dirty(tx)?;
+    Ok(())
+}
+
+pub(super) fn prepare_temp(tx: &rusqlite::Connection) -> Result<(), Error> {
     tx.execute_batch(&format!(
         "CREATE TEMP TABLE IF NOT EXISTS previous_commands AS {STATE} WHERE 0"
     ))?;
     Ok(())
+}
+
+fn selection(tail: bool) -> &'static str {
+    if tail {
+        "c.id IN (SELECT id FROM temp.derived_commands) AND +c.terminal = ?1"
+    } else {
+        "c.terminal = ?1"
+    }
 }
 
 /// Capture the previous state in the writer's memory for a semantic diff.
@@ -236,11 +248,13 @@ pub(super) fn before_replace(
     tx: &Transaction<'_>,
     recording: &str,
     deleted: bool,
+    tail: bool,
 ) -> Result<(), Error> {
+    let selected = selection(tail);
     reset_if_dirty(tx)?;
     if !deleted {
         tx.execute(
-            &format!("INSERT INTO temp.previous_commands {STATE} WHERE c.terminal = ?1"),
+            &format!("INSERT INTO temp.previous_commands {STATE} WHERE {selected}"),
             [recording],
         )?;
     }
@@ -252,7 +266,9 @@ pub(super) fn after_replace(
     tx: &Transaction<'_>,
     recording: &str,
     deleted: bool,
+    tail: bool,
 ) -> Result<(), Error> {
+    let selected = selection(tail);
     if deleted {
         // Invalidate live cursors and erase all references to forgotten history.
         return reset(tx);
@@ -260,7 +276,7 @@ pub(super) fn after_replace(
     tx.execute(
         &format!(
             "WITH changed AS (
-                {STATE} WHERE c.terminal = ?1
+                {STATE} WHERE {selected}
                 EXCEPT SELECT * FROM temp.previous_commands
              )
              INSERT INTO command_events (terminal, command, removed)
@@ -539,6 +555,90 @@ mod tests {
             index.scoped_command_changes(Some(&head.cursor), scope, Some(&keys), 1),
             Err(Error::CommandCursorExpired)
         ));
+    }
+
+    #[test]
+    fn live_tail_matches_full_replacement_including_corrections_and_rollbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut live = Index::open(&dir.path().join("live.sqlite")).unwrap();
+        let mut clean = Index::open(&dir.path().join("full.sqlite")).unwrap();
+        let mut d = Derived {
+            commands: (1..=270).map(|i| command(i, i / 3, "hello")).collect(),
+            ..Default::default()
+        };
+        let mut prefix = live.replace_live("a", "start", &d, None, 0).unwrap();
+        for step in 0..20 {
+            let mut c = command(271 + step, step + 100, "more");
+            c.exit = Some(0);
+            d.commands.push(c);
+            if step % 3 == 0 {
+                d.commands[step as usize * 7].text = Some("adjusted".into());
+            }
+            if step % 4 == 0 {
+                d.commands.remove(120);
+            }
+            let old = live.command_changes(None, None, 1).unwrap().cursor;
+            prefix = live
+                .replace_live("a", "next", &d, Some(&prefix), 0)
+                .unwrap();
+            clean.replace("a", "clean", &d).unwrap();
+            assert_eq!(
+                live.command_changes(Some(old), None, 20)
+                    .unwrap()
+                    .changes
+                    .len(),
+                1 + usize::from(step % 3 == 0) + usize::from(step % 4 == 0)
+            );
+            let rows = |idx: &Index| format!("{:?}", idx.commands(500).unwrap());
+            assert_eq!(rows(&live), rows(&clean));
+        }
+        d.commands.push(d.commands[0].clone());
+        assert!(
+            live.replace_live("a", "duplicate", &d, Some(&prefix), 0)
+                .is_err()
+        );
+        assert_eq!(live.ingested("a").unwrap().as_deref(), Some("next"));
+        let keys = ["a".to_owned()];
+        let page = |position| {
+            live.ordered_commands(
+                Some(&keys),
+                false,
+                3,
+                "hello",
+                None,
+                &Default::default(),
+                position,
+                true,
+            )
+            .unwrap()
+        };
+        let rows = page(None);
+        let last = rows.last().unwrap();
+        let more = page(Some((last.start_ns as i64, &last.id)));
+        assert!(
+            more.iter()
+                .all(|r| (r.start_ns, r.id) > (last.start_ns, last.id))
+        );
+    }
+
+    #[test]
+    fn each_process_detail_wakes_the_command_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = Index::open(&dir.path().join("watch.sqlite")).unwrap();
+        let mut row = command(1, 50, "unchanged");
+        replace(&mut index, "a", vec![row.clone()]);
+        for field in ["pid", "ppid", "stdio", "cid"] {
+            let head = index.command_changes(None, None, 1).unwrap();
+            match field {
+                "pid" => row.pid = Some(22),
+                "ppid" => row.ppid = Some(12),
+                "stdio" => row.stdio = Some("stdout: file".into()),
+                _ => row.cid = Some(8),
+            }
+            replace(&mut index, "a", vec![row.clone()]);
+            let page = index.command_changes(Some(head.cursor), None, 1).unwrap();
+            assert_eq!(page.changes.len(), 1, "missed a change to {field}");
+        }
     }
 
     #[test]

@@ -82,7 +82,7 @@ pub fn sandboxed(binary: &Path, data: &Path, text: bool) -> std::io::Result<std:
     let text_dir = if text { Some(c(&text_dir)?) } else { None };
     let index = c(&index)?;
     let mut cmd = std::process::Command::new(binary);
-    cmd.env_clear();
+    cmd.env_clear().env("SQLITE_TMPDIR", data.join("index"));
     // SAFETY: only async-signal-safe calls (prctl, unshare, mount, the
     // capability and descriptor syscalls) between fork and exec, on data
     // allocated before the fork.

@@ -59,6 +59,7 @@
         <details id="recorded-box" class="bucket" open>
           <summary class="rail-heading"><span id="recordings-title">Recorded</span> <span id="recorded-count"></span></summary>
           <p id="recording-status" class="meta" role="status"></p>
+          <button class="secondary" type="button" id="more-sessions" hidden>Find more sessions</button>
           <p id="recording-filter-empty" class="meta" hidden>No sessions in these results pass the filters.</p>
           <div id="session-cols" class="session-cols" role="group" aria-label="Order recorded sessions by"><button type="button" data-sort="name">Session</button><button type="button" data-sort="kind">Kind</button><button type="button" data-sort="started">Started</button><button type="button" data-sort="took" class="num">Took</button><button type="button" data-sort="cmds" class="num">Cmds</button><button type="button" data-sort="bytes" class="num" title="Recording log size includes metadata even for silent sessions. Output from jobs without a terminal is stored separately.">Log</button></div>
           <div id="recordings"></div>
@@ -315,11 +316,14 @@
         <button type="submit">Search</button>
         <button id="clear-search" class="secondary" type="button" hidden>Clear text</button>
       </form>
+      <label class="search-order">Search order
+        <select id="search-order"><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select>
+      </label>
       <div id="search-filters">
         <details class="fold" id="search-help">
           <summary>How search works</summary>
           <p class="meta">Search uses whole words. Try <code>ps</code> to find <code>sudo ps aux</code>. Use Filters to narrow the results by exit code, directory, time, duration or session. All conditions must match unless you add an <b>Or</b> to start an alternative.</p>
-          <p class="meta">Results start with the newest commands. Press <kbd>↓</kbd> in the search field to reach the first result. Highlighted lines show matching output. Output without an identified command appears separately.</p>
+          <p class="meta">Search order applies to commands and matching output. Press <kbd>↓</kbd> in the search field to reach the first result. Highlighted lines show matching output. Output without an identified command appears separately.</p>
         </details>
       </div>
       <div id="search-results" hidden>
@@ -439,6 +443,11 @@
       </div>
       <div class="pane" data-pane="health" role="tabpanel" hidden>
         <h2 class="storage-h">Capture health <span id="health-summary" class="meta"></span></h2>
+        <details class="fold" id="capture-evidence">
+          <summary>Capture evidence <span class="meta" id="capture-interval"></span></summary>
+          <p class="meta">Host totals for one sampling interval. A gap may affect several sessions. Zero reported drops cannot establish that one session is complete.</p>
+          <dl class="options" id="capture-counters"></dl>
+        </details>
         <section class="health-section" aria-labelledby="health-title"><h3 id="health-title" class="visually-hidden">Capture notices</h3><p id="health-empty"></p><ul id="notices" class="notices"></ul>
           <details id="routine-fold" class="fold" hidden><summary>Routine <span id="routine-count"></span></summary><p class="meta">Retention doing what its limits say. Nothing is wrong; they are listed so that what went is on show.</p><ul id="routine-notices" class="notices"></ul></details>
           <p><button id="notices-clear" class="secondary" type="button" hidden>Clear notices</button> <button id="notices-restore" class="secondary" type="button" hidden></button></p></section>
@@ -533,7 +542,13 @@
           <summary class="meta">Metadata</summary>
           <dl class="facts"></dl>
         </details>
+        <p class="output-evidence meta"></p>
         <p class="command-status meta" role="status">Loading…</p>
+        <div class="preview-tools toolbar" hidden>
+          <button type="button" class="secondary preview-side">Show tail</button>
+          <button type="button" class="secondary preview-copy">Copy visible text</button>
+          <button type="button" class="secondary preview-export">Export retained output</button>
+        </div>
         <div class="command-screen">
           <div class="screen-tools">
             <button class="icon text-toggle prompt-toggle" type="button" aria-pressed="false" aria-label="Show the shell's prompt in outputs" hidden>ps1</button>
@@ -542,7 +557,7 @@
             <button class="icon play-command" type="button" aria-label="Replay from here"><svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l8 5-8 5z"/></svg></button>
             <button class="icon open-session" type="button" aria-label="Open session"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h4v4M13 3L7 9M11 9.5V13H3V5h3.5"/></svg></button>
             <button class="icon copy-command" type="button" aria-label="Copy command" data-copy="command"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4l4 4-4 4M9 12h4"/></svg></button>
-            <button class="icon copy-output" type="button" aria-label="Copy output" data-copy="output" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 5V3H13v7.5h-2M3 5.5h7.5V13H3z"/></svg></button>
+            <button class="icon copy-output" type="button" aria-label="Copy visible text" data-copy="output" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 5V3H13v7.5h-2M3 5.5h7.5V13H3z"/></svg></button>
             <button class="icon copy-export" type="button" aria-label="Copy export command" data-copy="export" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8M5 7l3 3 3-3M3 13h10"/></svg></button>
           </div>
           <pre class="command-output"></pre>

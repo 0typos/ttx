@@ -2484,6 +2484,18 @@ impl Ttxd for Service {
                     return;
                 }
             };
+            let mut selection = String::new();
+            if request.dashboard_login.is_some() {
+                let mut keys: Vec<_> = old.iter().map(|r| r.key.as_str()).collect();
+                if request.preview_reset && !request.delete {
+                    keys.extend(still_written.iter().map(String::as_str));
+                }
+                selection = selection_id(keys, request.preview_reset && !request.delete);
+                if request.delete && (old.is_empty() || request.preview_selection != selection) {
+                    let _ = tx.blocking_send(Err(selection_changed()));
+                    return;
+                }
+            }
             if !send(prune_event::Event::Matching(old.len() as u64)) {
                 return;
             }
@@ -2491,6 +2503,9 @@ impl Ttxd for Service {
             // Deleted a batch at a time: the disk is flushed twice a batch, not three times
             // a recording. Each is audited as it is marked (an audit that says more than a
             // crash left is the safe side) and reported once it is durable.
+            // A dashboard preview authorizes exactly those keys. A selected
+            // observed twin is handled separately with its own ownership check.
+            let no_twins = crate::delete::Owners::new();
             let mut rest = old.into_iter();
             loop {
                 let mut batch: Vec<PrunedRecording> = rest.by_ref().take(256).collect();
@@ -2513,7 +2528,23 @@ impl Ttxd for Service {
                             break;
                         }
                         prune_one(
-                            &deleter, recording, owner, uid, now, &open, &records, &mut dirs,
+                            &deleter,
+                            recording,
+                            owner,
+                            uid,
+                            now,
+                            &open,
+                            if request.dashboard_login.is_some()
+                                && matches!(
+                                    RecordingKey::parse(&recording.key),
+                                    Some(RecordingKey::Owned(..))
+                                )
+                            {
+                                &no_twins
+                            } else {
+                                &records
+                            },
+                            &mut dirs,
                         );
                         if !recording.removed.is_empty() {
                             mark(
@@ -2554,6 +2585,7 @@ impl Ttxd for Service {
             send(prune_event::Event::Summary(PruneSummary {
                 still_written,
                 not_indexed,
+                selection,
             }));
         });
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -2572,6 +2604,18 @@ impl Ttxd for Service {
             true,
         )?;
         let tracking = self.tracking()?;
+        let data = tracking.deleter.data_dir().to_owned();
+        if request.dashboard_login.is_some() {
+            let selection = tokio::task::spawn_blocking(move || {
+                let keys = live_recording_keys(&data);
+                selection_id(keys.iter().map(String::as_str).collect(), true)
+            })
+            .await
+            .map_err(|_| Status::internal("could not recheck the reset"))?;
+            if request.preview_selection != selection {
+                return Err(selection_changed());
+            }
+        }
         crate::reset::ask(tracking.deleter.data_dir())
             .map_err(|e| Status::internal(format!("ask for the reset: {e}")))?;
         // On the journal: the store's own record of who asked goes with the store.
@@ -2587,7 +2631,15 @@ impl Ttxd for Service {
     ) -> Result<Response<ttx_api::v1::GetConfigReply>, Status> {
         let (uid, _) = caller(&request)?;
         require_root(uid, "only root reads the daemon's configuration")?;
-        let running = crate::config::running();
+        let mut running = crate::config::running();
+        if let Ok(tracking) = self.tracking() {
+            let storage = tracking
+                .storage
+                .lock()
+                .map_err(|_| Status::internal("storage lock poisoned"))?
+                .clone();
+            crate::config::effective(&mut running, &tracking.storage_status(storage)?);
+        }
         let was = |key: &str| {
             running
                 .iter()
@@ -4119,6 +4171,23 @@ fn still_open(open: &Mutex<HashSet<Id>>, id: &str) -> bool {
     open.lock().map_or(true, |o| o.contains(&id))
 }
 
+/// Bind the preview to the exact set, independent of directory iteration order.
+/// Authorization and open-recording protection are checked separately at deletion.
+fn selection_id(mut keys: Vec<&str>, reset: bool) -> String {
+    keys.sort_unstable();
+    let mut hash = blake3::Hasher::new();
+    hash.update(&[u8::from(reset)]);
+    for key in keys {
+        hash.update(key.as_bytes());
+        hash.update(&[0]);
+    }
+    hash.finalize().to_hex().to_string()
+}
+
+fn selection_changed() -> Status {
+    Status::failed_precondition("The selection changed. Reopen the preview before deleting.")
+}
+
 /// Delete one pruned recording by its key's kind, noting what went or why not; its
 /// directories are left in `deferred` for [`crate::delete::Deleter::settle`].
 #[expect(clippy::too_many_arguments, reason = "a deletion's who, what and when")]
@@ -4234,7 +4303,9 @@ fn takes(no_commands: bool, filtered: bool, any: bool, all_match: bool) -> bool 
 // shortcut: an assertion made since the last pass (a split) is not seen here; the next pass,
 // within a minute, takes it in. Compare the assertion count too if that window matters.
 fn indexed_as_is(dir: &Path, source: &str) -> bool {
-    if !source.starts_with(&format!("rules {}, ", ttx_model::RULE_VERSION)) {
+    if source.ends_with(", pending")
+        || !source.starts_with(&format!("rules {}, ", ttx_model::RULE_VERSION))
+    {
         return false;
     }
     // Listed before its pack is asked: an output moved between the two is in both, not neither.
@@ -5502,6 +5573,14 @@ mod tests {
         assert!(searched(small).is_empty());
     }
     #[test]
+    fn preview_checks_identity_even_when_the_count_did_not_change() {
+        let id = selection_id(vec!["a", "b"], false);
+        assert_eq!(id, selection_id(vec!["b", "a"], false));
+        assert_ne!(id, selection_id(vec!["a", "c"], false));
+        assert_ne!(id, selection_id(vec!["a", "b"], true));
+    }
+
+    #[test]
     fn a_prune_request_without_its_filters_or_an_age_is_refused() {
         // An older ttx's: its age, kinds and patterns sit in reserved fields.
         let old = PruneRecordingsRequest {
@@ -5551,6 +5630,7 @@ mod tests {
         let rules = format!("rules {}, ", ttx_model::RULE_VERSION);
         let source = |rest: &str| format!("{rules}{rest}");
         assert!(indexed_as_is(dir.path(), &source("x, a.seg:10")));
+        assert!(!indexed_as_is(dir.path(), &source("x, a.seg:10, pending")));
         assert!(
             !indexed_as_is(dir.path(), "rules 0, x, a.seg:10"),
             "older rules"

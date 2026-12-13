@@ -557,7 +557,31 @@ pub(crate) fn storage_fields(s: Option<&ttx_api::v1::StorageStatus>) -> serde_js
         "pipes_max_age_secs": n(|s| s.pipes_max_age_secs),
         "filesystem_available_bytes": o(|s| s.filesystem_available_bytes),
         "filesystem_total_bytes": o(|s| s.filesystem_total_bytes),
+        "capture": s.and_then(|s| s.capture.as_ref()).map(capture_json),
         "sampled": s.map_or(serde_json::Value::Null, |s| crate::json::time(s.sampled_unix_ns)),
+    })
+}
+
+fn capture_json(c: &ttx_api::v1::CaptureWindow) -> serde_json::Value {
+    serde_json::json!({
+        "boot": c.boot,
+        "byte_map": c.byte_map,
+        "object": c.object,
+        "from_ms": c.from_ms,
+        "to_ms": c.to_ms,
+        "pty_calls": c.pty_calls,
+        "untracked_calls": c.untracked_calls,
+        "incomplete_calls": c.incomplete_calls,
+        "missing_pty_bytes": c.missing_pty_bytes,
+        "lost_metadata": c.lost_metadata,
+        "lost_arguments": c.lost_arguments,
+        "unfollowed_commands": c.unfollowed_commands,
+        "lost_output_records": c.lost_output_records,
+        "missing_output_bytes": c.missing_output_bytes,
+        "limited_output_bytes": c.limited_output_bytes,
+        "skipped_records": c.skipped_records,
+        "acknowledged_cursor": c.acknowledged_cursor.map(|v| v.to_string()),
+        "synced_ms": c.synced_ms,
     })
 }
 
@@ -565,6 +589,7 @@ pub(crate) fn storage_fields(s: Option<&ttx_api::v1::StorageStatus>) -> serde_js
 pub fn storage_json(storage: ttx_api::v1::StorageStatus) -> serde_json::Value {
     serde_json::json!({
         "data_dir": storage.data_dir,
+        "capture": storage.capture.as_ref().map(capture_json),
         "raw_cap_bytes": storage.raw_cap_bytes.to_string(),
         "text_cap_bytes": storage.text_cap_bytes.to_string(),
         "raw_bytes": storage.raw_bytes.map(|n| n.to_string()),
@@ -1930,6 +1955,7 @@ mod tests {
             summary: Some(ttx_api::v1::PruneSummary {
                 still_written: vec!["runs/1000/y".into()],
                 not_indexed: 2,
+                ..Default::default()
             }),
             log: None,
             progress: None,

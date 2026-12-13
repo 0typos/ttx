@@ -382,7 +382,7 @@ impl Sealing {
 
 /// Take a read lease on `file`, which the kernel grants only while nothing holds it
 /// open for writing. `false`: something does. Held until `file` closes.
-fn lease(file: &File) -> io::Result<bool> {
+pub fn lease(file: &File) -> io::Result<bool> {
     use std::os::fd::AsRawFd;
     // A lease broken while held is signalled, and the signal unhandled ends the
     // process: it is ignored, the lease being given up within the call that took it.

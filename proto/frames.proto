@@ -164,7 +164,7 @@ message Owner {
 
 // Rendered text, as indexed: up to 32 lines, where and when seen.
 message Chunk {
-  // committed, alternate-screen, screen, or command-screen.
+  // committed, alternate-screen, screen, pre-hold-screen, command-screen, or piped.
   string kind = 1;
   string text = 2;
   uint64 first_unix_ns = 3;
@@ -181,6 +181,8 @@ message Chunk {
   // For multi-segment replay, the opening segment replaces from_segment.
   // Older readers that only support single-segment replay see no coordinate.
   bytes range_start = 10;
+  // Piped text derived only from observed writes. Empty text supersedes stale text.
+  bool observed_only = 11;
 }
 
 message Coord {
@@ -303,7 +305,8 @@ message State {
 
 // Evidence was lost between `last` and this frame's time.
 message Gap {
-  // Events the kernel counted as dropped, across the whole ring.
+  // Count in the source named by reason. The proxy counts refused frames.
+  // A kernel ring reports dropped events across that ring, not per terminal.
   uint64 dropped = 1;
   // Time of the last frame recorded before the loss, if any.
   Time last = 2;

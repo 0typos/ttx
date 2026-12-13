@@ -196,7 +196,7 @@ pub fn spawn(
                     }
                     Err(e) => health.emit("retention-failed", 1, &format!("retention failed: {e}")),
                 }
-                let text_bytes = match evict_text(&data, policy.text_cap, now) {
+                let text_bytes = match evict_text(&data, policy.text_cap, now, &open) {
                     Ok((n, held)) => {
                         if n != 0 {
                             health.emit(
@@ -204,6 +204,9 @@ pub fn spawn(
                                 n as u64,
                                 &format!("{n} segments of derived text expired past the text cap"),
                             );
+                        }
+                        if held > policy.text_cap {
+                            health.emit("retention-text-protected",1,&format!("{held} text bytes remain over a {} byte limit. Logs still writable or without proof of closure are protected",policy.text_cap));
                         }
                         Some(held)
                     }
@@ -426,12 +429,17 @@ fn text_dirs(data: &Path) -> Vec<PathBuf> {
 }
 
 /// The derived text past its cap (decision 13: kept much longer than raw,
-/// not for ever): its oldest segments go, by mtime across every log, never
-/// a log's newest (the indexer may be writing it), each leaving
+/// not for ever): its oldest segments go, by mtime across every log. A final
+/// segment needs closure and a read lease. Each leaves
 /// `.expired`. Returns the evicted count and the bytes still held.
-fn evict_text(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<(usize, u64)> {
+fn evict_text(
+    data: &Path,
+    cap: u64,
+    now_ns: u128,
+    open: &Mutex<HashSet<Id>>,
+) -> std::io::Result<(usize, u64)> {
     let mut held = 0u64;
-    let mut candidates: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut candidates = Vec::new();
     for dir in text_dirs(data) {
         let mut segs: Vec<(PathBuf, fs::Metadata)> = fs::read_dir(&dir)?
             .flatten()
@@ -446,9 +454,12 @@ fn evict_text(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<(usize, u6
             let bytes =
                 m.len() + fs::symlink_metadata(seg.with_extension("idx")).map_or(0, |m| m.len());
             held += bytes;
-            if i != newest {
-                candidates.push((m.modified().unwrap_or(SystemTime::UNIX_EPOCH), bytes, seg));
-            }
+            candidates.push((
+                m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                bytes,
+                seg,
+                i == newest,
+            ));
         }
     }
     if held <= cap {
@@ -456,14 +467,37 @@ fn evict_text(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<(usize, u6
     }
     candidates.sort_by_key(|c| c.0);
     let mut n = 0;
-    for (_, bytes, seg) in candidates {
+    for (_, bytes, seg, last) in candidates {
         if held <= cap {
             break;
         }
-        expire_unfollowed(
+        if last {
+            let Some(rel) = seg
+                .parent()
+                .and_then(|dir| dir.strip_prefix(data.join("text")).ok())
+            else {
+                continue;
+            };
+            let raw = data.join(rel);
+            if !tombstone::no_links(data, &raw)
+                || !raw.is_dir()
+                || tombstone::is_tombstoned(&raw)
+                || protect_newest(&raw, &data.join("terminals"), open)
+                || fs::read_dir(&raw)?.any(|entry| {
+                    entry.is_err()
+                        || entry.is_ok_and(|e| e.path().extension().is_some_and(|ext| ext == "seg"))
+                })
+            {
+                continue;
+            }
+        }
+        if !expire_unfollowed(
             &seg,
+            last,
             &format!("retention at {now_ns}: over the text cap of {cap} bytes\n"),
-        )?;
+        )? {
+            continue;
+        }
         held = held.saturating_sub(bytes);
         n += 1;
     }
@@ -473,13 +507,13 @@ fn evict_text(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<(usize, u6
 /// [`expire`] in a directory the indexer can write: the directory opened
 /// without following a link, and the marker made and the segment removed
 /// relative to it, so a link swapped in cannot lead root elsewhere.
-fn expire_unfollowed(seg: &Path, why: &str) -> std::io::Result<()> {
+fn expire_unfollowed(seg: &Path, last: bool, why: &str) -> std::io::Result<bool> {
     use std::ffi::CString;
     use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     let (Some(dir), Some(stem)) = (seg.parent(), seg.file_stem()) else {
-        return Ok(());
+        return Ok(false);
     };
     let c = |p: &[u8]| CString::new(p).map_err(std::io::Error::other);
     let dir_fd = tombstone::open_unfollowed(dir)?;
@@ -488,6 +522,24 @@ fn expire_unfollowed(seg: &Path, why: &str) -> std::io::Result<()> {
         n.push(b'.');
         n.extend_from_slice(ext.as_bytes());
         c(&n)
+    };
+    // A closed log can still have a writer while the last index pass settles.
+    // Keep the lease until both names are unlinked. Unsupported means protected.
+    let _guard = if last {
+        use rustix::fs::{Mode, OFlags, openat};
+        let fd = openat(
+            &dir_fd,
+            name("seg")?,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let file = fs::File::from(fd);
+        if !file.metadata()?.is_file() || !ttx_log::read_lease(&file).unwrap_or(false) {
+            return Ok(false);
+        }
+        Some(file)
+    } else {
+        None
     };
     let marker = name("expired")?;
     // SAFETY: openat on our directory descriptor with a plain name.
@@ -517,7 +569,8 @@ fn expire_unfollowed(seg: &Path, why: &str) -> std::io::Result<()> {
             }
         }
     }
-    std::fs::File::from(dir_fd).sync_all()
+    std::fs::File::from(dir_fd).sync_all()?;
+    Ok(true)
 }
 
 /// What a run segment is charged against its user's cap for runs besides its bytes: a run of a few hundred
@@ -856,6 +909,15 @@ fn evict(
     let terminals = data.join("terminals");
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
     let (dirs, deleted) = covered(data);
+    let owned_root = data.join("owned");
+    // Include retained tombstones, exactly as the upload admission check does.
+    let mut private: HashMap<_, _> = subdirs(&owned_root)
+        .into_iter()
+        .map(|user| {
+            let usage = owned::private_usage(&user);
+            (user, usage)
+        })
+        .collect();
     pass.deleted = deleted;
     for dir in dirs {
         if dir.parent() != Some(terminals.as_path())
@@ -979,6 +1041,29 @@ fn evict(
     let mut kept = Vec::with_capacity(candidates.len());
     for c in candidates {
         let dir = c.dir().to_path_buf();
+        // Per-user upload capacity can run out before any store-wide limit.
+        // Only reclaim logged, sealed evidence and charge the replacement marker.
+        if let Some(user) = dir.parent()
+            && let Some((bytes, files)) = private.get_mut(user)
+            && owned::needs_room(*bytes, *files)
+            && c.rendered
+            && may_go(&c, &terminals, open)
+        {
+            let idx = fs::symlink_metadata(c.seg.with_extension("idx")).ok();
+            let freed = owned::private_charge(&fs::symlink_metadata(&c.seg)?)
+                .saturating_add(idx.as_ref().map_or(0, owned::private_charge));
+            if (freed > 8192 && owned::needs_room(*bytes, 0)) || idx.is_some() {
+                expire(
+                    &c.seg,
+                    &format!("retention at {now_ns}: private upload headroom\n"),
+                )?;
+                *bytes = bytes.saturating_sub(freed).saturating_add(8192);
+                *files = files.saturating_sub(u64::from(idx.is_some()));
+                pass.release(&c);
+                pass.gone.push((c.seg, true, c.kind));
+                continue;
+            }
+        }
         let over = run_owner(&dir)
             .filter(|_| !c.output)
             .and_then(|uid| per_user.get_mut(&uid))
@@ -996,6 +1081,17 @@ fn evict(
                 // is what the unindexed notice counts. The marker says why this one went.
             }
             _ => kept.push(c),
+        }
+    }
+    if let Some(health) = health {
+        for (user, (bytes, files)) in private {
+            if owned::needs_room(bytes, files) {
+                let reason = format!(
+                    "{} has {bytes} charged bytes in {files} files. No more safely reclaimable recordings",
+                    user.display()
+                );
+                health.emit("private-quota", 1, &reason);
+            }
         }
     }
     let mut candidates = kept;
@@ -1369,6 +1465,7 @@ mod tests {
         assert_eq!(kept, [live]);
         // A managed recording's directory stays, with its tombstone.
         assert_eq!(deleted, [run, observed]);
+        assert_eq!(owned::private_usage(managed.parent().unwrap()).1, 1);
     }
 
     #[test]
@@ -1961,6 +2058,37 @@ mod tests {
     }
 
     #[test]
+    fn quota_reserves_an_upload_and_text_waits_for_a_closed_unwritten_log() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let rel = PathBuf::from("owned/1000").join(Id::now().to_string());
+        let raw = data.join(&rel);
+        let text = data.join("text").join(&rel);
+        fs::create_dir_all(&raw).unwrap();
+        fs::create_dir_all(&text).unwrap();
+        let name = format!("{}.seg", Id::now());
+        let seg = raw.join(&name);
+        fs::File::create(&seg).unwrap().set_len(8 << 30).unwrap();
+        fs::write(text.join(tombstone::RENDERED), &name).unwrap();
+        let log = text.join(&name);
+        let mut writer = fs::File::create(&log).unwrap();
+        std::io::Write::write_all(&mut writer, &[1; 64]).unwrap();
+        let open = Mutex::default();
+        assert_eq!(evict_text(data, 1, 1, &open).unwrap(), (0, 64));
+        fs::write(raw.join(tombstone::PRIVATE_CLOSED), b"").unwrap();
+        assert_eq!(evict_text(data, 1, 1, &open).unwrap(), (0, 64));
+        assert_eq!(
+            evict_raw(data, 20 << 30, 1, &open, None, None).unwrap().1,
+            0
+        );
+        assert!(!seg.exists());
+        assert_eq!(evict_text(data, 1, 1, &open).unwrap(), (0, 64));
+        drop(writer);
+        assert_eq!(evict_text(data, 1, 1, &open).unwrap(), (1, 0));
+        assert!(log.with_extension("expired").exists());
+    }
+
+    #[test]
     fn derived_text_past_its_cap_goes_oldest_first_but_never_a_logs_newest() {
         let data = tempfile::tempdir().expect("tempdir");
         let t = data.path().join("text").join("terminals").join("A");
@@ -1975,8 +2103,14 @@ mod tests {
                 .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10 + i as u64))
                 .expect("mtime");
         }
-        assert_eq!(evict_text(data.path(), 1_000, 7).expect("under"), (0, 300));
-        assert_eq!(evict_text(data.path(), 150, 7).expect("over"), (2, 100));
+        assert_eq!(
+            evict_text(data.path(), 1_000, 7, &Mutex::default()).expect("under"),
+            (0, 300)
+        );
+        assert_eq!(
+            evict_text(data.path(), 150, 7, &Mutex::default()).expect("over"),
+            (2, 100)
+        );
         assert!(t.join("t1.expired").exists() && t.join("t2.expired").exists());
         assert!(t.join("t3.seg").exists());
     }

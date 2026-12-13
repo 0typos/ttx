@@ -279,6 +279,10 @@ summary.command-head:hover, .command-fold[open] > .command-head { background: va
 .command-meta { min-inline-size: 5.5em; font-family: var(--mono); white-space: nowrap; text-align: end; color: var(--state); }
 .command-body { margin: 0 0 .5rem 1.8rem; padding: .3rem 0 .1rem .9rem; border-inline-start: 2px solid var(--state); }
 .confirm, .over-target { color: var(--yellow); }
+.output-evidence { margin: .3rem 0 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.output-evidence:empty { display: none; }
+.preview-tools { margin-block: .5rem; gap: .4rem; }
+.preview-tools button { font-size: .8rem; }
 .command-status { margin: .2rem 0 0; font-size: .8rem; }
 .command-status:empty { display: none; }
 details.command-facts { margin: 0; padding: 0; border: 0; color: inherit; }
@@ -353,6 +357,8 @@ button.play-command, #terminal-replay { color: var(--magenta); border-color: col
 .command-entry[aria-current] .command-name::before { content: "▶ "; color: var(--magenta); }
 
 #search-results { margin-top: .75rem; }
+.search-order { display: flex; align-items: center; gap: .6rem; margin-block-start: .65rem; font-size: .875rem; }
+#capture-counters dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 #search { max-width: 56rem; }
 #search-query { min-height: 2.6rem; font-size: 1rem; }
 #result-summary { display: flex; flex-wrap: wrap; gap: .25rem 1.3rem; font: .82rem/1.55 var(--mono); border-block-end: 1px solid var(--stroke); padding-block: .55rem; }

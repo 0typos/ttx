@@ -116,19 +116,32 @@ const PIPED_WAIT_NS: u64 = 24 * 3600 * 1_000_000_000;
 /// The text of what a command wrote: its kept bytes with a line for each run not kept,
 /// escapes and carriage returns taken out. None for what reads as binary.
 fn piped_text(p: &ttx_log::piped::Piped) -> Option<String> {
-    let (parts, after) = p.parts();
-    if parts.iter().any(|(_, bytes, _)| bytes.contains(&0)) {
+    // A file snapshot may include another writer. Only attribute observed bytes.
+    let (parts, after) = p.observed_parts();
+    if parts.is_empty() || parts.iter().any(|(_, bytes, _)| bytes.contains(&0)) {
         return None;
     }
     let gap = |n: u64| format!("\n[… {n} bytes not kept …]\n");
     let mut out = String::new();
     let (mut chars, mut bad) = (0usize, 0usize);
-    // Each record on its own: a cut through an escape cannot swallow the line saying so.
-    for (_, bytes, missing) in parts {
+    // Contiguous writes can split a character or escape sequence. Only a real
+    // gap resets decoding, so an unfinished escape cannot swallow a gap marker.
+    let mut parts = parts.into_iter().peekable();
+    let mut joined = Vec::new();
+    while let Some((_, bytes, missing)) = parts.next() {
         if missing > 0 {
             out.push_str(&gap(missing));
         }
-        let text = String::from_utf8_lossy(bytes);
+        let mut run = bytes;
+        if matches!(parts.peek(), Some((_, _, 0))) {
+            joined.clear();
+            joined.extend_from_slice(bytes);
+            while let Some((_, more, _)) = parts.next_if(|p| p.2 == 0) {
+                joined.extend_from_slice(more);
+            }
+            run = &joined;
+        }
+        let text = String::from_utf8_lossy(run);
         chars += text.chars().count();
         bad += text.matches('\u{FFFD}').count();
         out.push_str(&plain(&text));
@@ -274,6 +287,7 @@ impl Session {
             if fs::metadata(seg).is_ok_and(|m| m.len() == 0) {
                 // A live header may be buffered. An older empty file was abandoned.
                 if Some(seg) == segments.last() {
+                    self.torn = true;
                     break;
                 }
                 self.torn = true;
@@ -305,20 +319,18 @@ impl Session {
                 // with no marker half-read. The next feed retries it.
                 let payload = match payload {
                     Ok(payload) => payload,
-                    Err(error @ ttx_log::ReadError::Oversized { .. }) => {
-                        return Err(error).with_context(|| format!("read {}", seg.display()));
-                    }
-                    Err(_) => {
+                    Err(ttx_log::ReadError::Truncated { .. }) => {
                         self.torn = true;
                         break;
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("read {}", seg.display()));
                     }
                 };
                 let (_, next_offset) = self.at.as_mut().expect("the segment cursor is set");
                 *next_offset = reader.offset();
-                let Ok(frame) = ttx_frame::decode(&payload) else {
-                    self.evidence_gap();
-                    continue;
-                };
+                let frame = ttx_frame::decode(&payload)
+                    .with_context(|| format!("decode {} at {frame_at}", seg.display()))?;
                 self.frame(segment, frame_at, frame, facts)?;
             }
         }
@@ -327,14 +339,14 @@ impl Session {
 
     /// What a run's commands wrote, from their destinations' files in the run's directory
     /// `dir`: a chunk each, once a file is finished. One that expired, or never came, is let go.
-    pub(crate) fn piped(&mut self, dir: &Path) {
+    pub(crate) fn piped(&mut self, dir: &Path) -> anyhow::Result<()> {
         if self.piped.is_empty() {
-            return;
+            return Ok(());
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
-        self.piped_at(dir, now);
+        self.piped_at(dir, now)
     }
 
     /// Before the first frame from `first` (an id of a segment of `dir`, the recording): spans
@@ -352,7 +364,8 @@ impl Session {
     }
 
     /// Index finished destinations and discard waits whose deadline has elapsed.
-    fn piped_at(&mut self, dir: &Path, now: u64) {
+    fn piped_at(&mut self, dir: &Path, now: u64) -> anyhow::Result<()> {
+        let mut unreadable = None;
         use ttx_log::piped::{self, Found};
         // The daemon's note: a command marked after its first frame was read, or one whose
         // marking frame has expired.
@@ -369,13 +382,6 @@ impl Session {
             let still_waiting = now.saturating_sub(command.start_ns) < PIPED_WAIT_NS;
             let bytes = &mut command.bytes;
             command.slots.retain(|&slot| {
-                let file = piped::path(dir, command.cid, slot);
-                // A concurrent end can arrive after the tail check. Before the
-                // deadline the full read still has a chance to see it.
-                if file.exists() && !piped::finished(&file) && !still_waiting {
-                    *bytes = None;
-                    return false;
-                }
                 let output = match ends.find(dir, command.cid, slot) {
                     Found::Piped(output) => output,
                     // Expired, or removed on purpose: nothing of it is indexed, and how much
@@ -390,7 +396,10 @@ impl Session {
                     }
                     // Its pack cannot be read now: it waits, however long it has, and is
                     // never given up as having written nothing.
-                    Found::Unreadable => return true,
+                    Found::Unreadable => {
+                        unreadable = Some((command.cid, slot));
+                        return true;
+                    }
                 };
                 let Some(end) = &output.end else {
                     *bytes = bytes.filter(|_| still_waiting);
@@ -401,7 +410,10 @@ impl Session {
                     .filter(|_| end.kind != piped::Kind::Cut)
                     .zip(output.seen())
                     .map(|(b, seen)| b + seen);
-                if let Some(text) = piped_text(&output).filter(|t| !t.trim().is_empty()) {
+                // An empty replacement retires text previously derived from a
+                // snapshot or bytes that the new decoder recognizes as binary.
+                if !output.records.is_empty() {
+                    let text = piped_text(&output).unwrap_or_default();
                     chunks.out.push((
                         Seen {
                             terminal: chunks.terminal.clone(),
@@ -424,6 +436,18 @@ impl Session {
             }
             !command.slots.is_empty()
         });
+        if let Some((cid, slot)) = unreadable {
+            anyhow::bail!("unreadable destination {cid}-{slot} in {}", dir.display());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unresolved(&self, last: Option<Id>) -> Option<[u8; 16]> {
+        self.piped
+            .iter()
+            .map(|w| w.from.0)
+            .chain(last.filter(|_| self.torn).map(Id::to_bytes))
+            .min()
     }
 
     /// End inference at a gap in the retained evidence.
@@ -676,8 +700,16 @@ impl Session {
                     .unwrap_or(0);
                 if m.kind == unsearchable::MARK_OPEN {
                     if !self.unsearchable.is_open() {
+                        // A short session may still be entirely on the primary screen.
+                        let before = chunks.out.len();
+                        r.finish(texts)?;
                         chunks.rendered(texts, screen_start, at);
                         chunks.flush(chunks.lines.len());
+                        for (seen, _) in &mut chunks.out[before..] {
+                            if seen.kind == "screen" {
+                                seen.kind = crate::textlog::PRE_HOLD.into();
+                            }
+                        }
                     }
                     self.unsearchable.open(tgid, (segment, offset), at);
                 } else if self.unsearchable.is_open() {
@@ -686,6 +718,8 @@ impl Session {
                         chunks.hidden = true;
                         chunks.flush(chunks.lines.len());
                         texts.clear();
+                        chunks.current = None;
+                        chunks.from = None;
                         *r = Ghostty::new(self.size.0, self.size.1)?;
                         scanner.reset();
                     }
@@ -1022,6 +1056,29 @@ mod tests {
     }
 
     #[test]
+    fn piped_text_survives_every_contiguous_record_split() {
+        use ttx_log::piped::{Kind, Piped, Record};
+        let line = "needlex 東京\x1b[32m green\x1b[0m\r\nnext".as_bytes();
+        let record = |offset, bytes: &[u8]| Record {
+            ts_unix_ns: 0,
+            kind: Kind::Data,
+            offset,
+            data: bytes.to_vec(),
+        };
+        for at in 0..=line.len() {
+            let p = Piped {
+                records: vec![record(0, &line[..at]), record(at as u64, &line[at..])],
+                end: None,
+            };
+            assert_eq!(
+                piped_text(&p).as_deref(),
+                Some("needlex 東京 green\nnext"),
+                "split {at}"
+            );
+        }
+    }
+
+    #[test]
     fn piped_text_rejects_nuls_and_more_than_five_percent_invalid_characters() {
         use ttx_log::piped::{Kind, Piped, Record};
 
@@ -1162,7 +1219,7 @@ mod tests {
             };
             fs::write(piped::path(run.path(), 3, slot), data.encode()).expect("output");
         }
-        session.piped(run.path());
+        session.piped(run.path()).unwrap();
         assert!(session.final_chunks().is_empty());
 
         for (slot, bytes) in streams {
@@ -1179,8 +1236,8 @@ mod tests {
                 .write_all(&end.encode())
                 .expect("end");
         }
-        session.piped(run.path());
-        session.piped(run.path());
+        session.piped(run.path()).unwrap();
+        session.piped(run.path()).unwrap();
         let [(out, stdout), (err, stderr)] = session.final_chunks() else {
             panic!("exactly two indexed destinations");
         };
@@ -1198,7 +1255,7 @@ mod tests {
         fs::remove_file(stdout_path).expect("expire stdout");
         let mut rebuilt = Session::keyed(&format!("runs/{id}"), &id).expect("rebuild the run");
         rebuilt.frame(segment, 48, args, &[]).expect("arguments");
-        rebuilt.piped(run.path());
+        rebuilt.piped(run.path()).unwrap();
         let [(_, text)] = rebuilt.final_chunks() else {
             panic!("one destination remains after expiry");
         };
@@ -1246,7 +1303,7 @@ mod tests {
         fs::write(piped::path(run.path(), 3, 0), data.encode()).expect("unfinished destination");
         // Slot 1 has no file. The second command finishes after the first pass.
         let deadline = start_ns + PIPED_WAIT_NS;
-        session.piped_at(run.path(), deadline - 1);
+        session.piped_at(run.path(), deadline - 1).unwrap();
         assert_eq!(session.piped[0].slots, [0, 1]);
         assert_eq!(session.piped[1].slots, [0]);
         assert!(session.final_chunks().is_empty());
@@ -1259,7 +1316,7 @@ mod tests {
         fs::write(piped::path(run.path(), 3, 0), malformed).expect("unfinished destination");
         let complete: Vec<u8> = [data, end].iter().flat_map(Record::encode).collect();
         fs::write(piped::path(run.path(), 4, 0), complete).expect("finished destination");
-        session.piped_at(run.path(), deadline);
+        session.piped_at(run.path(), deadline).unwrap();
         assert!(session.piped.is_empty());
         let [(seen, output)] = session.final_chunks() else {
             panic!("only the finished destination is indexed");
@@ -1296,10 +1353,10 @@ mod tests {
             data: Vec::new(),
         };
         Ends::append(run.path(), 5, 0, &end).expect("end");
-        session.piped_at(run.path(), 102);
+        session.piped_at(run.path(), 102).unwrap();
         assert_eq!(session.piped[0].slots, [1], "its error has not ended");
         Ends::append(run.path(), 5, 1, &end).expect("end");
-        session.piped_at(run.path(), 103);
+        session.piped_at(run.path(), 103).unwrap();
         assert!(session.piped.is_empty());
         assert_eq!(session.sizes.piped.get(&5), Some(&0), "wrote nothing");
         assert!(session.final_chunks().is_empty(), "and nothing to search");
@@ -1336,7 +1393,7 @@ mod tests {
         ];
         let cut: Vec<u8> = records.iter().flat_map(Record::encode).collect();
         fs::write(piped::path(run.path(), 5, 0), cut).expect("cut destination");
-        session.piped_at(run.path(), 103);
+        session.piped_at(run.path(), 103).unwrap();
         assert!(session.piped.is_empty(), "a cut destination has ended");
         assert_eq!(session.sizes.piped.get(&5), None, "cut: not all it wrote");
 

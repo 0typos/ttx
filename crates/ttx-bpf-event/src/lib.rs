@@ -5,8 +5,9 @@
 //! read out of a ring buffer with an unaligned load, so field order and size
 //! are the contract; bump [`EVENT_VERSION`] on any change.
 //!
-//! There are two event streams. Byte events ([`ByteEvent`]) carry the TTY
-//! bytes seen at the pty driver, size-classed because the driver is called
+//! Four independent rings carry accepted PTY bytes, lifecycle metadata, exec
+//! arguments and followed command output. Byte events ([`ByteEvent`]) hold
+//! output or masked input, size-classed because the driver is called
 //! once per line and would otherwise starve the ring (E1, E2). Meta events
 //! ([`MetaEvent`]) carry the low-rate kernel facts: exec, exit, and the
 //! foreground handoff (E3, E8).
@@ -48,6 +49,31 @@ pub const PTY_TYPE_SLAVE: u16 = 2;
 /// `c_lflag` bits (asm-generic termbits; the same on x86 and arm64).
 pub const ICANON: u32 = 0o2;
 pub const ECHO: u32 = 0o10;
+
+/// Reduce each byte to a newline or zero. Eight lanes in parallel keep the
+/// verifier from exploring a pair of branches for every pasted byte.
+#[inline(always)]
+pub fn masked_keys(word: u64) -> u64 {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    // Adding 127 after clearing the high bit cannot carry into the next lane.
+    // Only a zero lane leaves its high bit clear after OR with the original.
+    let zero = |x: u64| !((x & LOW).wrapping_add(LOW) | x | LOW);
+    let matched =
+        zero(word ^ u64::from_ne_bytes([b'\r'; 8])) | zero(word ^ u64::from_ne_bytes([b'\n'; 8]));
+    (matched >> 4) | (matched >> 6)
+}
+
+#[test]
+fn masked_input_preserves_only_line_endings() {
+    for byte in 0..=255 {
+        let input = [byte, 13, 10, byte, 0xff, byte, 0, byte];
+        let expected = input.map(|c| if matches!(c, 10 | 13) { 10 } else { 0 });
+        assert_eq!(
+            masked_keys(u64::from_ne_bytes(input)).to_ne_bytes(),
+            expected
+        );
+    }
+}
 
 /// Descriptor value when no write-family syscall was in flight for the task.
 pub const FD_UNKNOWN: u32 = u32::MAX;
@@ -91,7 +117,10 @@ pub const STAT_OUT_DROP: u32 = 16;
 pub const STAT_OUT_LOST_BYTES: u32 = 17;
 /// Commands whose output could not be followed: the table of them was full.
 pub const STAT_OUT_UNFOLLOWED: u32 = 18;
-pub const STAT_COUNT: u32 = 19;
+/// Bytes refused before enqueue by the follow budget, ceiling or contention.
+/// Included in STAT_OUT_LOST_BYTES. Appended to preserve older counter slots.
+pub const STAT_OUT_LIMIT_BYTES: u32 = 19;
+pub const STAT_COUNT: u32 = 20;
 
 pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "pty_write calls",
@@ -113,6 +142,7 @@ pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "command output chunks dropped",
     "command output bytes not sent",
     "commands whose output was not followed",
+    "command output bytes outside budget",
 ];
 
 /// Header on every byte event; the payload follows in [`ByteEvent::data`].
