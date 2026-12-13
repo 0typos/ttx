@@ -353,7 +353,8 @@ pub struct SearchPage {
     pub after: Option<Vec<u8>>,
     pub oldest_first: bool,
     /// Time for setup and walking history. Checked between stretches so even
-    /// a short budget advances to a new cursor.
+    /// a short budget advances to a new cursor. A budgeted first page can
+    /// return as soon as a stretch produces hits. Resumed pages aim to fill.
     pub budget: Option<Duration>,
 }
 
@@ -389,9 +390,11 @@ pub const PIPED: &str = "piped";
 pub const LEGACY_PIPED: &str = "piped-legacy";
 
 /// Choose the innermost/latest command whose interval contains a screen.
+/// Spell out the upper bound so the place/start index skips later commands
+/// even when the coordinate tie-break below needs both sides of the OR.
 const SCREEN_COMMAND: &str = "
     SELECT cm.id FROM executions cm
-    WHERE cm.place = r.place AND cm.end_ns >= r.last_unix_ns
+    WHERE cm.place = r.place AND cm.start_ns <= r.first_unix_ns AND cm.end_ns >= r.last_unix_ns
       AND (cm.start_ns < r.first_unix_ns
            OR (cm.start_ns = r.first_unix_ns
                AND cm.start_segment = coalesce(r.from_segment, r.range_start)
@@ -1762,6 +1765,47 @@ impl Index {
         Ok(())
     }
 
+    /// Stop counting as soon as sorting would cost more than walking by time.
+    fn fewer_refs(&self, from: &str) -> Result<bool, Error> {
+        let n: i64 = self.conn.query_row(
+            &format!("SELECT count(*) FROM (SELECT 1 FROM {from} LIMIT ?1)"),
+            [self.sorted],
+            |r| r.get(0),
+        )?;
+        Ok(n < self.sorted)
+    }
+
+    /// Return a bounded set of recordings to search by place, always
+    /// intersected with the caller's scope. None means walk by time.
+    fn small_scope(
+        &self,
+        filter: &str,
+        metadata: &CommandFilters<'_>,
+    ) -> Result<Option<String>, Error> {
+        if !filter.is_empty() && self.fewer_refs(&format!("chunk_refs r WHERE TRUE {filter}"))? {
+            return Ok(Some(filter.to_owned()));
+        }
+        if metadata.since.is_none() && metadata.before.is_none() {
+            return Ok(None);
+        }
+
+        // A window bounds command starts. Keep all output of those recordings,
+        // even after the window, and still check the exact command predicate.
+        let since = metadata.since.unwrap_or(i64::MIN);
+        let mut range = format!("executions WHERE start_ns >= {since}");
+        if let Some(before) = metadata.before {
+            range.push_str(&format!(" AND start_ns < {before}"));
+        }
+        let places = format!("AND r.place IN (SELECT place FROM {range})");
+        if self.fewer_refs(&range)?
+            && self.fewer_refs(&format!("chunk_refs r WHERE TRUE {places}"))?
+        {
+            Ok(Some(format!("{places} {filter}")))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn search_where(
         &self,
         query: &str,
@@ -1830,7 +1874,7 @@ impl Index {
         self.conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS matches(id INTEGER PRIMARY KEY);
              CREATE TEMP TABLE IF NOT EXISTS hits(
-                n INTEGER PRIMARY KEY, ref, place, kind, first_unix_ns, last_unix_ns,
+                n INTEGER PRIMARY KEY, ref, chunk, place, kind, first_unix_ns, last_unix_ns,
                 from_segment, range_start, from_offset);
              CREATE TEMP TABLE IF NOT EXISTS picks(n INTEGER PRIMARY KEY, ref, last_unix_ns);
              DELETE FROM temp.matches; DELETE FROM temp.hits; DELETE FROM temp.picks;",
@@ -1847,19 +1891,41 @@ impl Index {
         };
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let prefix = query.contains('*');
+        let probe = timed && prefix && (1..=250).contains(&limit);
+        let first_stream = page.budget.is_some() && page.after.is_none();
+        let mut probe_scope = None;
         let mut local = false;
+        let mut exhausted = false;
         self.set_patterns(metadata.commands)?;
-        if timed && prefix && (1..=250).contains(&limit) {
-            self.conn.execute(
-                &format!(
-                    "INSERT INTO temp.picks(ref,last_unix_ns)
-                 SELECT r.id,r.last_unix_ns FROM (
-                   SELECT id,place,last_unix_ns FROM chunk_refs INDEXED BY chunk_refs_time
-                   WHERE (last_unix_ns,id) {past} (?1,?2)
-                   ORDER BY last_unix_ns {order},id {order} LIMIT ?3
-                 ) r WHERE TRUE {filter} ORDER BY r.last_unix_ns {order},r.id {order}"
-                ),
-                params![at.0, at.1, limit * 4],
+        if probe {
+            // A narrow scope can sit anywhere in history. Sample its own
+            // leading rows, avoiding a global prefix expansion on a miss.
+            probe_scope = self.small_scope(filter, metadata)?;
+            let candidates = if let Some(scope) = &probe_scope {
+                format!(
+                    "SELECT r.id,r.last_unix_ns FROM chunk_refs r INDEXED BY chunk_refs_place
+                     WHERE (r.last_unix_ns,r.id) {past} (?1,?2) {scope}
+                     ORDER BY r.last_unix_ns {order},r.id {order} LIMIT ?3"
+                )
+            } else {
+                format!(
+                    "SELECT r.id,r.last_unix_ns FROM (
+                       SELECT id,place,last_unix_ns FROM chunk_refs INDEXED BY chunk_refs_time
+                       WHERE (last_unix_ns,id) {past} (?1,?2)
+                       ORDER BY last_unix_ns {order},id {order} LIMIT ?3
+                     ) r WHERE TRUE {filter} ORDER BY r.last_unix_ns {order},r.id {order}"
+                )
+            };
+            // Filtered hits may be far apart. Sample up to the same 1,000
+            // rows as the largest time probe, still subject to the byte cap.
+            let sample_limit = if exact || probe_scope.is_some() {
+                1000
+            } else {
+                limit * 4
+            };
+            let sampled = self.conn.execute(
+                &format!("INSERT INTO temp.picks(ref,last_unix_ns) {candidates}"),
+                params![at.0, at.1, sample_limit],
             )?;
             if self.page_fts()? {
                 let (joins, predicates, mut args) = if exact {
@@ -1883,18 +1949,23 @@ impl Index {
                        ORDER BY p.n LIMIT :cap)"),
                     args.as_slice(),
                 )?;
-                local = self
-                    .conn
-                    .query_row("SELECT count(*) FROM temp.picks", [], |r| {
-                        r.get::<_, i64>(0)
-                    })?
-                    == limit;
+                let picked: i64 =
+                    self.conn
+                        .query_row("SELECT count(*) FROM temp.picks", [], |r| r.get(0))?;
+
+                // A filtered time sample may be short even with later hits.
+                exhausted = picked < limit
+                    && (probe_scope.is_some() || !only_allowed)
+                    && i64::try_from(sampled).unwrap_or(i64::MAX) < sample_limit;
+                local = exhausted || picked == limit || (first_stream && picked > 0);
             }
             if !local {
                 self.conn.execute("DELETE FROM temp.picks", [])?;
             }
         }
-        let next = if local {
+        let next = if exhausted {
+            None
+        } else if local {
             Some(self.conn.query_row(
                 "SELECT last_unix_ns,ref FROM temp.picks ORDER BY n DESC LIMIT 1",
                 [],
@@ -1903,7 +1974,7 @@ impl Index {
         } else {
             // Sparse prefixes still use the complete inverted index.
             // Older indexes also need all matches, since they cannot walk by time.
-            let cap = if timed && !query.contains('*') {
+            let cap = if timed && !prefix {
                 self.sorted.max(1)
             } else {
                 -1
@@ -1913,56 +1984,41 @@ impl Index {
             params![query, cap],
         )?;
             let broad = i64::try_from(matches).ok() == Some(cap);
-            let fewer = |from: &str| -> Result<bool, Error> {
-                let n: i64 = self.conn.query_row(
-                    &format!("SELECT count(*) FROM (SELECT 1 FROM {from} LIMIT ?1)"),
-                    [self.sorted],
-                    |r| r.get(0),
-                )?;
-                Ok(n < self.sorted)
-            };
             const BY_MATCH: &str = "temp.matches m CROSS JOIN chunk_refs r ON r.chunk = m.id";
-
-            let mut window = String::new();
-            let sorted = if !timed || (!broad && fewer(BY_MATCH)?) {
+            let mut scope = None;
+            let sorted = if !timed || (!broad && self.fewer_refs(BY_MATCH)?) {
                 Some(BY_MATCH)
-            } else if only_allowed && fewer(&format!("chunk_refs r WHERE TRUE {filter}"))? {
-                Some("chunk_refs r INDEXED BY chunk_refs_place")
-            } else if metadata.since.is_some() || metadata.before.is_some() {
-                // The window bounds command starts, not the last sighting of output.
-                // Seek by start time, then read whole recordings only if both the
-                // command range and those recordings are small. Keep the scope and
-                // exact command checks even when a recording overlaps the window.
-                let since = metadata.since.unwrap_or(i64::MIN);
-                let mut range = format!("executions WHERE start_ns >= {since}");
-                if let Some(before) = metadata.before {
-                    range.push_str(&format!(" AND start_ns < {before}"));
-                }
-                let places = format!("AND r.place IN (SELECT place FROM {range})");
-                if fewer(&range)? && fewer(&format!("chunk_refs r WHERE TRUE {places}"))? {
-                    window = places;
-                    Some("chunk_refs r INDEXED BY chunk_refs_place")
+            } else {
+                scope = if probe {
+                    probe_scope
                 } else {
-                    None
-                }
-            } else {
-                None
+                    self.small_scope(filter, metadata)?
+                };
+                scope
+                    .as_ref()
+                    .map(|_| "chunk_refs r INDEXED BY chunk_refs_place")
             };
+            let selection = scope.as_deref().unwrap_or(filter);
             let source = sorted.unwrap_or("chunk_refs r INDEXED BY chunk_refs_time");
-            let matching = if broad {
-                "EXISTS (SELECT 1 FROM text_fts WHERE rowid = r.chunk AND text_fts MATCH :query)"
-            } else {
-                "r.chunk IN (SELECT id FROM temp.matches)"
+            // A broad term needs an FTS lookup per reference. With a command
+            // predicate, defer it until the command passes. CASE keeps SQLite
+            // from moving the lookup ahead of the join on executions.
+            const LOOKUP: &str =
+                "EXISTS (SELECT 1 FROM text_fts WHERE rowid = r.chunk AND text_fts MATCH :query)";
+            let matching = match (broad, exact) {
+                (false, _) => "r.chunk IN (SELECT id FROM temp.matches)",
+                (true, false) => LOOKUP,
+                (true, true) => "TRUE",
             };
             let mut fill = self.conn.prepare(&format!(
-                "INSERT INTO temp.hits(ref, place, kind, first_unix_ns, last_unix_ns,
+                "INSERT INTO temp.hits(ref, chunk, place, kind, first_unix_ns, last_unix_ns,
                                    from_segment, range_start, from_offset)
-             SELECT r.id, r.place, r.kind, r.first_unix_ns, r.last_unix_ns,
+             SELECT r.id, r.chunk, r.place, r.kind, r.first_unix_ns, r.last_unix_ns,
                     r.from_segment, r.range_start, r.from_offset
                FROM {source}
               WHERE (r.last_unix_ns, r.id) {past} (:t, :id)
                 AND (r.last_unix_ns, r.id) {within} (:edge_t, :edge_id)
-                AND {matching} {window} {filter} {kinds}
+                {selection} {kinds} AND {matching}
               ORDER BY r.last_unix_ns {order}, r.id {order} LIMIT :cap"
             ))?;
             let mut edge_of = sorted
@@ -1976,12 +2032,17 @@ impl Index {
                 })
                 .transpose()?;
             let mut pick = self.conn.prepare(&if exact {
+                let predicate = if broad {
+                    format!("CASE WHEN TRUE {COMMAND_FILTERS} THEN {LOOKUP} END")
+                } else {
+                    format!("TRUE {COMMAND_FILTERS}")
+                };
                 format!(
                     "INSERT INTO temp.picks(ref, last_unix_ns)
                  SELECT r.ref, r.last_unix_ns FROM temp.hits r
                    LEFT JOIN executions cmd ON cmd.id = {command_of}
                    {COMMAND_PARTS}
-                  WHERE TRUE {COMMAND_FILTERS}
+                  WHERE {predicate}
                   ORDER BY r.n LIMIT :cap"
                 )
             } else {
@@ -2018,7 +2079,7 @@ impl Index {
                     ":t": at.0, ":id": at.1, ":edge_t": to.0, ":edge_id": to.1, ":cap": cap,
                 }
                 .to_vec();
-                if broad {
+                if broad && !exact {
                     bounds.push((":query", &query));
                 }
                 fill.execute(bounds.as_slice())?;
@@ -2027,6 +2088,9 @@ impl Index {
                 } else {
                     Vec::new()
                 };
+                if broad && exact {
+                    params.push((":query", &query));
+                }
                 params.extend_from_slice(named_params! { ":cap": left });
                 picked += i64::try_from(pick.execute(params.as_slice())?).unwrap_or(i64::MAX);
                 self.conn.execute_batch("DELETE FROM temp.hits")?;
@@ -2041,7 +2105,12 @@ impl Index {
                         .optional()?;
                 }
                 let Some(edge) = edge else { break None };
-                if deadline.is_some_and(|d| Instant::now() >= d) {
+                // Stream the first hits immediately, then let continuations fill.
+                // A prefix that missed its probe already paid for expanding the
+                // entire term. Avoid repeating that work on a short page.
+                if (first_stream && !prefix && picked > 0)
+                    || deadline.is_some_and(|d| Instant::now() >= d)
+                {
                     break Some(edge);
                 }
                 at = edge;
@@ -2245,6 +2314,118 @@ mod tests {
             .execute_batch("DROP INDEX chunk_refs_time")
             .expect("an older index");
         assert_eq!(idx.paged("needle", None, 301, false), expected[0]);
+    }
+
+    #[test]
+    fn sparse_command_matches_keep_text_scope_and_cursor_ties_in_both_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open(&dir.path().join("i.sqlite")).unwrap();
+        for key in ["allowed", "outside"] {
+            let mut rows = Derived::default();
+            for offset in 0..32 {
+                let mut hit = seen(key, offset / 18);
+                hit.kind = PIPED.to_owned();
+                hit.from = Some(([0; 16], offset));
+                let word = if offset % 2 == 0 { "needle" } else { "nothing" };
+                rows.chunks.push((hit, format!("{word} {offset}")));
+            }
+            idx.replace(key, "s", &rows).unwrap();
+        }
+        idx.conn
+            .execute_batch(
+                "INSERT INTO executions(id,place,start_segment,start_offset,start_byte,
+                                        start_ns,end_ns,exit,method,rule_version)
+                 SELECT CAST(printf('%016d',id) AS BLOB),place,from_segment,from_offset,0,first_unix_ns,
+                        last_unix_ns,from_offset%3,'kernel-argv',1 FROM chunk_refs",
+            )
+            .unwrap();
+        let filters = CommandFilters {
+            exit: Some(0),
+            ..Default::default()
+        };
+        let keys = ["allowed".to_owned()];
+        for sorted in [1, SORTED] {
+            idx.sorted = sorted;
+            for query in ["needle", "nee*"] {
+                for oldest_first in [true, false] {
+                    let mut page = SearchPage {
+                        oldest_first,
+                        ..Default::default()
+                    };
+                    let mut offsets = Vec::new();
+                    for _ in 0..=4 {
+                        let result = idx
+                            .search_page(query, Some(&keys), 2, &filters, &page)
+                            .unwrap();
+                        for hit in result.hits {
+                            assert_eq!(hit.seen.terminal, "allowed");
+                            offsets.push(hit.seen.from.unwrap().1);
+                        }
+                        page.after = result.next;
+                        if page.after.is_none() {
+                            break;
+                        }
+                    }
+                    assert!(page.after.is_none());
+                    if !oldest_first {
+                        offsets.reverse();
+                    }
+                    assert_eq!(offsets, [0, 6, 12, 18, 24, 30]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_search_returns_early_hits_and_resumes_through_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open(&dir.path().join("index.sqlite")).unwrap();
+        idx.replace(
+            "a",
+            "s",
+            &chunks(&[(seen("a", 0), "needle"), (seen("a", 1), "other")]),
+        )
+        .unwrap();
+        idx.conn.execute_batch(
+            "WITH RECURSIVE times(t) AS (VALUES(2) UNION ALL SELECT t+1 FROM times WHERE t<9000)
+             INSERT INTO chunk_refs(chunk,place,kind,first_unix_ns,last_unix_ns)
+             SELECT chunk,place,kind,t,t+1 FROM times JOIN chunk_refs
+             ON first_unix_ns = CASE WHEN t%1500=0 THEN 0 ELSE 1 END",
+        ).unwrap();
+        idx.sorted = 1;
+        for query in ["needle", "nee*"] {
+            for oldest_first in [false, true] {
+                let filters = CommandFilters::default();
+                let mut page = SearchPage {
+                    oldest_first,
+                    budget: Some(Duration::from_secs(60)),
+                    after: None,
+                };
+                let first = idx.search_page(query, None, 10, &filters, &page).unwrap();
+                assert!(!first.hits.is_empty() && first.hits.len() < 7);
+                assert!(first.next.is_some());
+                page.after = first.next;
+                let rest = idx.search_page(query, None, 10, &filters, &page).unwrap();
+                assert!(rest.next.is_none());
+                let all = idx
+                    .search_page(
+                        query,
+                        None,
+                        10,
+                        &filters,
+                        &SearchPage {
+                            oldest_first,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(all.hits.len(), 7);
+                assert_eq!(
+                    first.hits.into_iter().chain(rest.hits).collect::<Vec<_>>(),
+                    all.hits
+                );
+            }
+        }
     }
 
     #[test]

@@ -68,6 +68,13 @@ receiving chunks. A partial stream cannot establish completeness.
 
 ### Listings, search and issuers
 
+- `SearchStore` and `SearchGrantedStore` can return the first matches
+  before a page fills. Display them as they arrive. While `next_cursor`
+  is nonempty, pass it as `cursor` with the same query, scope, filters and
+  `oldest_first` setting. Even an empty page can have a successor. The
+  cursor preserves the order of hits with identical timestamps. Each
+  request reads a fresh snapshot, so concurrent indexing can affect later
+  pages.
 - A search hit (`StoreHit`) carries `command_id`, the id of the command
   whose output the match lies in, as `ListStoreCommands` gives it, so a
   client can place the match under that command. It is absent for a match
