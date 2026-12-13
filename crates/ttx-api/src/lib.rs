@@ -7,6 +7,45 @@ pub mod v1 {
     tonic::include_proto!("ttx.api.v1");
 }
 
+/// The private exit protocol between the sandboxed exporter and ttxd.
+/// Only these fixed reasons may cross the boundary. Worker stderr may
+/// contain private file names or recording contents.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[repr(i32)]
+pub enum ExportFailure {
+    #[error("The recording segments needed for replay are missing.")]
+    Missing = 81,
+    #[error(
+        "Retention expired part or all of the raw recording. Replay needs every selected segment."
+    )]
+    Expired = 82,
+    #[error("Exact command output boundaries are unavailable.")]
+    NoBounds = 83,
+    #[error("A recording gap or capture interruption crosses this command.")]
+    Interrupted = 84,
+    #[error("No retained stdout or stderr was found for this command.")]
+    NoStreams = 85,
+    #[error("The recorded output could not be read.")]
+    Unreadable = 86,
+}
+
+impl ExportFailure {
+    /// Recognize reserved codes only, never a panic or ordinary program error.
+    pub fn from_exit(code: i32) -> Option<Self> {
+        use ExportFailure::*;
+        [
+            Missing,
+            Expired,
+            NoBounds,
+            Interrupted,
+            NoStreams,
+            Unreadable,
+        ]
+        .into_iter()
+        .find(|reason| *reason as i32 == code)
+    }
+}
+
 impl v1::CommandFilters {
     /// Reject filters that exceed the worker's string or SQLite integer bounds.
     pub fn validate(&self) -> Result<(), &'static str> {

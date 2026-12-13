@@ -639,12 +639,22 @@ pub(super) async fn replay(
         Ok::<_, anyhow::Error>((cast, first))
     })
     .await;
+    if state.scope(&secret).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let (cast, first) = match opened {
         Ok(Ok(cast)) => cast,
         Ok(Err(error)) => {
             if let Some(status) = error.downcast_ref::<tonic::Status>() {
                 let code = match status.code() {
                     tonic::Code::NotFound => StatusCode::NOT_FOUND,
+                    tonic::Code::OutOfRange => StatusCode::GONE,
+                    tonic::Code::FailedPrecondition
+                        if status.metadata().contains_key("ttx-output-bounds") =>
+                    {
+                        StatusCode::CONFLICT
+                    }
+                    tonic::Code::DataLoss => StatusCode::UNPROCESSABLE_ENTITY,
                     tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
                     _ => StatusCode::BAD_GATEWAY,
                 };
@@ -655,9 +665,6 @@ pub(super) async fn replay(
         Err(_) => return (StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond").into_response(),
     };
 
-    if state.scope(&secret).is_none() {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     // The browser player loads the cast into memory. The CLI can stream larger sessions.
     let body = stream::try_unfold(
         (cast, Some(first), 0usize, slot),

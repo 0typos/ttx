@@ -1320,6 +1320,20 @@ when there are no commands or the initial command has no visible text and no
 command filters are active. The preview keeps up to 4,194,304 UTF-16 code
 units and cuts between graphemes.
 
+The session list counts **log** bytes, including metadata. A 12 KiB log can
+have **0 B decoded output**. The preview counts the UTF-8 bytes of the decoded
+text before cursor edits. It explains when the program sent only controls or
+whitespace, or erased what it printed. The preview and replay flag pauses,
+private intervals, tracking changes and recording gaps they encounter. A
+host-wide loss count cannot say how much this particular terminal lost.
+
+If raw segments expired, a command's indexed preview can still survive.
+The dashboard labels that preview and any estimate based on timing or the
+command echo. For commands without a terminal, stdout and stderr are stored
+separately. Compare **written** with **retained** and check for missing
+bytes, file snapshots or unconfirmed stream ends. Only a confirmed zero
+means the command wrote nothing.
+
 **Text** and **ANSI** show Unicode by default. Both apply cursor edits in
 terminal columns, so a progress bar can overwrite itself and a wide character
 can occupy two columns. **ANSI** keeps colours and styling. Scroll sideways to

@@ -5,40 +5,49 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { chromium } = require("playwright-core");
 
-function fixture() {
+function fixture(empty = false) {
   sessionStorage.setItem("ttx-access", "fixture");
   const now = Date.now();
   const recording = "0195a83d-678b-7043-87ac-000000254102";
   const row = { recording, label: "Build log", created_ms: now - 8000, ended_ms: now - 1000, bytes: 12288, commands: 1, shell: "bash" };
   const item = { recording, id: "c1", command: "make test", started_ms: now - 6000, ended_ms: now - 4000,
     started_ns: String(BigInt(now - 6000) * 1000000n), exit: 0, ended: true, method: "shell", output: "ok", output_bytes: 4 };
-  const report = { history: true, sessions: [], commands: [item], running: [], notices: [],
+  if (empty) {
+    row.commands = 0;
+    localStorage.removeItem("ttx-replay-dock");
+    sessionStorage.removeItem("ttx-open");
+  }
+  const commands = empty ? [] : [item];
+  const report = { history: true, sessions: [], commands, running: [], notices: [],
     storage: { data_dir: "/fixture", level: "pipes", raw_bytes: "12345", text_bytes: "456", raw_cap_bytes: "102400", text_cap_bytes: "409600" } };
   window.WebSocket = class extends EventTarget {
     constructor() { super(); setTimeout(() => this.dispatchEvent(new Event("open")), 20); }
     send() { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ report, manage: false }) })); }
     close() {}
   };
+  window.replayReads = 0;
   window.fetch = async (url, options = {}) => {
     if (options.method === "POST") throw new Error("Unexpected write");
     const endpoint = url.split("?")[0].split("/")[2];
     if (endpoint === "replay") {
+      window.replayReads++;
+      if (window.sample) return new Response(window.sample.text, { status: window.sample.status });
       return new Response(JSON.stringify({ version: 2, width: 80, height: 24, ttx_start_ms: now - 7000 }) + '\n[1,"o","é 東京 👩‍💻"]\n');
     }
-    const result = { status: report, recordings: { recordings: [row], limit: 100 }, history: { commands: [item] },
+    const result = { status: report, recordings: { recordings: [row], limit: 100 }, history: { commands },
       commands: item, groups: { groups: [] }, access: { keys: [], tokens: [], rules: [] }, search: { hits: [] } };
     return Response.json(result[endpoint] ?? {});
   };
 }
 
-test("the dashboard keeps the transcript independent and binds confirmation to one preview", async t => {
+async function dashboard(t, empty = false) {
   const browser = await chromium.launch({ executablePath: process.env.CHROME || "/usr/bin/google-chrome", args: ["--disable-background-networking"] });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   page.setDefaultTimeout(6000);
-  await page.addInitScript(fixture);
+  await page.addInitScript(fixture, empty);
   await page.route("**/*", route => {
     const file = new URL(route.request().url()).pathname.slice(1) || "index.html";
     const player = { "player.js": "asciinema-player.min.js", "player.css": "asciinema-player.css" }[file];
@@ -46,12 +55,21 @@ test("the dashboard keeps the transcript independent and binds confirmation to o
     if (!["index.html", "filters.js", "widths.js", "terminal.js", "dashboard.css", "dashboard.js", "favicon.svg"].includes(file)) return route.abort();
     return route.fulfill({ path: path.resolve(__dirname, "../crates/ttx/src/dashboard", file) });
   });
-  await page.goto("http://127.0.0.1/");
+  return { page, errors };
+}
+
+async function selectRecording(page) {
   const row = page.locator("#recordings .session-row").filter({ hasText: "Build log" }).first();
   await row.evaluate(el => {
     for (let p = el.parentElement; p; p = p.parentElement) if (p.tagName === "DETAILS") p.open = true;
     el.click();
   });
+}
+
+test("the dashboard keeps the transcript independent and binds confirmation to one preview", async t => {
+  const { page, errors } = await dashboard(t);
+  await page.goto("http://127.0.0.1/");
+  await selectRecording(page);
   await page.waitForFunction(() => replay && document.querySelector("#terminal-commands details[open] .command-output"));
   await page.setViewportSize({ width: 390, height: 844 });
   const initial = await page.evaluate(() => ({
@@ -230,5 +248,46 @@ test("the dashboard keeps the transcript independent and binds confirmation to o
     return { early, cancelled: slow.filter(delayed => delayed.signal.aborted).length, rows: recordingRows.length };
   });
   assert.deepEqual(progressive, { early: true, cancelled: 2, rows: 0 });
+  assert.deepEqual(errors, []);
+});
+
+test("a 12 KiB log with no visible text explains why in both the transcript and replay", async t => {
+  const { page, errors } = await dashboard(t, true);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const [kind, events, expected] of [
+    ["metadata", [], /no output events.*metadata/i],
+    ["controls", [[1, "o", "\x1b]0;window "], [2, "o", "title\x07\x1b["], [3, "o", "32m"]], /only controls/i],
+    ["cleared", [[1, "o", "real output\r\x1b[2K"]], /cleared or overwritten/i],
+    ["paused", [[1, "m", "paused"], [2, "m", "private"]], /paused.*private/i],
+    ["loss", [[1, "o", " "], [2, "m", "gap: 3 events lost"]], /3 events lost/],
+    ["expired", null, /expired/i],
+  ]) {
+    await page.goto("http://127.0.0.1/");
+    const sample = events ? { status: 200, text: [{ version: 2, width: 80, height: 24 }, ...events].map(e => JSON.stringify(e)).join("\n") + "\n" }
+      : { status: 410, text: "Part of the raw recording expired." };
+    await page.evaluate(value => { window.sample = value; }, sample);
+    await page.locator("#drawer-toggle").click();
+    await page.locator("#recordings .session-row").first().waitFor({ state: "attached" });
+    assert.equal(await page.evaluate(() => window.replayReads), 0);
+    await selectRecording(page);
+    await page.waitForFunction(() => byId("whole-status").textContent && byId("whole-status").textContent !== "Loading…");
+    assert.match(await page.locator("#session-facts").textContent(), /12 KiB log including metadata/);
+    assert.match(await page.locator("#whole-status").innerText(), expected, kind);
+    assert.equal(await page.locator("#whole-inspect").isVisible(), kind === "cleared" || kind === "controls" || kind === "loss");
+    await page.locator("#replay-toggle").click();
+    await page.waitForFunction(() => replay && !replay.shell && (replay.empty || replay.failed || replay.player && replay.note));
+    assert.match(await page.locator("#replay-status").innerText(), expected, kind);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    if (kind === "cleared") {
+      await page.evaluate(async () => {
+        window.sample = { status: 410, text: "Recording expired." };
+        await loadWhole(true);
+      });
+      assert.match(await page.locator("#replay-status").innerText(), /expired/i);
+      assert.equal(await page.locator(".player-box .ap-player").count(), 0);
+    }
+    await page.locator("#replay-hide").click();
+  }
   assert.deepEqual(errors, []);
 });

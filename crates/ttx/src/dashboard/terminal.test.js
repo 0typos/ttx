@@ -1,7 +1,36 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { plainText, styledText, unicodePage, pictured, hexDump, clip } = require("./terminal.js");
+const { plainText, styledText, unicodePage, pictured, hexDump, clip, visible, blankReason, interruptions, pipeSummary } = require("./terminal.js");
+
+test("a fragmented control cannot make replay pause on its payload", () => {
+  const scan = { prefix: "" };
+  for (const part of ["\x1b", "]0;", "a".repeat(65536), "\x1b", "\\", "\x1b[3", "2m", "\u200b"]) {
+    const frame = scan.prefix + part;
+    assert.equal(visible(plainText(frame)), false);
+    scan.blank = blankReason(frame, scan);
+    assert.ok(scan.prefix.length < 40);
+  }
+  assert.match(scan.blank, /Only controls/);
+  assert.equal(plainText(scan.prefix + "東"), "東");
+});
+
+test("interruption summaries keep the scope of a loss estimate", () => {
+  const notes = interruptions();
+  notes.add("gap: 3 events lost — " + "x".repeat(8192) + " — at least 42 output bytes lost host-wide");
+  for (let i = 0; i < 1000; i++) notes.add("gap: unreadable frame");
+  assert.match(notes.summary(), /1001 recording gaps.*3 events lost.*42 output bytes lost host-wide/);
+  assert.ok(notes.summary().length < 300);
+});
+
+test("kept bytes include file snapshots, never inserted notices", () => {
+  const evidence = pipeSummary({
+    stdout: { state: "cut", kept: 40, snapshot: 12, missing: 8 },
+    stderr: { state: "removed" },
+  }, String);
+  assert.equal(evidence.kept, 40);
+  assert.match(evidence.note, /stdout 40 retained.*8 missing.*12 from file snapshots.*end unconfirmed.*stderr removed/);
+});
 
 // The same visible transcript must result with colour on or off.
 const doc = {

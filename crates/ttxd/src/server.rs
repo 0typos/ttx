@@ -23,7 +23,6 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::transport::server::Connected;
 use tonic::{Request, Response, Status};
-use ttx_api::caps;
 use ttx_api::proxy::{COMMIT_RECORDING_ID, RECORDING_ID};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
@@ -46,6 +45,7 @@ use ttx_api::v1::{
     GetStorageRequest, ListRunsReply, ListRunsRequest, Process as ApiProcess, Run as ListedRun,
     SetRetentionRequest, StorageStatus,
 };
+use ttx_api::{ExportFailure, caps};
 
 use ttx_frame::{Message, v1 as frame};
 use ttx_id::Id;
@@ -870,9 +870,26 @@ async fn stream_export(
             .await?
             .map_err(|e| Status::unavailable(format!("wait for export: {e}")))?;
         if !status.success() {
-            return Err(Status::failed_precondition(
-                "export could not read the complete selection",
-            ));
+            check()?;
+            let Some(reason) = status.code().and_then(ExportFailure::from_exit) else {
+                return Err(Status::failed_precondition(
+                    "export could not read the complete selection",
+                ));
+            };
+            let code = match reason {
+                ExportFailure::Expired => tonic::Code::OutOfRange,
+                ExportFailure::Missing | ExportFailure::NoStreams => tonic::Code::NotFound,
+                ExportFailure::NoBounds => tonic::Code::FailedPrecondition,
+                ExportFailure::Interrupted | ExportFailure::Unreadable => tonic::Code::DataLoss,
+            };
+            let mut failure = Status::new(code, reason.to_string());
+            if matches!(reason, ExportFailure::NoBounds) {
+                failure.metadata_mut().insert(
+                    "ttx-output-bounds",
+                    "unavailable".parse().expect("static metadata"),
+                );
+            }
+            return Err(failure);
         }
         Ok(())
     };
@@ -5237,6 +5254,23 @@ mod tests {
             tonic::Code::DataLoss
         );
         assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn export_expiry_survives_the_sandbox_without_forwarding_stderr() {
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "echo sensitive-path >&2; exit 82"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        let error = tx.clone().try_reserve_owned().unwrap();
+        stream_export(child, tx, error, || Ok(())).await;
+        let status = rx.recv().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), tonic::Code::OutOfRange);
+        assert!(status.message().contains("expired"));
+        assert!(!status.message().contains("sensitive-path"));
     }
 
     #[tokio::test]

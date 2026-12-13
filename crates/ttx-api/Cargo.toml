@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+thiserror.workspace = true
 prost = "0.14"
 tonic = "0.14"
 tonic-prost = "0.14"

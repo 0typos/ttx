@@ -13,7 +13,7 @@ function page(names, overrides = {}) {
     return controls.get(id);
   };
   const context = vm.createContext({
-    clip: require("./terminal.js").clip,
+    Transcript: require("./terminal.js"), clip: require("./terminal.js").clip,
     URLSearchParams, AbortController, TextEncoder, byId, listedSessions: new Map(), listingWindowed: false, watched: [], outputPanels: new Map(),
     label(id, text) { byId(id).textContent = text; },
     ...overrides,
@@ -75,7 +75,7 @@ test("Refresh fetches the open transcript again, without polling a closed one", 
     document: { body: { dataset: {} }, querySelectorAll: () => [] },
     castLive: () => live, whole: { recording: item.recording, view: "text" }, outputLimit: 4096,
     castEvents: async () => ({ events: ++calls === 1 ? [] : [[1, "o", "now visible"]] }),
-    plainText: text => text, noOutput: () => "empty", size: String,
+    plainText: text => text, size: String,
     refreshTerminal() {}, refreshOutputs() {}, refreshRecordings() {},
   });
   p.byId("whole-output").open = true;
@@ -207,4 +207,120 @@ test("a failed lookup does not strand the final page that arrived while it waite
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(p.found.lookupError, true);
   assert.equal(p.found.details.get(p.invocation(item)), item);
+});
+
+test("an exec clip preserves real output matching the command and never needs a prompt lookup", async () => {
+  const paths = [];
+  const p = page("loadFullOutput replayPath showOutput revealTranscript", {
+    whole: {}, showPrompt: false, outputLimit: 4096, plainText: text => text, showFacts() {},
+    castEvents: async path => { paths.push(path); return { events: [[0, "o", "hello"]] }; },
+  });
+  const panel = { item: { ...item, method: "exec-argv", command: "hello", ended: true }, fold: { open: true }, element: { querySelector: p.byId } };
+  p.outputPanels.set(panel.fold, panel);
+  await p.loadFullOutput(panel);
+  assert.deepEqual(paths, ["/api/replay/session?command=" + item.id]);
+  assert.equal(panel.shown, "hello");
+});
+
+test("expired exact output never falls back to a neighbour's text", async () => {
+  const paths = [];
+  const p = page("loadFullOutput replayPath showOutput revealTranscript", {
+    whole: {}, showPrompt: false, showFacts() {},
+    castEvents: async path => { paths.push(path); throw Object.assign(new Error("Recording expired."), { status: 410 }); },
+  });
+  const panel = { item: { ...item, method: "osc133" }, text: "surviving index preview", fold: { open: true }, element: { querySelector: p.byId } };
+  p.outputPanels.set(panel.fold, panel);
+  await p.loadFullOutput(panel);
+  assert.deepEqual(paths, ["/api/replay/session?command=" + item.id]);
+  assert.match(p.byId(".command-status").textContent, /indexed preview.*expired/i);
+});
+
+test("piped expiry notices are not passed off as retained command bytes", async () => {
+  const p = page("loadPiped replayPath showOutput", {
+    castEvents: async () => ({ events: [[0, "o", "[its output expired]"]], streams: { stdout: { state: "expired" } } }),
+    outputLimit: 4096, plainText: text => text, showPrompt: false, showFacts() {}, size: String,
+  });
+  const panel = { item: { ...item, output_bytes: 12288 }, fold: { open: true }, element: { querySelector: p.byId } };
+  p.outputPanels.set(panel.fold, panel);
+  await p.loadPiped(panel);
+  const status = p.byId(".command-status").textContent;
+  assert.match(status, /stdout expired/i);
+  assert.doesNotMatch(status, /shown in full|wrote nothing/);
+  assert.ok(!panel.raw);
+});
+
+test("visible text does not hide loss or privacy markers in the same recording", async () => {
+  const events = [{}, [0, "m", "paused"], [1, "m", "private"], [2, "m", "gap: 3 events lost"], [3, "o", "back"]];
+  const p = page("loadWhole drawWhole castEvents replayPath", {
+    key: "", Response, TextDecoderStream, fetch: async () => new Response(events.map(e => JSON.stringify(e)).join("\n")),
+    document: { querySelectorAll: () => [] }, castLive: () => false, castKept: () => null,
+    whole: { recording: item.recording }, outputLimit: 4096, plainText: text => text, size: String,
+  });
+  await p.loadWhole();
+  assert.equal(p.byId("whole-text").textContent, "back");
+  for (const why of [/paused/i, /private/i, /3 events lost/]) assert.match(p.byId("whole-status").textContent, why);
+});
+
+test("a change in retained segments invalidates a cached replay", async () => {
+  let loads = 0;
+  const row = { recording: item.recording, bytes: 12288, ended_ms: 1 };
+  const p = page("castText castKept replayPath", {
+    key: "test", casts: new Map(), castRoom: 4096, recordingRows: [row],
+    castFinal: () => true, castLive: () => false,
+    fetch: async () => ++loads === 1 ? new Response("cached replay") : new Response("expired", { status: 410 }),
+  });
+  await p.castText(item.recording);
+  assert.equal((await p.castText(item.recording)).text, "cached replay");
+  row.bytes = 200;
+  await assert.rejects(p.castText(item.recording), { status: 410 });
+  assert.equal(loads, 2);
+});
+
+test("a loaded player is replaced when retention changes the log size", () => {
+  const recording = item.recording;
+  const state = { player: {}, fetched: 1000, bytes: 12288, ended_ms: 1 };
+  const row = { recording, bytes: 12288, ended_ms: 1 };
+  const p = page("showInReplay", {
+    replays: new Map([[recording, state]]), replayDock: { open: true }, activeRecording: () => false,
+    focusReplay() {}, seekReplay: () => "seek", loadReplay: () => "reload",
+  });
+  p.listedSessions.set(recording, row);
+  assert.equal(p.showInReplay(recording, 0, true), "seek");
+  row.bytes = 200;
+  assert.equal(p.showInReplay(recording, 0, true), "reload");
+});
+
+test("an expired live command keeps only its indexed preview across refresh", async () => {
+  const detail = { ...item, ended: true, output: "indexed", method: "exec-argv" };
+  const p = page("refreshCommand commandPath loadFullOutput replayPath showOutput revealTranscript", {
+    whole: {}, showPrompt: false, showFacts() {}, tail: null, api: async () => detail,
+    castEvents: async () => { throw Object.assign(new Error("Recording expired."), { status: 410 }); },
+  });
+  const panel = { item, raw: "stale live tail", view: "raw", fold: { open: true }, element: { querySelector: p.byId } };
+  p.outputPanels.set(panel.fold, panel);
+  await p.refreshCommand(panel);
+  await p.refreshCommand(panel);
+  assert.match(p.byId(".command-status").textContent, /indexed preview.*expired/i);
+  assert.equal(p.byId(".command-output").textContent, "indexed");
+  assert.ok(p.byId(".inspect-toggle").hidden);
+});
+
+test("an interrupted response does not look like a complete or empty recording", async () => {
+  const p = page("castEvents", {
+    key: "", TextDecoderStream, fetch: async () => new Response(new ReadableStream({
+      start(controller) { controller.error(new Error("internal error")); },
+    })),
+  });
+  await assert.rejects(p.castEvents("/fixture"), /stream ended before the preview was complete/i);
+});
+
+test("a confirmed zero stays distinct from unavailable stdout and stderr", async () => {
+  const p = page("loadPiped replayPath showOutput", {
+    castEvents: async () => { throw Object.assign(new Error("No retained stdout or stderr."), { status: 404 }); },
+    showPrompt: false, showFacts() {},
+  });
+  const panel = { item: { ...item, output_bytes: 0 }, fold: { open: true }, element: { querySelector: p.byId } };
+  p.outputPanels.set(panel.fold, panel);
+  await p.loadPiped(panel);
+  assert.match(p.byId(".command-status").textContent, /wrote nothing.*stdout/i);
 });

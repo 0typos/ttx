@@ -52,6 +52,20 @@ Input frames and environment records are excluded even if `environment` is set.
 A piped command returns stdout followed by stderr, each in offset order,
 with file snapshots marked separately. No line endings are converted.
 
+For a piped command, the asciicast header can include `ttx_streams` with
+one entry per known destination (`stdout`, `stderr`). Each has a `state`.
+For `ended`, `pending` (no end yet) or `cut` (tracking stopped), `kept` and
+`missing` count retained bytes and known gaps before newline conversion or
+inserted notices. `snapshot` counts the subset of `kept` from file snapshots.
+An `expired` or `removed` entry carries no counts. An absent entry gives no
+evidence of a zero byte count.
+
+Export can report `not_found` for missing segments or streams, `out_of_range`
+for expired segments, and `data_loss` for an interruption or read failure.
+Only `failed_precondition` with `ttx-output-bounds: unavailable` indicates
+that a command lacks exact bounds. Check the final RPC status even after
+receiving chunks. A partial stream cannot establish completeness.
+
 ### Listings, search and issuers
 
 - A search hit (`StoreHit`) carries `command_id`, the id of the command

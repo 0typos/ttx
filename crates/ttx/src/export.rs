@@ -14,6 +14,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use ttx_api::ExportFailure;
 use ttx_api::v1::{ExportCommandRequest, ExportStoreChunk, ExportStoreRequest};
 use ttx_frame::v1::{Time, frame::Body};
 use ttx_id::Id;
@@ -174,7 +175,7 @@ pub fn command_child(args: &[String]) -> anyhow::Result<()> {
             BytePreview::piped(Path::new(dir), cid, &mut out)?
         }
         (None, Some(cid)) => cast_piped(Path::new(dir), cid, &mut out)?,
-        (None, None) => anyhow::bail!("command output bounds are unavailable"),
+        (None, None) => return Err(ExportFailure::NoBounds.into()),
     }
     out.flush()?;
     Ok(())
@@ -200,32 +201,45 @@ fn export_local(
 /// Capture the segment list before writing the cast.
 fn segments(dir: &Path, selection: Option<&RangeInclusive<Id>>) -> anyhow::Result<Vec<PathBuf>> {
     if let Some(selection) = selection {
-        return retained_segments(dir, selection)?.context("raw segment expired");
+        return retained_segments(dir, selection)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => {
+                    anyhow::Error::new(error).context(ExportFailure::Missing)
+                }
+                _ => anyhow::Error::new(error).context(ExportFailure::Unreadable),
+            })?
+            .context(ExportFailure::Expired);
     }
     let entries: Vec<PathBuf> = fs::read_dir(dir)
         .with_context(|| format!("read {}", dir.display()))?
         .map(|e| e.map(|e| e.path()))
         .collect::<io::Result<_>>()?;
     // A recording with a hole would play back wrong, not partly.
-    if entries
-        .iter()
-        .any(|p| p.extension().is_some_and(|e| e == "expired"))
-    {
-        anyhow::bail!(
-            "{}: raw expired for part of this recording; export needs all of it",
-            dir.display()
-        );
+    for path in &entries {
+        if path.extension().is_none_or(|e| e != "expired") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if matches!(stem.split_once('-'), Some((cid, "0" | "1")) if cid.parse::<u64>().is_ok()) {
+            continue;
+        }
+        if !fs::symlink_metadata(path)?.is_file()
+            || (segment_id(path).is_none() && Id::from_legacy(stem).is_none())
+        {
+            return Err(ExportFailure::Unreadable.into());
+        }
+        return Err(ExportFailure::Expired)
+            .with_context(|| format!("{}: raw expired for part of this recording", dir.display()));
     }
     let mut paths: Vec<PathBuf> = entries
         .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e == "seg"))
         .collect();
     paths.sort();
-    anyhow::ensure!(
-        !paths.is_empty(),
-        "{}: no recording segments",
-        dir.display()
-    );
+    anyhow::ensure!(!paths.is_empty(), ExportFailure::Missing);
     Ok(paths)
 }
 
@@ -303,17 +317,25 @@ fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> 
     };
     let mut events: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut notes = Vec::new();
-    let mut kept = false;
+    let mut streams = serde_json::Map::new();
     let mut pending_output = false;
-    for (slot, name) in [(0u8, "its output"), (1, "its error")] {
+    for (slot, name, stream) in [(0u8, "its output", "stdout"), (1, "its error", "stderr")] {
         match piped::find(dir, cid, slot) {
             Found::Piped(p) => {
-                kept = true;
                 let (parts, after) = p.parts();
+                let mut retained = 0u64;
+                let mut lost = after;
+                let mut snapshots = 0u64;
                 let mut at = 0;
                 let mut prefix = Vec::new();
                 let mut cr = false;
                 for (r, bytes, missing) in parts {
+                    retained += bytes.len() as u64;
+                    lost = lost.saturating_add(missing);
+                    if r.kind == Kind::File {
+                        snapshots += bytes.len() as u64;
+                    }
+
                     // File repairs are timestamped at the end. Preserve offset
                     // order within each destination when merging both streams.
                     at = at.max(r.ts_unix_ns);
@@ -356,6 +378,17 @@ fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> 
                     }
                 }
                 finish_prefix(&mut prefix, at, &mut events);
+                let state = match &p.end {
+                    None => "pending",
+                    Some(end) if end.kind == Kind::Cut => "cut",
+                    Some(_) => "ended",
+                };
+                streams.insert(
+                    stream.to_owned(),
+                    serde_json::json!({
+                        "kept": retained, "missing": lost, "snapshot": snapshots, "state": state
+                    }),
+                );
                 match &p.end {
                     Some(end) => {
                         if after > 0 {
@@ -367,25 +400,25 @@ fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> 
                     }
                     None => {
                         pending_output = true;
-                        notes.push(format!("{name} is still being written"));
+                        notes.push(format!("the end of {name} is unconfirmed"));
                     }
                 }
             }
             Found::Expired => {
-                kept = true;
+                streams.insert(stream.to_owned(), serde_json::json!({"state":"expired"}));
                 notes.push(format!(
                     "{name} expired, past the age or its user's cap for kept output"
                 ));
             }
             Found::Removed => {
-                kept = true;
+                streams.insert(stream.to_owned(), serde_json::json!({"state":"removed"}));
                 notes.push(format!("{name} was removed on purpose"));
             }
             Found::None => {}
-            Found::Unreadable => anyhow::bail!("{name} cannot be read from its run's pack now"),
+            Found::Unreadable => return Err(ExportFailure::Unreadable.into()),
         }
     }
-    anyhow::ensure!(kept, "nothing it wrote is kept");
+    anyhow::ensure!(!streams.is_empty(), ExportFailure::NoStreams);
     events.sort_by_key(|(at, _)| *at);
     let last = events.last().map_or(0, |(at, _)| *at);
     if !notes.is_empty() {
@@ -393,6 +426,7 @@ fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> 
     }
     let mut cast = Cast {
         pending_output,
+        streams: Some(streams),
         partial: Some("partial recording: what a command without a terminal wrote"),
         ..Cast::default()
     };
@@ -477,9 +511,9 @@ fn cast_command(
                 Some(Body::State(state)) if state.cols > 0 && state.rows > 0 => {
                     cast.size(out, time, state.cols, state.rows)?;
                 }
-                Some(Body::Gap(_)) => anyhow::bail!("command output crosses a recording gap"),
+                Some(Body::Gap(_)) => return Err(ExportFailure::Interrupted.into()),
                 Some(Body::Marker(marker)) if stops_capture(&marker) => {
-                    anyhow::bail!("command output crosses an interruption");
+                    return Err(ExportFailure::Interrupted.into());
                 }
                 _ => {}
             }
@@ -492,7 +526,7 @@ fn cast_command(
             "command segment shortened after snapshot"
         );
     }
-    anyhow::bail!("command output bounds are not retained")
+    Err(ExportFailure::Missing.into())
 }
 
 fn cast(
@@ -666,7 +700,7 @@ impl BytePreview {
             }
             let stream = match piped::find(dir, cid, slot) {
                 Found::Piped(stream) => stream,
-                Found::Unreadable => anyhow::bail!("{name} is unreadable"),
+                Found::Unreadable => return Err(ExportFailure::Unreadable.into()),
                 Found::Removed | Found::Expired => {
                     preview.mark(&format!("{name} unavailable"));
                     continue;
@@ -701,7 +735,7 @@ impl BytePreview {
                 preview.mark("Stream end unconfirmed");
             }
         }
-        anyhow::ensure!(found, "no retained output");
+        anyhow::ensure!(found, ExportFailure::NoStreams);
         preview.finish(out)
     }
 }
@@ -712,6 +746,8 @@ struct Cast {
     /// Whether the session's starting environment is to be in the cast.
     env_wanted: bool,
     pending_output: bool,
+    /// Per-destination counts before newline conversion and synthetic notices.
+    streams: Option<serde_json::Map<String, serde_json::Value>>,
     started: bool,
     partial: Option<&'static str>,
     start_ns: u64,
@@ -772,6 +808,10 @@ impl Cast {
                 self.timestamp / 1_000_000_000,
                 self.timestamp / 1_000_000
             )?;
+        }
+        if let Some(streams) = &self.streams {
+            write!(out, ", \"ttx_streams\": ")?;
+            serde_json::to_writer(&mut *out, streams)?;
         }
         if self.pending_output {
             write!(out, ", \"ttx_pending\": true")?;
@@ -1485,6 +1525,19 @@ mod tests {
     }
 
     #[test]
+    fn an_expiry_notice_is_not_retained_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = ttx_log::piped::path(dir.path(), 9, 0);
+        fs::write(ttx_log::tombstone::expired_marker(&file), "retention").unwrap();
+        let mut out = Vec::new();
+        cast_piped(dir.path(), 9, &mut out).unwrap();
+        let cast = String::from_utf8(out).unwrap();
+        let header: serde_json::Value = serde_json::from_str(cast.lines().next().unwrap()).unwrap();
+        assert_eq!(header["ttx_streams"]["stdout"]["state"], "expired");
+        assert!(cast.contains("its output expired"));
+    }
+
+    #[test]
     fn a_run_commands_kept_output_is_a_cast_with_its_gaps_said() {
         use ttx_log::piped::{self, Kind, Record};
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1522,6 +1575,10 @@ mod tests {
             .map(|event| event[2].as_str().expect("data").to_owned())
             .collect();
         assert_eq!(text, "one\r\n\r\n[… 96 bytes not kept …]\r\ntwo\r\n");
+        let header: serde_json::Value = serde_json::from_str(cast.lines().next().unwrap()).unwrap();
+        assert_eq!(header["ttx_streams"]["stdout"]["kept"], 8);
+        assert_eq!(header["ttx_streams"]["stdout"]["missing"], 96);
+        assert!(header["ttx_streams"]["stderr"].is_null());
         assert!(cast_piped(dir.path(), 10, &mut Vec::new()).is_err());
 
         // Inspection preserves LF and stream boundaries, even for non-UTF-8 output.

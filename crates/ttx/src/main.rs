@@ -81,6 +81,10 @@ fn main() -> anyhow::Result<()> {
         relay::enable();
     }
     let json = command.json();
+    let exporting = matches!(
+        command,
+        Command::ExportChild(_) | Command::ExportCommandChild(_)
+    );
     let mut result = dispatch(command);
     // Refused for want of a person: sudo's prompt shows one (P71). Not for a command
     // that starts a terminal, which has made one by the time it is refused.
@@ -102,6 +106,18 @@ fn main() -> anyhow::Result<()> {
             refusal.context(format!("asked again through sudo: {again:#}"))
         });
     }
+    // Export workers report a fixed reason without exposing stderr to ttxd.
+    if exporting
+        && let Err(error) = &result
+        && !is_broken_pipe(error)
+    {
+        let reason = error
+            .downcast_ref::<ttx_api::ExportFailure>()
+            .copied()
+            .unwrap_or(ttx_api::ExportFailure::Unreadable);
+        std::process::exit(reason as i32);
+    }
+
     // A reader that stops early (`| head`) is not an error.
     match result {
         Err(e) if is_broken_pipe(&e) => Ok(()),

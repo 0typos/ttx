@@ -1920,6 +1920,7 @@ name = "ttx-api"
 version = "0.1.0"
 dependencies = [
  "prost",
+ "thiserror",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

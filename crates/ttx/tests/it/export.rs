@@ -238,3 +238,43 @@ fn byte_inspection_preserves_invalid_output_and_never_returns_inputs_or_environm
         [b"\x00\xff\x1b\n".as_slice(), "東京".as_bytes()].concat()
     );
 }
+
+#[test]
+fn sandboxed_export_distinguishes_absence_expiry_and_missing_command_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let id = Id::from_u128(42).to_string();
+    let db = dir.path().join("index.sqlite");
+    drop(ttx_index::Index::open(&db).unwrap());
+    let exit = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.stdout.is_empty());
+        out.status.code().unwrap()
+    };
+    assert_eq!(exit(&["__export", path]), 81);
+    for (name, expected) in [
+        ("9-0.expired", 81),
+        ("9-1.expired", 81),
+        ("01ARZ3NDEKTSV4RRFFQ69G5FAV.expired", 82),
+        ("unrecognized.expired", 86),
+    ] {
+        let recording = tempfile::tempdir().unwrap();
+        fs::write(recording.path().join(name), "retention").unwrap();
+        assert_eq!(
+            exit(&["__export", recording.path().to_str().unwrap()]),
+            expected,
+            "{name}"
+        );
+    }
+    fs::write(dir.path().join(format!("{id}.expired")), "retention").unwrap();
+    assert_eq!(exit(&["__export", path]), 82);
+    assert_eq!(
+        exit(&["__export-command", db.to_str().unwrap(), &id, path, &id]),
+        83
+    );
+}

@@ -54,6 +54,7 @@ const Transcript = (() => {
   const widths = typeof module === "undefined" ? TerminalWidths : require("./widths.js");
   const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
   const special = /[\x00-\x09\x0b-\x1f\x7f-\x9f]/;
+  const tokens = /(?:\x1b\[|\x9b)([0-?]*[ -\/]*)([@-~]?)|(?:\x1b[\]P^_X]|[\x90\x98\x9d-\x9f])(?:[^\x07\x18\x1a\x1b\x9c]|\x1b(?!\\))*(?:\x1b\\|[\x07\x18\x1a\x9c])?|\x1b[ -\/]*[0-~]?|[^\x00-\x1f\x7f-\x9f]+|[^]/gu;
   const drawing = " ◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·";
   const limit = Symbol("preview complexity");
   const tooComplex = "Transcript too complex for a line preview. Use Raw or Replay.";
@@ -233,7 +234,6 @@ const Transcript = (() => {
 
     // Consume control strings, including incomplete ones at a preview boundary.
     // Only printable text and locally constructed style properties reach the DOM.
-    const tokens = /(?:\x1b\[|\x9b)([0-?]*[ -\/]*)([@-~]?)|(?:\x1b[\]P^_X]|[\x90\x98\x9d-\x9f])(?:[^\x07\x18\x1a\x1b\x9c]|\x1b(?!\\))*(?:\x1b\\|[\x07\x18\x1a\x9c])?|\x1b[ -\/]*[0-~]?|[^\x00-\x1f\x7f-\x9f]+|[^]/gu;
     for (const [token, params, op] of raw.matchAll(tokens)) {
       const line = lines[y];
       if (params !== undefined) {
@@ -445,6 +445,88 @@ const Transcript = (() => {
     return { text: rows.join("\n"), bytes: data.length };
   }
 
-  return { plainText, styledText, clip, pictured, unicodePage, hexDump };
+  // Blank after rendering can mean the program erased what it printed.
+  // Inspect printable tokens only. An OSC title or hyperlink is not text.
+  const erased = "Text was written, then cleared or overwritten.";
+  function blankReason(raw, scan) {
+    if (!raw.trim()) return scan?.blank || "Only whitespace and line breaks.";
+    let printed = scan?.blank === erased;
+    for (const match of raw.matchAll(tokens)) {
+      const [token, params, op] = match;
+      if (!special.test(token[0]) && visible(token)) printed = true;
+      if (!scan && printed) return erased;
+      if (!scan || match.index + token.length < raw.length) continue;
+
+      // A replay write can end inside a control. Carry just its parser
+      // state into the next write, never a growing OSC or DCS payload.
+      scan.prefix = "";
+      if (params !== undefined && !op) scan.prefix = "\x1b[" + params.slice(-32);
+      else if (/^\x1b[ -\/]*$/.test(token)) scan.prefix = token.slice(0, 3);
+      else if (/^(?:\x1b[\]P^_X]|[\x90\x98\x9d-\x9f])/.test(token) && !/(?:\x1b\\|[\x07\x18\x1a\x9c])$/.test(token)) {
+        scan.prefix = token.endsWith("\x1b") ? "\x1b]\x1b" : "\x1b]";
+      }
+    }
+    return printed ? erased : "Only controls, whitespace or invisible characters.";
+  }
+
+  function visible(text) {
+    return /[^\s\p{Default_Ignorable_Code_Point}]/u.test(text);
+  }
+
+  function noOutput(live) {
+    return live ? "No output events yet in the retained log. Refresh while recording continues."
+      : "No output events in the retained recording. Log size includes session metadata.";
+  }
+
+  // Keep a bounded summary of markers actually seen. Silence by itself
+  // establishes neither uninterrupted coverage nor capture loss.
+  function interruptions() {
+    const reasons = new Set();
+    let gaps = 0, first = "";
+    return {
+      add(marker) {
+        if (marker === "paused") reasons.add("Capture paused");
+        if (marker === "private") reasons.add("Private interval");
+        if (marker === "untracked") reasons.add("Tracking off");
+        if (marker.startsWith("gap:")) {
+          if (!gaps) {
+            // A loss estimate ends with its scope (for example, host-wide).
+            const reason = marker.length > 244 ? marker.slice(4, 144) + "…" + marker.slice(-96) : marker.slice(4);
+            first = pictured(reason.trim());
+          }
+          gaps++;
+        }
+      },
+      summary() {
+        const notes = [...reasons];
+        if (gaps) notes.push((gaps === 1 ? "Recording gap" : gaps + " recording gaps") + (first ? " · " + first : ""));
+        return notes.join(" · ");
+      },
+    };
+  }
+
+  // Pipe counts come from the export header. Text printed by a program
+  // can look exactly like a notice inserted by the exporter.
+  function pipeSummary(streams, size) {
+    const notes = [];
+    let kept = 0;
+    for (const name of ["stdout", "stderr"]) {
+      const stream = streams[name];
+      if (!stream) continue;
+      if (stream.state === "expired" || stream.state === "removed") {
+        notes.push(name + " " + stream.state);
+        continue;
+      }
+      kept += stream.kept;
+      const facts = [name + " " + size(stream.kept) + " retained"];
+      if (stream.missing) facts.push(size(stream.missing) + " missing");
+      if (stream.snapshot) facts.push(size(stream.snapshot) + " from file snapshots (writer unknown)");
+      if (stream.state === "cut" || stream.state === "pending") facts.push("end unconfirmed");
+      notes.push(facts.join(", "));
+    }
+    return { kept, note: notes.join(" · ") };
+  }
+
+  return { plainText, styledText, clip, pictured, unicodePage, hexDump, visible, blankReason, noOutput, interruptions, pipeSummary };
 })();
 if (typeof module !== "undefined") module.exports = Transcript;

@@ -1068,7 +1068,7 @@ function renderMeta() {
     live?.foreground && live.foreground !== live.session ? `${live.foreground} in front` : null,
     listed.created_ms == null ? null : going ? `since ${ran(listed.created_ms)}` : listed.ended_ms > listed.created_ms ? `ran ${span(listed.ended_ms - listed.created_ms)}` : null,
     listed.commands == null ? null : count(listed.commands, "command"),
-    listed.bytes ? `${size(listed.bytes)} log` : null,
+    listed.bytes ? `${size(listed.bytes)} log including metadata${isRun(listed) ? " · output kept separately" : ""}` : null,
     !latest ? null : due ? `kept until ${due}` : maxAge === "0" ? "kept while its kind has room" : `kept ${age(maxAge)} after its last write`,
   ].filter(Boolean).join(" · "));
   const mine = tagsOf(metaId).filter(tag => tag !== HIDE && tag !== HIGHLIGHT);
@@ -1561,8 +1561,9 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   if (cells) {
     button.classList.add("session-cells");
     details.remove();
-    button.append(...cells.map(([text, numeric]) => {
-      const cell = Object.assign(document.createElement("span"), { className: numeric ? "meta num" : "meta", textContent: text, title: text });
+    button.append(...cells.map(([text, numeric, hint]) => {
+      const cell = Object.assign(document.createElement("span"), { className: numeric ? "meta num" : "meta", textContent: text, title: hint ?? text });
+      if (hint) cell.setAttribute("aria-label", `${text} ${hint}`);
       return cell;
     }));
   }
@@ -1863,7 +1864,7 @@ function renderRecordings() {
       [sessionKind(item)], [dated ? hour(item.created_ms) : ran(item.created_ms)],
       [item.ended_ms > item.created_ms ? span(item.ended_ms - item.created_ms) : "—", true],
       [item.commands == null ? "—" : String(item.commands), true],
-      [item.bytes == null ? "—" : size(item.bytes), true],
+      [item.bytes == null ? "—" : size(item.bytes), true, isRun(item) ? "log only, stdout and stderr are stored separately" : "log including metadata"],
     ]);
   // Recorded sessions fold by what they are and then by the day they started, whatever they are
   // ordered by: the order is within each day, and the days run newest first unless the oldest starts are asked for.
@@ -2122,7 +2123,7 @@ function commandEntries(id, commands, keepExpanded = false) {
     const when = row.querySelector(".command-when");
     const fraction = neighbours.some(other => within(item, other, 1000000000n))
       ? ` .${String(item.started_ms % 1000).padStart(3, "0")}` : "";
-    const output = item.output_bytes > 0 ? `${size(item.output_bytes)} out` : null;
+    const output = item.output_bytes > 0 ? `${size(item.output_bytes)} written` : null;
     row.toggleAttribute("data-output", Boolean(output));
     when.textContent = [output, item.ended_ms == null ? null : span(item.ended_ms - item.started_ms), clock(item.started_ms) + fraction].filter(Boolean).join(" · ");
     const moment = neighbours.some(other => within(item, other, 1000000n));
@@ -2509,10 +2510,6 @@ function tapeRows(all = false) {
 let openedFor = "";
 // Everything one terminal showed, including text outside the indexed commands.
 let whole = { recording: null, view: "text" };
-const noOutput = notice => notice ? `No terminal output is available. ${notice}`
-  : "No terminal output was recorded. The log includes session metadata.";
-const interruption = marker => /^(gap:|paused$|untracked$|private$)/.test(marker);
-
 function showWhole() {
   const fold = byId("whole-output");
   const recording = watched.length === 1 && !watched[0].recording?.startsWith("runs/") ? watched[0].recording : null;
@@ -2537,6 +2534,7 @@ function drawWhole() {
   const output = byId("whole-text");
   if (whole.view === "styled") output.replaceChildren(styledText(whole.raw));
   else output.textContent = whole.view === "raw" ? pictured(whole.raw) : whole.text;
+  output.hidden = byId("whole-copy").hidden = whole.view !== "raw" && !Transcript.visible(whole.text);
 }
 async function loadWhole(fresh = false) {
   const { recording } = whole;
@@ -2553,10 +2551,11 @@ async function loadWhole(fresh = false) {
     whole.text = plainText(whole.raw);
     byId("whole-text").parentElement.hidden = !whole.raw;
     const bytes = new TextEncoder().encode(whole.raw).length;
-    label("whole-size", `· ${size(bytes)}${cut ? "+" : ""}`);
+    label("whole-size", `· ${size(bytes)}${cut ? "+" : ""} decoded output`);
     label("whole-status", [
-      !whole.raw ? noOutput(notice)
-        : !whole.text.trim() ? "No visible text remains. Choose Raw for controls or Inspect for Unicode and bytes." : "",
+      !whole.raw && !cut ? Transcript.noOutput(whole.live)
+        : !Transcript.visible(whole.text) ? Transcript.blankReason(whole.raw) + " Choose Raw or Inspect to examine the stream." : "",
+      notice,
       cut ? "Partial preview · showing the beginning. Use replay or export for the rest." : "",
       /\x1b\[\?(?:1049|1047|47)h/.test(whole.raw) ? "Full-screen program. Use Replay to see its screens." : "",
     ].filter(Boolean).join(" "));
@@ -2564,6 +2563,13 @@ async function loadWhole(fresh = false) {
   } catch (error) {
     if (signal.aborted) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
+    if (error.status === 404 || error.status === 410) {
+      invalidateReplay(recording, error.message);
+      whole.raw = whole.text = "";
+      byId("whole-text").replaceChildren();
+      byId("whole-text").parentElement.hidden = true;
+      label("whole-size", "· unavailable");
+    }
     label("whole-status", error.status === 429 ? "The server is busy with other replays. Close and open this to try again." : error.message);
   }
 }
@@ -3028,7 +3034,7 @@ function openCommand(item, fold) {
 function revealTranscript(panel) {
   if (panel.fold !== whole.initial) return;
   whole.initial = null;
-  if (!panel.fold.open || panel.shown?.trim() || tapeFilters.active()) return;
+  if (!panel.fold.open || (panel.shown && Transcript.visible(panel.shown)) || tapeFilters.active()) return;
   const transcript = byId("whole-output");
   transcript.open = true;
   transcript.parentElement.scrollTop = 0;
@@ -3062,11 +3068,15 @@ async function refreshCommand(panel) {
     if (detail.ended && tail?.panel === panel) stopTail();
     element.querySelector("[data-copy=export]").hidden = !detail.ended;
     // The index keeps only a short screen preview. It stands in until the recorded output arrives.
-    if (typeof panel.full !== "string" && !panel.live) {
+    if (panel.full === undefined && !panel.live) {
+      // A live tail is not part of the indexed preview or an exact export.
+      panel.raw = "";
+      panel.prompt = null;
+      panel.screen = panel.exact = false;
       status.textContent = detail.output ? "" : "No output preview is indexed for this invocation.";
       panel.source = "The index's screen preview";
       showOutput(panel, detail.output);
-      if (detail.ended && panel.full === undefined) loadFullOutput(panel);
+      if (detail.ended) loadFullOutput(panel);
     }
     if (!detail.ended) revealTranscript(panel);
   } catch (error) {
@@ -3226,8 +3236,8 @@ function showOutput(panel, value = panel.text) {
   const output = element.querySelector(".command-output");
   if (view === "styled") output.replaceChildren(lead ? styledText(lead + panel.raw) : styledText(panel.raw, from, to));
   else output.textContent = view === "raw" ? pictured(lead + panel.raw) : panel.shown;
-  output.hidden = !output.textContent;
-  element.querySelector("[data-copy=output]").hidden = !(view !== "text" || panel.shown);
+  output.hidden = view === "raw" ? !output.textContent : !Transcript.visible(output.textContent);
+  element.querySelector("[data-copy=output]").hidden = output.hidden;
 }
 
 // What is known about a command besides its output, in a fold that starts closed.
@@ -3237,7 +3247,7 @@ function showFacts(panel) {
   const names = Object.keys(env ?? {}).sort();
   const endedBy = { open: "Still open", unknown: "End recorded without exit status",
     "process-exit": "Process exit", "shell-status": "Shell status", "status-recorded": "Status recorded" };
-  const bytes = item.output_bytes == null ? "Output size unknown" : `${size(item.output_bytes)} recorded`;
+  const bytes = item.output_bytes == null ? "Output size unknown" : `${size(item.output_bytes)} written`;
   const countSource = { "destination-ends": "followed streams", "terminal-bounds": "terminal output bounds" };
   const evidence = element.querySelector(".output-evidence");
   const method = item.method === "kernel-argv" ? "Process capture" : item.method === "osc133" ? "Shell markers" : item.method;
@@ -3286,7 +3296,8 @@ async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity], 
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   const events = [];
-  let notice, pending = false;
+  const interruptions = Transcript.interruptions();
+  let streams, pending = false;
   let [from, to, counted] = range({});
   let rest = "";
   let lead = 0, length = 0, keptLength = 0, dropped = 0;
@@ -3310,11 +3321,12 @@ async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity], 
         const event = JSON.parse(line);
         if (!Array.isArray(event)) {
           pending = event.ttx_pending === true;
+          streams = event.ttx_streams;
           [from, to, counted] = range(event);
           continue;
         }
         if (event[0] > to) break read;
-        if (event[1] === "m" && interruption(event[2])) notice ??= event[2];
+        if (event[1] === "m" && event[0] >= counted && event[0] >= from) interruptions.add(event[2]);
         if (event[1] !== "o" || event[0] < from) continue;
         if (event[0] < counted) {
           events.push(event);
@@ -3338,10 +3350,13 @@ async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity], 
       }
       if (done) break;
     }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new Error("The replay stream ended before the preview was complete. Retry or use ttx store export.", { cause: error });
   } finally {
-    await reader.cancel();
+    await reader.cancel().catch(() => {});
   }
-  return { events: dropped ? events.slice(dropped) : events, cut: length > outputLimit, notice, pending };
+  return { events: dropped ? events.slice(dropped) : events, cut: length > outputLimit, notice: interruptions.summary(), streams, pending };
 }
 
 // Cut one command's output out of its session's events, for commands the daemon cannot export alone.
@@ -3419,6 +3434,7 @@ async function loadPiped(panel, tail = false) {
   const status = element.querySelector(".command-status");
   const current = () => outputPanels.get(fold) === panel && panel.read === read && !read.signal.aborted;
   panel.full = null;
+  panel.failed = false;
   const tools = element.querySelector(".preview-tools");
   tools.hidden = true;
   status.textContent = tail ? "Reading the end of the retained output…" : "Reading retained output…";
@@ -3435,40 +3451,45 @@ async function loadPiped(panel, tail = false) {
       }
     }
     if (!current()) return;
-    const raw = found.events.map(event => event[2]).join("");
+    const evidence = found.streams && Transcript.pipeSummary(found.streams, size);
+    const raw = evidence?.kept === 0 ? "" : found.events.map(event => event[2]).join("");
     panel.raw = clip(raw, outputLimit, tail);
     panel.tail = tail && found.cut;
-    panel.source = "Retained stdout and stderr · file snapshots are marked separately";
+    panel.source = evidence?.note || "Retained stdout and stderr · file snapshots are marked separately";
     panel.exact = true;
     panel.full = plainText(panel.raw);
     showOutput(panel, panel.full);
-    status.textContent = panel.full.trim() ? "" : panel.raw ? "No visible text. Choose Raw for controls or Inspect for Unicode and bytes."
-      : item.output_bytes === 0 ? "This command wrote nothing." : "No captured output is available for this command.";
+    const notices = [evidence?.note];
+    if (!panel.raw) notices.push(item.output_bytes === 0 ? "This command wrote nothing."
+      : "No retained output bytes are available for this command.");
+    else if (!Transcript.visible(panel.full)) notices.push(Transcript.blankReason(panel.raw) + " Choose Raw or Inspect.");
     if (found.cut) {
-      status.textContent = `Partial preview · showing the ${tail ? "end" : "beginning"} of retained output. Export for the full recording.`;
+      notices.push(`Partial preview · showing the ${tail ? "end" : "beginning"} of retained output. Export for the full recording.`);
       tools.hidden = false;
       const side = tools.querySelector(".preview-side");
       side.textContent = tail ? "Show beginning" : "Show tail";
       side.onclick = () => loadPiped(panel, !tail);
       tools.querySelector(".preview-copy").onclick = () => element.querySelector("[data-copy=output]").click();
       tools.querySelector(".preview-export").onclick = () => downloadOutput(panel);
-    } else if (panel.full.trim()) {
-      status.textContent = "Retained output shown in full · gaps and snapshots are marked inline";
+    } else if (panel.full.trim() && !evidence) {
+      notices.push("Export preview · gaps and snapshots are marked inline.");
     }
     const output = element.querySelector(".command-output");
     output.scrollTop = tail ? output.scrollHeight : 0;
     // Ended, but its end not yet kept: asked again on the next refresh.
     if (found.pending) {
       panel.full = undefined;
-      status.textContent = `${found.cut ? "Partial preview · " : ""}Still recording output. This preview will refresh.`;
+      notices.push(evidence ? "This preview will refresh." : "Stream end unconfirmed. This preview will refresh.");
     }
+    status.textContent = notices.filter(Boolean).join(" · ");
   } catch (error) {
     if (!current()) return;
-    if (error.status === 429 || error.status >= 500 || !error.status) panel.full = undefined;
-    element.querySelector(".command-output").hidden = true;
-    status.textContent = error.status === 404
-      ? `Ran without a terminal, and nothing it wrote is kept: ${error.message}`
-      : `What it wrote is unavailable for now: ${error.message}`;
+    panel.failed = true;
+    if (error.status === 429) panel.full = undefined;
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    panel.raw = "";
+    showOutput(panel, "");
+    status.textContent = [item.output_bytes === 0 ? "This command wrote nothing." : "", error.message].filter(Boolean).join(" ");
     panel.source = error.status === 404 ? "No retained export" : "Export unavailable";
   } finally {
     if (current()) showFacts(panel);
@@ -3495,20 +3516,22 @@ async function loadFullOutput(panel) {
     }
   };
   panel.full = null;
+  panel.failed = false;
   try {
     let found = null;
     let note = "";
     panel.source = "The command's own export";
-    // Only shell-integrated commands export alone.
-    if (item.method === "osc133") {
+    // Both shell markers and direct exec can bound the exact output.
+    if (item.method === "osc133" || item.method === "exec-argv") {
       try {
         found = await stream(`${path}?${new URLSearchParams({ command: item.id })}`);
         found.raw = found.events.map(event => event[2]).join("");
       } catch (error) {
-        if (!current() || error.status === 429 || error.status === 401) throw error;
+        if (!current() || error.status !== 409) throw error;
+        note = error.message;
       }
       // Its own export starts after the prompt, which is in the session's cast just before it.
-      if (found) try {
+      if (found && item.method === "osc133") try {
         let base;
         const lead = await stream(path, header => {
           base = header.ttx_start_ms != null ? header.ttx_start_ms / 1000 : header.timestamp;
@@ -3516,7 +3539,9 @@ async function loadFullOutput(panel) {
           return [start - 60, start + .05, Infinity];
         }, item.recording);
         if (base) panel.prompt = markedPrompt(lead.events, item.command, item.started_ms / 1000 - base);
-      } catch {}
+      } catch (error) {
+        if (error.status === 401) throw error;
+      }
     }
     panel.exact = Boolean(found);
     if (!found) {
@@ -3533,32 +3558,40 @@ async function loadFullOutput(panel) {
       found.raw = slice.raw;
       panel.prompt = slice.prompt;
       panel.source = slice.exact ? "Cut from the session after this command's echo" : "Cut from the session by time";
-      note = slice.exact ? "" : "Cut from the session by time, so it may include its neighbours";
+      note = [note, slice.exact ? "Estimated from the command echo." : "Cut by time, so it may include neighbouring commands."].filter(Boolean).join(" ");
     }
     if (!current()) return;
     panel.raw = clip(found.raw, outputLimit);
+    note = [note, found.notice].filter(Boolean).join(" · ");
     if (!panel.exact && !panel.raw && panel.text?.trim()) {
       panel.source = "The index's screen preview";
-      status.textContent = "Showing the indexed preview. The recording could not isolate this command.";
+      status.textContent = ["Showing the indexed preview. The recording could not isolate this command.", note].filter(Boolean).join(" ");
       return;
     }
     if (/\x1b\[\?(?:1049|1047|47)h/.test(found.raw)) {
       status.textContent = panel.text?.trim() ? "Full-screen program · showing its indexed screen. Use Replay for the rest."
         : "Full-screen program. Use Replay for the screen or Inspect for the output stream.";
       panel.source = "The index's screen preview";
+      if (note) status.textContent += " " + note;
       panel.screen = true;
       showOutput(panel);
       return;
     }
     panel.full = plainText(panel.raw);
     showOutput(panel, panel.full);
-    status.textContent = found.cut || found.raw.length > outputLimit ? "Partial preview · showing the beginning. Use replay or export for the rest."
-      : panel.shown.trim() ? note : panel.raw ? "No visible command text. Choose Raw for controls or Inspect for Unicode and bytes."
-        : item.output_bytes === 0 ? "This command printed nothing." : "No output could be isolated for this command.";
+    const empty = !panel.raw ? item.output_bytes === 0 ? "This command printed nothing." : "No output could be isolated for this command."
+      : Transcript.visible(panel.shown) ? "" : Transcript.visible(panel.full) ? "Only the prompt or command echo is visible. Choose Raw to check the stream."
+        : Transcript.blankReason(panel.raw) + " Choose Raw or Inspect.";
+    status.textContent = [empty, note, found.cut || found.raw.length > outputLimit
+      ? "Partial preview · showing the beginning. Use replay or export for the rest." : ""].filter(Boolean).join(" ");
   } catch (error) {
-    // A busy server is worth another try when the fold is next opened.
+    if (!current()) return;
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    panel.failed = true;
     if (error.status === 429) panel.full = undefined;
-    if (current()) status.textContent = [status.textContent, `The whole output is unavailable: ${error.message}`].filter(Boolean).join(" · ");
+    const indexed = Boolean(panel.text?.trim());
+    panel.source = indexed ? "The index's screen preview" : "Export unavailable";
+    status.textContent = [indexed ? "Showing the indexed preview." : "", error.message].filter(Boolean).join(" ");
   } finally {
     if (current()) {
       showFacts(panel);
@@ -3578,6 +3611,7 @@ async function refreshOutputs(force) {
       for (const panel of [...outputPanels.values()]) {
         const waiting = !panel.loaded || !panel.item.ended || panel.full === undefined;
         if (panel.fold.open && (refreshAll || (waiting && !panel.fold.closest("[hidden]")))) {
+          if (refreshAll && panel.full === null && panel.failed) panel.full = undefined;
           await refreshCommand(panel);
         }
       }
@@ -3813,8 +3847,13 @@ function castFinal(recording, served, asked) {
 // A kept cast serves while its session stays ended and listed: a recording deleted or hidden goes
 // back to the server, which decides. Timing was settled when it was kept, so no clock is read here.
 function castKept(recording) {
-  const kept = casts.get(replayPath(recording));
-  return kept && !castLive(recording) && recordingRows.some(row => row.recording === recording) ? kept : null;
+  const path = replayPath(recording);
+  const kept = casts.get(path);
+  if (!kept) return null;
+  const row = recordingRows.find(row => row.recording === recording);
+  if (row && !castLive(recording) && row.bytes === kept.bytes && row.ended_ms === kept.ended_ms) return kept;
+  casts.delete(path);
+  return null;
 }
 
 async function castText(recording, signal) {
@@ -3827,9 +3866,10 @@ async function castText(recording, signal) {
   }
   const asked = key;
   const sent = Date.now();
+  const { bytes, ended_ms } = recordingRows.find(row => row.recording === recording) ?? {};
   const response = await fetch(path, { headers: { "X-Ttx-Access": key }, signal, cache: "no-store" });
   if (!response.ok) throw Object.assign(new Error(await response.text() || `HTTP ${response.status}`), { status: response.status });
-  const cast = { text: await response.text(), date: Date.parse(response.headers.get("Date")) };
+  const cast = { text: await response.text(), date: Date.parse(response.headers.get("Date")), bytes, ended_ms };
   // Kept by the server's clock, which stamped the end: a viewer's fast clock would keep a lagging copy.
   if (asked !== key || cast.text.length > castRoom || !castFinal(recording, cast.date, sent)) return cast;
   casts.set(path, cast);
@@ -3842,6 +3882,18 @@ async function castText(recording, signal) {
     total -= text.length;
   }
   return cast;
+}
+
+// Retention can take an ended recording while its player is still mounted.
+function invalidateReplay(recording, reason) {
+  casts.delete(replayPath(recording));
+  const state = replays.get(recording);
+  if (!state || state.live || state.following || state.shell) return;
+  haltReplay(state);
+  const { box, tab } = state;
+  const failed = { recording, box, tab, failed: true, note: reason, abort: new AbortController(), fetched: Date.now() };
+  replays.set(recording, failed);
+  if (replay === state) focusReplay(recording);
 }
 
 // Move the docked replay to a wall-clock moment, loading the session's cast when it is missing or older.
@@ -3861,8 +3913,10 @@ function showInReplay(recording, ms, play = false, row = null, fresh = true) {
   const state = replays.get(recording);
   // Reading a command's output does not leave a live view; asking to play does.
   if (state?.live && !play) return focusReplay(recording);
-  // A live recording has grown since it was fetched, so playing it fetches it again.
-  if (state && !state.shell && !state.following && (ms === null || ms <= state.fetched) && !(fresh && play && activeRecording(recording))) {
+  // A live recording may have grown and an ended one may have lost segments.
+  const listing = listedSessions.get(recording);
+  const changed = state?.bytes != null && listing && (listing.bytes !== state.bytes || listing.ended_ms !== state.ended_ms);
+  if (state && !changed && !state.shell && !state.following && (ms === null || ms <= state.fetched) && !(fresh && play && activeRecording(recording))) {
     focusReplay(recording);
     if (state.player) return seekReplay(state, ms, play, row);
     if (!state.failed && !state.empty) {
@@ -3933,8 +3987,8 @@ function focusReplay(recording) {
 
 // A replay's status shows while it is the one in front.
 function replayNote(state, note) {
-  state.note = note;
-  if (replay === state) label("replay-status", note);
+  state.note = [note, state.interruptions].filter(Boolean).join(" · ");
+  if (replay === state) label("replay-status", state.note);
 }
 
 // Bring a session's replay to the front, fetching it if it has only its tab so far.
@@ -4009,12 +4063,15 @@ async function fillReplay(current) {
   try {
     const player = loadPlayer();
     const cast = await castText(recording, current.abort.signal).catch(error => {
-      throw !error.status ? error : new Error(error.status === 429 ? "Another replay is still loading. Use Play from start to retry."
-        : `${error.message} · Large recordings can be streamed with ttx store export.`);
+      if (error.status === 429) throw new Error("Another replay is still loading. Use Play from start to retry.");
+      if (error.status) throw error;
+      throw new Error("Replay could not finish loading. Retry or stream large recordings with ttx store export.");
     });
     if (replays.get(recording) !== current) return;
     // Command times come from the server, so staleness is judged on its clock.
     current.fetched = cast.date || current.fetched;
+    current.bytes = cast.bytes;
+    current.ended_ms = cast.ended_ms;
     const lines = cast.text.split(/(?<=\n)/);
     const header = JSON.parse(lines[0]);
     current.base = header.ttx_start_ms != null ? header.ttx_start_ms / 1000 : header.timestamp;
@@ -4029,6 +4086,8 @@ async function fillReplay(current) {
     let previous = 0;
     let trimmed = 0;
     let output = false;
+    const scan = { prefix: "" };
+    const interruptions = Transcript.interruptions();
     for (const line of lines.slice(1)) {
       const time = parseFloat(line.slice(1));
       if (Number.isNaN(time)) continue;
@@ -4037,19 +4096,27 @@ async function fillReplay(current) {
       if (current.firstText == null && /^\[[^,]*,\s*"o"/.test(line)) {
         const data = JSON.parse(line)[2];
         output ||= Boolean(data);
-        if (plainText(data).trim()) current.firstText = time - trimmed;
+        const frame = scan.prefix + data;
+        if (Transcript.visible(plainText(frame))) current.firstText = time - trimmed;
+        else if (data) scan.blank = Transcript.blankReason(frame, scan);
       }
       if (line.includes("]133;C")) current.starts.push(current.times.length);
       current.times.push(time);
       current.cuts.push(trimmed);
-      if (/^\[[^,]*,\s*"m"/.test(line)) marks.push([time - trimmed, JSON.parse(line)[2], null]);
+      if (/^\[[^,]*,\s*"m"/.test(line)) {
+        const marker = JSON.parse(line)[2];
+        interruptions.add(marker);
+        marks.push([time - trimmed, marker, null]);
+      }
     }
+    current.blank = scan.blank;
+    current.interruptions = interruptions.summary();
 
     // A valid capture can contain only metadata. The player rejects an eventless cast.
     if (!output) {
       current.empty = true;
       if (replay === current) updateReplayControls();
-      return replayNote(current, noOutput(marks.find(([, name]) => interruption(name))?.[1]));
+      return replayNote(current, Transcript.noOutput(Boolean(castLive(recording))));
     }
 
     // Passing markers drops the cast's own, so they are merged with one per loaded command.
@@ -4097,6 +4164,7 @@ async function fillReplay(current) {
     current.player?.dispose();
     current.player = null;
     current.failed = true;
+    if (error.status === 401) return lock("The session expired. Sign in again.");
     replayNote(current, error.message);
   }
 }
@@ -4253,10 +4321,11 @@ function castTime(state, ms) {
 async function seekReplay(state, ms, play, row = null) {
   const { player } = state;
   const time = ms === 0 ? 0 : ms === null ? null : castTime(state, ms);
-  replayNote(state, ms && time === null ? "The retained recording does not cover this moment."
-    : state.firstText == null ? "Only control characters or whitespace were recorded. Choose raw under All output as text." : "");
-  if (ms && time === null) return;
-  if (ms && !state.exactSeek) replayNote(state, "Approximate position · no matching shell marker.");
+  if (ms && time === null) return replayNote(state, "The retained recording does not cover this moment.");
+  replayNote(state, [
+    state.firstText == null && state.blank ? state.blank + " Choose Raw under All output as text." : "",
+    ms && !state.exactSeek ? "Approximate position · no matching shell marker." : "",
+  ].filter(Boolean).join(" "));
   if (time !== null || !play) {
     // The player trims idle time in milliseconds. Aim a microsecond past the first
     // visible event so rounding cannot leave a paused preview on the blank frame.
