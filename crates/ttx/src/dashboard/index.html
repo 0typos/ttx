@@ -280,7 +280,7 @@
                         <button class="icon text-toggle" type="button" data-whole="text" aria-pressed="true" aria-label="Show plain text">Text</button>
                         <button class="icon text-toggle" type="button" data-whole="styled" aria-pressed="false" aria-label="Show as displayed, with colours">ansi</button>
                         <button class="icon text-toggle" type="button" data-whole="raw" aria-pressed="false" aria-label="Show decoded output with control symbols">raw</button>
-                        <button id="whole-inspect" class="icon text-toggle" type="button" aria-haspopup="dialog" aria-label="Inspect Unicode and original bytes">Inspect</button>
+                        <button id="whole-inspect" class="icon text-toggle" type="button" aria-haspopup="dialog" aria-label="Hex and code points">Hex</button>
                         <button id="whole-copy" class="icon text-toggle" type="button" aria-label="Copy what is shown">copy</button>
                       </div>
                       <pre id="whole-text" class="command-output"></pre>
@@ -561,7 +561,7 @@
             <button class="icon text-toggle text-view" type="button" aria-pressed="true" aria-label="Show plain text" hidden>Text</button>
             <button class="icon text-toggle styled-view" type="button" aria-pressed="false" aria-label="Show as displayed, with colours" hidden>ansi</button>
             <button class="icon text-toggle raw-view" type="button" aria-pressed="false" aria-label="Show decoded output with control symbols" hidden>raw</button>
-            <button class="icon text-toggle inspect-toggle" type="button" aria-haspopup="dialog" aria-label="Inspect Unicode and original bytes" hidden>Inspect</button>
+            <button class="icon text-toggle inspect-toggle" type="button" aria-haspopup="dialog" aria-label="Hex and code points" hidden>Hex</button>
             <div class="screen-actions">
               <button class="icon play-command" type="button" aria-label="Replay from here"><svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l8 5-8 5z"/></svg></button>
               <button class="icon open-session" type="button" aria-label="Open session"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h4v4M13 3L7 9M11 9.5V13H3V5h3.5"/></svg></button>
@@ -578,13 +578,13 @@
   </div>
 </main>
 <div id="row-menu" popover role="menu" aria-label="Actions"></div>
-<dialog id="inspect-output" aria-labelledby="inspect-title">
+<dialog id="inspect-output" aria-labelledby="inspect-title" aria-describedby="inspect-note">
   <header><h2 id="inspect-title">Inspect output</h2>
     <form method="dialog"><button class="secondary" autofocus>Close</button></form>
   </header>
   <div class="toolbar" role="group" aria-label="Inspection format">
-    <button id="inspect-unicode" type="button" class="secondary" aria-pressed="true">Unicode</button>
     <button id="inspect-hex" type="button" class="secondary" aria-pressed="false">Hex</button>
+    <button id="inspect-unicode" type="button" class="secondary" aria-pressed="false">Code points</button>
     <button id="inspect-copy" type="button" class="secondary" hidden>Copy hex</button>
   </div>
   <p id="inspect-note" class="meta" role="status"></p>

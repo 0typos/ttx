@@ -1344,12 +1344,17 @@ can occupy two columns. **ANSI** keeps colours and styling. Scroll sideways to
 read long lines. **Raw** shows the decoded stream before edits with visible
 control characters, such as `␛` for Escape and `␍` for carriage return.
 
-Use **Inspect → Unicode** to see individual graphemes, their expected widths
-and code points, including invisible characters. **Inspect → Hex** reads up to
-the first 64 KiB of retained output before UTF-8 decoding. It starts at the
-beginning even when viewing a tail. Gaps are marked and offsets count retained
-bytes. For pipes, stdout comes first, then stderr. If a command's boundaries
-are approximate, inspect the whole terminal for bytes instead.
+Choose **Hex** beside **Raw** to see up to the first 64 KiB of retained
+output before UTF-8 decoding. Hex starts at the beginning even when viewing
+a tail. Gaps are marked and offsets count retained bytes. For pipes, stdout
+comes first, then stderr. If the command boundaries are approximate, choose
+**Terminal hex** to read bytes from the start of the session.
+
+Inside the viewer, **Code points** shows graphemes, their expected terminal
+widths and Unicode code points, including invisible characters. It uses the
+decoded preview before cursor edits. For an estimated command, **Command
+code points** always uses that command's preview. Switching back to Hex
+reuses the bytes already loaded until you close the viewer.
 
 Use **Replay output** under the session name for full-screen programs, timing and
 resizes. A paused replay skips initial silence to show the first text.

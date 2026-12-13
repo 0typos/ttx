@@ -2555,7 +2555,7 @@ async function loadWhole(fresh = false) {
     label("whole-size", `· ${size(bytes)}${cut ? "+" : ""} decoded output`);
     label("whole-status", [
       !whole.raw && !cut ? Transcript.noOutput(whole.live)
-        : !Transcript.visible(whole.text) ? Transcript.blankReason(whole.raw) + " Choose Raw or Inspect to examine the stream." : "",
+        : !Transcript.visible(whole.text) ? Transcript.blankReason(whole.raw) + " Choose Raw or Hex to examine the stream." : "",
       notice,
       cut ? "Partial preview · showing the beginning. Use replay or export for the rest." : "",
       /\x1b\[\?(?:1049|1047|47)h/.test(whole.raw) ? "Full-screen program. Use Replay to see its screens." : "",
@@ -3119,24 +3119,33 @@ inspector.addEventListener("close", () => { if (!inspector.open) clearInspection
 function inspectOutput(raw, recording, command = null, exact = true, tail = false) {
   clearInspection();
   inspection = { raw, recording, command, exact, tail, starts: [0] };
-  label("inspect-title", command === null ? "Terminal output" : "Command output");
-  byId("inspect-hex").disabled = !exact;
-  showUnicode();
+  label("inspect-hex", exact ? "Hex" : "Terminal hex");
+  label("inspect-unicode", exact ? "Code points" : "Command code points");
+  if (exact) showHex();
+  else {
+    // Only an explicit choice of Terminal hex may widen the scope of a command.
+    inspectionMode(null);
+    label("inspect-note", "No exact byte range for this command. Terminal hex starts at the beginning of the session. Code points use the command preview.");
+  }
   inspector.showModal();
 }
 
-function inspectionMode(hex) {
+function inspectionMode(mode) {
   inspection.read?.abort();
-  byId("inspect-unicode").setAttribute("aria-pressed", String(!hex));
+  const hex = mode === "hex", unicode = mode === "unicode";
+  const terminal = inspection.command === null || (hex && !inspection.exact);
+  label("inspect-title", terminal ? "Terminal output" : "Command output");
+  byId("inspect-unicode").setAttribute("aria-pressed", String(unicode));
   byId("inspect-hex").setAttribute("aria-pressed", String(hex));
-  byId("inspect-pages").hidden = byId("code-points").hidden = hex;
+  byId("inspect-scroll").hidden = mode === null;
+  byId("inspect-pages").hidden = byId("code-points").hidden = !unicode;
   byId("byte-dump").hidden = !hex;
   byId("inspect-copy").hidden = true;
   byId("inspect-scroll").scrollTo(0, 0);
 }
 
 function showUnicode() {
-  inspectionMode(false);
+  inspectionMode("unicode");
   const { raw, starts, exact, tail } = inspection;
   const { rows, next } = Transcript.unicodePage(raw, starts.at(-1));
   inspection.next = next;
@@ -3146,42 +3155,46 @@ function showUnicode() {
     const row = body.insertRow();
     for (const value of [display, size, codes]) row.insertCell().textContent = value;
   }
-  label("inspect-note", (tail ? "Decoded tail" : "Decoded preview") + " · before cursor edits. "
-    + (exact ? "Cells show the expected terminal width." : "Hex needs exact command boundaries. Inspect the session for bytes."));
+  const source = !exact ? "Estimated command output" : tail ? "Decoded tail" : "Decoded preview";
+  label("inspect-note", source + " · before cursor edits. Cells show the expected terminal width.");
   label("inspect-page", "Page " + starts.length);
   byId("inspect-prev").disabled = starts.length === 1;
   byId("inspect-next").disabled = next >= raw.length;
+  byId("inspect-pages").hidden = starts.length === 1 && next >= raw.length;
 }
 byId("inspect-unicode").onclick = showUnicode;
 byId("inspect-prev").onclick = () => { inspection.starts.pop(); showUnicode(); };
 byId("inspect-next").onclick = () => { inspection.starts.push(inspection.next); showUnicode(); };
 byId("inspect-copy").onclick = event => copy(event.currentTarget, byId("byte-dump").textContent);
 
-byId("inspect-hex").onclick = async () => {
-  if (!inspection?.exact) return;
-  inspectionMode(true);
-  const { recording, command, tail } = inspection;
+byId("inspect-hex").onclick = showHex;
+async function showHex() {
+  inspectionMode("hex");
+  const { recording, command, exact, tail } = inspection;
   inspection.read = new AbortController();
   const { signal } = inspection.read;
-  const params = new URLSearchParams({ inspect_bytes: "true" });
-  if (command !== null) params.set("command", command);
-  label("byte-dump", "");
-  label("inspect-note", "Loading up to 64 KiB of original output…");
   try {
-    const preview = await api(`${replayPath(recording)}?${params}`, { signal });
-    if (signal.aborted) return;
-    const { bytes, text } = Transcript.hexDump(preview);
-    label("inspect-note", (preview.cut ? "First " : "") + bytes.toLocaleString() + " retained bytes · hexadecimal offsets."
-      + (tail ? " Hex starts at the beginning." : ""));
+    // A successful read belongs to this dialog only. Switching formats keeps the same bytes.
+    if (!inspection.dump) {
+      const params = new URLSearchParams({ inspect_bytes: "true" });
+      if (exact && command !== null) params.set("command", command);
+      label("inspect-note", "Loading up to 64 KiB of original output…");
+      const preview = await api(`${replayPath(recording)}?${params}`, { signal });
+      if (signal.aborted) return;
+      inspection.dump = { ...Transcript.hexDump(preview), cut: preview.cut };
+    }
+    const { bytes, text, cut } = inspection.dump;
+    label("inspect-note", (cut ? "First " : "") + bytes.toLocaleString() + " retained bytes · hexadecimal offsets."
+      + (exact && tail ? " Hex starts at the beginning." : ""));
     label("byte-dump", text || "No retained output bytes.");
     byId("inspect-copy").hidden = !text;
   } catch (error) {
     if (signal.aborted) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
-    label("inspect-note", error.status === 429 ? "The server is busy. Choose Hex to retry."
+    label("inspect-note", error.status === 429 ? "The server is busy. Select the hex view to retry."
       : "Original bytes unavailable. Check that the recording is retained and the exporter supports Hex.");
   }
-};
+}
 
 // Which of the lines cut for a command are its own output. The line it was typed at is the one
 // ending in the command: `typed` where the cut found it, else looked for near the top. What comes
@@ -3468,7 +3481,7 @@ async function loadPiped(panel, tail = false) {
     const notices = [evidence?.note];
     if (!panel.raw) notices.push(item.output_bytes === 0 ? "This command wrote nothing."
       : "No retained output bytes are available for this command.");
-    else if (!Transcript.visible(panel.full)) notices.push(Transcript.blankReason(panel.raw) + " Choose Raw or Inspect.");
+    else if (!Transcript.visible(panel.full)) notices.push(Transcript.blankReason(panel.raw) + " Choose Raw or Hex.");
     if (found.cut) {
       notices.push(`Partial preview · showing the ${tail ? "end" : "beginning"} of retained output. Export for the full recording.`);
       tools.hidden = false;
@@ -3576,7 +3589,7 @@ async function loadFullOutput(panel) {
     }
     if (/\x1b\[\?(?:1049|1047|47)h/.test(found.raw)) {
       status.textContent = panel.text?.trim() ? "Full-screen program · showing its indexed screen. Use Replay for the rest."
-        : "Full-screen program. Use Replay for the screen or Inspect for the output stream.";
+        : "Full-screen program. Use Replay for the screen or Raw for the output stream.";
       panel.source = "The index's screen preview";
       if (note) status.textContent += " " + note;
       panel.screen = true;
@@ -3587,7 +3600,7 @@ async function loadFullOutput(panel) {
     showOutput(panel, panel.full);
     const empty = !panel.raw ? item.output_bytes === 0 ? "This command printed nothing." : "No output could be isolated for this command."
       : Transcript.visible(panel.shown) ? "" : Transcript.visible(panel.full) ? "Only the prompt or command echo is visible. Choose Raw to check the stream."
-        : Transcript.blankReason(panel.raw) + " Choose Raw or Inspect.";
+        : Transcript.blankReason(panel.raw) + " Choose Raw or Hex.";
     status.textContent = [empty, note, found.cut || found.raw.length > outputLimit
       ? "Partial preview · showing the beginning. Use replay or export for the rest." : ""].filter(Boolean).join(" ");
   } catch (error) {

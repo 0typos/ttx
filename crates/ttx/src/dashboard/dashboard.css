@@ -660,7 +660,9 @@ details.fold > summary:hover, .rail-heading:hover { color: var(--ink); }
 #inspect-output [aria-pressed=true] { background: var(--cyan); color: var(--base); }
 #inspect-copy { margin-inline-start: auto; }
 #inspect-note { margin-block: .6rem; }
-#inspect-scroll { overflow: auto; block-size: min(53dvh, 31rem); background: var(--base); border: 1px solid var(--stroke); }
+#inspect-scroll { overflow: auto; max-block-size: min(53dvh, 31rem); background: var(--base); border: 1px solid var(--stroke); }
+/* Keep the paging buttons still on a short final page. */
+#inspect-scroll:has(+ #inspect-pages:not([hidden])) { block-size: min(53dvh, 31rem); }
 #code-points { width: 100%; border-collapse: collapse; table-layout: fixed; font: .8rem var(--mono); }
 #code-points th { position: sticky; top: 0; background: var(--raised); color: var(--muted); text-align: start; font: 600 .75rem system-ui; }
 #code-points th:first-child { width: 31%; }
@@ -669,7 +671,7 @@ details.fold > summary:hover, .rail-heading:hover { color: var(--ink); }
 #code-points td:first-child { white-space: pre-wrap; unicode-bidi: isolate; }
 #code-points td:nth-child(2) { color: var(--muted); }
 #code-points td:last-child { color: var(--cyan); }
-#byte-dump { margin: 0; padding: .5rem; font-size: clamp(.68rem, 2.6vw, .86rem); line-height: 1.55; white-space: pre; }
+#byte-dump { margin: 0; padding: .5rem; font-size: clamp(.73rem, 3vw, .86rem); line-height: 1.55; white-space: pre; }
 #key-dialog { inline-size: min(46rem, 94vw); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--stroke); border-radius: .4rem; }
 #key-dialog::backdrop { background: rgb(0 0 0 / .55); }
 #key-dialog header { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
