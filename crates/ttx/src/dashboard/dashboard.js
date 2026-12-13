@@ -96,7 +96,7 @@ function remember() {
 // The control that goes between the session picked and those followed says which is in view.
 function renderViewing() {
   for (const control of byId("viewing").querySelectorAll("[data-view]")) control.setAttribute("aria-pressed", String(control.dataset.view === viewing));
-  byId("viewing").querySelector('[data-view="peek"]').textContent = sets.peek.length ? "Selected session" : "Overview";
+  byId("viewing").querySelector('[data-view="peek"]').textContent = sets.peek.length ? "Selected" : "Overview";
   byId("back-latest").hidden = viewing !== "peek" || !sets.peek.length;
   byId("empty-following").hidden = viewing !== "follow" || sets.follow.length > 0;
   byId("session-placeholder").hidden = viewing !== "peek" || sets.peek.length > 0;
@@ -1033,7 +1033,7 @@ async function refreshGroups() {
 }
 
 // What ttx and the viewer have added to the one open session: its kind and state beside its name,
-// a line of facts and its marks and tags under it, and the whole of it in a fold. `metaId` is the
+// a line of facts, and separate folds for marks and session details. `metaId` is the
 // key its tags are kept under.
 let metaId = null;
 let metaSnapshot = "";
@@ -1069,7 +1069,7 @@ function renderMeta() {
     listed.created_ms == null ? null : going ? `since ${ran(listed.created_ms)}` : listed.ended_ms > listed.created_ms ? `ran ${span(listed.ended_ms - listed.created_ms)}` : null,
     listed.commands == null ? null : count(listed.commands, "command"),
     listed.bytes ? `${size(listed.bytes)} log including metadata${isRun(listed) ? " · output kept separately" : ""}` : null,
-    !latest ? null : due ? `kept until ${due}` : maxAge === "0" ? "kept while its kind has room" : `kept ${age(maxAge)} after its last write`,
+    due ? `kept until ${due}` : null,
   ].filter(Boolean).join(" · "));
   const mine = tagsOf(metaId).filter(tag => tag !== HIDE && tag !== HIGHLIGHT);
   // The tags are dealt again only when they change: a session still running redraws the rest each second.
@@ -1120,6 +1120,8 @@ function renderMeta() {
   byId("about-tree").hidden = processView !== "tree";
   for (const choice of byId("process-view").children) choice.setAttribute("aria-pressed", String(choice.dataset.process === processView));
   label("about-process-note", going ? "" : "Process ids and command lines are read while a session runs. They are not recorded once it has ended.");
+  const mark = hasTag(metaId, HIGHLIGHT) ? "★" : hasTag(metaId, HIDE) ? "hidden" : "";
+  label("mark-summary", `${mark ? ` · ${mark}` : ""}${mine.length ? ` · ${mine.length}` : ""}`);
   label("about-tags", mine.join(", ") || "None.");
   // Groups last as long as their sessions run: a running `ttx shell` is asked for its own.
   const running = Boolean(live) && metaId.startsWith("owned/");
@@ -2390,14 +2392,13 @@ function heading() {
   }
   showControl();
   showDelete();
-  // Commands without a terminal have no output to follow and no prompt to show.
-  const bare = watched.length > 0 && watched.every(terminal => terminal.recording?.startsWith("runs/"));
-  for (const control of byId("terminal-detail").querySelectorAll(".prompts, #replay-open")) control.hidden = bare;
   // Any signed-in viewer may name a session. Its label is plain text until the pencil is pressed,
   // and a field opened for one session does not stay open on the next.
   const form = byId("label-form");
   if (form.dataset.recording !== (watched[0]?.recording ?? "")) {
     form.dataset.recording = watched[0]?.recording ?? "";
+    byId("session-meta").open = byId("about").open = false;
+    byId("tag-input").value = "";
     editLabel(false);
     label("label-status", "");
   }
@@ -2589,6 +2590,13 @@ byId("whole-copy").addEventListener("click", event => copy(event.currentTarget, 
 function renderTape() {
   showWhole();
   const rows = tapeRows();
+  const loaded = tapeFilters?.active() ? tapeRows(true).length : rows.length;
+  const more = watched.some(({ page }) => page?.more());
+
+  // Keep the filter editor reachable even when its rules exclude every command.
+  byId("command-tools").hidden = loaded < 2 && !more && !filterSets.tape?.length
+    && !watched.some(({ recording }) => castLive(recording));
+  byId("older-terminal").hidden = !more;
   const snapshot = JSON.stringify([rows, watched.map(terminal => terminal.title)]);
   if (snapshot !== tapeSnapshot) commandEntries("terminal-commands", rows, true);
   tapeSnapshot = snapshot;
@@ -2607,8 +2615,6 @@ function renderTape() {
       pane.scrollTop = top > pane.clientHeight / 2 ? top : 0;
     }
   }
-  byId("older-terminal").hidden = !watched.some(({ page }) => page?.more());
-  const loaded = tapeFilters?.active() ? tapeRows(true).length : rows.length;
   tapeFilters?.note(tapeFilters.active() ? `${rows.length} of ${count(loaded, "loaded command")}` : "");
   label("terminal-history-status", watched.map(({ page }) => page?.note).find(Boolean)
     ?? (rows.length || watched.some(({ page }) => !page?.loaded) ? ""
@@ -4415,7 +4421,7 @@ function setReplay({ explicit = false, ...change } = {}) {
   // A run has nothing to replay: with only runs open, the replay is not offered.
   const bare = watched.length > 0 && watched.every(terminal => terminal.recording?.startsWith("runs/"));
   toggle.hidden = pinned || open || bare;
-  pane.hidden = bare;
+  byId("replay-open").hidden = pane.hidden = bare;
   toggle.setAttribute("aria-expanded", String(open));
   if (inside && pane.inert) toggle.focus({ preventScroll: true });
   if (pane.inert) {
@@ -4958,6 +4964,11 @@ tapeFilters = filterPanel({
     }
     tapeSnapshot = "";
     renderTape();
+
+    // Removing the last rule can also remove the editor from the tab order.
+    if (byId("command-tools").hidden) {
+      (byId("terminal-commands").querySelector("summary.command-head") ?? byId("terminal-detail-title")).focus();
+    }
   },
 });
 byId("replay-pin").addEventListener("click", () => setReplay({ pinned: !replayDock.pinned, open: true }));

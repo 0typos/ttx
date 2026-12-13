@@ -126,7 +126,7 @@
       <h1 id="session-title" class="visually-hidden" tabindex="-1">Terminal sessions</h1>
         <div class="workspace">
           <div id="viewing" class="filter-mode viewing" role="group" aria-label="What is in view">
-            <button type="button" id="back-latest" hidden>← Latest commands</button>
+            <button type="button" id="back-latest" hidden>← Latest<span> commands</span></button>
             <button type="button" data-view="peek" aria-pressed="true">Overview</button>
             <button type="button" data-view="follow" aria-pressed="false">Following <span id="viewing-count"></span></button>
             <kbd title="Go between the selected session and those followed">f</kbd>
@@ -161,7 +161,7 @@
           </section>
           <section id="terminal-detail" aria-labelledby="terminal-detail-title" hidden>
             <div class="session-heading">
-              <div>
+              <div class="session-info">
                 <div class="session-top">
                   <h2 id="terminal-detail-title" tabindex="-1"></h2>
                   <form id="label-form" class="label-form" hidden>
@@ -174,13 +174,20 @@
                   <span id="label-status" class="meta" role="status"></span>
                 </div>
                 <p id="session-facts" class="session-facts"></p>
-                <div id="session-meta" class="session-meta" hidden>
-                  <span class="session-marks"><button id="mark-highlight" class="secondary" type="button" aria-pressed="false">★ Star</button><button id="mark-hide" class="secondary" type="button" aria-pressed="false">Hide</button></span>
-                  <ul id="meta-tags" aria-label="Tags"></ul>
-                  <form id="tag-form"><input id="tag-input" type="text" maxlength="64" placeholder="+ tag" aria-label="Add a tag" list="tag-names" autocomplete="off" spellcheck="false"><datalist id="tag-names"></datalist></form>
+                <div class="tape-tools session-play">
+                  <button id="replay-open" class="secondary" type="button" title="Open the replay and play everything this terminal showed, from its start (\)">▶ Replay output</button>
+                  <button class="follow secondary" type="button" aria-pressed="false" title="Open the newest running command and stream its output">Follow live output</button>
                 </div>
+                <details id="session-meta" hidden>
+                  <summary class="meta">Marks and tags<span id="mark-summary"></span></summary>
+                  <div class="session-meta">
+                    <span class="session-marks"><button id="mark-highlight" class="secondary" type="button" aria-pressed="false">★ Star</button><button id="mark-hide" class="secondary" type="button" aria-pressed="false">Hide</button></span>
+                    <ul id="meta-tags" aria-label="Tags"></ul>
+                    <form id="tag-form"><input id="tag-input" type="text" maxlength="64" placeholder="+ tag" aria-label="Add a tag" list="tag-names" autocomplete="off" spellcheck="false"><datalist id="tag-names"></datalist></form>
+                  </div>
+                </details>
                 <details id="about" hidden>
-                  <summary class="meta">About this session</summary>
+                  <summary class="meta">About<span> this session</span></summary>
                   <div class="about-two">
                     <section>
                       <h3>Identity</h3>
@@ -245,7 +252,7 @@
             <div class="session-body">
               <div class="tape-column">
                 <div id="pulse" class="pulse" aria-hidden="true"></div>
-                <div class="tape-bar">
+                <div id="command-tools" class="tape-bar" hidden>
                   <div class="filters" role="group" aria-label="Filter loaded commands">
                     <button type="button" data-filter="all" aria-pressed="true">All <span></span></button>
                     <button type="button" data-filter="fail" aria-pressed="false">Failed <span></span></button>
@@ -261,13 +268,9 @@
                       <option value="session">By session</option>
                       <option value="process">By process</option>
                     </select></label>
-                    <button class="follow secondary" type="button" aria-pressed="false" title="Open the newest running command and stream its output">Follow live output</button>
-                    <button class="prompts secondary" type="button" aria-pressed="false" title="Show the shell's prompt in command outputs">Show prompt</button>
-                    <button id="replay-open" class="secondary" type="button" title="Open the replay and play everything this terminal showed, from its start (\)">▶ Replay output</button>
                   </div>
-                  <p class="meta keys"><kbd>j</kbd><kbd>k</kbd> move · <kbd>o</kbd> open · <kbd>c</kbd> close · <kbd>/</kbd> search · <kbd>`</kbd> sessions · <kbd>?</kbd> help</p>
+                  <div id="tape-filters"></div>
                 </div>
-                <div id="tape-filters"></div>
                 <div class="tape-scroll">
                   <details id="whole-output" class="fold" hidden>
                     <summary>All output as text <span id="whole-size"></span></summary>
@@ -543,10 +546,9 @@
     <template id="output-template">
       <div class="command-body">
         <details class="command-facts">
-          <summary class="meta">Metadata</summary>
+          <summary class="meta">Metadata · <span class="output-evidence"></span></summary>
           <dl class="facts"></dl>
         </details>
-        <p class="output-evidence meta"></p>
         <p class="command-status meta" role="status">Loading…</p>
         <div class="preview-tools toolbar" hidden>
           <button type="button" class="secondary preview-side">Show tail</button>
@@ -555,16 +557,18 @@
         </div>
         <div class="command-screen">
           <div class="screen-tools">
-            <button class="icon text-toggle prompt-toggle" type="button" aria-pressed="false" aria-label="Show the shell's prompt in outputs" hidden>ps1</button>
+            <button class="icon text-toggle prompt-toggle" type="button" aria-pressed="false" aria-label="Show the shell's prompt in outputs" hidden>Prompt</button>
             <button class="icon text-toggle text-view" type="button" aria-pressed="true" aria-label="Show plain text" hidden>Text</button>
             <button class="icon text-toggle styled-view" type="button" aria-pressed="false" aria-label="Show as displayed, with colours" hidden>ansi</button>
             <button class="icon text-toggle raw-view" type="button" aria-pressed="false" aria-label="Show decoded output with control symbols" hidden>raw</button>
             <button class="icon text-toggle inspect-toggle" type="button" aria-haspopup="dialog" aria-label="Inspect Unicode and original bytes" hidden>Inspect</button>
-            <button class="icon play-command" type="button" aria-label="Replay from here"><svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l8 5-8 5z"/></svg></button>
-            <button class="icon open-session" type="button" aria-label="Open session"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h4v4M13 3L7 9M11 9.5V13H3V5h3.5"/></svg></button>
-            <button class="icon copy-command" type="button" aria-label="Copy command" data-copy="command"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4l4 4-4 4M9 12h4"/></svg></button>
-            <button class="icon copy-output" type="button" aria-label="Copy visible text" data-copy="output" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 5V3H13v7.5h-2M3 5.5h7.5V13H3z"/></svg></button>
-            <button class="icon copy-export" type="button" aria-label="Copy export command" data-copy="export" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8M5 7l3 3 3-3M3 13h10"/></svg></button>
+            <div class="screen-actions">
+              <button class="icon play-command" type="button" aria-label="Replay from here"><svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l8 5-8 5z"/></svg></button>
+              <button class="icon open-session" type="button" aria-label="Open session"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h4v4M13 3L7 9M11 9.5V13H3V5h3.5"/></svg></button>
+              <button class="icon copy-command" type="button" aria-label="Copy command" data-copy="command"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4l4 4-4 4M9 12h4"/></svg></button>
+              <button class="icon copy-output" type="button" aria-label="Copy visible text" data-copy="output" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 5V3H13v7.5h-2M3 5.5h7.5V13H3z"/></svg></button>
+              <button class="icon copy-export" type="button" aria-label="Copy export command" data-copy="export" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8M5 7l3 3 3-3M3 13h10"/></svg></button>
+            </div>
           </div>
           <pre class="command-output"></pre>
         </div>

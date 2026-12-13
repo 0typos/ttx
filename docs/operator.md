@@ -1225,11 +1225,12 @@ characters of its id (the random part, which tells ids apart) with
 leaves it, and an empty name removes it. Beside the name are its kind
 (**shell**, **exec**, **pty** or **piped**) and whether it is **live**,
 **paused**, **running** or **ended**, then a button that copies its whole id. Under
-that is one line of facts: the shell or what started it, what is in front,
-since when or for how long, its commands, its output and how long it is
-kept. Then **Star** and **Hide**, and its tags (click one to remove it,
-type in **+ tag** to add one). There is no close button: Escape in the main
-view closes the selected session, and so does a click on it in the list.
+the name you can see what started the session, the foreground program,
+the start time or duration, the command count, log size and any estimated
+expiry date. Open **Marks and tags** under the name to **Star** or
+**Hide** the session, add a tag with **+ tag** or remove one by clicking
+it. Press Escape in the main view or click the selected session again in
+the list to close it.
 
 **About this session** unfolds the rest in groups: Identity (name, id, the
 key it is stored under, each copied by a click, owner, and its terminal or
@@ -1258,10 +1259,13 @@ session's commands, the first is. A session opens the first listed command
 with a positive output byte count, or the first command when no such count
 is available. A positive count appears beside the duration. Each line carries its exit state,
 duration, and start time, and expands to show captured output up to 4 MiB,
-including supported terminal colors. Use the prompt toggle to show the
-shell prompt when available. **Filters** narrow the commands
-already loaded in the tape (see Filters below). A
-short indexed preview stands in while that loads, and for full-screen
+including supported terminal colors. Use **Prompt** beside **Text** to show
+or hide shell prompts across commands where available. **Filters** narrow
+the commands already loaded in the tape. For a finished recording with
+fewer than two commands, the sort and filter controls stay out of the way
+unless there are filter rules or more pages to load.
+
+A short indexed preview stands in while the output loads, and for full-screen
 programs and commands still running. Commands found without shell
 integration cannot be exported alone, so their output is cut from the
 session recording after the command's echoed line. When that line is
@@ -1347,7 +1351,7 @@ beginning even when viewing a tail. Gaps are marked and offsets count retained
 bytes. For pipes, stdout comes first, then stderr. If a command's boundaries
 are approximate, inspect the whole terminal for bytes instead.
 
-Use **Replay output** beside the sort for full-screen programs, timing and
+Use **Replay output** under the session name for full-screen programs, timing and
 resizes. A paused replay skips initial silence to show the first text.
 
 The replay takes the right third of an open session. Its **Size**

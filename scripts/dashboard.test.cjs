@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { chromium } = require("playwright-core");
 
-function fixture(empty = false) {
+function fixture({ empty = false, multiple = false }) {
   sessionStorage.setItem("ttx-access", "fixture");
   const now = Date.now();
   const recording = "0195a83d-678b-7043-87ac-000000254102";
@@ -18,6 +18,11 @@ function fixture(empty = false) {
     sessionStorage.removeItem("ttx-open");
   }
   const commands = empty ? [] : [item];
+  if (multiple) {
+    commands.push({ ...item, id: "c2", command: "make clean", exit: 1,
+      started_ms: now - 7000, started_ns: String(BigInt(now - 7000) * 1000000n), ended_ms: now - 6500 });
+    row.commands = commands.length;
+  }
   const report = { history: true, sessions: [], commands, running: [], notices: [],
     storage: { data_dir: "/fixture", level: "pipes", raw_bytes: "12345", text_bytes: "456", raw_cap_bytes: "102400", text_cap_bytes: "409600" } };
   window.WebSocket = class extends EventTarget {
@@ -35,19 +40,19 @@ function fixture(empty = false) {
       return new Response(JSON.stringify({ version: 2, width: 80, height: 24, ttx_start_ms: now - 7000 }) + '\n[1,"o","é 東京 👩‍💻"]\n');
     }
     const result = { status: report, recordings: { recordings: [row], limit: 100 }, history: { commands },
-      commands: item, groups: { groups: [] }, access: { keys: [], tokens: [], rules: [] }, search: { hits: [] } };
+      commands: commands.find(c => c.id === url.split("/")[3]) ?? item, groups: { groups: [] }, access: { keys: [], tokens: [], rules: [] }, search: { hits: [] } };
     return Response.json(result[endpoint] ?? {});
   };
 }
 
-async function dashboard(t, empty = false) {
+async function dashboard(t, options = {}) {
   const browser = await chromium.launch({ executablePath: process.env.CHROME || "/usr/bin/google-chrome", args: ["--disable-background-networking"] });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   page.setDefaultTimeout(6000);
-  await page.addInitScript(fixture, empty);
+  await page.addInitScript(fixture, options);
   await page.route("**/*", route => {
     const file = new URL(route.request().url()).pathname.slice(1) || "index.html";
     const player = { "player.js": "asciinema-player.min.js", "player.css": "asciinema-player.css" }[file];
@@ -251,8 +256,69 @@ test("the dashboard keeps the transcript independent and binds confirmation to o
   assert.deepEqual(errors, []);
 });
 
+test("a pinned replay leaves command names readable beside the open session list", async t => {
+  const { page, errors } = await dashboard(t, { multiple: true });
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await page.goto("http://127.0.0.1/");
+  await selectRecording(page);
+  await page.locator("#replay-open").click();
+  await page.locator("#replay-pin").click();
+  await page.locator("#replay .ap-term").waitFor();
+  const session = page.locator("#terminal-detail");
+  const names = session.locator(".command-name");
+  assert.ok(await names.first().evaluate(el => el.clientHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight))),
+    "a short command should fit on one line even in a narrow pane");
+  assert.ok(await session.locator(".tape-scroll").evaluate(el => el.scrollWidth <= el.clientWidth),
+    "reading the exit status should not require horizontal scrolling");
+  await session.getByLabel("Sort loaded commands").selectOption("oldest");
+  assert.equal(await names.first().textContent(), "make clean");
+  await session.locator(".command-head").filter({ hasText: "make test" }).click();
+  await session.getByRole("button", { name: "Failed 1" }).click();
+  assert.deepEqual(await session.locator(".command-name:visible").allTextContents(), ["make clean"]);
+  assert.deepEqual(errors, []);
+});
+
+test("an active command filter can be cleared even when it hides the only result", async t => {
+  const { page, errors } = await dashboard(t);
+  await page.addInitScript(() => localStorage.setItem("ttx-filters", JSON.stringify({
+    tape: [{ field: "command", op: "is", value: "another command" }],
+  })));
+  await page.goto("http://127.0.0.1/");
+  await selectRecording(page);
+  await page.getByText(/No loaded command passes/).waitFor();
+  await page.locator("#tape-filters").getByText(/^Filters/).click();
+  await page.getByRole("button", { name: /Remove condition 1/ }).press("Enter");
+  await page.locator("#terminal-commands .command-output").filter({ hasText: "東京" }).waitFor();
+  assert.equal(await page.locator("#terminal-commands .command-head").evaluate(el => el === document.activeElement), true);
+  assert.deepEqual(errors, []);
+});
+
+test("a short recording leaves at least half the phone screen for command output", async t => {
+  const { page, errors } = await dashboard(t);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("http://127.0.0.1/");
+  await page.locator("#drawer-toggle").click();
+  await selectRecording(page);
+  const session = page.locator("#terminal-detail");
+  const output = session.locator("#terminal-commands .command-output");
+  await output.filter({ hasText: "東京" }).waitFor();
+  assert.ok(await output.evaluate(el => el.getBoundingClientRect().top < innerHeight / 2));
+  assert.equal(await session.getByLabel("Sort loaded commands").isVisible(), false);
+  assert.equal(await session.getByLabel("Filter loaded commands").isVisible(), false);
+  assert.equal(await session.getByRole("button", { name: /show the shell's prompt/i }).count(), 1);
+  assert.equal(await session.getByText(/Cut by time/).isVisible(), true);
+  await session.getByText("Marks and tags").press("Enter");
+  await session.getByLabel("Add a tag").fill("build");
+  await session.getByLabel("Add a tag").press("Enter");
+  await session.getByRole("button", { name: "Remove the tag build" }).click();
+  await session.getByText("About this session").click();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  assert.ok(await output.evaluate(el => el.clientHeight > 0 && el.closest(".tape-scroll").clientHeight > 0));
+  assert.deepEqual(errors, []);
+});
+
 test("a 12 KiB log with no visible text explains why in both the transcript and replay", async t => {
-  const { page, errors } = await dashboard(t, true);
+  const { page, errors } = await dashboard(t, { empty: true });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.setViewportSize({ width: 390, height: 844 });
   for (const [kind, events, expected] of [
@@ -272,6 +338,9 @@ test("a 12 KiB log with no visible text explains why in both the transcript and 
     assert.equal(await page.evaluate(() => window.replayReads), 0);
     await selectRecording(page);
     await page.waitForFunction(() => byId("whole-status").textContent && byId("whole-status").textContent !== "Loading…");
+    assert.equal(await page.locator("#terminal-detail .tape-bar").isVisible(), false);
+    assert.equal(await page.locator("#tape-filters").isVisible(), false);
+    assert.equal(await page.locator("#replay-open").isVisible(), true);
     assert.match(await page.locator("#session-facts").textContent(), /12 KiB log including metadata/);
     assert.match(await page.locator("#whole-status").innerText(), expected, kind);
     assert.equal(await page.locator("#whole-inspect").isVisible(), kind === "cleared" || kind === "controls" || kind === "loss");
