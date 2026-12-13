@@ -382,10 +382,14 @@ summary { cursor: pointer; }
 .options { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .4rem .9rem; }
 .options dd { margin: 0; }
 .health-section { margin-top: .4rem; }
-/* A notice: what it is, when, then what it means and what to do, each on its own line. */
+/* One disclosure per kind, with the newest report first. */
 .notices { list-style: none; margin: 0; padding: 0; }
-.notices li { display: grid; gap: .15rem; padding-block: .5rem; border-block-start: 1px solid var(--stroke); font-size: .85rem; }
+.notices details { margin: 0; padding: 0; font-size: .85rem; overflow-wrap: anywhere; }
+.notices summary { padding-block: .65rem; color: var(--ink); }
+.notices summary .meta, .notices details > span { display: block; margin-inline-start: 1.1rem; }
+.notices details > span { margin-bottom: .45rem; }
 .notices .notice-title { font-weight: 700; }
+.notices .notice-action { color: var(--ink); }
 
 @media (prefers-reduced-motion: reduce) {
   .brand::after, .connection::before, .session-row-state::before { animation: none !important; }

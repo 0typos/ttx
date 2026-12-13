@@ -1822,6 +1822,15 @@ checks for exits when a watch is unavailable.
 
 Run `ttx capture notify` for capture-health notices. With a live `TTX_TOKEN` set, it
 also reports when preemption bars that token from taking another lock.
+**Storage → Health** groups reports by kind. Expand one for the individual
+messages, newest first. A single report can cover many events. Host counters
+alone cannot tell you which recording has a gap.
+
+After a suspension or clock adjustment, the daemon updates its wall-time
+projection when the offset changes by more than 10 ms. A `clock-offset`
+marker in the host log records the signed adjustment and the monotonic
+times bracketing its detection, in nanoseconds. Between samples the daemon
+uses the later of the two projections to avoid premature age-based expiry.
 
 `ttxd` creates its store with mode `0700`. An existing `--data-dir` must be
 owned by root and accessible only to root before `ttxd` starts.

@@ -365,7 +365,7 @@ const noticeKinds = {
   "retention-text-protected": { title: "Searchable text is above its limit",
     means: "The remaining text still has raw recordings or belongs to active sessions.",
     act: "Review raw retention and indexing progress. The next sweep will retry." },
-  "run-capacity": { title: "Some command starts were omitted",
+  "run-capacity": { title: "Some execution events were omitted",
     means: "A full run still has live writers. Their remaining output and exits take priority.",
     act: "Check for long-running background processes and repeated launches." },
   "retention-output": { routine: true, title: "Old command output removed",
@@ -436,35 +436,49 @@ function renderNotices(listed = notices, error = null) {
   notices = listed;
   const fresh = notices.filter(item => item.time_ms > noticesCleared);
   const cleared = notices.length - fresh.length;
-  // One entry a kind: how often, when last, and what it last said.
-  const kinds = new Map();
+  // The feed is newest first. One report can describe many lost events.
+  // Preserve the reported units and keep the count of reports separate.
+  const groups = new Map();
   for (const item of fresh) {
-    const seen = kinds.get(item.kind) ?? { kind: item.kind, times: 0, last: item };
-    // The daemon tells a kind once a minute, then how many more it held back: those count,
-    // and are not what the kind said.
-    const more = /^(\d+) more of the above in the last minute$/.exec(item.message);
-    seen.times += more ? Number(more[1]) : 1;
-    if (item.time_ms >= seen.last.time_ms) seen.last = item;
-    if (!more && item.time_ms >= (seen.said?.time_ms ?? 0)) seen.said = item;
-    kinds.set(item.kind, seen);
+    if (!groups.has(item.kind)) groups.set(item.kind, []);
+    groups.get(item.kind).push(item);
   }
-  const entry = ({ kind, times, last, said = last }) => {
+  const entries = [...groups.values()];
+  const routine = entries.filter(items => noticeKinds[items[0].kind]?.routine);
+  const real = entries.filter(items => !noticeKinds[items[0].kind]?.routine);
+  const asking = real.reduce((sum, items) => sum + items.length, 0);
+  const focused = document.activeElement?.closest(".notices details")?.dataset.kind;
+  const expanded = new Set([...document.querySelectorAll(".notices details[open]")].map(el => el.dataset.kind));
+  const entry = items => {
+    const { kind, message, time_ms } = items[0];
     const known = noticeKinds[kind];
     const line = (className, text) => Object.assign(document.createElement("span"), { className, textContent: text });
     const item = document.createElement("li");
-    item.append(line("notice-title", known?.title ?? said.message),
-      line("meta", `${times > 1 ? `${times} times, last ` : ""}${new Date(last.time_ms).toLocaleString()} · ${kind}`));
-    if (known) item.append(line("meta", `Last said: ${said.message}`), line("", `What it means: ${known.means}`), line("", `What to do: ${known.act}`));
+    const details = document.createElement("details");
+    details.dataset.kind = kind;
+    details.open = expanded.has(kind);
+    const summary = document.createElement("summary");
+    summary.append(line("notice-title", known?.title ?? message),
+      line("meta", `${count(items.length, "report")} · ${timestamp(time_ms)} · ${kind}`));
+    details.append(summary);
+    if (known) details.append(line("", known.means), line("notice-action", known.act));
+    if (kind === "byte-drop" || kind === "meta-drop") {
+      details.append(line("meta", "Host-wide. Check each recording for gaps. These totals cannot identify an affected terminal."));
+    }
+    for (const report of items) {
+      details.append(line("meta", `${timestamp(report.time_ms)} · ${report.message}`));
+    }
+    item.append(details);
     return item;
   };
-  const sorted = [...kinds.values()].sort((a, b) => b.last.time_ms - a.last.time_ms);
-  const routine = sorted.filter(seen => noticeKinds[seen.kind]?.routine);
-  const real = sorted.filter(seen => !noticeKinds[seen.kind]?.routine);
-  const asking = real.reduce((sum, seen) => sum + seen.times, 0);
   byId("notices").replaceChildren(...real.map(entry));
   byId("routine-notices").replaceChildren(...routine.map(entry));
+  if (focused) {
+    const current = [...document.querySelectorAll(".notices details")].find(el => el.dataset.kind === focused);
+    current?.querySelector("summary").focus({ preventScroll: true });
+  }
   byId("routine-fold").hidden = !routine.length;
-  label("routine-count", `· ${count(routine.reduce((sum, seen) => sum + seen.times, 0), "notice")}`);
+  label("routine-count", `· ${count(fresh.length - asking, "notice")}`);
   label("health-empty", error ?? (real.length ? "" : fresh.length ? "Nothing needs you: only routine notices." : cleared ? "No capture notices since you cleared them." : "No capture notices in this daemon run."));
   // The Storage tab counts what asks for someone, and so does the Health tab within it.
   byId("notice-count").firstElementChild.textContent = asking;

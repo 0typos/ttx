@@ -64,13 +64,28 @@ impl Clock {
 
     /// A suspend or a wall-clock step changes the offset. Retain the previous
     /// mapping for older events still queued when the change was detected.
-    fn sample(&mut self, mono: u64, wall: u64) {
+    fn sample(&mut self, mono: u64, wall: u64) -> Option<v1::Marker> {
+        let start = std::mem::replace(&mut self.sampled, mono);
         let offset = i128::from(wall) - i128::from(mono);
-        if offset.abs_diff(self.offset_ns) > 10_000_000 {
-            self.previous = Some((self.sampled, self.offset_ns));
-            self.offset_ns = offset;
+        let change = offset - self.offset_ns;
+        if change.abs() <= 10_000_000 {
+            return None;
         }
-        self.sampled = mono;
+
+        // Between samples the instant of the step is unknown. Prefer the later
+        // wall time so the uncertainty cannot age a recording out early.
+        let boundary = if change > 0 {
+            start
+        } else {
+            mono.saturating_sub(1)
+        };
+        self.previous = Some((boundary, self.offset_ns));
+        self.offset_ns = offset;
+        Some(v1::Marker {
+            kind: "clock-offset".into(),
+            reason: format!("change_ns={change:+} from_mono_ns={start} to_mono_ns={mono}"),
+            ..Default::default()
+        })
     }
 
     pub fn time(&self, mono_ns: u64) -> v1::Time {
@@ -675,12 +690,14 @@ impl Store {
     }
 
     /// A drain pass begins: the moment terminals written in it are seen at.
-    pub fn begin_pass(&mut self) {
+    pub fn begin_pass(&mut self) -> Option<v1::Marker> {
         self.pass_began = Instant::now();
         let mono = clock_ns(libc::CLOCK_MONOTONIC);
         let wall = clock_ns(libc::CLOCK_REALTIME);
         if clock_ns(libc::CLOCK_MONOTONIC).saturating_sub(mono) < 1_000_000 {
-            self.clock.sample(mono, wall);
+            self.clock.sample(mono, wall)
+        } else {
+            None
         }
     }
 
@@ -3659,11 +3676,24 @@ mod tests {
             previous: None,
         };
         let sleep = 28_800_000_000_000;
-        clock.sample(150, 350 + sleep);
+        assert!(clock.sample(110, 311).is_none());
+        let forward = clock.sample(150, 350 + sleep).expect("sleep marker");
+        assert_eq!(forward.kind, "clock-offset");
+        assert_eq!(
+            forward.reason,
+            format!("change_ns=+{sleep} from_mono_ns=110 to_mono_ns=150")
+        );
         assert_eq!(clock.time(99).unix_ns, 299);
         assert_eq!(clock.time(120).unix_ns, 320 + sleep);
-        clock.sample(200, 400);
+        let back = clock.sample(200, 400).expect("backward step");
+        assert_eq!(
+            back.reason,
+            format!("change_ns=-{sleep} from_mono_ns=150 to_mono_ns=200")
+        );
         assert_eq!(clock.time(150).unix_ns, 350 + sleep);
+        assert_eq!(clock.time(199).unix_ns, 399 + sleep);
+        assert_eq!(clock.time(200).unix_ns, 400);
+        assert!(clock.sample(201, 401).is_none());
         assert_eq!(clock.time(201).unix_ns, 401);
     }
 

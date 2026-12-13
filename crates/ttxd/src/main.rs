@@ -1501,7 +1501,9 @@ impl Daemon {
             self.health.emit(
                 "run-capacity",
                 skipped,
-                "Command starts omitted to preserve active writers at the per-user run limit",
+                &format!(
+                    "{skipped} execution events omitted at the run limit to preserve active writers"
+                ),
             );
         }
         if self.byte_drops > self.told_bytes {
@@ -1765,8 +1767,13 @@ fn drain(
     // A release that preceded a byte no newer than this cutoff has already
     // reserved a metadata record or incremented the loss counter.
     let frontier = monotonic_ns();
-    store.begin_pass();
+    let clock_change = store.begin_pass();
+
+    // A pending gap starts at the previous host frame, before the new clock marker.
     account_meta_loss(cap, store, &mut live, totals, meta_drops, untracked)?;
+    if let Some(marker) = clock_change {
+        stored(store, |s| s.marker(&marker, totals))?;
+    }
     store.args_lost([
         cap.stat(STAT_ARGS_DROP).context("read args drop counter")?,
         cap.stat(STAT_PRIVATE_FULL)

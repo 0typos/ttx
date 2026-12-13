@@ -120,6 +120,19 @@ test("the dashboard keeps the transcript independent and binds confirmation to o
   });
   for (const text of ["9 output bytes", "4 outside", "12345678901234567890", "sync unconfirmed"]) assert.ok(evidence.includes(text));
 
+  const incidents = await page.evaluate(() => {
+    const lost = { time_ms: 1000, kind: "byte-drop", message: "capture missed part or all of 9 terminal writes" };
+    const extra = { time_ms: 61000, kind: "byte-drop", message: "17 more of the above in the last minute" };
+    renderNotices([lost]);
+    byId("notices").querySelector("summary").click();
+    renderNotices([extra, lost]);
+    const list = byId("notices");
+    const open = list.querySelector("details[open]");
+    return { groups: list.children.length, reports: byId("health-count").firstElementChild.textContent,
+      evidence: ["Host-wide", "17 more", "9 terminal writes"].every(text => open?.textContent.includes(text)) };
+  });
+  assert.deepEqual(incidents, { groups: 1, reports: "2", evidence: true });
+
   const origins = await page.evaluate(() => {
     const run = { recording: "runs/1000/" + replay.recording, commands: 1, created_ms: Date.now(), label: "Unidentified job" };
     recordingRows = [run];
