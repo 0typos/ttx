@@ -87,6 +87,22 @@ impl Ghostty {
                 ffi::ghostty_terminal_set(g.term, opt, std::ptr::null())
             })?;
         }
+
+        // Set the reset default too. Applications can still disable grapheme
+        // mode via DECRST until the next full terminal reset (RIS).
+        let graphemes = ffi::GhosttyTerminalModeConfig {
+            mode: 2027,
+            value: true,
+        };
+
+        // SAFETY: MODE_DEFAULT copies this mode configuration on the call.
+        check("ghostty_terminal_set", unsafe {
+            ffi::ghostty_terminal_set(
+                g.term,
+                ffi::GHOSTTY_TERMINAL_OPT_MODE_DEFAULT,
+                (&raw const graphemes).cast(),
+            )
+        })?;
         Ok(g)
     }
 
@@ -616,6 +632,30 @@ mod tests {
             .map(|t| t.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn editing_preserves_columns_after_split_graphemes() {
+        for (glyph, over, expected) in [
+            ("e\u{301}", "\u{8}X", "X"),
+            ("界A", "\r12", "12A"),
+            ("👩‍💻Q", "\r12", "12Q"),
+            ("❤️Q", "\r12", "12Q"),
+            ("🇯🇵Q", "\r12", "12Q"),
+            ("👍🏽Q", "\r12", "12Q"),
+            ("\x1b[?2027l👩‍💻Q", "\r12", "12💻Q"),
+            ("\x1b[?2027l\x1bc👩‍💻Q", "\r12", "12Q"),
+        ] {
+            let mut terminal = Ghostty::new(80, 24).expect("terminal");
+            let mut out = Vec::new();
+            for byte in glyph.bytes().chain(over.bytes()) {
+                terminal
+                    .feed(&[byte], &mut out)
+                    .expect("one byte per frame");
+            }
+            terminal.finish(&mut out).expect("finish");
+            assert_eq!(all(&out, Kind::Screen), expected, "{glyph:?}");
+        }
     }
 
     #[test]

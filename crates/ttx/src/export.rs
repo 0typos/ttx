@@ -115,6 +115,7 @@ fn export_store(
         token: crate::client::optional_grant()?,
         offset,
         environment: false,
+        inspect_bytes: false,
     };
     crate::client::with_daemon(async move |mut client| {
         copy_cast(client.export_store(request).await?.into_inner(), out).await
@@ -126,6 +127,7 @@ fn export_command(recording: &str, id: Id, out: &mut impl Write) -> anyhow::Resu
     let request = ExportCommandRequest {
         recording: recording.to_owned(),
         command_id: id.to_bytes().into(),
+        inspect_bytes: false,
         token: crate::client::optional_grant()?,
     };
     crate::client::with_daemon(async move |mut client| {
@@ -165,7 +167,12 @@ pub fn command_child(args: &[String]) -> anyhow::Result<()> {
     let out = std::io::stdout();
     let mut out = io::BufWriter::new(out.lock());
     match (bounds, cid) {
-        (Some(bounds), _) => cast_command(Path::new(dir), bounds, &mut out)?,
+        (Some(bounds), _) => {
+            cast_command(Path::new(dir), bounds, BytePreview::requested(), &mut out)?
+        }
+        (None, Some(cid)) if BytePreview::requested() => {
+            BytePreview::piped(Path::new(dir), cid, &mut out)?
+        }
         (None, Some(cid)) => cast_piped(Path::new(dir), cid, &mut out)?,
         (None, None) => anyhow::bail!("command output bounds are unavailable"),
     }
@@ -284,15 +291,15 @@ fn snapshot(
 fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> {
     use ttx_log::piped::{self, Found, Kind};
     let gap = |n: u64| format!("\r\n[… {n} bytes not kept …]\r\n").into_bytes();
-    let lines = |data: &[u8]| -> Vec<u8> {
-        let mut out = Vec::with_capacity(data.len());
-        for (i, &b) in data.iter().enumerate() {
-            if b == b'\n' && (i == 0 || data[i - 1] != b'\r') {
-                out.push(b'\r');
-            }
-            out.push(b);
+    // Never join a partial character across streams, gaps or snapshot markers.
+    let finish_prefix = |prefix: &mut Vec<u8>, at, events: &mut Vec<(u64, Vec<u8>)>| {
+        if !prefix.is_empty() {
+            events.push((
+                at,
+                String::from_utf8_lossy(prefix).into_owned().into_bytes(),
+            ));
+            prefix.clear();
         }
-        out
     };
     let mut events: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut notes = Vec::new();
@@ -304,10 +311,16 @@ fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> 
                 kept = true;
                 let (parts, after) = p.parts();
                 let mut at = 0;
+                let mut prefix = Vec::new();
+                let mut cr = false;
                 for (r, bytes, missing) in parts {
                     // File repairs are timestamped at the end. Preserve offset
                     // order within each destination when merging both streams.
                     at = at.max(r.ts_unix_ns);
+                    if missing > 0 || r.kind == Kind::File {
+                        finish_prefix(&mut prefix, at, &mut events);
+                        cr = false;
+                    }
                     if missing > 0 {
                         events.push((at, gap(missing)));
                     }
@@ -321,11 +334,28 @@ fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> 
                             .into_bytes(),
                         ));
                     }
-                    events.push((at, lines(bytes)));
+
+                    // Complete UTF-8 in each destination before merging by time.
+                    let mut data = std::mem::take(&mut prefix);
+                    data.reserve(bytes.len());
+                    for &byte in bytes {
+                        if byte == b'\n' && !cr {
+                            data.push(b'\r');
+                        }
+                        cr = byte == b'\r';
+                        data.push(byte);
+                    }
+                    prefix = data.split_off(data.len() - incomplete_tail(&data));
+                    if !data.is_empty() {
+                        events.push((at, data));
+                    }
                     if r.kind == Kind::File {
+                        finish_prefix(&mut prefix, at, &mut events);
+                        cr = false;
                         events.push((at, b"\r\n[... end file snapshot ...]\r\n".to_vec()));
                     }
                 }
+                finish_prefix(&mut prefix, at, &mut events);
                 match &p.end {
                     Some(end) => {
                         if after > 0 {
@@ -380,12 +410,18 @@ fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> 
 
 /// Emit a strict clip. Offsets are frame boundaries and bytes are half-open
 /// positions inside the decoded output payloads at those boundaries.
-fn cast_command(dir: &Path, bounds: OutputBounds, out: &mut impl Write) -> anyhow::Result<()> {
+fn cast_command(
+    dir: &Path,
+    bounds: OutputBounds,
+    inspect_bytes: bool,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
     let from = (bounds.from.segment, bounds.from.offset);
     let to = (bounds.to.segment, bounds.to.offset);
     let selection = bounds.from.segment..=bounds.to.segment;
     let files = snapshot(dir, Some(&selection), true)?;
     let mut cast = Cast {
+        preview: inspect_bytes.then(BytePreview::default),
         partial: Some("partial recording: selected command output"),
         ..Cast::default()
     };
@@ -470,6 +506,7 @@ fn cast(
     let interrupted = selection.is_none() && recording_interrupted(dir)?;
     let snapshot = snapshot(dir, selection.as_ref(), store)?;
     let mut c = Cast {
+        preview: (store && BytePreview::requested()).then(BytePreview::default),
         // Only for a reader who asked (the daemon says so for the dashboard).
         env_wanted: std::env::var_os("TTX_EXPORT_ENVIRONMENT").is_some(),
         partial: selection.as_ref().map(|range| {
@@ -497,6 +534,9 @@ fn cast(
             Err(e) => return Err(e).with_context(|| format!("open {}", seg.display())),
         };
         loop {
+            if c.preview.as_ref().is_some_and(|bytes| bytes.cut) {
+                return c.finish(out);
+            }
             let offset = reader.offset();
             let Some(payload) = reader.next() else { break };
             let payload = match payload {
@@ -569,8 +609,106 @@ fn cast(
     c.finish(out)
 }
 
+/// An output-only prefix for byte inspection. Offsets count retained bytes
+/// in the preview. Missing bytes and provenance changes never invent data.
+#[derive(Default)]
+struct BytePreview {
+    data: Vec<u8>,
+    marks: Vec<(usize, String)>,
+    cut: bool,
+}
+
+impl BytePreview {
+    fn requested() -> bool {
+        std::env::var_os("TTX_EXPORT_BYTES").is_some()
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        if self.cut {
+            return;
+        }
+        let take = bytes.len().min((64 << 10) - self.data.len());
+        self.data.extend_from_slice(&bytes[..take]);
+        self.cut = take < bytes.len();
+    }
+
+    fn mark(&mut self, label: &str) {
+        if self.marks.len() == 1024 {
+            self.cut = true;
+        }
+        if !self.cut {
+            self.marks.push((self.data.len(), label.to_owned()));
+        }
+    }
+
+    fn finish(&self, out: &mut impl Write) -> anyhow::Result<()> {
+        use base64::Engine;
+        serde_json::to_writer(
+            out,
+            &serde_json::json!({
+                "schema": "ttx.bytes/1",
+                "data": base64::engine::general_purpose::STANDARD.encode(&self.data),
+                "marks": self.marks,
+                "cut": self.cut,
+            }),
+        )?;
+        Ok(())
+    }
+
+    // Keep each destination in offset order, before cast newline conversion.
+    fn piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> {
+        use ttx_log::piped::{self, Found, Kind};
+        let mut preview = Self::default();
+        let mut found = false;
+        for (slot, name) in [(0, "stdout"), (1, "stderr")] {
+            if preview.cut {
+                break;
+            }
+            let stream = match piped::find(dir, cid, slot) {
+                Found::Piped(stream) => stream,
+                Found::Unreadable => anyhow::bail!("{name} is unreadable"),
+                Found::Removed | Found::Expired => {
+                    preview.mark(&format!("{name} unavailable"));
+                    continue;
+                }
+                Found::None => continue,
+            };
+            found = true;
+            preview.mark(name);
+            let (parts, after) = stream.parts();
+            let mut snapshot = false;
+            for (record, bytes, missing) in parts {
+                if preview.cut {
+                    break;
+                }
+                if missing > 0 {
+                    preview.mark(&format!("{missing} bytes missing"));
+                }
+                if !bytes.is_empty() && snapshot != (record.kind == Kind::File) {
+                    snapshot = !snapshot;
+                    preview.mark(if snapshot {
+                        "File snapshot · writer unknown"
+                    } else {
+                        name
+                    });
+                }
+                preview.append(bytes);
+            }
+            if after > 0 {
+                preview.mark(&format!("{after} bytes missing"));
+            }
+            if stream.end.as_ref().is_none_or(|e| e.kind == Kind::Cut) {
+                preview.mark("Stream end unconfirmed");
+            }
+        }
+        anyhow::ensure!(found, "no retained output");
+        preview.finish(out)
+    }
+}
+
 #[derive(Default)]
 struct Cast {
+    preview: Option<BytePreview>,
     /// Whether the session's starting environment is to be in the cast.
     env_wanted: bool,
     pending_output: bool,
@@ -592,6 +730,9 @@ struct Cast {
 impl Cast {
     /// Flush the last event and leave a valid header even for empty output.
     fn finish(&mut self, out: &mut impl Write) -> anyhow::Result<()> {
+        if let Some(preview) = &self.preview {
+            return preview.finish(out);
+        }
         self.flush(out, true)?;
         if !self.started {
             self.header(out, 0)?;
@@ -657,7 +798,7 @@ impl Cast {
     }
 
     fn size(&mut self, out: &mut impl Write, at: u64, cols: u32, rows: u32) -> anyhow::Result<()> {
-        if self.size == (cols, rows) {
+        if self.preview.is_some() || self.size == (cols, rows) {
             return Ok(());
         }
         // The first size before any output is the header's.
@@ -674,6 +815,10 @@ impl Cast {
     }
 
     fn output(&mut self, out: &mut impl Write, at: u64, data: &[u8]) -> anyhow::Result<()> {
+        if let Some(preview) = &mut self.preview {
+            preview.append(data);
+            return Ok(());
+        }
         if !self.started {
             self.header(out, at)?;
         }
@@ -696,7 +841,7 @@ impl Cast {
     /// Learnt after the terminal first spoke, it is an event of a kind asciicast does not
     /// have, which the dashboard takes out again before playing the cast.
     fn environment(&mut self, out: &mut impl Write, at: u64, kept: String) -> anyhow::Result<()> {
-        if !self.env_wanted || self.env.is_some() {
+        if self.preview.is_some() || !self.env_wanted || self.env.is_some() {
             return Ok(());
         }
         if self.started {
@@ -708,6 +853,9 @@ impl Cast {
     }
 
     fn marker(&mut self, out: &mut impl Write, at: u64, label: &str) -> anyhow::Result<()> {
+        if self.preview.is_some() {
+            return Ok(());
+        }
         if !self.started {
             self.header(out, at)?;
         }
@@ -717,6 +865,14 @@ impl Cast {
 
     /// A loss breaks UTF-8 continuity even if bytes resume later.
     fn gap(&mut self, out: &mut impl Write, at: u64, label: &str) -> anyhow::Result<()> {
+        if let Some(preview) = &mut self.preview {
+            preview.mark(if label.starts_with("gap:") {
+                "Recording gap"
+            } else {
+                label
+            });
+            return Ok(());
+        }
         self.flush(out, true)?;
         self.marker(out, at, label)
     }
@@ -834,7 +990,7 @@ mod tests {
         for (end, expected) in [(to, "command result"), (from, "")] {
             let bounds = OutputBounds::new(from, end, segment, segment).expect("bounds");
             let mut bytes = Vec::new();
-            cast_command(dir.path(), bounds, &mut bytes).expect("clip");
+            cast_command(dir.path(), bounds, false, &mut bytes).expect("clip");
             let text = String::from_utf8(bytes).expect("cast");
             let played: String = text
                 .lines()
@@ -844,6 +1000,16 @@ mod tests {
                 .map(|event| event[2].as_str().expect("data").to_owned())
                 .collect();
             assert_eq!(played, expected);
+
+            use base64::Engine;
+            let mut preview = Vec::new();
+            cast_command(dir.path(), bounds, true, &mut preview).expect("inspect");
+            let doc: serde_json::Value = serde_json::from_slice(&preview).unwrap();
+            assert_eq!(
+                doc["data"],
+                base64::engine::general_purpose::STANDARD.encode(expected)
+            );
+            assert_eq!(doc["cut"], false);
         }
     }
 
@@ -880,7 +1046,7 @@ mod tests {
         };
         let bounds = OutputBounds::new(from, to, first, last).expect("bounds");
         let mut bytes = Vec::new();
-        cast_command(dir.path(), bounds, &mut bytes).expect("clip");
+        cast_command(dir.path(), bounds, false, &mut bytes).expect("clip");
         let played: String = String::from_utf8(bytes)
             .expect("cast")
             .lines()
@@ -893,7 +1059,7 @@ mod tests {
         fs::remove_file(path(middle)).expect("evict");
         fs::write(dir.path().join(format!("{middle}.expired")), "retention").expect("marker");
         let mut bytes = Vec::new();
-        assert!(cast_command(dir.path(), bounds, &mut bytes).is_err());
+        assert!(cast_command(dir.path(), bounds, false, &mut bytes).is_err());
         assert!(bytes.is_empty());
     }
 
@@ -1239,6 +1405,86 @@ mod tests {
     }
 
     #[test]
+    fn byte_preview_bounds_data_and_markers_independently() {
+        let mut preview = BytePreview::default();
+        preview.append(&vec![b'A'; 64 << 10]);
+        assert!(!preview.cut);
+        preview.append(b"B");
+        assert!(preview.cut);
+        assert_eq!(preview.data.len(), 64 << 10);
+
+        let mut gaps = BytePreview::default();
+        for _ in 0..1100 {
+            gaps.mark("Recording gap");
+        }
+        gaps.append(b"after");
+        assert!(gaps.cut && gaps.data.is_empty());
+        assert_eq!(gaps.marks.len(), 1024);
+    }
+
+    #[test]
+    fn piped_cast_preserves_split_characters_and_crlf_across_writes() {
+        use ttx_log::piped::{self, Kind, Record};
+        let dir = tempfile::tempdir().unwrap();
+        let record = |time, offset, bytes: &[u8]| {
+            Record {
+                ts_unix_ns: time * 1_000_000u64,
+                offset,
+                kind: Kind::Data,
+                data: bytes.into(),
+            }
+            .encode()
+        };
+        let stdout = [
+            record(1, 0, b"start \xe6"),
+            record(3, 7, b"\x9d\xb1\r"),
+            record(4, 10, b"\nend"),
+        ]
+        .concat();
+        fs::write(piped::path(dir.path(), 9, 0), stdout).unwrap();
+        fs::write(piped::path(dir.path(), 9, 1), record(2, 0, b"!")).unwrap();
+        let mut out = Vec::new();
+        cast_piped(dir.path(), 9, &mut out).unwrap();
+        let text: String = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event[1] == "o")
+            .map(|event| event[2].as_str().unwrap().to_owned())
+            .collect();
+        assert!(text.starts_with("start !東\r\nend"), "{text:?}");
+    }
+
+    #[test]
+    fn truncated_byte_preview_never_needs_the_other_stream() {
+        use ttx_log::piped::{self, Kind, Record};
+        let dir = tempfile::tempdir().unwrap();
+        let stdout: Vec<_> = (0..17)
+            .flat_map(|part| {
+                Record {
+                    ts_unix_ns: 1,
+                    offset: part * 4096,
+                    kind: Kind::Data,
+                    data: vec![b'A'; 4096],
+                }
+                .encode()
+            })
+            .collect();
+        fs::write(piped::path(dir.path(), 9, 0), stdout).unwrap();
+        fs::create_dir(piped::path(dir.path(), 9, 1)).unwrap();
+        assert!(matches!(
+            piped::find(dir.path(), 9, 1),
+            piped::Found::Unreadable
+        ));
+        let mut out = Vec::new();
+        BytePreview::piped(dir.path(), 9, &mut out).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["cut"], true);
+        assert_eq!(doc["marks"], serde_json::json!([[0, "stdout"]]));
+    }
+
+    #[test]
     fn a_run_commands_kept_output_is_a_cast_with_its_gaps_said() {
         use ttx_log::piped::{self, Kind, Record};
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1277,5 +1523,33 @@ mod tests {
             .collect();
         assert_eq!(text, "one\r\n\r\n[… 96 bytes not kept …]\r\ntwo\r\n");
         assert!(cast_piped(dir.path(), 10, &mut Vec::new()).is_err());
+
+        // Inspection preserves LF and stream boundaries, even for non-UTF-8 output.
+        let stderr = Record {
+            ts_unix_ns: at,
+            offset: 0,
+            kind: Kind::Data,
+            data: vec![0xff],
+        };
+        fs::write(piped::path(dir.path(), 9, 1), stderr.encode()).unwrap();
+        let mut preview = Vec::new();
+        BytePreview::piped(dir.path(), 9, &mut preview).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&preview).unwrap();
+        assert_eq!(
+            doc["marks"],
+            serde_json::json!([
+                [0, "stdout"],
+                [4, "96 bytes missing"],
+                [8, "stderr"],
+                [9, "Stream end unconfirmed"]
+            ])
+        );
+        use base64::Engine;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(doc["data"].as_str().unwrap())
+                .unwrap(),
+            b"one\ntwo\n\xff"
+        );
     }
 }

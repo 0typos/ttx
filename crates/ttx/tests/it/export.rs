@@ -181,3 +181,60 @@ fn observed_export_matches_reference_playback_and_marks_loss() {
         assert_eq!(gif, render(&reference).expect("reference GIF"));
     }
 }
+
+#[test]
+fn byte_inspection_preserves_invalid_output_and_never_returns_inputs_or_environment() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().expect("recording");
+    let id = Id::from_u128(3);
+    let mut writer = Writer::create(&dir.path().join(format!("{id}.seg")), id).expect("segment");
+    let output = |data: &[u8]| {
+        Body::Output(v1::Output {
+            data: data.into(),
+            ..Default::default()
+        })
+    };
+    for body in [
+        Body::Marker(v1::Marker {
+            kind: ttx_api::ENVIRONMENT.into(),
+            reason: "HOME=/fixture".into(),
+            ..Default::default()
+        }),
+        Body::Input(v1::Input {
+            admitted: b"fixture input".to_vec(),
+            ..Default::default()
+        }),
+        output(&[0, 0xff, 0x1b, b'\n']),
+        Body::Gap(v1::Gap {
+            dropped: 1,
+            ..Default::default()
+        }),
+        output("東京".as_bytes()),
+    ] {
+        writer
+            .append(&ttx_frame::encode(&v1::Frame {
+                time: None,
+                body: Some(body),
+            }))
+            .expect("frame");
+    }
+    writer.sync().unwrap();
+    let out = ttx(
+        &["__export", dir.path().to_str().unwrap()],
+        &[
+            ("TTX_EXPORT_BYTES", Path::new("1")),
+            ("TTX_EXPORT_ENVIRONMENT", Path::new("1")),
+        ],
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out).expect("one preview document");
+    assert_eq!(result["schema"], "ttx.bytes/1");
+    assert!(result.get("env").is_none());
+    assert_eq!(result["marks"], serde_json::json!([[4, "Recording gap"]]));
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(result["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        bytes,
+        [b"\x00\xff\x1b\n".as_slice(), "東京".as_bytes()].concat()
+    );
+}

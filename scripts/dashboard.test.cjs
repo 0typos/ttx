@@ -23,7 +23,7 @@ function fixture() {
     if (options.method === "POST") throw new Error("Unexpected write");
     const endpoint = url.split("?")[0].split("/")[2];
     if (endpoint === "replay") {
-      return new Response(JSON.stringify({ version: 2, width: 80, height: 24, ttx_start_ms: now - 7000 }) + '\n[1,"o","ok"]\n');
+      return new Response(JSON.stringify({ version: 2, width: 80, height: 24, ttx_start_ms: now - 7000 }) + '\n[1,"o","é 東京 👩‍💻"]\n');
     }
     const result = { status: report, recordings: { recordings: [row], limit: 100 }, history: { commands: [item] },
       commands: item, groups: { groups: [] }, access: { keys: [], tokens: [], rules: [] }, search: { hits: [] } };
@@ -43,7 +43,7 @@ test("the dashboard keeps the transcript independent and binds confirmation to o
     const file = new URL(route.request().url()).pathname.slice(1) || "index.html";
     const player = { "player.js": "asciinema-player.min.js", "player.css": "asciinema-player.css" }[file];
     if (player) return route.fulfill({ path: path.resolve(__dirname, "../crates/ttx/src/dashboard/player", player) });
-    if (!["index.html", "filters.js", "dashboard.css", "dashboard.js", "favicon.svg"].includes(file)) return route.abort();
+    if (!["index.html", "filters.js", "widths.js", "terminal.js", "dashboard.css", "dashboard.js", "favicon.svg"].includes(file)) return route.abort();
     return route.fulfill({ path: path.resolve(__dirname, "../crates/ttx/src/dashboard", file) });
   });
   await page.goto("http://127.0.0.1/");
@@ -65,6 +65,8 @@ test("the dashboard keeps the transcript independent and binds confirmation to o
 
   await page.locator("#replay-toggle").click();
   await page.waitForFunction(() => replay?.player && Boolean(replay.watch));
+  await page.evaluate(async () => { await replay.player.pause(); await replay.player.seek(1.01); });
+  await page.waitForFunction(() => document.querySelector(".ap-term")?.textContent.includes("é 東京 👩‍💻"));
   await page.evaluate(() => { streaming = {}; });
   await page.keyboard.press("Escape");
   assert.equal(await page.evaluate(() => streaming), null);
@@ -111,6 +113,67 @@ test("the dashboard keeps the transcript independent and binds confirmation to o
     return { partial, tail: panel.shown.endsWith("ERROR"), styled: styledText(panel.raw).textContent.endsWith("ERROR") };
   });
   assert.deepEqual(result, { partial: true, tail: true, styled: true });
+  // Exercise real buttons, modal focus and cancellation without loading
+  // private recordings or fetching original bytes on a normal page view.
+  await page.evaluate(() => {
+    const panel = outputPanels.get(document.querySelector("#terminal-commands details[open]"));
+    panel.raw = "界A\r12\r\ne\u0301 👩‍💻\u200b\x1b[31m東京\x1b[0m\n" + "x".repeat(270);
+    showOutput(panel, plainText(panel.raw));
+    const original = window.fetch;
+    window.byteQueries = [];
+    window.fetch = (url, options) => {
+      if (!url.includes("inspect_bytes")) return original(url, options);
+      window.byteQueries.push(url);
+      if (window.byteQueries.length === 2) {
+        window.pendingBytes = options.signal;
+        return new Promise(() => {});
+      }
+      return Promise.resolve(Response.json({
+        schema: "ttx.bytes/1", data: btoa("\0\xff\n"), marks: [[0, "stdout"], [3, "2 bytes missing"]], cut: true,
+      }));
+    };
+  });
+  const command = page.locator("#terminal-commands details[open]").first();
+  await command.locator(".styled-view").click();
+  assert.match(await command.locator(".command-output").textContent(), /^12A\né 👩‍💻東京/);
+  await command.locator(".raw-view").click();
+  assert.match(await command.locator(".command-output").textContent(), /界A␍12␍\n.*⟨U\+200B⟩␛/);
+  await command.locator(".text-view").click();
+  const inspect = command.locator(".inspect-toggle");
+  await inspect.click();
+  const dialog = page.locator("#inspect-output");
+  const rows = await dialog.locator("tbody").textContent();
+  for (const code of ["U+0065 U+0301", "U+1F469 U+200D U+1F4BB", "ZERO WIDTH SPACE", "CR LF"]) assert.ok(rows.includes(code), code);
+  assert.equal(await dialog.locator("tbody tr").count(), 256);
+  assert.equal(await dialog.evaluate(el => el.scrollWidth > el.clientWidth || document.documentElement.scrollWidth > innerWidth), false);
+  await page.locator("#inspect-next").click();
+  assert.equal(await page.locator("#inspect-next").isDisabled(), true);
+  await page.locator("#inspect-prev").click();
+  assert.equal(await page.locator("#inspect-page").textContent(), "Page 1");
+  assert.deepEqual(await page.evaluate(() => window.byteQueries), []);
+  await page.locator("#inspect-hex").click();
+  await page.locator("#inspect-copy").waitFor({ state: "visible" });
+  assert.match(await page.locator("#byte-dump").textContent(), /stdout\n0000  00 ff 0a .*2 bytes missing/s);
+  assert.match(await page.locator("#inspect-note").textContent(), /First 3 .*beginning/);
+  assert.match(await page.evaluate(() => window.byteQueries[0]), /^\/api\/replay\/[^?]+\?inspect_bytes=true&command=c1$/);
+  await page.locator("#inspect-unicode").click();
+  await page.locator("#inspect-hex").click();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => pendingBytes.aborted && !inspection);
+  assert.equal(await inspect.evaluate(el => el === document.activeElement), true);
+  assert.equal(await dialog.locator("tbody").textContent(), "");
+  assert.equal(await page.locator("#byte-dump").textContent(), "");
+  await page.evaluate(() => { outputPanels.get(document.querySelector("#terminal-commands details[open]")).exact = false; });
+  await inspect.click();
+  assert.equal(await page.locator("#inspect-hex").isDisabled(), true);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { byId("whole-output").open = true; });
+  await page.locator("#whole-inspect").click();
+  await page.locator("#inspect-hex").click();
+  await page.locator("#inspect-copy").waitFor({ state: "visible" });
+  assert.match(await page.evaluate(() => window.byteQueries[2]), /^\/api\/replay\/[^?]+\?inspect_bytes=true$/);
+  await dialog.getByRole("button", { name: "Close" }).click();
+
   const evidence = await page.evaluate(() => {
     renderCapture({ from_ms: 1000, to_ms: 2000, pty_calls: 42, untracked_calls: 7, incomplete_calls: 1,
       missing_pty_bytes: 9, lost_metadata: 0, lost_arguments: 0, unfollowed_commands: 1,

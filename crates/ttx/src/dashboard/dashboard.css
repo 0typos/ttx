@@ -291,16 +291,17 @@ details.command-facts { margin: 0; padding: 0; border: 0; color: inherit; }
 .facts dt { color: var(--muted); }
 .facts dt.variable { color: var(--cyan); }
 .facts dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-/* The output is a terminal block, with what can be done to it in its corner. */
+/* Keep controls outside the transcript so the first line is never obscured. */
 .command-screen { position: relative; margin-block: .4rem .2rem; background: var(--surface); border: 1px solid var(--stroke); }
-.command-output { margin: 0; padding: .6rem .8rem; min-block-size: 2.7rem; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 26rem; overflow: auto; font-size: .85rem; }
+.command-output { margin: 0; padding: .6rem .8rem; min-block-size: 2.7rem; white-space: pre; max-height: 26rem; overflow: auto; font-size: .85rem; }
 /* A whole terminal's output has more to read than one command's. */
 #whole-text { max-height: 70vh; }
-.screen-tools { position: absolute; inset-block-start: .3rem; inset-inline-end: 1rem; display: flex; gap: .2rem; opacity: .6; }
-.command-screen:hover .screen-tools, .screen-tools:focus-within { opacity: 1; }
+.screen-tools { display: flex; gap: .25rem; padding: .35rem .5rem; flex-wrap: wrap; align-items: center; border-bottom: 1px solid var(--stroke); }
+.screen-tools .inspect-toggle, #whole-inspect { margin-inline-end: auto; }
+.command-output { font-variant-ligatures: none; tab-size: 8; unicode-bidi: plaintext; }
 /* A command with nothing recorded of what it printed keeps its tools, in line. */
 .command-screen:has(.command-output[hidden]) { border: 0; background: none; padding: 0; }
-.command-screen:has(.command-output[hidden]) .screen-tools { position: static; opacity: 1; }
+.command-screen:has(.command-output[hidden]) .screen-tools { border-bottom: none; }
 button.icon { position: relative; display: grid; place-items: center; min-height: 0; inline-size: 1.6rem; block-size: 1.6rem; padding: 0; color: var(--muted); background: var(--raised); border: 1px solid var(--stroke); border-radius: .2rem; }
 button.icon:hover, button.icon:focus-visible { color: var(--ink); }
 button.icon svg { inline-size: 1rem; block-size: 1rem; }
@@ -309,6 +310,8 @@ button.icon.text-toggle[aria-pressed=true] { color: var(--base); background: var
 /* Each says what it does as soon as it is pointed at or reached by keyboard, and what came of it once used. */
 button.icon[aria-label]:hover::after, button.icon[aria-label]:focus-visible::after, button.icon[data-said]::after { content: attr(aria-label); position: absolute; z-index: 2; inset-block-start: calc(100% + .25rem); inset-inline-end: 0; padding: .15rem .45rem; color: var(--base); background: var(--ink); border-radius: .2rem; font: 400 .7rem var(--mono); letter-spacing: 0; text-transform: none; white-space: nowrap; pointer-events: none; }
 button.icon[data-said]::after { content: attr(data-said); }
+.screen-tools button.icon[aria-label]::after { inset-block: auto calc(100% + .25rem); white-space: normal; width: max-content; max-width: 12rem; }
+.screen-tools :is(.prompt-toggle,.text-view,[data-whole=text],[data-whole=styled],.styled-view)[aria-label]::after { inset-inline: 0 auto; }
 button.icon[hidden] { display: none; }
 button.play-command, #terminal-replay { color: var(--magenta); border-color: color-mix(in srgb, var(--magenta) 48%, var(--stroke)); }
 
@@ -439,7 +442,7 @@ summary { cursor: pointer; }
   .command-head .command-meta { min-inline-size: 0; }
   .command-meta { margin-inline-start: auto; }
   .command-body { margin-inline-start: .7rem; padding-inline-start: .65rem; }
-  .screen-tools { position: static; justify-content: end; padding: .3rem; opacity: 1; }
+  .screen-tools { gap: .2rem; padding: .3rem; }
 }
 
 .label-form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block-start: .5rem; }
@@ -632,6 +635,24 @@ details.fold > summary:hover, .rail-heading:hover { color: var(--ink); }
 .config-rules { margin: 1.4rem 0 .2rem; font-size: .95rem; }
 .capture-rules { padding: 0; list-style: none; font: .8rem var(--mono); }
 .capture-rules li { padding: .2rem; }
+#inspect-output { inline-size: min(39rem, 94vw); padding: 1rem; color: var(--ink); background: var(--surface); border: 1px solid var(--stroke); border-radius: .4rem; }
+#inspect-output::backdrop { background: rgb(0 0 0 / .6); }
+#inspect-output header, #inspect-pages { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+#inspect-output h2 { margin: 0; font-size: 1.05rem; }
+#inspect-output .toolbar { margin-block-start: .7rem; }
+#inspect-output [aria-pressed=true] { background: var(--cyan); color: var(--base); }
+#inspect-copy { margin-inline-start: auto; }
+#inspect-note { margin-block: .6rem; }
+#inspect-scroll { overflow: auto; block-size: min(53dvh, 31rem); background: var(--base); border: 1px solid var(--stroke); }
+#code-points { width: 100%; border-collapse: collapse; table-layout: fixed; font: .8rem var(--mono); }
+#code-points th { position: sticky; top: 0; background: var(--raised); color: var(--muted); text-align: start; font: 600 .75rem system-ui; }
+#code-points th:first-child { width: 31%; }
+#code-points th:nth-child(2) { width: 3.5rem; }
+#code-points td, #code-points th { padding: .35rem .55rem; border-bottom: 1px solid var(--stroke); overflow-wrap: anywhere; }
+#code-points td:first-child { white-space: pre-wrap; unicode-bidi: isolate; }
+#code-points td:nth-child(2) { color: var(--muted); }
+#code-points td:last-child { color: var(--cyan); }
+#byte-dump { margin: 0; padding: .5rem; font-size: clamp(.68rem, 2.6vw, .86rem); line-height: 1.55; white-space: pre; }
 #key-dialog { inline-size: min(46rem, 94vw); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--stroke); border-radius: .4rem; }
 #key-dialog::backdrop { background: rgb(0 0 0 / .55); }
 #key-dialog header { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }

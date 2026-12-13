@@ -14,6 +14,9 @@ with its matching LLVM runtime, and libghostty-vt for rendered text.
 `crates/ttx-render/ghostty.rev` and builds the library with zig 0.16 into
 `~/.cache/ttx/ghostty-<revision>`, once for every checkout and worktree. To
 use a Ghostty built elsewhere, name its `zig-out` in `GHOSTTY_OUT`.
+After changing the pin, regenerate the dashboard's character widths with
+`python3 -I scripts/terminal-widths.py > crates/ttx/src/dashboard/widths.js`
+using the new shared library.
 
 ```sh
 just ghostty        # once, and again after ghostty.rev changes
@@ -1311,13 +1314,27 @@ those listed and takes them out of the count, in this browser; later ones
 show again, and **Show the cleared** brings the old ones back while the
 dashboard still holds them.
 
-Above an open terminal's commands, **All output as text** shows everything it wrote, read
-from its recording when the fold is opened: as plain text, as displayed with colours (`ansi`),
-or as the bytes captured (`raw`), the first 4 MiB of it. It opens automatically
-when no commands were found or the initial command has no visible text and no
-command filters are active. A paused replay skips initial silence to show the
-first text. A full-screen program's screens do not read as lines; the replay
-shows those. **Replay output** beside the sort opens the replay and plays from the start.
+Above an open terminal's commands, **All output as text** reads a preview
+from the recording, including output outside commands. It opens automatically
+when there are no commands or the initial command has no visible text and no
+command filters are active. The preview keeps up to 4,194,304 UTF-16 code
+units and cuts between graphemes.
+
+**Text** and **ANSI** show Unicode by default. Both apply cursor edits in
+terminal columns, so a progress bar can overwrite itself and a wide character
+can occupy two columns. **ANSI** keeps colours and styling. Scroll sideways to
+read long lines. **Raw** shows the decoded stream before edits with visible
+control characters, such as `␛` for Escape and `␍` for carriage return.
+
+Use **Inspect → Unicode** to see individual graphemes, their expected widths
+and code points, including invisible characters. **Inspect → Hex** reads up to
+the first 64 KiB of retained output before UTF-8 decoding. It starts at the
+beginning even when viewing a tail. Gaps are marked and offsets count retained
+bytes. For pipes, stdout comes first, then stderr. If a command's boundaries
+are approximate, inspect the whole terminal for bytes instead.
+
+Use **Replay output** beside the sort for full-screen programs, timing and
+resizes. A paused replay skips initial silence to show the first text.
 
 The replay takes the right third of an open session. Its **Size**
 slider gives it more or less of the window, **Fit** puts it back, and the

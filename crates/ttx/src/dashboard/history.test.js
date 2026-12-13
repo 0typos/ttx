@@ -13,6 +13,7 @@ function page(names, overrides = {}) {
     return controls.get(id);
   };
   const context = vm.createContext({
+    clip: require("./terminal.js").clip,
     URLSearchParams, AbortController, TextEncoder, byId, listedSessions: new Map(), listingWindowed: false, watched: [], outputPanels: new Map(),
     label(id, text) { byId(id).textContent = text; },
     ...overrides,
@@ -26,6 +27,17 @@ function page(names, overrides = {}) {
 }
 
 const item = { recording: "session", id: "018c256f-0000-7567-8201-410123458920", started_ns: "9000000000" };
+
+test("a tail beginning at an event boundary still has the preceding grapheme context", async () => {
+  const cast = [{}, [0, "o", "a".repeat(65535) + "e"], [1, "o", "\u0301abc"]];
+  const p = page("castEvents", {
+    key: "", outputLimit: 4, Response, TextDecoderStream,
+    fetch: async () => new Response(cast.map(event => JSON.stringify(event)).join("\n")),
+  });
+  const { events, cut } = await p.castEvents("/fixture", undefined, null, undefined, true);
+  assert.equal(cut, true);
+  assert.equal(p.clip(events.map(event => event[2]).join(""), 4, true), "abc");
+});
 
 test("a live first command without a preview reveals the transcript only once", async () => {
   const fold = { open: true };

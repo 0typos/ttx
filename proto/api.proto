@@ -838,10 +838,13 @@ message ExportStoreRequest {
   // Put the session's recorded starting environment in the cast's header.
   // Off unless asked: a cast is shared more freely than a recording is read.
   bool environment = 5;
+  // Request a bounded ttx.bytes/1 JSON preview of original output instead of an asciicast.
+  // Excludes input and environment data.
+  bool inspect_bytes = 6;
 }
 
 message ExportStoreChunk {
-  // Contiguous bytes of an asciicast v2 stream.
+  // Contiguous bytes of an asciicast v2 stream or the requested ttx.bytes/1 document.
   bytes data = 1;
 }
 
@@ -849,6 +852,8 @@ message ExportCommandRequest {
   string recording = 1;
   bytes command_id = 2;
   optional string token = 3;
+  // Same output-only preview as ExportStoreRequest, within exact command bounds.
+  bool inspect_bytes = 4;
 }
 
 message StoreHit {

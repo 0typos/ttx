@@ -773,6 +773,7 @@ fn start_export(
     data: &Path,
     key: RecordingKey,
     selection: ExportSelection,
+    inspect_bytes: bool,
 ) -> Result<Child, Status> {
     let dir = key.dir(data);
     if !recording_available(data, &dir) {
@@ -795,11 +796,14 @@ fn start_export(
     }
     let mut command = crate::indexer::sandboxed(binary, data, false)
         .map_err(|e| Status::internal(e.to_string()))?;
+    if inspect_bytes {
+        command.env("TTX_EXPORT_BYTES", "1");
+    }
     match selection {
         ExportSelection::Recording(selection, environment) => {
             command.arg("__export").arg(dir);
             // The sandbox starts from an empty environment.
-            if environment {
+            if environment && !inspect_bytes {
                 command.env("TTX_EXPORT_ENVIRONMENT", "1");
             }
             if let Some((range, offset)) = selection {
@@ -1036,6 +1040,7 @@ impl Service {
         key: RecordingKey,
         token: Option<String>,
         selection: ExportSelection,
+        inspect_bytes: bool,
     ) -> Result<Response<ReceiverStream<Result<ExportStoreChunk, Status>>>, Status> {
         let (binary, data) = self.history_store()?;
         let slot = UserSlot::history(uid)
@@ -1073,7 +1078,7 @@ impl Service {
                         return Err(Status::permission_denied("the recording is not yours"));
                     }
                 }
-                let child = start_export(&binary, &data, key, selection)?;
+                let child = start_export(&binary, &data, key, selection, inspect_bytes)?;
                 Ok((child, lease))
             };
             let (child, lease) = match authorize() {
@@ -2140,6 +2145,7 @@ impl Ttxd for Service {
             key,
             req.token,
             ExportSelection::Recording(selection, req.environment),
+            req.inspect_bytes,
         )
         .await
     }
@@ -2156,8 +2162,15 @@ impl Ttxd for Service {
         let key = RecordingKey::parse(&req.recording)
             .ok_or_else(|| Status::invalid_argument("invalid recording key"))?;
         let id = id_arg(&req.command_id, "a command id is 16 bytes")?;
-        self.export_recording(uid, peer, key, req.token, ExportSelection::Command(id))
-            .await
+        self.export_recording(
+            uid,
+            peer,
+            key,
+            req.token,
+            ExportSelection::Command(id),
+            req.inspect_bytes,
+        )
+        .await
     }
 
     async fn acquire_lock(

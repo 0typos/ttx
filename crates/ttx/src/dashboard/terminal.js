@@ -1,0 +1,450 @@
+"use strict";
+// Line previews share cursor and colour handling. Full-screen playback uses
+// the recording's dimensions and timing in the separate replay player.
+const Transcript = (() => {
+  // xterm's colours: the sixteen named ones in this page's palette, then its colour cube and greys.
+  const named16 = ["#1b2430", "#ff6b81", "#7ee787", "#ffe168", "#6cb6ff", "#ff83db", "#63e9f0", "#d5dfea",
+    "#5c6b7d", "#ff8fa0", "#a5f3b0", "#fff0a0", "#9ccfff", "#ffb0e8", "#a0f4f8", "#ffffff"];
+  function colour256(n) {
+    if (n < 16) return named16[n];
+    if (n > 231) return `rgb(${[0, 0, 0].fill(8 + (n - 232) * 10)})`;
+    const level = value => value ? 55 + value * 40 : 0;
+    return `rgb(${level(Math.floor((n - 16) / 36))},${level(Math.floor((n - 16) / 6) % 6)},${level((n - 16) % 6)})`;
+  }
+
+  // One "select graphic rendition" sequence applied to the pen that draws the cells after it.
+  function rendition(pen, params) {
+    // Colon-form true colour may carry a colour-space field (often empty).
+    const codes = (params || "0").replace(/(^|;)([34]8):2:\d*:(\d+):(\d+):(\d+)(?=;|$)/g, "$1$2;2;$3;$4;$5")
+      .replace(/(^|;)4:(\d+)/g, (_, sep, style) => sep + (Number(style) ? "4" : "24")).split(/[;:]/).map(Number);
+    pen = { ...pen };
+    for (let at = 0; at < codes.length; at++) {
+      const code = codes[at];
+      const wide = () => {
+        // 38 and 48 take a colour from the cube (5;n) or in full (2;r;g;b).
+        if (codes[at + 1] === 5) return colour256((at += 2, codes[at] ?? 0) & 255);
+        if (codes[at + 1] === 2) return `rgb(${[codes[at + 2], codes[at + 3], codes[(at += 4)]].map(part => (part ?? 0) & 255)})`;
+      };
+      if (code === 0) pen = {};
+      else if (code === 1) pen.bold = true;
+      else if (code === 2) pen.dim = true;
+      else if (code === 3) pen.italic = true;
+      else if (code === 4) pen.underline = true;
+      else if (code === 7) pen.inverse = true;
+      else if (code === 9) pen.strike = true;
+      else if (code === 22) pen.bold = pen.dim = false;
+      else if (code === 23) pen.italic = false;
+      else if (code === 24) pen.underline = false;
+      else if (code === 27) pen.inverse = false;
+      else if (code === 29) pen.strike = false;
+      else if (code >= 30 && code <= 37) pen.fg = named16[code - 30];
+      else if (code === 38) pen.fg = wide();
+      else if (code === 39) pen.fg = undefined;
+      else if (code >= 40 && code <= 47) pen.bg = named16[code - 40];
+      else if (code === 48) pen.bg = wide();
+      else if (code === 49) pen.bg = undefined;
+      else if (code >= 90 && code <= 97) pen.fg = named16[code - 82];
+      else if (code >= 100 && code <= 107) pen.bg = named16[code - 92];
+    }
+    return pen;
+  }
+
+  // Transcript rows do not wrap at the viewer's window edge. Ordinary rows
+  // stay in runs. Only rows edited by the cursor need individual display cells.
+  const widths = typeof module === "undefined" ? TerminalWidths : require("./widths.js");
+  const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  const special = /[\x00-\x09\x0b-\x1f\x7f-\x9f]/;
+  const drawing = " ◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·";
+  const limit = Symbol("preview complexity");
+  const tooComplex = "Transcript too complex for a line preview. Use Raw or Replay.";
+  const MAX_COLUMN = 65536;
+  const MAX_ROWS = 131072;
+  const MAX_RUNS = 65536;
+
+  function width(glyph) {
+    let cells = widths.wide.test(glyph) ? 2 : widths.zero.test(glyph) ? 0 : 1;
+    if (glyph.length === 1) return cells;
+    let prev;
+    for (const ch of glyph) {
+      if (prev && (ch === "\ufe0f" || ch === "\ufe0e")) {
+        if (widths.variants.test(prev)) cells = ch === "\ufe0f" ? 2 : 1;
+      } else if (prev && !widths.zero.test(ch) && !/\p{Emoji_Modifier}/u.test(ch)) cells = 2;
+      prev = ch;
+    }
+    return cells;
+  }
+
+  // A null slot is the second column of a wide glyph. An absent slot
+  // is blank. Writing or erasing half a glyph clears the other half.
+  function splitWide(row, x) {
+    if (row[x] === null) row[x - 1] = row[x] = undefined;
+  }
+
+  function layout(raw, styled) {
+    const lines = [[]];
+    let y = 0, x = 0, pen = null, saved = [0, 0], graphics = false, join = true;
+    // Cursor parameters are untrusted. Bound both expanded output and
+    // repeated shifts of a long row, independently of the input byte limit.
+    let work = 8 << 20, expanded = 0, runs = 0;
+    function charge(n) {
+      work -= n;
+      if (work < 0) throw limit;
+    }
+    function at(row) {
+      if (row >= MAX_ROWS) throw limit;
+      y = Math.max(0, row);
+      return lines[y] ??= [];
+    }
+    function put(row, glyph, style, size) {
+      if (!size) {
+        const i = row[x - 1] === null ? x - 2 : x - 1;
+        if (row[i]) row[i].text += glyph;
+        return;
+      }
+      if (x + size > MAX_COLUMN) throw limit;
+      if (x + size > row.length) {
+        expanded += x + size - row.length;
+        if (expanded > 1 << 20) throw limit;
+      }
+      splitWide(row, x);
+      splitWide(row, x + size);
+      row[x++] = { text: glyph, pen: style };
+      if (size === 2) row[x++] = null;
+    }
+    function write(row, text, style, styles = null) {
+      charge(text.length);
+      const single = !/[^ -~\u2500-\u259f]/.test(text);
+      if (single || !join) {
+        let index = 0;
+        for (const char of text) {
+          put(row, char, styles ? styles[index] : style, single ? 1 : width(char));
+          index += char.length;
+        }
+      } else {
+        for (const { segment, index } of graphemes.segment(text)) {
+          put(row, segment, styles ? styles[index] : style, width(segment));
+        }
+      }
+    }
+    function add(line, text) {
+      const last = line.at(-1);
+      if (last && last.pen === pen) last.text += text;
+      else {
+        if (++runs > MAX_RUNS * 2) throw limit;
+        line.push({ text, pen });
+      }
+      // On an unedited ASCII row a tab stop needs no grid allocation.
+      if (!line.cells) line.columns = /[^\x20-\x7e]/.test(text) ? NaN : (line.columns ?? 0) + text.length;
+    }
+
+    function edit() {
+      const line = lines[y];
+      if (!line.cells) {
+        line.cells = [];
+        x = 0;
+      }
+      const row = line.cells;
+      if (!line.length) return row;
+
+      // Buffer until the cursor moves, even after an earlier edit. A change
+      // of colour can occur between the code points of a single grapheme.
+      const text = line.length === 1 ? line[0].text : line.map(run => run.text).join("");
+      if (text.length > MAX_COLUMN * 4) throw limit;
+      let styles;
+      if (styled && line.length > 1) {
+        styles = new Array(text.length);
+        let i = 0;
+        for (const run of line) {
+          styles.fill(run.pen, i, i + run.text.length);
+          i += run.text.length;
+        }
+      }
+      write(row, text, line[0].pen, styles);
+      line.length = 0;
+      return row;
+    }
+    function move(row, column) {
+      at(row);
+      edit();
+      x = Math.max(0, Math.min(MAX_COLUMN - 1, column));
+    }
+    function erase(row, start, end) {
+      end = Math.min(end, row.length);
+      if (end <= start) return;
+      charge(end - start);
+      splitWide(row, start);
+      splitWide(row, end);
+      row.fill(undefined, start, end);
+    }
+    function control(params, op) {
+      if (op === "m") {
+        if (styled && params.length < 256) pen = rendition(pen ?? {}, params);
+        return;
+      }
+      if (params === "?2027" && (op === "h" || op === "l")) {
+        edit();
+        join = op === "h";
+        return;
+      }
+      if (!/^[\d;]*$/.test(params) || params.length > 32 || !"ABCDEFGHJKPX@dfsua`".includes(op)) return;
+      const [first, second] = params.split(";").map(Number);
+      if (op === "K" && !first && !lines[y].cells) return;
+      const n = Math.min(first || 1, 4096);
+      const row = edit();
+      switch (op) {
+        case "A": move(y - n, x); break;
+        case "B": move(y + n, x); break;
+        case "C": case "a": move(y, x + n); break;
+        case "D": move(y, x - n); break;
+        case "E": move(y + n, 0); break;
+        case "F": move(y - n, 0); break;
+        case "G": case "`": move(y, n - 1); break;
+        case "H": case "f": move(n - 1, Math.min(second || 1, 4096) - 1); break;
+        case "d": move(n - 1, x); break;
+        case "s": saved = [y, x]; break;
+        case "u": move(...saved); break;
+        case "K": case "J": {
+          if (first > 2) break;
+          if (op === "J") {
+            if (first !== 1) lines.length = y + 1;
+            if (first !== 0) {
+              charge(y);
+              lines.fill(undefined, 0, y);
+            }
+          }
+          erase(row, first === 0 ? x : 0, first === 1 ? x + 1 : row.length);
+          break;
+        }
+        case "X": erase(row, x, x + n); break;
+        case "P": case "@":
+          if (x >= row.length) break;
+          charge(row.length - x + n);
+          splitWide(row, x);
+          if (op === "P") {
+            splitWide(row, x + n);
+            row.splice(x, n);
+          } else {
+            if (row.length + n > MAX_COLUMN || (expanded += n) > 1 << 20) throw limit;
+            row.splice(x, 0, ...new Array(n));
+          }
+          break;
+      }
+    }
+
+    // Consume control strings, including incomplete ones at a preview boundary.
+    // Only printable text and locally constructed style properties reach the DOM.
+    const tokens = /(?:\x1b\[|\x9b)([0-?]*[ -\/]*)([@-~]?)|(?:\x1b[\]P^_X]|[\x90\x98\x9d-\x9f])(?:[^\x07\x18\x1a\x1b\x9c]|\x1b(?!\\))*(?:\x1b\\|[\x07\x18\x1a\x9c])?|\x1b[ -\/]*[0-~]?|[^\x00-\x1f\x7f-\x9f]+|[^]/gu;
+    for (const [token, params, op] of raw.matchAll(tokens)) {
+      const line = lines[y];
+      if (params !== undefined) {
+        if (op) control(params, op);
+      } else if (token === "\n") {
+        if (line.cells) edit();
+        const next = at(y + 1);
+        if (next.length || next.cells) move(y, 0);
+      } else if (token === "\t" && !line.cells && !Number.isNaN(line.columns)) {
+        const spaces = 8 - (line.columns ?? 0) % 8;
+        charge(spaces);
+        add(line, " ".repeat(spaces));
+      } else if (token === "\r" || token === "\b" || token === "\t") {
+        edit();
+        x = token === "\r" ? 0 : token === "\t" ? x + 8 - x % 8 : Math.max(0, x - 1);
+      } else if (token === "\x1bc") {
+        lines.length = 0;
+        at(0);
+        x = 0;
+        saved = [0, 0];
+        pen = null;
+        graphics = false;
+        join = true;
+      } else if (token === "\x1b7") {
+        edit();
+        saved = [y, x];
+      } else if (token === "\x1b8") {
+        if (line.cells) edit();
+        move(...saved);
+      } else if (token.startsWith("\x1b(")) graphics = token[2] === "0";
+      else if (token[0] >= " " && !special.test(token[0])) {
+        const text = graphics ? token.replace(/[_-\x7e]/g, c => drawing[c.charCodeAt(0) - 95]) : token;
+        add(line, text);
+      }
+    }
+    if (lines[y].cells) edit();
+    return lines;
+  }
+
+  // Adjacent cells drawn with one pen are emitted as a single text run.
+  function render(raw, styled, from, to, append) {
+    const source = raw.replace(/\r\n/g, "\n").replace(hidden, "");
+    const colours = /\x1b\[([0-9:;]*)m/g;
+    const bare = source.replace(colours, "");
+    if (!special.test(bare)) {
+      if (!styled || bare === source) {
+        const part = from || to !== Infinity ? bare.split("\n").slice(from, to).join("\n") : bare;
+        append(part.trimEnd(), null);
+        return;
+      }
+
+      // A coloured log with no cursor movement needs neither rows nor cells.
+      if (!from && to === Infinity) {
+        let left = bare.trimEnd().length, start = 0, pen = null, count = 0;
+        for (const match of source.matchAll(colours)) {
+          if (!left) return;
+          const n = Math.min(match.index - start, left);
+          if (n) {
+            if (++count > MAX_RUNS) throw limit;
+            append(source.slice(start, start + n), pen);
+            left -= n;
+          }
+          if (match[1].length < 256) pen = rendition(pen ?? {}, match[1]);
+          start = match.index + match[0].length;
+        }
+        if (left) append(source.slice(start, start + left), pen);
+        return;
+      }
+    }
+    const lines = layout(styled ? source : bare, styled);
+    const runs = [];
+    let blanks = "";
+    function emit(text, pen) {
+      const last = runs.at(-1);
+      if (last && last.pen === pen) last.text += text;
+      else {
+        if (runs.length >= MAX_RUNS) throw limit;
+        runs.push({ text, pen });
+      }
+    }
+    for (let row = from; row < Math.min(to, lines.length); row++) {
+      if (row > from) blanks += "\n";
+      const line = lines[row];
+      if (!line) continue;
+      const cells = line.cells ?? line;
+      let end = cells.length;
+      if (line.cells) while (end && cells[end - 1] == null) end--;
+      for (let col = 0; col < end; col++) {
+        const cell = cells[col];
+        if (cell === null) continue;
+        if (!cell) { blanks += " "; continue; }
+        if (blanks) { emit(blanks, null); blanks = ""; }
+        emit(cell.text, cell.pen);
+      }
+    }
+    while (runs.length) {
+      const last = runs.at(-1);
+      last.text = last.text.trimEnd();
+      if (last.text) break;
+      runs.pop();
+    }
+    for (const run of runs) append(run.text, run.pen);
+  }
+
+  function plainText(raw) {
+    let text = "";
+    try {
+      render(raw, false, 0, Infinity, run => text += run);
+      return text;
+    } catch (error) {
+      if (error !== limit) throw error;
+      return tooComplex;
+    }
+  }
+
+  function styledText(raw, from = 0, to = Infinity, document = globalThis.document) {
+    const shown = document.createDocumentFragment();
+    try {
+      render(raw, true, from, to, (text, pen) => {
+        if (!pen) return shown.append(text);
+        const run = Object.assign(document.createElement("span"), { textContent: text });
+        let [fg, bg] = [pen.fg, pen.bg];
+        if (pen.inverse) [fg, bg] = [bg ?? "var(--surface)", fg ?? "var(--ink)"];
+        if (fg) run.style.color = fg;
+        if (bg) run.style.backgroundColor = bg;
+        if (pen.bold) run.style.fontWeight = "700";
+        if (pen.dim) run.style.opacity = ".6";
+        if (pen.italic) run.style.fontStyle = "italic";
+        if (pen.underline || pen.strike) run.style.textDecoration = [pen.underline && "underline", pen.strike && "line-through"].filter(Boolean).join(" ");
+        shown.append(run);
+      });
+      return shown;
+    } catch (error) {
+      if (error !== limit) throw error;
+      return tooComplex;
+    }
+  }
+
+  // Trim both head and tail previews between complete graphemes. The common
+  // case (ASCII on either side) does not need a segmentation pass.
+  function clip(raw, size, tail = false) {
+    if (size <= 0) return "";
+    if (raw.length <= size) return raw;
+    let at = tail ? raw.length - size : size;
+    if (/[^\x00-\x7f]|\r\n/.test(raw.slice(at - 1, at + 1))) {
+      const cluster = graphemes.segment(raw).containing(at);
+      if (cluster.index < at) at = cluster.index + (tail ? cluster.segment.length : 0);
+    }
+    return tail ? raw.slice(at) : raw.slice(0, at);
+  }
+
+  const labels = new Map([
+    [0, "NUL"], [7, "BEL"], [8, "BS"], [9, "TAB"], [10, "LF"], [13, "CR"], [27, "ESC"],
+    [32, "SPACE"], [127, "DEL"], [160, "NBSP"], [0xad, "SOFT HYPHEN"], [0x200b, "ZERO WIDTH SPACE"],
+    [0x200c, "ZWNJ"], [0x200d, "ZWJ"], [0x200e, "LRM"], [0x200f, "RLM"], [0x202a, "LRE"],
+    [0x202b, "RLE"], [0x202c, "PDF"], [0x202d, "LRO"], [0x202e, "RLO"], [0x2060, "WORD JOINER"],
+    [0x2066, "LRI"], [0x2067, "RLI"], [0x2068, "FSI"], [0x2069, "PDI"], [0xfeff, "BOM"],
+  ]);
+  const code = char => "U+" + char.codePointAt(0).toString(16).toUpperCase().padStart(4, "0");
+  const hidden = /[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+
+  function pictured(raw) {
+    return raw.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, ch => {
+      const n = ch.charCodeAt(0);
+      return n < 127 ? String.fromCharCode(0x2400 + n) : n === 127 ? "␡" : "⟨" + code(ch) + "⟩";
+    }).replace(hidden, ch => "⟨" + code(ch) + "⟩");
+  }
+
+  // One row per grapheme, preserving the original normalization. Keep the
+  // diagnostic text separate from the terminal and never execute a control.
+  function unicodePage(raw, start = 0) {
+    const rows = [];
+    let next = start;
+    for (const { segment } of graphemes.segment(raw.slice(start))) {
+      if (rows.length >= 256 || next - start >= 8192) break;
+      const chars = [...clipCodes(segment, 64)];
+      const name = segment === "\r\n" ? "CR LF" : labels.get(segment.codePointAt(0));
+      const control = /^\p{Cc}/u.test(segment);
+      const display = name ?? (control ? "CONTROL" : /^\p{Cf}/u.test(segment) ? "FORMAT"
+        : (/^\p{M}/u.test(segment) ? "◌" : "") + chars.join(""));
+      const size = control ? "–" : width(segment);
+      const cut = chars.join("").length < segment.length ? " …" : "";
+      rows.push({ display, size, codes: chars.map(code).join(" ") + cut });
+      next += segment.length;
+    }
+    return { rows, next };
+  }
+
+  function clipCodes(text, max) {
+    if (text.length <= max) return text;
+    return text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
+  }
+
+  function hexDump(preview) {
+    if (preview.schema !== "ttx.bytes/1") throw new Error("This exporter does not support byte inspection.");
+    const data = atob(preview.data);
+    const rows = [];
+    let offset = 0;
+    for (const [end, label] of [...preview.marks, [data.length, null]]) {
+      if (!Number.isInteger(end) || end < offset || end > data.length) throw new Error("Invalid byte range.");
+      while (offset < end) {
+        const part = data.slice(offset, Math.min(end, offset + 8));
+        const bytes = [...part].map(ch => ch.charCodeAt(0).toString(16).padStart(2, "0"));
+        rows.push(offset.toString(16).padStart(4, "0") + "  " + bytes.join(" ").padEnd(23) + "  " + part.replace(/[^\x20-\x7e]/g, "."));
+        offset += part.length;
+      }
+      if (label) rows.push("── " + label);
+    }
+    return { text: rows.join("\n"), bytes: data.length };
+  }
+
+  return { plainText, styledText, clip, pictured, unicodePage, hexDump };
+})();
+if (typeof module !== "undefined") module.exports = Transcript;

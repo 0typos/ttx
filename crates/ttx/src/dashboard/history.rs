@@ -587,9 +587,11 @@ fn output_page(found: Vec<StoreHit>, cursor: &[u8]) -> Value {
 #[derive(Deserialize)]
 pub(super) struct Replay {
     command: Option<String>,
+    #[serde(default)]
+    inspect_bytes: bool,
 }
 
-/// Stream a retained asciicast without giving the browser filesystem access.
+/// Stream a retained asciicast or an output byte preview through the same access checks.
 pub(super) async fn replay(
     State(state): State<Arc<Dashboard>>,
     Path(recording): Path<String>,
@@ -600,6 +602,7 @@ pub(super) async fn replay(
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     let secret = access(&headers).to_vec();
+    let inspect_bytes = replay.inspect_bytes;
     let command = match replay.command.as_deref().map(parse_id).transpose() {
         Ok(id) => id,
         Err(error) => return error.into_response(),
@@ -614,6 +617,7 @@ pub(super) async fn replay(
                     recording,
                     command_id,
                     token: None,
+                    inspect_bytes,
                 })
                 .await?
         } else {
@@ -621,7 +625,8 @@ pub(super) async fn replay(
                 .export_store(ExportStoreRequest {
                     recording,
                     // The replay's header shows what the shell started with.
-                    environment: true,
+                    environment: !inspect_bytes,
+                    inspect_bytes,
                     ..Default::default()
                 })
                 .await?
@@ -673,6 +678,9 @@ pub(super) async fn replay(
                 }
                 let Some(chunk) = chunk else { return Ok(None) };
                 let total = total + chunk.data.len();
+                if inspect_bytes && total > 256 * 1024 {
+                    return Err(io::Error::other("byte preview exceeds limit"));
+                }
                 if total > 64 * 1024 * 1024 {
                     return Err(io::Error::other("browser replay exceeds 64 MiB"));
                 }
@@ -681,7 +689,14 @@ pub(super) async fn replay(
         },
     );
     (
-        [(header::CONTENT_TYPE, "application/x-asciicast")],
+        [(
+            header::CONTENT_TYPE,
+            if inspect_bytes {
+                "application/json"
+            } else {
+                "application/x-asciicast"
+            },
+        )],
         Body::from_stream(body),
     )
         .into_response()

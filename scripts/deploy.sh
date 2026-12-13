@@ -184,7 +184,7 @@ test -n "$ok"
 systemctl is-active --quiet "$unit"
 dash_pid=$(systemctl show "$unit" -p MainPID --value)
 cmp "$cli" "/proc/$dash_pid/exe"
-for file in filters.js dashboard.js; do
+for file in filters.js widths.js terminal.js dashboard.js; do
     asset "$file" | cmp - "crates/ttx/src/dashboard/$file"
     asset "$file" | node --check
 done

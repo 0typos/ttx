@@ -4,6 +4,7 @@
 const linkedCode = new URLSearchParams(location.hash.slice(1)).get("code");
 if (linkedCode !== null) history.replaceState(null, "", location.pathname + location.search);
 const byId = (id) => document.getElementById(id);
+const { plainText, styledText, pictured, clip } = Transcript;
 const units = "BKMGT";
 const api = async (path, init = {}) => {
   const response = await fetch(path, {
@@ -2193,7 +2194,7 @@ function follow(id, commands) {
     if (typeof event.data === "string" || tail !== mine) return;
     // shortcut: output from before the command was noticed is not here, and only the last
     // 256 KiB is kept; the whole output loads when the command ends.
-    mine.raw = (mine.raw + decoder.decode(event.data, { stream: true })).slice(-(256 << 10));
+    mine.raw = clip(mine.raw + decoder.decode(event.data, { stream: true }), 256 << 10, true);
     status.textContent = "Live output · from when it was followed. The whole output loads when the command ends.";
     panel.raw = mine.raw;
     showOutput(panel, plainText(mine.raw));
@@ -2548,16 +2549,16 @@ async function loadWhole(fresh = false) {
   try {
     const { events, cut, notice } = await castEvents(replayPath(recording), undefined, fresh ? null : recording, signal);
     if (signal.aborted) return;
-    whole.raw = events.map(event => event[2]).join("").slice(0, outputLimit);
+    whole.raw = clip(events.map(event => event[2]).join(""), outputLimit);
     whole.text = plainText(whole.raw);
     byId("whole-text").parentElement.hidden = !whole.raw;
     const bytes = new TextEncoder().encode(whole.raw).length;
     label("whole-size", `· ${size(bytes)}${cut ? "+" : ""}`);
     label("whole-status", [
       !whole.raw ? noOutput(notice)
-        : !whole.text.trim() ? "No visible text remains. Choose raw to inspect control characters and whitespace." : "",
+        : !whole.text.trim() ? "No visible text remains. Choose Raw for controls or Inspect for Unicode and bytes." : "",
       cut ? "Partial preview · showing the beginning. Use replay or export for the rest." : "",
-      whole.raw.includes("\x1b[?1049h") ? "A full-screen program drew here: its screens do not read as lines. Use the replay for those." : "",
+      /\x1b\[\?(?:1049|1047|47)h/.test(whole.raw) ? "Full-screen program. Use Replay to see its screens." : "",
     ].filter(Boolean).join(" "));
     drawWhole();
   } catch (error) {
@@ -2576,6 +2577,7 @@ for (const toggle of document.querySelectorAll("[data-whole]")) toggle.addEventL
   whole.view = whole.view === toggle.dataset.whole ? "text" : toggle.dataset.whole;
   drawWhole();
 });
+byId("whole-inspect").onclick = () => inspectOutput(whole.raw, whole.recording);
 byId("whole-copy").addEventListener("click", event => copy(event.currentTarget, byId("whole-text").textContent));
 
 function renderTape() {
@@ -2995,11 +2997,12 @@ function openCommand(item, fold) {
     panel = { fold, element, item, loaded: false, loading: false };
     outputPanels.set(fold, panel);
     showFacts(panel);
-    // The output as text (the default), as it was displayed, or as the bytes captured.
-    for (const view of ["raw", "styled"]) element.querySelector(`.${view}-toggle`).onclick = () => {
+    for (const view of ["text", "raw", "styled"]) element.querySelector(`.${view}-view`).onclick = () => {
       panel.view = panel.view === view ? "text" : view;
       showOutput(panel);
     };
+    element.querySelector(".inspect-toggle").onclick = () => inspectOutput(panel.raw, panel.item.recording,
+      panel.item.id, Boolean(panel.exact && panel.item.ended && !panel.live), panel.tail);
     element.querySelector(".prompt-toggle").onclick = () => setPrompts(!showPrompt);
     element.querySelector(".play-command").onclick = () => {
       const { recording, started_ms } = panel.item;
@@ -3070,6 +3073,8 @@ async function refreshCommand(panel) {
     if (outputPanels.get(panel.fold) !== panel) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
     if (error.status === 404) {
+      panel.raw = "";
+      panel.full = undefined;
       showOutput(panel, null);
       revealTranscript(panel);
       element.querySelector("[data-copy=export]").hidden = true;
@@ -3081,115 +3086,86 @@ async function refreshCommand(panel) {
   }
 }
 
-// The bytes as they were captured, with each control shown as its picture (␛, ␍) and lines kept.
-const pictured = raw => raw.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, char => char === "\x7f" ? "␡" : String.fromCharCode(0x2400 + char.charCodeAt(0)));
+// Inspect a snapshot of the decoded preview. Only Hex asks the exporter
+// for bytes, and never substitutes the session for an approximate command.
+const inspector = byId("inspect-output");
+let inspection = null;
 
-// xterm's colours: the sixteen named ones in this page's palette, then its colour cube and greys.
-const named16 = ["#1b2430", "#ff6b81", "#7ee787", "#ffe168", "#6cb6ff", "#ff83db", "#63e9f0", "#d5dfea",
-  "#5c6b7d", "#ff8fa0", "#a5f3b0", "#fff0a0", "#9ccfff", "#ffb0e8", "#a0f4f8", "#ffffff"];
-function colour256(n) {
-  if (n < 16) return named16[n];
-  if (n > 231) return `rgb(${[0, 0, 0].fill(8 + (n - 232) * 10)})`;
-  const level = value => value ? 55 + value * 40 : 0;
-  return `rgb(${level(Math.floor((n - 16) / 36))},${level(Math.floor((n - 16) / 6) % 6)},${level((n - 16) % 6)})`;
+function clearInspection() {
+  inspection?.read?.abort();
+  inspection = null;
+  byId("code-points").tBodies[0].replaceChildren();
+  label("byte-dump", "");
+  label("inspect-note", "");
+}
+inspector.addEventListener("close", () => { if (!inspector.open) clearInspection(); });
+
+function inspectOutput(raw, recording, command = null, exact = true, tail = false) {
+  clearInspection();
+  inspection = { raw, recording, command, exact, tail, starts: [0] };
+  label("inspect-title", command === null ? "Terminal output" : "Command output");
+  byId("inspect-hex").disabled = !exact;
+  showUnicode();
+  inspector.showModal();
 }
 
-// One "select graphic rendition" sequence applied to the pen that draws the cells after it.
-function rendition(pen, params) {
-  const codes = (params || "0").split(/[;:]/).map(Number);
-  pen = { ...pen };
-  for (let at = 0; at < codes.length; at++) {
-    const code = codes[at];
-    const wide = () => {
-      // 38 and 48 take a colour from the cube (5;n) or in full (2;r;g;b).
-      if (codes[at + 1] === 5) return colour256((at += 2, codes[at] ?? 0) & 255);
-      if (codes[at + 1] === 2) return `rgb(${[codes[at + 2], codes[at + 3], codes[(at += 4)]].map(part => (part ?? 0) & 255)})`;
-    };
-    if (code === 0) pen = {};
-    else if (code === 1) pen.bold = true;
-    else if (code === 2) pen.dim = true;
-    else if (code === 3) pen.italic = true;
-    else if (code === 4) pen.underline = true;
-    else if (code === 7) pen.inverse = true;
-    else if (code === 9) pen.strike = true;
-    else if (code === 22) pen.bold = pen.dim = false;
-    else if (code === 23) pen.italic = false;
-    else if (code === 24) pen.underline = false;
-    else if (code === 27) pen.inverse = false;
-    else if (code === 29) pen.strike = false;
-    else if (code >= 30 && code <= 37) pen.fg = named16[code - 30];
-    else if (code === 38) pen.fg = wide();
-    else if (code === 39) pen.fg = undefined;
-    else if (code >= 40 && code <= 47) pen.bg = named16[code - 40];
-    else if (code === 48) pen.bg = wide();
-    else if (code === 49) pen.bg = undefined;
-    else if (code >= 90 && code <= 97) pen.fg = named16[code - 82];
-    else if (code >= 100 && code <= 107) pen.bg = named16[code - 92];
-  }
-  return pen;
+function inspectionMode(hex) {
+  inspection.read?.abort();
+  byId("inspect-unicode").setAttribute("aria-pressed", String(!hex));
+  byId("inspect-hex").setAttribute("aria-pressed", String(hex));
+  byId("inspect-pages").hidden = byId("code-points").hidden = hex;
+  byId("byte-dump").hidden = !hex;
+  byId("inspect-copy").hidden = true;
+  byId("inspect-scroll").scrollTo(0, 0);
 }
 
-// Terminal bytes as they were displayed: the text plainText leaves, in the colours and weight it had.
-function styledText(raw, from = 0, to = Infinity) {
-  // Most logs never overwrite an earlier column. Keep entire runs of text
-  // together, reserving cell editing for carriage returns and backspaces.
-  raw = raw.replace(/\r\n/g, "\n");
-  // Only expand a line into cells if an overwrite actually occurs on it.
-  let cells = false;
-  const lines = [[]];
-  let [column, pen] = [0, {}];
-  const tokens = /\x1b\[([0-?]*)[ -\/]*([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[()][0-9A-Za-z]|\x1b[@-Z\\^_=>]|[\t\x20-\u{10ffff}]+|[^]/gu;
-  for (const [whole, params, final] of raw.matchAll(tokens)) {
-    const line = lines.at(-1);
-    if (final === "m") pen = rendition(pen, params);
-    else if (final === "K" && /^[02]?$/.test(params)) line.length = Math.min(line.length, column);
-    else if (whole.length > 1 && whole[0] === "\x1b") continue;
-    else if (whole === "\n") {
-      lines.push([]);
-      column = 0;
-      cells = false;
-    } else if (whole === "\r" || whole === "\b") {
-      if (!cells) {
-        const expanded = [];
-        for (const [run, style] of line) for (const char of run) expanded.push([char, style]);
-        lines[lines.length - 1] = expanded;
-        column = expanded.length;
-        cells = true;
-      }
-      column = whole === "\r" ? 0 : Math.max(0, column - 1);
-    }
-    else if (whole >= " " || whole[0] === "\t") {
-      if (cells) for (const char of whole) line[column++] = [char, pen];
-      else line[column++] = [whole, pen];
-    }
+function showUnicode() {
+  inspectionMode(false);
+  const { raw, starts, exact, tail } = inspection;
+  const { rows, next } = Transcript.unicodePage(raw, starts.at(-1));
+  inspection.next = next;
+  const body = byId("code-points").tBodies[0];
+  body.replaceChildren();
+  for (const { display, size, codes } of rows) {
+    const row = body.insertRow();
+    for (const value of [display, size, codes]) row.insertCell().textContent = value;
   }
-  // Only the lines asked for, less any left empty at the end.
-  lines.splice(Math.min(to, lines.length));
-  lines.splice(0, from);
-  while (lines.length > 1 && !lines.at(-1).some(cell => cell?.[0].trim())) lines.pop();
-  const shown = document.createDocumentFragment();
-  for (const [index, line] of lines.entries()) {
-    // Neighbouring cells drawn with one pen are one run.
-    for (let at = 0; at < line.length;) {
-      const pen = line[at]?.[1];
-      let text = "";
-      for (; at < line.length && line[at]?.[1] === pen; at++) text += line[at]?.[0] ?? " ";
-      const run = Object.assign(document.createElement("span"), { textContent: text });
-      let [fg, bg] = [pen?.fg, pen?.bg];
-      if (pen?.inverse) [fg, bg] = [bg ?? "var(--surface)", fg ?? "var(--ink)"];
-      // Set through the style object, which the page's content policy allows where a style attribute is not.
-      if (fg) run.style.color = fg;
-      if (bg) run.style.backgroundColor = bg;
-      if (pen?.bold) run.style.fontWeight = "700";
-      if (pen?.dim) run.style.opacity = ".6";
-      if (pen?.italic) run.style.fontStyle = "italic";
-      if (pen?.underline || pen?.strike) run.style.textDecoration = [pen.underline && "underline", pen.strike && "line-through"].filter(Boolean).join(" ");
-      shown.append(run);
-    }
-    if (index < lines.length - 1) shown.append("\n");
-  }
-  return shown;
+  label("inspect-note", (tail ? "Decoded tail" : "Decoded preview") + " · before cursor edits. "
+    + (exact ? "Cells show the expected terminal width." : "Hex needs exact command boundaries. Inspect the session for bytes."));
+  label("inspect-page", "Page " + starts.length);
+  byId("inspect-prev").disabled = starts.length === 1;
+  byId("inspect-next").disabled = next >= raw.length;
 }
+byId("inspect-unicode").onclick = showUnicode;
+byId("inspect-prev").onclick = () => { inspection.starts.pop(); showUnicode(); };
+byId("inspect-next").onclick = () => { inspection.starts.push(inspection.next); showUnicode(); };
+byId("inspect-copy").onclick = event => copy(event.currentTarget, byId("byte-dump").textContent);
+
+byId("inspect-hex").onclick = async () => {
+  if (!inspection?.exact) return;
+  inspectionMode(true);
+  const { recording, command, tail } = inspection;
+  inspection.read = new AbortController();
+  const { signal } = inspection.read;
+  const params = new URLSearchParams({ inspect_bytes: "true" });
+  if (command !== null) params.set("command", command);
+  label("byte-dump", "");
+  label("inspect-note", "Loading up to 64 KiB of original output…");
+  try {
+    const preview = await api(`${replayPath(recording)}?${params}`, { signal });
+    if (signal.aborted) return;
+    const { bytes, text } = Transcript.hexDump(preview);
+    label("inspect-note", (preview.cut ? "First " : "") + bytes.toLocaleString() + " retained bytes · hexadecimal offsets."
+      + (tail ? " Hex starts at the beginning." : ""));
+    label("byte-dump", text || "No retained output bytes.");
+    byId("inspect-copy").hidden = !text;
+  } catch (error) {
+    if (signal.aborted) return;
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    label("inspect-note", error.status === 429 ? "The server is busy. Choose Hex to retry."
+      : "Original bytes unavailable. Check that the recording is retained and the exporter supports Hex.");
+  }
+};
 
 // Which of the lines cut for a command are its own output. The line it was typed at is the one
 // ending in the command: `typed` where the cut found it, else looked for near the top. What comes
@@ -3222,12 +3198,11 @@ function setPrompts(on) {
   }
 }
 
-// The output block shows the text the bytes left behind; asked, it shows them as they were displayed,
-// or the bytes themselves. The prompt is left out of it unless the viewer wants prompts shown.
+// Only the displayed preview includes the optional prompt.
 function showOutput(panel, value = panel.text) {
   panel.text = value;
   const { element } = panel;
-  const view = panel.raw ? panel.view ?? "text" : "text";
+  const view = panel.raw && !(panel.screen && panel.view === "styled") ? panel.view ?? "text" : "text";
   // Where the bytes are in hand and draw lines, the command's own lines are told from the prompt's.
   // Exact exports contain no command echo. A line ending in the command is real output.
   const lines = panel.raw && !panel.screen && !panel.exact && typeof value === "string" ? value.split("\n") : null;
@@ -3238,8 +3213,9 @@ function showOutput(panel, value = panel.text) {
   const from = own ? (showPrompt && !panel.prompt ? Math.max(0, own.from - 1) : own.from) : 0;
   const to = own && !showPrompt ? own.to : Infinity;
   panel.shown = (lead ? `${plainText(lead)}\n` : "") + (lines ? lines.slice(from, to).join("\n") : value ?? "");
-  for (const name of ["raw", "styled"]) {
-    const toggle = element.querySelector(`.${name}-toggle`);
+  element.querySelector(".inspect-toggle").hidden = !panel.raw;
+  for (const name of ["text", "raw", "styled"]) {
+    const toggle = element.querySelector(`.${name}-view`);
     // A full-screen program's bytes draw a screen, not lines: there is nothing to colour line by line.
     toggle.hidden = !panel.raw || (name === "styled" && panel.screen);
     toggle.setAttribute("aria-pressed", String(view === name));
@@ -3357,7 +3333,8 @@ async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity], 
         if (last && last[2].length < 65536) last[2] += event[2];
         else events.push(event);
         keptLength += event[2].length;
-        while (keptLength - events[dropped][2].length >= outputLimit) keptLength -= drop();
+        // Keep context across a block boundary for the final grapheme cut.
+        while (keptLength - events[dropped][2].length > outputLimit) keptLength -= drop();
       }
       if (done) break;
     }
@@ -3436,7 +3413,6 @@ async function downloadOutput(panel) {
 
 // What a command with no terminal wrote, from its own export: kept bytes, and a line where some were not.
 async function loadPiped(panel, tail = false) {
-  panel.tail = tail;
   panel.read?.abort();
   const read = panel.read = new AbortController();
   const { element, item, fold } = panel;
@@ -3460,12 +3436,13 @@ async function loadPiped(panel, tail = false) {
     }
     if (!current()) return;
     const raw = found.events.map(event => event[2]).join("");
-    panel.raw = tail ? raw.slice(-outputLimit).replace(/^[\uDC00-\uDFFF]/, "") : raw.slice(0, outputLimit).replace(/[\uD800-\uDBFF]$/, "");
+    panel.raw = clip(raw, outputLimit, tail);
+    panel.tail = tail && found.cut;
     panel.source = "Retained stdout and stderr · file snapshots are marked separately";
     panel.exact = true;
     panel.full = plainText(panel.raw);
     showOutput(panel, panel.full);
-    status.textContent = panel.full.trim() ? "" : panel.raw ? "No visible text. Choose raw to inspect the bytes."
+    status.textContent = panel.full.trim() ? "" : panel.raw ? "No visible text. Choose Raw for controls or Inspect for Unicode and bytes."
       : item.output_bytes === 0 ? "This command wrote nothing." : "No captured output is available for this command.";
     if (found.cut) {
       status.textContent = `Partial preview · showing the ${tail ? "end" : "beginning"} of retained output. Export for the full recording.`;
@@ -3559,14 +3536,15 @@ async function loadFullOutput(panel) {
       note = slice.exact ? "" : "Cut from the session by time, so it may include its neighbours";
     }
     if (!current()) return;
-    panel.raw = found.raw.slice(0, outputLimit);
+    panel.raw = clip(found.raw, outputLimit);
     if (!panel.exact && !panel.raw && panel.text?.trim()) {
       panel.source = "The index's screen preview";
       status.textContent = "Showing the indexed preview. The recording could not isolate this command.";
       return;
     }
-    if (found.raw.includes("\x1b[?1049h")) {
-      status.textContent = "Full-screen program · showing its indexed screen. Use the replay for the rest.";
+    if (/\x1b\[\?(?:1049|1047|47)h/.test(found.raw)) {
+      status.textContent = panel.text?.trim() ? "Full-screen program · showing its indexed screen. Use Replay for the rest."
+        : "Full-screen program. Use Replay for the screen or Inspect for the output stream.";
       panel.source = "The index's screen preview";
       panel.screen = true;
       showOutput(panel);
@@ -3574,8 +3552,8 @@ async function loadFullOutput(panel) {
     }
     panel.full = plainText(panel.raw);
     showOutput(panel, panel.full);
-    status.textContent = found.cut ? "Partial preview · showing the beginning. Use replay or export for the rest."
-      : panel.shown.trim() ? note : panel.raw ? "No visible command text. Choose raw to inspect the bytes."
+    status.textContent = found.cut || found.raw.length > outputLimit ? "Partial preview · showing the beginning. Use replay or export for the rest."
+      : panel.shown.trim() ? note : panel.raw ? "No visible command text. Choose Raw for controls or Inspect for Unicode and bytes."
         : item.output_bytes === 0 ? "This command printed nothing." : "No output could be isolated for this command.";
   } catch (error) {
     // A busy server is worth another try when the fold is next opened.
@@ -3587,25 +3565,6 @@ async function loadFullOutput(panel) {
       revealTranscript(panel);
     }
   }
-}
-
-// Terminal bytes as the text they left behind: styling dropped, carriage returns and erases applied.
-function plainText(raw) {
-  return raw.replace(/\x1b\[[02]?K/g, "\0")
-    .replace(/\x1b(?:\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[()][0-9A-Za-z]|[@-Z\\^_=>])/g, "")
-    .split("\n").map(line => {
-      if (!/[\x00-\x08\x0b-\x1f]/.test(line)) return line;
-      if (!/[\x00-\x08\x0b-\x1f]/.test(line.slice(0, -1)) && line.endsWith("\r")) return line.slice(0, -1);
-      const cells = [];
-      let column = 0;
-      for (const char of line) {
-        if (char === "\r") column = 0;
-        else if (char === "\b") column = Math.max(0, column - 1);
-        else if (char === "\0") cells.length = Math.min(cells.length, column);
-        else if (char >= " " || char === "\t") cells[column++] = char;
-      }
-      return Array.from(cells, cell => cell ?? " ").join("");
-    }).join("\n").trimEnd();
 }
 
 async function refreshOutputs(force) {
@@ -3691,6 +3650,8 @@ async function refreshDetails(force = false) {
 }
 
 function lock(message = "") {
+  inspector.close();
+  clearInspection();
   key = "";
   manageRetention = false;
   mayDelete = false;
@@ -4228,7 +4189,7 @@ function showLive(recording) {
           const fresh = waiting.slice(overlap(past, waiting));
           if (past.length > liveTail) {
             const line = past.indexOf("\n", past.length - liveTail);
-            past = `\u001bc${past.slice(line < 0 ? past.length - liveTail : line + 1)}`;
+            past = `\u001bc${line < 0 ? clip(past, liveTail, true) : past.slice(line + 1)}`;
           }
           dispatch("reset", { size: { cols, rows } });
           dispatch("output", past + fresh);

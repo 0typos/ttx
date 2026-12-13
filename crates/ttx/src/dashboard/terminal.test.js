@@ -1,0 +1,136 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { plainText, styledText, unicodePage, pictured, hexDump, clip } = require("./terminal.js");
+
+// The same visible transcript must result with colour on or off.
+const doc = {
+  createElement: () => ({ style: {} }),
+  createDocumentFragment: () => ({
+    textContent: "", children: [],
+    append(part) {
+      this.children.push(part);
+      this.textContent += part.textContent ?? part;
+    },
+  }),
+};
+const styled = (s, from, to) => styledText(s, from, to, doc);
+function renders(raw, expected) {
+  assert.equal(plainText(raw), expected, "text " + JSON.stringify(raw));
+  assert.equal(styled(raw).textContent, expected, "ANSI " + JSON.stringify(raw));
+}
+
+test("overwriting either half clears the rest of the wide glyph", () => {
+  renders("界A\r12", "12A");
+  renders("界A\r1", "1 A");
+  renders("A界B\b\bZ", "A ZB");
+  renders("a界Z\r\x1b[2CX", "a XZ");
+  renders("界x\r\x1b[C\x1b[K", "");
+});
+
+test("one combining sequence occupies one cell, even across SGR changes", () => {
+  renders("e\u0301\bX", "X");
+  renders("e\x1b[31m\u0301\bX", "X");
+  renders("e\u0301Z\rQ", "QZ");
+  renders("\r❤\x1b[31m\ufe0fQ\r12", "12Q");
+  renders("\r👩\x1b[31m‍💻Q\r12", "12Q");
+  renders("A \x1b[31m   ", "A");
+  renders("a\x1b[31m❤\x1b[0m️!\r12", "12 !");
+});
+
+test("emoji, flags, presentation selectors and joiners keep the next column intact", () => {
+  for (const glyph of ["👩‍💻", "🏳️‍🌈", "❤️", "🇯🇵", "👍🏽", "1️⃣", "👨‍👩‍👧"]) {
+    renders(glyph + "Q\r12", "12Q");
+    renders(glyph + "Q\r1", "1 Q");
+  }
+  renders("❤Q\r1", "1Q");
+  renders("☝🏽Q\r1", "1Q");
+  renders("✍🏻Q\r1", "1Q");
+  renders("old\x1b[?2027l\x1bc👩‍💻Q\r12", "12Q");
+  renders("\x1b[?2027l👩‍💻Q\r12", "12💻Q");
+});
+
+test("tabs and cursor commands operate on columns", () => {
+  renders("A\tB\r12", "12      B");
+  renders("界\tA", "界      A");
+  renders("abc\x1b[2K1", "   1");
+  renders("abc\b\x1b[1K!", "  !");
+  renders("abc\x1b[1DX", "abX");
+  renders("abcdef\r\x1b[2C\x1b[2P", "abef");
+  renders("ab\x1b[2D\x1b[2@X", "X ab");
+  renders("abc\r\x1b[6GC", "abc  C");
+  renders("a\r\nb\x1b[1A\rz", "z\nb");
+  renders("one\r\ntwo\x1b[1A\x1b[2K\r1", "1\ntwo");
+  renders("L1\r\nL2\x1b[1;2H!", "L!\nL2");
+  renders("a\x1b7xy\x1b8!", "a!y");
+});
+
+test("control payloads never become transcript text", () => {
+  renders("A\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x07", "Alink");
+  renders("before\x1bP6;7|HIDDEN\x1b\\after", "beforeafter");
+  renders("a\x1b]52;c;incomplete", "a");
+  renders("a\x1b[32;", "a");
+  renders("a\x1b(0lqqk\x1b(B", "a┌──┐");
+  renders("x\0y\x7f", "xy");
+});
+
+test("text and colour use the same cursor edits and line range", () => {
+  const log = "prompt\r\n\x1b[31m界ABC\x1b[0m\r\x1b[1m12\x1b[0m\r\nprompt";
+  renders(log, "prompt\n12ABC\nprompt");
+  const part = styled(log, 1, 2);
+  assert.equal(part.textContent, "12ABC");
+  assert.equal(part.children[0].style.fontWeight, "700");
+  assert.equal(part.children.at(-1).style.color, "#ff6b81");
+});
+
+test("control pictures and Unicode expose the decoded stream without normalization", () => {
+  const raw = "e\u0301👩‍💻界\u200b\r\n\x1b\u202e";
+  const { rows, next } = unicodePage(raw);
+  assert.equal(next, raw.length);
+  assert.deepEqual(rows.map(r => r.size), [1, 2, 2, 0, "–", "–", 0]);
+  assert.deepEqual(rows.map(r => r.display), ["e\u0301", "👩‍💻", "界", "ZERO WIDTH SPACE", "CR LF", "ESC", "RLO"]);
+  assert.equal(rows[0].codes, "U+0065 U+0301");
+  assert.equal(rows[1].codes, "U+1F469 U+200D U+1F4BB");
+  assert.equal(pictured(raw), "e\u0301👩‍💻界⟨U+200B⟩␍\n␛⟨U+202E⟩");
+  renders("A\u200bB", "AB");
+  const log = "👩‍💻".repeat(256) + "é";
+  const page = unicodePage(log);
+  assert.equal(page.rows.length, 256);
+  assert.equal(unicodePage(log, page.next).rows[0].codes, "U+00E9");
+});
+
+test("head and tail boundaries do not manufacture a partial grapheme", () => {
+  for (const glyph of ["👩‍💻", "👩🏾", "e\u0301", "🇯🇵", "\r\n"]) {
+    for (let i = 1; i < glyph.length; i++) {
+      assert.equal(clip("a" + glyph + "b", i + 1), "a");
+      assert.equal(clip("a" + glyph + "b", i + 1, true), "b");
+    }
+    assert.equal(clip("a" + glyph + "b", glyph.length + 1, true), glyph + "b");
+  }
+});
+
+test("hex reports original bytes with gaps and offsets in retained data", () => {
+  const preview = { schema: "ttx.bytes/1", data: btoa("\xff\0X\n"), marks: [[1, "gap"]] };
+  const dump = hexDump(preview);
+  assert.equal(dump.bytes, 4);
+  assert.match(dump.text, /^0000  ff .* \.\n── gap\n0001  00 58 0a .* \.X\.$/);
+  assert.throws(() => hexDump({ ...preview, marks: [[9, "gap"]] }), /range/);
+  assert.throws(() => hexDump({ version: 2 }), /support/);
+});
+
+test("ordinary long rows and tabbed logs stay readable within the preview budget", () => {
+  const line = "x".repeat(70000);
+  renders(line + "\x1b[K", line);
+  const log = "name\tvalue\tmore info text\r\n".repeat(44000);
+  assert.equal(plainText(log), "name    value   more info text\n".repeat(44000).trimEnd());
+  assert.match(plainText("\x1b[4096B".repeat(100)), /too complex/);
+  assert.match(plainText("\x1b[4000C!\n".repeat(300)), /too complex/);
+  assert.equal(plainText("ok\x1b]" + "x".repeat(4 << 20)), "ok");
+});
+
+test("colon-form foreground and underline styles have independent parameters", () => {
+  const part = styled("\x1b[4:3;38:2::7:8:9mblue\x1b[4:0mend");
+  assert.equal(part.children[0].style.color, "rgb(7,8,9)");
+  assert.equal(part.children[0].style.textDecoration, "underline");
+  assert.equal(part.children[1].style.textDecoration, undefined);
+});

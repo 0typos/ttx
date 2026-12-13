@@ -40,7 +40,17 @@ The streaming RPCs are `PruneRecordings` (one event for each recording, then
 a summary), `WatchHealth` and `WatchCommands` (a backlog first, then events as
 they happen; `WatchCommands` sends a cursor to resume from), `WatchLive` and
 `WatchObservedLive` (output as it arrives), and `ExportStore` and
-`ExportCommand` (chunks of one asciicast v2 stream).
+`ExportCommand` (chunks of one asciicast v2 stream by default).
+
+On either export RPC, `inspect_bytes = true` requests one JSON document
+across the chunks. Check `schema` for `ttx.bytes/1` before decoding because
+older daemons can ignore the flag. The standard base64 string `data` holds
+up to 65,536 retained output bytes. `marks` contains up to 1,024 pairs
+`[offset, label]` identifying discontinuities and sources. Offsets count
+retained bytes from zero. `cut` is true when a limit truncated the preview.
+Input frames and environment records are excluded even if `environment` is set.
+A piped command returns stdout followed by stderr, each in offset order,
+with file snapshots marked separately. No line endings are converted.
 
 ### Listings, search and issuers
 

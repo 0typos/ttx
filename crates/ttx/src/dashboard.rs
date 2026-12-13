@@ -513,6 +513,20 @@ fn router(state: Arc<Dashboard>) -> Router {
             ),
         )
         .route(
+            "/widths.js",
+            asset(
+                "text/javascript; charset=utf-8",
+                include_str!("dashboard/widths.js"),
+            ),
+        )
+        .route(
+            "/terminal.js",
+            asset(
+                "text/javascript; charset=utf-8",
+                include_str!("dashboard/terminal.js"),
+            ),
+        )
+        .route(
             "/filters.js",
             asset(
                 "text/javascript; charset=utf-8",
