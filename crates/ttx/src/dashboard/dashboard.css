@@ -232,6 +232,9 @@ details.hidden-fold .session-row { opacity: .62; }
 .chip.state[data-live] { color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 50%, var(--stroke)); }
 .chip.state[data-live]::before { background: currentColor; }
 .session-facts { margin: 0; overflow-wrap: anywhere; text-wrap: pretty; font: .8rem var(--mono); color: var(--muted); }
+.session-facts :is(strong, span) { white-space: nowrap; }
+.session-facts strong { color: var(--ink); }
+.session-facts button { min-height: 0; padding: 0; background: none; border: none; font: inherit; color: var(--cyan); text-decoration: underline; text-underline-offset: .2em; }
 #terminal-follow, #session-placeholder .session-heading p { grid-column: 1 / -1; margin: 0; }
 #older-terminal, #search-results > .toolbar { margin-top: .85rem; }
 

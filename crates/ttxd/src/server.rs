@@ -764,6 +764,10 @@ fn canonical_uid(s: &str) -> Option<u32> {
 enum ExportSelection {
     /// The selection, and whether the header carries the starting environment.
     Recording(Option<(RangeInclusive<Id>, Option<u64>)>, bool),
+
+    /// Aggregate byte counts for one whole terminal.
+    Sizes,
+
     Command(Id),
 }
 
@@ -817,6 +821,9 @@ fn start_export(
                     command.arg(offset.to_string());
                 }
             }
+        }
+        ExportSelection::Sizes => {
+            command.arg("__export").arg(dir).arg("sizes");
         }
         ExportSelection::Command(id) => {
             let recording = key.to_string();
@@ -2155,16 +2162,22 @@ impl Ttxd for Service {
         if req.offset.is_some() && segment.is_none() {
             return Err(Status::invalid_argument("an offset needs a segment id"));
         }
-        let selection = segment.map(|id| (id, req.offset));
-        self.export_recording(
-            uid,
-            peer,
-            key,
-            req.token,
-            ExportSelection::Recording(selection, req.environment),
-            req.inspect_bytes,
-        )
-        .await
+        let selection = if req.sizes {
+            if segment.is_some()
+                || req.environment
+                || req.inspect_bytes
+                || matches!(key, RecordingKey::Run(..))
+            {
+                return Err(Status::invalid_argument(
+                    "sizes require a whole terminal only",
+                ));
+            }
+            ExportSelection::Sizes
+        } else {
+            ExportSelection::Recording(segment.map(|id| (id, req.offset)), req.environment)
+        };
+        self.export_recording(uid, peer, key, req.token, selection, req.inspect_bytes)
+            .await
     }
 
     type ExportCommandStream = ReceiverStream<Result<ExportStoreChunk, Status>>;

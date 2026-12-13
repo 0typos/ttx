@@ -583,6 +583,61 @@ fn output_page(found: Vec<StoreHit>, cursor: &[u8]) -> Value {
     json!({ "hits": hits, "next": next, "unfinished": unfinished })
 }
 
+/// Measure only the selected terminal. Leave one history slot for search and replay.
+pub(super) async fn sizes(
+    State(state): State<Arc<Dashboard>>,
+    Path(recording): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    static MEASURING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _measurement = MEASURING.try_acquire().map_err(|_| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Another log is being measured".into(),
+        )
+    })?;
+    let _turn = turn().await;
+    let authorized = || {
+        state.scope(access(&headers)).ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Dashboard session expired".to_owned(),
+            )
+        })
+    };
+    authorized()?;
+    let reply = dashboard_call(async {
+        let mut stream = connect()
+            .await?
+            .export_store(ExportStoreRequest {
+                recording,
+                sizes: true,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+
+        // An older daemon ignores the flag and streams a cast. Never forward it here.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.message().await? {
+            anyhow::ensure!(
+                bytes.len() + chunk.data.len() <= 1024,
+                "unexpected size response"
+            );
+            bytes.extend(chunk.data);
+        }
+        let sizes: Value = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(
+            sizes["schema"] == "ttx.sizes/1",
+            "update ttxd to measure logs"
+        );
+        Ok(sizes)
+    })
+    .await;
+    authorized()?;
+    reply
+}
+
 /// Limit the cast to one command when invoked from command details.
 #[derive(Deserialize)]
 pub(super) struct Replay {

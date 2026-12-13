@@ -5,11 +5,12 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { chromium } = require("playwright-core");
 
-function fixture({ empty = false, multiple = false }) {
+function fixture({ empty = false, multiple = false, sizes = null }) {
   sessionStorage.setItem("ttx-access", "fixture");
   const now = Date.now();
   const recording = "0195a83d-678b-7043-87ac-000000254102";
   const row = { recording, label: "Build log", created_ms: now - 8000, ended_ms: now - 1000, bytes: 12288, commands: 1, shell: "bash" };
+  if (sizes) row.bytes = sizes.log;
   const item = { recording, id: "c1", command: "make test", started_ms: now - 6000, ended_ms: now - 4000,
     started_ns: String(BigInt(now - 6000) * 1000000n), exit: 0, ended: true, method: "shell", output: "ok", output_bytes: 4 };
   if (empty) {
@@ -31,9 +32,17 @@ function fixture({ empty = false, multiple = false }) {
     close() {}
   };
   window.replayReads = 0;
+  window.sizeReads = 0;
   window.fetch = async (url, options = {}) => {
     if (options.method === "POST") throw new Error("Unexpected write");
     const endpoint = url.split("?")[0].split("/")[2];
+    if (endpoint === "sizes") {
+      window.sizeReads++;
+      if (window.sample?.status === 410) return new Response("Expired", { status: 410 });
+      const output = window.sample?.output ?? 22;
+      return Response.json({ schema: "ttx.sizes/1", log: row.bytes, output, input: 0,
+        metadata: row.bytes - output, stored: row.bytes, ...sizes });
+    }
     if (endpoint === "replay") {
       window.replayReads++;
       if (window.sample) return new Response(window.sample.text, { status: window.sample.status });
@@ -335,6 +344,44 @@ test("a short recording leaves at least half the phone screen for command output
   assert.deepEqual(errors, []);
 });
 
+test("one selected terminal shows raw output, metadata and the smaller stored file", async t => {
+  const sizes = { log: 323406, output: 13, metadata: 323393, stored: 27282, input_metadata: 323172, input_events: 4688 };
+  const { page, errors } = await dashboard(t, { empty: true, sizes });
+  await page.goto("http://127.0.0.1/");
+  await page.evaluate(() => {
+    window.sample = { status: 200, text: '{"version":2,"width":80,"height":24}\n[1,"o","Test output\\r\\n"]\n' };
+  });
+  await page.locator("#recordings .session-row").first().waitFor({ state: "attached" });
+  assert.equal(await page.evaluate(() => window.sizeReads), 0);
+  await selectRecording(page);
+  const header = page.locator("#session-facts");
+  await header.getByText("13 B output").waitFor();
+  assert.match(await header.innerText(), /0 commands · 13 B output · 315.8 KiB metadata/);
+  await page.locator("#about > summary").click();
+  const about = await page.locator("#about-log").innerText();
+  for (const detail of ["323,393 B", "99.996%", "323,406 B", "26.6 KiB", "27,282 B", "323,172 B", "4,688 input events"]) assert.ok(about.includes(detail), detail);
+  await page.evaluate(() => { renderMeta(); renderTape(); });
+  assert.equal(await page.evaluate(() => window.sizeReads), 1);
+
+  // A slow, on-demand measurement cannot leak into a different selection.
+  await page.evaluate(() => {
+    recordingRows[0].bytes = 128 << 20;
+    renderMeta();
+    const original = window.fetch;
+    window.fetch = (url, options) => url.startsWith("/api/sizes/") ? new Promise(resolve => {
+      window.finishSize = () => { resolve(Response.json({ schema: "ttx.sizes/1", output: 42 })); return options.signal.aborted; };
+    }) : original(url, options);
+  });
+  assert.equal(await page.evaluate(() => window.sizeReads), 1);
+  await header.getByRole("button", { name: "Show byte split" }).click();
+  await page.evaluate(() => openSession("runs/1000/demo"));
+  assert.equal(await page.evaluate(() => window.finishSize()), true);
+  assert.equal(await page.evaluate(() => window.sizeReads), 1);
+  assert.doesNotMatch(await header.innerText(), /42 B|byte split/);
+  assert.equal(await page.locator("#about-log").isVisible(), false);
+  assert.deepEqual(errors, []);
+});
+
 test("a 12 KiB log with no visible text explains why in both the transcript and replay", async t => {
   const { page, errors } = await dashboard(t, { empty: true });
   await page.emulateMedia({ reducedMotion: "reduce" });
@@ -350,6 +397,7 @@ test("a 12 KiB log with no visible text explains why in both the transcript and 
     await page.goto("http://127.0.0.1/");
     const sample = events ? { status: 200, text: [{ version: 2, width: 80, height: 24 }, ...events].map(e => JSON.stringify(e)).join("\n") + "\n" }
       : { status: 410, text: "Part of the raw recording expired." };
+    if (events) sample.output = events.reduce((n, [, type, data]) => n + (type === "o" ? Buffer.byteLength(data) : 0), 0);
     await page.evaluate(value => { window.sample = value; }, sample);
     await page.locator("#drawer-toggle").click();
     await page.locator("#recordings .session-row").first().waitFor({ state: "attached" });
@@ -359,7 +407,9 @@ test("a 12 KiB log with no visible text explains why in both the transcript and 
     assert.equal(await page.locator("#terminal-detail .tape-bar").isVisible(), false);
     assert.equal(await page.locator("#tape-filters").isVisible(), false);
     assert.equal(await page.locator("#replay-open").isVisible(), true);
-    assert.match(await page.locator("#session-facts").textContent(), /12 KiB log including metadata/);
+    const header = await page.locator("#session-facts").textContent();
+    if (events) assert.ok(header.includes(`${sample.output} B output · 12 KiB metadata`), header);
+    else assert.match(header, /12 KiB log incl. metadata · Retry byte split/);
     assert.match(await page.locator("#whole-status").innerText(), expected, kind);
     assert.equal(await page.locator("#whole-inspect").isVisible(), kind === "cleared" || kind === "controls" || kind === "loss");
     await page.locator("#replay-toggle").click();
@@ -373,6 +423,8 @@ test("a 12 KiB log with no visible text explains why in both the transcript and 
       });
       assert.match(await page.locator("#replay-status").innerText(), /expired/i);
       assert.equal(await page.locator(".player-box .ap-player").count(), 0);
+      assert.match(await page.locator("#session-facts").textContent(), /Retry byte split/);
+      assert.equal(await page.locator("#about-log").evaluate(el => el.hidden), true);
     }
     await page.locator("#replay-hide").click();
   }

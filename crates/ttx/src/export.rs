@@ -93,10 +93,15 @@ pub(crate) fn daemon_cast(
     }
 }
 
-/// The sandboxed export child receives the selected directory and optional segment.
+/// The sandboxed export child receives a directory and optional segment or size request.
 pub fn export_child(args: &[String]) -> anyhow::Result<()> {
     match args {
         [dir] => export_local(dir, None, None, true),
+        [dir, mode] if mode == "sizes" => {
+            let sizes = recording_sizes(Path::new(dir))?;
+            serde_json::to_writer(io::stdout().lock(), &sizes)?;
+            Ok(())
+        }
         [dir, segment] => export_local(dir, Some(segment), None, true),
         [dir, segment, offset] => export_local(dir, Some(segment), Some(offset.parse()?), true),
         _ => anyhow::bail!("usage: ttx __export <directory> [segment ID [offset]]"),
@@ -117,6 +122,7 @@ fn export_store(
         offset,
         environment: false,
         inspect_bytes: false,
+        sizes: false,
     };
     crate::client::with_daemon(async move |mut client| {
         copy_cast(client.export_store(request).await?.into_inner(), out).await
@@ -263,12 +269,12 @@ fn recording_interrupted(dir: &Path) -> io::Result<bool> {
     Ok(marker == PRIVATE_INTERRUPTED)
 }
 
-/// Take stable read limits without following a final symlink in a store export.
+/// Snapshot each path, its logical read limit and its stored file length.
 fn snapshot(
     dir: &Path,
     selection: Option<&RangeInclusive<Id>>,
     store: bool,
-) -> anyhow::Result<Vec<(PathBuf, u64)>> {
+) -> anyhow::Result<Vec<(PathBuf, u64, u64)>> {
     let files = segments(dir, selection)?
         .into_iter()
         .map(|path| {
@@ -291,11 +297,50 @@ fn snapshot(
             } else {
                 meta.len()
             };
-            Ok((path, len))
+            Ok((path, len, meta.len()))
         })
         .collect::<anyhow::Result<_>>()?;
     anyhow::ensure!(!is_tombstoned(dir), "recording is deleted");
     Ok(files)
+}
+
+/// Count original payloads before replay coalesces writes or replaces invalid UTF-8.
+/// Input lengths describe traffic. Only admitted bytes occupy payload space in the log.
+fn recording_sizes(dir: &Path) -> anyhow::Result<serde_json::Value> {
+    let mut log = 0u64;
+    let mut stored = 0u64;
+    let mut output = 0u64;
+    let mut input = 0u64;
+    let mut input_metadata = 0u64;
+    let mut input_events = 0u64;
+    for (path, len, file_len) in snapshot(dir, None, true)? {
+        log = log.checked_add(len).context("log size overflow")?;
+        stored = stored.checked_add(file_len).context("file size overflow")?;
+        if len == 0 {
+            continue;
+        }
+        let mut reader = Reader::open_bounded(&path, len)?;
+        let mut start = reader.offset();
+        while let Some(payload) = reader.next() {
+            match ttx_frame::decode(&payload?)?.body {
+                Some(Body::Output(o)) => output += o.data.len() as u64,
+                Some(Body::Input(i)) => {
+                    let retained = i.admitted.len() as u64;
+                    input += retained;
+                    input_metadata += reader.offset() - start - retained;
+                    input_events += 1;
+                }
+                _ => {}
+            }
+            start = reader.offset();
+        }
+        anyhow::ensure!(reader.offset() == len, "segment shortened after snapshot");
+    }
+    Ok(serde_json::json!({
+        "schema": "ttx.sizes/1", "log": log, "stored": stored, "output": output,
+        "input": input, "metadata": log - output - input,
+        "input_metadata": input_metadata, "input_events": input_events,
+    }))
 }
 
 /// What a run's command wrote to its standard output and error (decision 33), as a cast:
@@ -460,7 +505,7 @@ fn cast_command(
         ..Cast::default()
     };
     let mut started = false;
-    for (path, len) in files {
+    for (path, len, _) in files {
         let mut reader = Reader::open_bounded(&path, len)?;
         let segment = reader.stream();
         anyhow::ensure!(
@@ -553,7 +598,7 @@ fn cast(
         ..Cast::default()
     };
     let mut found_start = start.is_none();
-    for (i, (seg, len)) in snapshot.iter().enumerate() {
+    for (i, (seg, len, _)) in snapshot.iter().enumerate() {
         anyhow::ensure!(i == 0 || found_start, "offset is not a retained frame");
         // A just-opened successor may still have its header in the writer's buffer.
         if i == snapshot.len() - 1 && *len == 0 {
@@ -1001,6 +1046,79 @@ fn json(s: &str) -> String {
 mod tests {
     use super::*;
     use ttx_model::Coord;
+
+    #[test]
+    fn recording_sizes_count_retained_bytes_before_decoding_or_compression() {
+        use ttx_frame::v1::{Input, Output};
+
+        let dir = tempfile::tempdir().expect("recording");
+        let id = Id::from_u128(1);
+        let path = dir.path().join(format!("{id}.seg"));
+        let mut writer = ttx_log::Writer::create(&path, id).expect("segment");
+        let start = writer.position();
+        for _ in 0..100 {
+            let input = Input {
+                len: 64,
+                ..Default::default()
+            };
+            writer
+                .append(&ttx_frame::encode(&crate::shell::frame(Body::Input(input))))
+                .expect("count only");
+        }
+        let events = writer.position() - start;
+        let data = b"\xff\x1b[32mhello\r\n".to_vec();
+        writer
+            .append(&ttx_frame::encode(&crate::shell::frame(Body::Output(
+                Output {
+                    data,
+                    total: 1024,
+                    ..Default::default()
+                },
+            ))))
+            .expect("output");
+        writer.sync().expect("sync");
+        drop(writer);
+        let log = path.metadata().unwrap().len();
+        let sizes = recording_sizes(dir.path()).expect("plain segment");
+        assert_eq!(sizes["output"], 13);
+        assert_eq!(sizes["input"], 0);
+        assert_eq!(sizes["input_metadata"], events);
+        assert_eq!(sizes["metadata"], log - 13);
+        assert_eq!(sizes["stored"], log);
+
+        let temp = tempfile::tempdir().expect("sealing scratch");
+        let sealing = ttx_log::Sealing::prepare(&path, temp.path())
+            .expect("prepare")
+            .expect("compressible segment");
+        assert!(sealing.commit().expect("seal"));
+        let next = Id::from_u128(2);
+        let tail = dir.path().join(format!("{next}.seg"));
+        let mut writer = ttx_log::Writer::create(&tail, next).expect("next segment");
+        writer
+            .append(&ttx_frame::encode(&crate::shell::frame(Body::Input(
+                Input {
+                    admitted: b"abc".to_vec(),
+                    ..Default::default()
+                },
+            ))))
+            .expect("retained input");
+        writer.sync().expect("sync");
+        let len = writer.position();
+        drop(writer);
+        let sizes = recording_sizes(dir.path()).expect("sealed and plain segments");
+        assert_eq!(sizes["input"], 3);
+        assert_eq!(sizes["output"], 13);
+        assert_eq!(sizes["metadata"], log + len - 16);
+        assert_eq!(sizes["stored"], path.metadata().unwrap().len() + len);
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(tail)
+            .unwrap()
+            .write_all(&[0])
+            .unwrap();
+        assert!(recording_sizes(dir.path()).is_err());
+    }
 
     #[test]
     fn command_clip_excludes_neighbors_and_allows_an_empty_interval() {

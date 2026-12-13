@@ -558,6 +558,7 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/recordings", get(history::recordings))
         .route("/api/sessions", get(history::sessions))
         .route("/api/search", get(history::search))
+        .route("/api/sizes/{*recording}", get(history::sizes))
         .route("/api/replay/{*recording}", get(history::replay))
         .route("/api/terminals/{id}", get(terminal))
         .route("/api/commands/{id}/{*recording}", get(command))
@@ -2454,6 +2455,13 @@ mod tests {
             (
                 "127.0.0.1:3000",
                 "/api/recordings",
+                "",
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/sizes/owned/1000/id",
                 "",
                 None,
                 StatusCode::UNAUTHORIZED,

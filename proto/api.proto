@@ -679,7 +679,7 @@ message RecordingFacts {
   optional uint64 commands = 1;
   // When the recording was last written to. Zero if unknown.
   uint64 written_ms = 2;
-  // The raw bytes its retained segments hold.
+  // Uncompressed segment bytes, including headers and metadata. Run output is separate.
   uint64 bytes = 3;
   // Whose terminal it was, where the store's records name one user alone.
   optional uint32 uid = 4;
@@ -841,10 +841,12 @@ message ExportStoreRequest {
   // Request a bounded ttx.bytes/1 JSON preview of original output instead of an asciicast.
   // Excludes input and environment data.
   bool inspect_bytes = 6;
+  // Whole terminal only. Return ttx.sizes/1 JSON byte counts without any event data.
+  bool sizes = 7;
 }
 
 message ExportStoreChunk {
-  // Contiguous bytes of an asciicast v2 stream or the requested ttx.bytes/1 document.
+  // Contiguous bytes of an asciicast v2 stream or the requested JSON document.
   bytes data = 1;
 }
 

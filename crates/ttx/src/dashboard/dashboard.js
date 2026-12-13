@@ -1037,6 +1037,49 @@ async function refreshGroups() {
 // key its tags are kept under.
 let metaId = null;
 let metaSnapshot = "";
+let measurement = null;
+const automaticMeasureLimit = 16 << 20;
+
+// Measure just the terminal in view. A late reply must never describe the next one.
+async function measureLog(current) {
+  const { signal } = current.abort = new AbortController();
+  current.failed = false;
+  try {
+    const path = current.recording.split("/").map(encodeURIComponent).join("/");
+    const sizes = await api(`/api/sizes/${path}`, { signal });
+    if (sizes.schema !== "ttx.sizes/1") throw new Error("Size breakdown unavailable");
+    current.sizes = sizes;
+  } catch (error) {
+    if (signal.aborted) return;
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    current.failed = true;
+  }
+  if (signal.aborted || current !== measurement) return;
+  current.abort = null;
+  renderMeta();
+}
+
+// Wait for the first command page. A large or still growing log is read only on request.
+function logMeasurement(listed, going) {
+  const recording = listed?.recording;
+  const version = going ? "live" : `${listed?.bytes}/${listed?.ended_ms}`;
+  if (measurement?.recording !== recording || measurement?.version !== version) {
+    measurement?.abort?.abort();
+    measurement = recording && !isRun(listed) ? { recording, version } : null;
+  }
+  if (measurement && !going && listed.bytes > 0 && listed.bytes <= automaticMeasureLimit && watched[0].page?.loaded
+      && !measurement.abort && !measurement.failed && !measurement.sizes) measureLog(measurement);
+  return measurement;
+}
+
+// Retention can invalidate a snapshot before the session listing changes.
+function discardMeasurement(recording) {
+  if (measurement?.recording !== keyOf(recording)) return;
+  measurement.abort?.abort();
+  measurement = { recording: measurement.recording, version: measurement.version, failed: true };
+  renderMeta();
+}
+
 let processView = "table";
 try { processView = localStorage.getItem("ttx-process-view") === "tree" ? "tree" : "table"; } catch {}
 // A running `ttx shell` is listed, once it ends, under its own key, not the daemon's copy of it.
@@ -1045,13 +1088,19 @@ function renderMeta() {
   const one = watched.length === 1 ? watched[0].recording : null;
   for (const id of ["session-meta", "about", "session-kind", "session-state", "session-facts"]) byId(id).hidden = !one;
   metaId = one ? keyOf(one) : null;
-  if (!one) return;
+  if (!one) {
+    logMeasurement(null, false);
+    metaSnapshot = "";
+    return;
+  }
   const listed = recordingRows.find(item => item.recording === metaId) ?? { recording: metaId };
   const live = activeRecording(one);
   const run = openRuns.get(metaId);
   const going = Boolean(live || run);
   const kind = metaId.startsWith("owned/") ? "shells" : isRun(listed) ? "pipes" : "ptys";
-  const snapshot = JSON.stringify([metaId, labelOf(one), tagsOf(metaId), liveGroups, listed, latest && kinds.map(k => [latest[`${k}_bytes`], latest[`${k}_cap_bytes`], latest[`${k}_max_age_secs`]]), live ?? null, run ?? null, processView]);
+  const measured = logMeasurement(listed, going);
+  const sizes = measured?.sizes;
+  const snapshot = JSON.stringify([metaId, labelOf(one), tagsOf(metaId), liveGroups, listed, measured, latest && kinds.map(k => [latest[`${k}_bytes`], latest[`${k}_cap_bytes`], latest[`${k}_max_age_secs`]]), live ?? null, run ?? null, processView]);
   if (snapshot === metaSnapshot) return;
   metaSnapshot = snapshot;
   // A run still going may not be listed with its launcher yet: the daemon's list of them has it.
@@ -1068,9 +1117,24 @@ function renderMeta() {
     live?.foreground && live.foreground !== live.session ? `${live.foreground} in front` : null,
     listed.created_ms == null ? null : going ? `since ${ran(listed.created_ms)}` : listed.ended_ms > listed.created_ms ? `ran ${span(listed.ended_ms - listed.created_ms)}` : null,
     listed.commands == null ? null : count(listed.commands, "command"),
-    listed.bytes ? `${size(listed.bytes)} log including metadata${isRun(listed) ? " · output kept separately" : ""}` : null,
     due ? `kept until ${due}` : null,
   ].filter(Boolean).join(" · "));
+  const line = byId("session-facts");
+  const add = part => line.append(line.textContent ? " · " : "", part);
+  if (sizes) {
+    if (going) add("Snapshot");
+    const metric = (n, name, tag = "span") => Object.assign(document.createElement(tag), { textContent: `${size(n)} ${name}` });
+    add(metric(sizes.output, "output", "strong"));
+    if (sizes.input) add(metric(sizes.input, "saved input"));
+    add(metric(sizes.metadata, "metadata"));
+  } else if (listed.bytes) {
+    add(`${size(listed.bytes)} log${isRun(listed) ? " · output kept separately" : " incl. metadata"}`);
+  }
+  if (measured?.abort) add("Measuring…");
+  else if (measured && (!sizes || going)) {
+    const action = measured.failed ? "Retry byte split" : sizes ? "Refresh byte split" : "Show byte split";
+    add(button(action, () => { measureLog(measured); renderMeta(); }));
+  }
   const mine = tagsOf(metaId).filter(tag => tag !== HIDE && tag !== HIGHLIGHT);
   // The tags are dealt again only when they change: a session still running redraws the rest each second.
   const tagged = JSON.stringify([metaId, mine]);
@@ -1105,6 +1169,26 @@ function renderMeta() {
     [going ? "Up" : "Ran", listed.created_ms == null ? null : going ? span(Date.now() - listed.created_ms) : listed.ended_ms > listed.created_ms ? span(listed.ended_ms - listed.created_ms) : null],
     ["Last output", run?.last_output_ms ? clock(run.last_output_ms) : null],
   ]);
+  byId("about-log").hidden = !sizes;
+  if (sizes) {
+    const bytes = n => `${n.toLocaleString()} B`;
+    const portion = n => {
+      if (!sizes.log) return bytes(n);
+      const fraction = n / sizes.log;
+      const percent = fraction > 0 && fraction < .00001 ? "<0.001%" : fraction < 1 && fraction > .99999 ? ">99.999%"
+        : fraction.toLocaleString(undefined, { style: "percent", maximumFractionDigits: 3 });
+      return `${bytes(n)} · ${percent}`;
+    };
+    facts("about-bytes", [
+      ["Output", portion(sizes.output)],
+      ["Saved input", sizes.input ? portion(sizes.input) : null],
+      ["Metadata", portion(sizes.metadata)],
+      ["Log total", `${bytes(sizes.log)} before compression`],
+      ["Stored", `${size(sizes.stored)}${sizes.stored < 1024 ? "" : ` (${bytes(sizes.stored)})`} in segment files when measured`],
+    ]);
+    label("about-input", sizes.input_events
+      ? `${bytes(sizes.input_metadata)} of metadata came from ${sizes.input_events.toLocaleString()} input event${sizes.input_events === 1 ? "" : "s"}.` : "");
+  }
   // Process. The server reads pids and command lines while a session runs; ended, there is the name alone.
   const procs = live?.procs?.length ? live.procs : run?.procs?.length ? run.procs
     : isRun(listed) ? (launcher ? [{ role: "launcher", name: launcher, pid: Number(listed.launcher?.split(" ").find(word => /^\d+$/.test(word))) || null }] : [])
@@ -1866,7 +1950,7 @@ function renderRecordings() {
       [sessionKind(item)], [dated ? hour(item.created_ms) : ran(item.created_ms)],
       [item.ended_ms > item.created_ms ? span(item.ended_ms - item.created_ms) : "—", true],
       [item.commands == null ? "—" : String(item.commands), true],
-      [item.bytes == null ? "—" : size(item.bytes), true, isRun(item) ? "log only, stdout and stderr are stored separately" : "log including metadata"],
+      [item.bytes == null ? "—" : size(item.bytes), true, isRun(item) ? "log only, stdout and stderr are stored separately" : "Uncompressed log. Open the session for output and metadata sizes."],
     ]);
   // Recorded sessions fold by what they are and then by the day they started, whatever they are
   // ordered by: the order is within each day, and the days run newest first unless the oldest starts are asked for.
@@ -2520,6 +2604,7 @@ function showWhole() {
   if (recording === whole.recording && (!ready || whole.ready)) return;
   whole.abort?.abort();
   whole = { recording, raw: "", text: "", view: whole.view, ready };
+  if (ready) renderMeta();
   fold.parentElement.scrollTop = 0;
   byId("whole-text").textContent = "";
   byId("whole-text").parentElement.hidden = true;
@@ -3906,6 +3991,7 @@ async function castText(recording, signal) {
 // Retention can take an ended recording while its player is still mounted.
 function invalidateReplay(recording, reason) {
   casts.delete(replayPath(recording));
+  discardMeasurement(recording);
   const state = replays.get(recording);
   if (!state || state.live || state.following || state.shell) return;
   haltReplay(state);
@@ -4184,6 +4270,7 @@ async function fillReplay(current) {
     current.player = null;
     current.failed = true;
     if (error.status === 401) return lock("The session expired. Sign in again.");
+    if (error.status === 404 || error.status === 410) discardMeasurement(recording);
     replayNote(current, error.message);
   }
 }
