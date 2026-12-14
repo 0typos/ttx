@@ -347,154 +347,265 @@ function render(report) {
     commandEntries("commands", feedRows);
     label("command-empty", report.history_error ?? (report.commands.length ? "" : "No indexed commands yet."));
   }
-  if (report.notices) renderNotices(report.notices, report.health_error);
+  if (report.notices) renderNotices(report.notices, report.health_error ?? null);
 }
 
-// The daemon's capture notices. Clearing them is the viewer's own: this browser remembers the
-// moment of the newest one cleared, and shows and counts only what has come since. The
-// dashboard still holds them, so they can be brought back.
+// Reports belong to this host. Only their identities are kept by the browser.
+// The daemon can report missed notices at the very same sequence as a real event.
+const ackKey = "ttx-health-acknowledged";
+const noticeId = item => JSON.stringify([item.run, item.seq ?? item.time_ms, item.kind]);
+let acknowledged = new Set();
+let oldCutoff = 0;
 let notices = [];
-let noticesCleared = 0;
-try { noticesCleared = Number(localStorage.getItem("ttx-notices-cleared")) || 0; } catch {}
-// What each kind of notice means and what to do about it. A kind marked routine is retention
-// keeping to its limits: listed apart, and not counted on the Storage tab. A kind not here is
-// shown as the daemon worded it, and counted.
+let healthError = null;
+try { oldCutoff = Number(localStorage.getItem("ttx-notices-cleared")) || 0; } catch {}
+
+function readAcknowledgements() {
+  try {
+    for (const id of JSON.parse(localStorage.getItem(ackKey) ?? "[]")) acknowledged.add(id);
+  } catch {}
+}
+readAcknowledgements();
+window.addEventListener("storage", event => {
+  if (event.key !== ackKey) return;
+  readAcknowledgements();
+  if (key) renderNotices();
+});
+
+// Store only the reports the viewer saw. An event arriving during the click stays new.
+function acknowledge(items) {
+  readAcknowledgements();
+  for (const item of items) acknowledged.add(noticeId(item));
+  acknowledged = new Set([...acknowledged].slice(-512));
+  try {
+    localStorage.setItem(ackKey, JSON.stringify([...acknowledged]));
+    if (oldCutoff) localStorage.removeItem("ttx-notices-cleared");
+    label("ack-error", "");
+  } catch {
+    label("ack-error", "This browser could not save acknowledgements. They apply only to this tab until reload.");
+  }
+}
+
+// Use the unit the daemon counts. A report can describe many writes, or an
+// additional batch held back by the one-minute reporting limit.
 const noticeKinds = {
-  "private-quota": { title: "A private upload is waiting for space",
-    means: "This user is near the byte or file limit. The recorder has kept the remaining unsent data in its spool.",
-    act: "Check indexing progress and the oldest retained sessions before freeing space." },
-  "retention-text-protected": { title: "Searchable text is above its limit",
-    means: "The remaining text still has raw recordings or belongs to active sessions.",
-    act: "Review raw retention and indexing progress. The next sweep will retry." },
-  "run-capacity": { title: "Some execution events were omitted",
-    means: "A full run still has live writers. Their remaining output and exits take priority.",
-    act: "Check for long-running background processes and repeated launches." },
-  "retention-output": { routine: true, title: "Old command output removed",
-    means: "A user's kept command output (what commands started without a terminal wrote) reached its cap, so the oldest was removed. The commands are still listed; their output says it expired.",
-    act: "Nothing, if the cap suits you. To keep more, raise retention.output_cap on the Configuration page (4G by default) and restart the daemon." },
-  "retention-output-age": { routine: true, title: "Command output past its age removed",
-    means: "Kept command output (what commands started without a terminal wrote) older than the output age was removed, whatever room the cap had left. The commands are still listed; their output says it expired.",
-    act: "Nothing, if the age suits you. To keep it longer, raise retention.output_max_age on the Configuration page (7d by default) and restart the daemon." },
-  "retention-text": { routine: true, title: "Old searchable text removed",
-    means: "Searchable text reached its limit, so the oldest was removed. Commands that old no longer turn up in search.",
-    act: "Nothing, or raise the Searchable text limit above." },
-  "retention-age": { routine: true, title: "Recordings past their maximum age removed",
-    means: "Parts of recordings older than their kind's Max age were removed, as that age asks.",
-    act: "Nothing, or raise the Max age above." },
-  "storage-recovered": { title: "The store can write again",
-    means: "A full or failing disk has room again and recording goes on. What could not be written meanwhile is a gap.",
-    act: "Nothing now. See the storage notice before it for why." },
-  "retention-unindexed": { title: "Recordings removed before they could be searched",
-    means: "The store passed 125% of its limit, so recordings were removed before the indexer had read their text. They were never searchable.",
-    act: "Check that the history indexer below is not Disabled and is keeping up, or raise the limit for All recordings." },
-  "retention-over-limit": { title: "The store is over its limit and nothing more may be removed",
-    means: "What is left is still being written or not yet indexed, so retention cannot bring the store back under its hard limit.",
-    act: "Check free disk space above. Raise the limit, or end long-running sessions so their recordings can go." },
-  "retention-failed": { title: "Retention failed",
-    means: "Part of retention hit an error: a sweep, or the removal of what was already deleted or expired. Until it succeeds the store can grow past its limits.",
-    act: "Read the error here and in journalctl -u ttxd. It is usually the disk or a permission." },
-  "retention-pack": { title: "Kept output could not be packed",
-    means: "An hourly pack of kept command output could not be written, counted or expired.",
-    act: "Check free disk space, then journalctl -u ttxd." },
-  "retention-age-unindexed": { title: "Maximum ages are set but there is no indexer",
-    means: "Ages only remove what the indexer has read. With none running, almost nothing ages out.",
-    act: "Start the daemon with an indexer, or clear the Max ages." },
-  "byte-drop": { title: "Terminal output was missed",
-    means: "Terminals wrote faster than the daemon could take it from the kernel, so some writes are missing: a gap in those recordings.",
-    act: "A few under a burst of output are expected. If it keeps happening the host is overloaded or the daemon is starved of CPU." },
-  "meta-drop": { title: "Process events were missed",
-    means: "The kernel dropped events about processes starting or ending. Some terminals may show as opening and ending at once, or commands may be missing.",
-    act: "As for missed output: occasional under load, a problem if it is constant." },
-  "unclean-start": { title: "The daemon did not stop cleanly last time",
-    means: "It was killed, crashed, or the host went down. Whatever happened between then and this start was not recorded and shows as gaps.",
-    act: "If you did not do it, journalctl -u ttxd from before this start says why it stopped." },
+  "byte-drop": { title: "Terminal output was missed", target: "evidence",
+    quantity: /missed part or all of (\d+) terminal writes/, unit: "terminal write",
+    means: "Some terminal output never reached the recorder. The count covers the whole host.",
+    act: "Check replays near the report time for gaps. If losses keep rising, check CPU load on the host." },
+  "meta-drop": { title: "Process events were missed", target: "evidence",
+    quantity: /^(\d+) process events were lost/, unit: "process event",
+    means: "Commands may be missing or sessions may appear to end immediately.",
+    act: "Check the process tracking counters. Repeated losses during bursts can point to host overload." },
+  "run-capacity": { title: "Some program launches were missed", target: "evidence",
+    quantity: /^(\d+) execution events omitted/, unit: "execution event",
+    means: "A run reached its tracking limit. The recorder prioritized output and exits for programs already running.",
+    act: "Look for a launcher repeatedly starting background processes. Check for unfollowed commands in the latest sample." },
+  "storage-failing": { title: "Recording stopped during a disk write failure", target: "usage",
+    means: "Activity is lost while the store cannot write. The disk may be full or failing.",
+    act: "Check available space on the store volume now. If space is available, check the system journal for I/O errors." },
+  "storage-recovered": { title: "Recording resumed after a storage outage",
+    means: "The store could write again. Anything missed during the outage cannot be replayed.",
+    act: "Check the reported loss below and look for gaps around this time in session replays." },
+  "private-quota": { title: "A shell upload is waiting for space", target: "usage",
+    means: "A user reached a file or byte limit. Unsent recording data remains in the local spool.",
+    act: "Check the reported file count and size, then review shell usage and retention limits." },
+  "retention-text-protected": { title: "Searchable text exceeded its limit", target: "usage",
+    means: "Cleanup kept text for recordings that are still active or lack proof of closure.",
+    act: "Compare searchable text usage with its limit. If the excess persists, check which sessions are still open." },
+  "retention-unindexed": { title: "Recordings expired before indexing", target: "usage",
+    means: "The hard storage limit forced cleanup before the indexer could read these segments. Their contents are missing from search.",
+    act: "Check that the history indexer is enabled below. Review recording limits if indexing regularly falls behind." },
+  "retention-over-limit": { title: "Cleanup could not meet the recording limit", target: "usage",
+    means: "The remaining recordings were active or still waiting for indexing.",
+    act: "Check free disk space and compare usage to each limit. Look for long-running sessions or a stalled indexer." },
+  "retention-failed": { title: "Recording cleanup failed",
+    means: "Cleanup could not finish. Storage may grow beyond the configured limits.",
+    act: "Check the reported error and the daemon journal for disk or permission failures." },
+  "retention-pack": { title: "Command output maintenance failed",
+    means: "The recorder could not write, count or expire a pack of saved output.",
+    act: "Check available storage and the daemon journal around this report." },
+  "retention-age-unindexed": { title: "Age limits need the history indexer", target: "usage",
+    means: "Most recordings cannot expire by age until their text is indexed.",
+    act: "Check the history indexer setting below. Enable indexing or review the configured maximum ages." },
+  "unclean-start": { title: "The recorder restarted after an unexpected stop",
+    means: "Recordings in progress may have gaps between the stop and restart.",
+    act: "If the restart was unexpected, check the daemon journal just before this report." },
   "indexer": { title: "The search indexer stopped",
-    means: "It exited or could not start. The daemon starts it again by itself, after ten seconds to five minutes; meanwhile new commands are recorded but search lags behind.",
-    act: "Nothing if it happens once. If it repeats, check the indexer path below and journalctl -u ttxd." },
-  "storage-failing": { title: "Nothing is being recorded: the disk is full or failing",
-    means: "The store cannot be written. Everything that happens until it can is lost.",
-    act: "Free space on the store's disk now. Lowering the limits may not work while it is full: saving them needs room too." },
-  "capture-settings": { title: "Saved capture settings could not be read",
-    means: "The daemon started with host capture and typing off, because what was saved is unusable.",
-    act: "Set What is recorded above again." },
-  "privacy-stop": { title: "Capture and typing stopped to protect a private mark",
-    means: "The kernel could not be told of something marked private, so the daemon stopped recording the host and typing into terminals instead of recording what should be hidden.",
-    act: "Set What is recorded above again. If it recurs, journalctl -u ttxd." },
-  "proxy-interrupted": { title: "A ttx shell ended without confirming its recording",
-    means: "The last part of that session may be missing.",
-    act: "Nothing, unless it keeps happening: then look at how those shells end." },
-  "pty-owner": { title: "A kernel hook is unavailable",
-    means: "The hook that says who owns a terminal could not be attached on this kernel.",
-    act: "Nothing here can fix it: the daemon does not record why. It usually means this kernel lacks the hook." },
-  "rules": { title: "A capture rule has a problem",
-    means: "One of root's rules for recording less could not be applied as written; the notice names it.",
-    act: "Fix or remove the rule it names." },
-  "ids-migrated": { title: "Old-style names in the store were renamed",
-    means: "An older ttxd or ttx wrote to this store.",
-    act: "Make sure no older binary is still running against it." },
+    means: "New commands may take longer to appear in search. Recording can continue while the indexer restarts.",
+    act: "The recorder retries automatically. If this repeats, check the exit reason in the journal and the indexer path below." },
+  "capture-settings": { title: "Saved capture settings could not be read", target: "recorded",
+    means: "Host capture and typing were disabled at startup. Only ttx shell sessions could still be recorded.",
+    act: "Check the settings error below and confirm the intended recording level before reapplying it." },
+  "privacy-stop": { title: "Host capture stopped to protect a private session", target: "recorded",
+    means: "A privacy mark could not be applied. Host recording and typing stopped to avoid recording private activity.",
+    act: "Check the daemon journal and verify privacy protection before re-enabling capture." },
+  "proxy-interrupted": { title: "A shell recording may end early",
+    means: "The shell ended before the recorder confirmed that it saved the final output.",
+    act: "Check the end of the replay around this time. If this repeats, check how the shell processes are stopping." },
+  "pty-owner": { title: "Terminal ownership information is incomplete",
+    means: "A kernel hook that identifies a terminal’s owner was unavailable.",
+    act: "Check the daemon startup journal for hook errors and confirm kernel support." },
+  "rules": { title: "A capture rule could not be applied", target: "config",
+    means: "The affected rule may have changed what was recorded.",
+    act: "Review the named rule and correct its configuration before relying on it." },
+  "ids-migrated": { title: "Old recording names appeared again",
+    means: "A program using the previous identifier format wrote to the store.",
+    act: "Verify that every running recorder and client uses the current version." },
+  "lost": { title: "Some health reports were missed",
+    means: "The dashboard was behind the daemon’s report buffer. This alone does not imply lost recordings.",
+    act: "Check the daemon journal for earlier notices that are missing from this log." },
+  "retention-output": { routine: true, title: "Old command output removed at its size limit" },
+  "retention-output-age": { routine: true, title: "Command output expired by age" },
+  "retention-text": { routine: true, title: "Old searchable text removed at its size limit" },
+  "retention-age": { routine: true, title: "Recordings expired by age" },
 };
-function renderNotices(listed = notices, error = null) {
+const noticeKind = kind => Object.hasOwn(noticeKinds, kind) ? noticeKinds[kind] : {
+  title: kind, act: "Check the original report and the daemon journal around this time.",
+};
+
+function issueTitle(known, items) {
+  if (!known.quantity) return known.title;
+  let total = 0n;
+  for (const { message } of items) {
+    const match = known.quantity.exec(message) ?? /^(\d+) more of the above in the last minute$/.exec(message);
+    if (!match) return known.title;
+    total += BigInt(match[1]);
+  }
+  return `${total.toLocaleString()} ${known.unit}${total === 1n ? "" : "s"} missed`;
+}
+
+function investigate(control, { target }, time) {
+  const panes = { usage: "Review usage and limits", recorded: "Check recording settings" };
+  if (target === "evidence") {
+    control.textContent = "View capture evidence";
+    control.onclick = () => {
+      byId("capture-evidence").open = true;
+      byId("capture-evidence").querySelector("summary").focus();
+    };
+  } else if (target === "config") {
+    control.textContent = "Review configuration";
+    control.onclick = () => { go("config"); byId("config-title").focus(); };
+  } else if (panes[target]) {
+    control.textContent = panes[target];
+    control.onclick = () => { storagePane(target); byId("storage-tabs").querySelector('[aria-selected="true"]').focus(); };
+  } else {
+    const at = Math.floor(time / 1000);
+    control.textContent = "Copy journal command";
+    control.title = `journalctl -u ttxd --since @${Math.max(0, at - 300)} --until @${at + 60}`;
+    control.onclick = () => copy(control, control.title);
+  }
+}
+
+function issueRow(items, expanded) {
+  const { kind, time_ms, message } = items[0];
+  const known = noticeKind(kind);
+  const row = byId("notice-row").content.firstElementChild.cloneNode(true);
+  row.dataset.kind = kind;
+  const title = issueTitle(known, items);
+  row.querySelector("h3").textContent = title;
+  row.querySelector(".notice-impact").textContent = known.means ?? message;
+  row.querySelector(".notice-action").textContent = known.act;
+  if (["indexer", "storage-recovered", "rules", "retention-failed", "private-quota", "lost"].includes(kind)) {
+    const specific = items.find(item => !/^\d+ more of the above/.test(item.message));
+    if (specific) row.querySelector(".notice-impact").after(Object.assign(document.createElement("code"), { textContent: specific.message }));
+  }
+  const ack = row.querySelector(".ack");
+  ack.setAttribute("aria-label", `Acknowledge ${title}`);
+  ack.onclick = () => acknowledgeIssues(items);
+  investigate(row.querySelector(".investigate"), known, time_ms);
+  const details = row.querySelector("details");
+  details.open = expanded.has(kind);
+  const first = items.at(-1).time_ms;
+  const range = first === time_ms ? timestamp(time_ms) : `${timestamp(first)} – ${dayOf(first) === dayOf(time_ms) ? new Date(time_ms).toLocaleTimeString() : timestamp(time_ms)}`;
+  details.querySelector("summary").textContent = `${count(items.length, "report")} · ${range}`;
+  if (kind === "byte-drop" || kind === "meta-drop") {
+    details.append("Host-wide counts cannot identify the affected terminal.");
+  }
+  for (const report of items) {
+    details.append(Object.assign(document.createElement("p"), { textContent: `${timestamp(report.time_ms)} · ${report.message}` }));
+  }
+  return row;
+}
+
+// A later recovery in the same daemon run supersedes the write failure.
+// The recovery still reports the gap and the original failure stays in the log.
+function noticeStates() {
+  const recovered = new Set();
+  return notices.map(item => {
+    if (item.kind === "storage-recovered") recovered.add(item.run);
+    if (noticeKind(item.kind).routine) return "Routine";
+    if (acknowledged.has(noticeId(item))) return "Acknowledged";
+    if (item.kind === "storage-failing" && recovered.has(item.run)) return "Recovered";
+    return "New";
+  });
+}
+
+function renderHealthLog(states = noticeStates()) {
+  const log = byId("health-events");
+  if (!byId("health-log").open) return log.replaceChildren();
+  log.replaceChildren(...notices.map((report, i) => {
+    const row = document.createElement("li");
+    row.dataset.state = states[i];
+    const cell = textContent => Object.assign(document.createElement("span"), { textContent });
+    const info = cell(report.message);
+    info.prepend(Object.assign(document.createElement("b"), { textContent: issueTitle(noticeKind(report.kind), [report]) }));
+    row.append(cell(timestamp(report.time_ms)), cell(states[i]), info);
+    return row;
+  }));
+}
+byId("health-log").ontoggle = () => renderHealthLog();
+
+function acknowledgeIssues(items) {
+  acknowledge(items);
+  renderNotices();
+  const next = byId("notices").querySelector(".ack") ?? byId("health-log").querySelector("summary");
+  next.focus({ preventScroll: true });
+  label("announce", `${count(items.length, "report")} acknowledged. Available in the event log.`);
+}
+
+function renderNotices(listed = notices, error = healthError) {
   notices = listed;
-  const fresh = notices.filter(item => item.time_ms > noticesCleared);
-  const cleared = notices.length - fresh.length;
-  // The feed is newest first. One report can describe many lost events.
-  // Preserve the reported units and keep the count of reports separate.
+  healthError = error;
+
+  // Migrate the old "Clear notices" cutoff once. A timestamp alone must
+  // never suppress a future event with the same time or after a clock change.
+  if (oldCutoff && notices.length) {
+    acknowledge(notices.filter(item => item.time_ms <= oldCutoff));
+    oldCutoff = 0;
+  }
+  const states = noticeStates();
   const groups = new Map();
-  for (const item of fresh) {
+  notices.forEach((item, i) => {
+    if (states[i] !== "New") return;
     if (!groups.has(item.kind)) groups.set(item.kind, []);
     groups.get(item.kind).push(item);
+  });
+
+  const list = byId("notices");
+  const focused = document.activeElement;
+  const kind = focused.closest("#notices li")?.dataset.kind;
+  const expanded = new Set([...list.querySelectorAll("details[open]")].map(el => el.closest("li").dataset.kind));
+  list.replaceChildren(...[...groups.values()].map(items => issueRow(items, expanded)));
+  if (kind) {
+    const current = [...list.children].find(el => el.dataset.kind === kind);
+    current?.querySelector(focused.matches("summary") ? "summary" : focused.matches(".ack") ? ".ack" : ".investigate").focus({ preventScroll: true });
   }
-  const entries = [...groups.values()];
-  const routine = entries.filter(items => noticeKinds[items[0].kind]?.routine);
-  const real = entries.filter(items => !noticeKinds[items[0].kind]?.routine);
-  const asking = real.reduce((sum, items) => sum + items.length, 0);
-  const focused = document.activeElement?.closest(".notices details")?.dataset.kind;
-  const expanded = new Set([...document.querySelectorAll(".notices details[open]")].map(el => el.dataset.kind));
-  const entry = items => {
-    const { kind, message, time_ms } = items[0];
-    const known = noticeKinds[kind];
-    const line = (className, text) => Object.assign(document.createElement("span"), { className, textContent: text });
-    const item = document.createElement("li");
-    const details = document.createElement("details");
-    details.dataset.kind = kind;
-    details.open = expanded.has(kind);
-    const summary = document.createElement("summary");
-    summary.append(line("notice-title", known?.title ?? message),
-      line("meta", `${count(items.length, "report")} · ${timestamp(time_ms)} · ${kind}`));
-    details.append(summary);
-    if (known) details.append(line("", known.means), line("notice-action", known.act));
-    if (kind === "byte-drop" || kind === "meta-drop") {
-      details.append(line("meta", "Host-wide. Check each recording for gaps. These totals cannot identify an affected terminal."));
-    }
-    for (const report of items) {
-      details.append(line("meta", `${timestamp(report.time_ms)} · ${report.message}`));
-    }
-    item.append(details);
-    return item;
-  };
-  byId("notices").replaceChildren(...real.map(entry));
-  byId("routine-notices").replaceChildren(...routine.map(entry));
-  if (focused) {
-    const current = [...document.querySelectorAll(".notices details")].find(el => el.dataset.kind === focused);
-    current?.querySelector("summary").focus({ preventScroll: true });
+  const asking = groups.size;
+  for (const id of ["notice-count", "health-count"]) {
+    byId(id).firstElementChild.textContent = asking;
+    byId(id).hidden = !asking;
   }
-  byId("routine-fold").hidden = !routine.length;
-  label("routine-count", `· ${count(fresh.length - asking, "notice")}`);
-  label("health-empty", error ?? (real.length ? "" : fresh.length ? "Nothing needs you: only routine notices." : cleared ? "No capture notices since you cleared them." : "No capture notices in this daemon run."));
-  // The Storage tab counts what asks for someone, and so does the Health tab within it.
-  byId("notice-count").firstElementChild.textContent = asking;
-  byId("notice-count").hidden = !asking;
-  byId("health-count").firstElementChild.textContent = asking;
-  byId("health-count").hidden = !asking;
-  label("health-summary", asking ? `· ${count(asking, "notice")} to look at` : fresh.length ? "· routine only" : "· no notices");
-  byId("notices-clear").hidden = !fresh.length;
-  byId("notices-restore").hidden = !cleared;
-  label("notices-restore", `Show the ${cleared} cleared`);
-}
-function clearNotices(upTo) {
-  noticesCleared = upTo;
-  try { localStorage.setItem("ttx-notices-cleared", upTo); } catch {}
-  renderNotices();
+  label("health-summary", asking ? `· ${count(asking, "issue")} to review` : "");
+  label("health-error", error ?? "");
+  label("health-empty", asking ? "" : notices.length ? "No new issues. Earlier reports are in the event log."
+    : error ? "" : "No health reports yet.");
+  byId("health-guidance").hidden = !asking;
+  byId("ack-all").hidden = !asking;
+  byId("ack-all").onclick = () => acknowledgeIssues([...groups.values()].flat());
+  byId("health-log").hidden = !notices.length;
+  label("health-log-count", `· ${count(notices.length, "report")}`);
+  renderHealthLog(states);
 }
 
 function renderCapture(sample) {
@@ -3796,6 +3907,8 @@ function lock(message = "") {
   control = null;
   stopTail();
   latest = baseline = null;
+  renderNotices([], null);
+  byId("health-log").open = false;
   dirty = false;
   byId("sign-in").disabled = false;
   offerKey();
@@ -4782,8 +4895,6 @@ const editLimits = on => {
 byId("limits-edit").onclick = () => editLimits(true);
 byId("limits-cancel").onclick = () => editLimits(false);
 byId("refresh").addEventListener("click", refresh);
-byId("notices-clear").onclick = () => clearNotices(Math.max(...notices.map(item => item.time_ms)));
-byId("notices-restore").onclick = () => clearNotices(0);
 for (const control of byId("viewing").querySelectorAll("[data-view]")) control.onclick = () => switchView(control.dataset.view);
 byId("back-latest").onclick = () => {
   closeSessions();
@@ -5198,7 +5309,7 @@ for (const view of ["storage", "access"]) {
 try {
 } catch {}
 byId("clear-link").addEventListener("click", () => storagePane("delete"));
-// The count beside Storage is of notices: it leads to them.
+// The Storage badge leads straight to issues awaiting review.
 byId("notice-count").parentElement.addEventListener("click", () => { if (!byId("notice-count").hidden) storagePane("health"); });
 // The three ways to delete, as the box that confirms one tells them: what goes, what stays,
 // and the words that must be typed. The lists say the same as the table on the page.

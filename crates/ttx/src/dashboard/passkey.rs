@@ -401,6 +401,11 @@ impl Store {
         hosts
     }
 
+    /// The dashboard's event log shares its host's private directory.
+    pub(super) fn health_log(&self) -> PathBuf {
+        self.0.join("health.json")
+    }
+
     fn passkeys(&self) -> PathBuf {
         self.0.join("passkeys")
     }

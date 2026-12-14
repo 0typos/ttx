@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { chromium } = require("playwright-core");
 
-function fixture({ empty = false, multiple = false, sizes = null }) {
+function fixture({ empty = false, multiple = false, sizes = null, notices = [] }) {
   sessionStorage.setItem("ttx-access", "fixture");
   const now = Date.now();
   const recording = "0195a83d-678b-7043-87ac-000000254102";
@@ -24,7 +24,7 @@ function fixture({ empty = false, multiple = false, sizes = null }) {
       started_ms: now - 7000, started_ns: String(BigInt(now - 7000) * 1000000n), ended_ms: now - 6500 });
     row.commands = commands.length;
   }
-  const report = { history: true, sessions: [], commands, running: [], notices: [],
+  const report = { history: true, sessions: [], commands, running: [], notices,
     storage: { data_dir: "/fixture", level: "pipes", raw_bytes: "12345", text_bytes: "456", raw_cap_bytes: "102400", text_cap_bytes: "409600" } };
   window.WebSocket = class extends EventTarget {
     constructor() { super(); setTimeout(() => this.dispatchEvent(new Event("open")), 20); }
@@ -233,19 +233,6 @@ test("the dashboard keeps the transcript independent and binds confirmation to o
   });
   for (const text of ["9 output bytes", "4 outside", "12345678901234567890", "sync unconfirmed"]) assert.ok(evidence.includes(text));
 
-  const incidents = await page.evaluate(() => {
-    const lost = { time_ms: 1000, kind: "byte-drop", message: "capture missed part or all of 9 terminal writes" };
-    const extra = { time_ms: 61000, kind: "byte-drop", message: "17 more of the above in the last minute" };
-    renderNotices([lost]);
-    byId("notices").querySelector("summary").click();
-    renderNotices([extra, lost]);
-    const list = byId("notices");
-    const open = list.querySelector("details[open]");
-    return { groups: list.children.length, reports: byId("health-count").firstElementChild.textContent,
-      evidence: ["Host-wide", "17 more", "9 terminal writes"].every(text => open?.textContent.includes(text)) };
-  });
-  assert.deepEqual(incidents, { groups: 1, reports: "2", evidence: true });
-
   const origins = await page.evaluate(() => {
     const run = { recording: "runs/1000/" + replay.recording, commands: 1, created_ms: Date.now(), label: "Unidentified job" };
     recordingRows = [run];
@@ -428,5 +415,74 @@ test("a 12 KiB log with no visible text explains why in both the transcript and 
     }
     await page.locator("#replay-hide").click();
   }
+  assert.deepEqual(errors, []);
+});
+
+test("health acknowledgements survive reloads and reading the log never reopens old issues", async t => {
+  const missed = { run: "a", seq: 1, time_ms: 1000, kind: "byte-drop", message: "capture missed part or all of 9 terminal writes (a gap in the recordings)" };
+  const failed = { run: "a", seq: 2, time_ms: 1000, kind: "indexer", message: "the indexer exited (signal 9)" };
+  const extra = { ...missed, seq: 3, time_ms: 61000, message: "17 more of the above in the last minute" };
+  const routine = { run: "a", seq: 4, time_ms: 61000, kind: "retention-age", message: "4 segments expired" };
+  const reports = [routine, extra, failed, missed];
+  const { page, errors } = await dashboard(t, { notices: reports });
+  await page.goto("http://127.0.0.1/#storage");
+  await page.locator('#storage-tabs [data-pane="health"]').click();
+  const issues = page.locator("#notices");
+  const drops = issues.locator('[data-kind="byte-drop"]');
+  const log = page.locator("#health-log");
+  const badge = page.locator("#health-count");
+  assert.equal(await issues.locator("li").count(), 2);
+  assert.equal(await badge.locator("b").textContent(), "2");
+  assert.match(await drops.innerText(), /26 terminal writes/);
+  assert.match(await drops.innerText(), /replay/i);
+  await drops.locator("summary").click();
+  await page.evaluate(list => renderNotices(list, "Updates paused"), reports);
+  for (const text of ["Host-wide", "17 more", "9 terminal writes"]) assert.ok((await drops.innerText()).includes(text));
+  await drops.getByRole("button", { name: /Acknowledge/ }).click();
+  assert.equal(await badge.locator("b").textContent(), "1");
+  assert.match(await page.locator("#health-error").innerText(), /Updates paused/);
+  assert.match(await issues.innerText(), /indexer/);
+  await page.reload();
+  await log.locator("summary").click();
+  await log.locator("li").first().waitFor();
+  assert.equal(await log.locator("li").count(), 4);
+  assert.equal(await log.getByText("Acknowledged", { exact: true }).count(), 2);
+  assert.equal(await log.getByText("Routine", { exact: true }).count(), 1);
+  assert.equal(await badge.locator("b").textContent(), "1");
+  await page.getByRole("button", { name: "Acknowledge all" }).click();
+  for (const selector of ["#notice-count", "#health-count"]) assert.equal(await page.locator(selector).isVisible(), false);
+  assert.equal(await log.getByText("Acknowledged", { exact: true }).count(), 3);
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify(localStorage)), /9 terminal writes|signal 9/);
+
+  // Same millisecond and a new daemon reusing a sequence number are both new reports.
+  await page.evaluate(list => renderNotices(list), [{ ...failed, run: "b" }, { ...extra, seq: 5 }, ...reports]);
+  assert.equal(await badge.locator("b").textContent(), "2");
+  assert.match(await drops.innerText(), /17 terminal writes/);
+  assert.equal(await log.locator("li").count(), 6);
+  await drops.getByRole("button", { name: /capture evidence/i }).click();
+  assert.ok(await page.locator("#capture-evidence[open] summary").isVisible());
+  assert.deepEqual(errors, []);
+});
+
+test("cleared notices migrate once and recovery retires the disk warning", async t => {
+  const failure = { run: "a", seq: 1, time_ms: 500, kind: "storage-failing", message: "Disk full" };
+  const recovery = { ...failure, seq: 2, time_ms: 600, kind: "storage-recovered", message: "Writing again" };
+  const old = { ...failure, seq: 3, time_ms: 700, kind: "meta-drop", message: "3 process events were lost" };
+  const { page, errors } = await dashboard(t, { notices: [old] });
+  await page.addInitScript(() => localStorage.setItem("ttx-notices-cleared", "700"));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("http://127.0.0.1/#storage");
+  await page.locator('#storage-tabs [data-pane="health"]').click();
+  assert.equal(await page.locator("#notice-count").isVisible(), false);
+  await page.evaluate(items => renderNotices(items), [recovery, failure, old]);
+  const issues = page.locator("#notices");
+  assert.equal(await issues.locator("li").count(), 1);
+  assert.match(await issues.innerText(), /Writing again/);
+  await page.locator("#health-log summary").click();
+  await page.locator("#health-log").getByText("Recovered", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await page.evaluate(item => renderNotices([item]), { ...failure, run: "b" });
+  await issues.getByRole("button", { name: /usage and limits/i }).click();
+  assert.equal(await page.locator('#storage-tabs [data-pane="usage"]').getAttribute("aria-selected"), "true");
   assert.deepEqual(errors, []);
 });

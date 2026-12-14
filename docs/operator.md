@@ -1310,13 +1310,20 @@ asks for confirmation before lowering any. The page has four tabs, and the brows
 remembers the one last open: **Usage and limits** (with the order in which recordings go
 when the store fills, in a fold), **What is recorded**, **Delete recordings**, and
 **Health**, with the daemon's notices and startup options.
-Notices are listed one entry a kind, with how often and when last, what the
-daemon last said, what it means and what to do. Retention keeping to its limits
-(old output, text or aged recordings removed) is listed apart as routine. The tab shows
-a count of the others while there are any you have not cleared, as does the Health tab; the count leads there. **Clear notices** hides
-those listed and takes them out of the count, in this browser; later ones
-show again, and **Show the cleared** brings the old ones back while the
-dashboard still holds them.
+The **Storage** and **Health** badges count issues awaiting review. Each issue
+groups reports of the same kind and shows the impact, the time range and a
+next step. Expand the report count for the daemon's original messages. For
+example, two reports of 9 and 17 missed writes count as one issue affecting
+26 writes. Host-wide counts cannot identify the affected terminals.
+
+**Acknowledge** marks the reports in one issue as reviewed in this browser.
+**Acknowledge all** covers all issues currently listed. Acknowledgement leaves
+capture settings alone. A new report of the same kind raises the badge again.
+Open **Event log** to review earlier reports and routine cleanup without
+changing the badges. A dashboard with a configured public origin keeps the
+latest 256 reports in its private host directory across restarts. A temporary
+loopback dashboard keeps them in memory. A gap warning means the daemon no
+longer held every report since the dashboard last connected.
 
 Above an open terminal's commands, **All output as text** reads a preview
 from the recording, including output outside commands. It opens automatically

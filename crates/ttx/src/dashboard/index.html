@@ -19,7 +19,7 @@
     <nav id="dashboard-nav" aria-label="Dashboard" hidden>
       <a href="#session-list" aria-current="page">Sessions</a>
       <a href="#history" id="history-link" aria-keyshortcuts="/">Search <kbd>/</kbd></a>
-      <a href="#storage">Storage <span id="notice-count" class="badge" hidden><b></b><span class="visually-hidden"> capture notices</span></span></a>
+      <a href="#storage">Storage <span id="notice-count" class="badge" hidden><b></b><span class="visually-hidden"> issues to review</span></span></a>
       <a href="#access">Access</a>
       <a href="#config" aria-label="Configuration">Config<span>uration</span></a>
     </nav>
@@ -364,7 +364,7 @@
         <button type="button" role="tab" data-pane="usage" aria-selected="true">Usage and limits</button>
         <button type="button" role="tab" data-pane="recorded" aria-selected="false">What is recorded</button>
         <button type="button" role="tab" data-pane="delete" aria-selected="false">Delete recordings</button>
-        <button type="button" role="tab" data-pane="health" aria-selected="false">Health <span id="health-count" class="badge" hidden><b></b><span class="visually-hidden"> capture notices</span></span></button>
+        <button type="button" role="tab" data-pane="health" aria-selected="false">Health <span id="health-count" class="badge" hidden><b></b><span class="visually-hidden"> issues to review</span></span></button>
       </div>
       <div class="pane" data-pane="usage" role="tabpanel">
       <div id="disk" class="disk" role="img" hidden></div>
@@ -454,16 +454,42 @@
         <p id="clear-status" class="meta" role="status"></p>
       </div>
       <div class="pane" data-pane="health" role="tabpanel" hidden>
-        <h2 class="storage-h">Capture health <span id="health-summary" class="meta"></span></h2>
+        <section class="health-section" aria-labelledby="health-title">
+          <div class="section-heading">
+            <h2 id="health-title" tabindex="-1">Capture health <span id="health-summary" class="meta" role="status"></span></h2>
+            <button id="ack-all" class="secondary" type="button" hidden>Acknowledge all</button>
+          </div>
+          <p class="meta" id="health-guidance">Acknowledging an issue clears its badge in this browser. The reports stay in the event log.</p>
+          <p class="error" id="health-error" role="status"></p>
+          <p class="error" id="ack-error" role="status"></p>
+          <p id="health-empty"></p>
+          <ul id="notices"></ul>
+          <template id="notice-row">
+            <li>
+              <div class="section-heading">
+                <h3></h3>
+                <button type="button" class="secondary ack">Acknowledge</button>
+              </div>
+              <p class="notice-impact"></p>
+              <p class="notice-action"></p>
+              <div class="toolbar">
+                <button type="button" class="secondary investigate"></button>
+                <details><summary></summary></details>
+              </div>
+            </li>
+          </template>
+          <details id="health-log" class="fold">
+            <summary>Event log <span id="health-log-count"></span></summary>
+            <p class="meta">Latest 256 reports, newest first. Routine cleanup stays here without raising an alert.</p>
+            <ol id="health-events"></ol>
+          </details>
+        </section>
         <details class="fold" id="capture-evidence">
           <summary>Capture evidence <span class="meta" id="capture-interval"></span></summary>
           <p class="meta">Host totals for one sampling interval. A gap may affect several sessions. Zero reported drops cannot establish that one session is complete.</p>
           <dl class="options" id="capture-counters"></dl>
         </details>
-        <section class="health-section" aria-labelledby="health-title"><h3 id="health-title" class="visually-hidden">Capture notices</h3><p id="health-empty"></p><ul id="notices" class="notices"></ul>
-          <details id="routine-fold" class="fold" hidden><summary>Routine <span id="routine-count"></span></summary><p class="meta">Retention doing what its limits say. Nothing is wrong; they are listed so that what went is on show.</p><ul id="routine-notices" class="notices"></ul></details>
-          <p><button id="notices-clear" class="secondary" type="button" hidden>Clear notices</button> <button id="notices-restore" class="secondary" type="button" hidden></button></p></section>
-        <p class="meta">Set when the daemon starts:</p>
+        <h2 class="storage-h">Daemon settings at startup</h2>
         <dl class="options">
           <dt>Capture pins <code>--pin-dir</code></dt><dd id="pin-dir"></dd>
           <dt>History indexer <code>--indexer</code></dt><dd id="indexer"></dd>

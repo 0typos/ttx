@@ -1,6 +1,7 @@
 //! Loopback operator dashboard. The daemon retains authority over Unix credentials.
 
 mod access;
+mod health;
 mod history;
 mod login;
 mod passkey;
@@ -14,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade};
@@ -30,7 +31,7 @@ use ttx_api::v1::{
     DeleteRecordingRequest, GetStorageRequest, ListRunsRequest, ListStoreCommandsRequest,
     ListTerminalsRequest, PruneRecordingsRequest, ResetStoreRequest, SendInputRequest,
     SetLabelRequest, SetLevelRequest, SetRetentionRequest, StoreCommand, WatchCommandsRequest,
-    WatchHealthRequest, WatchObservedLiveRequest, prune_event,
+    WatchObservedLiveRequest, prune_event,
 };
 use ttx_id::Id;
 
@@ -466,7 +467,7 @@ pub fn run(args: ServeArgs) -> anyhow::Result<()> {
             replays: Arc::new(tokio::sync::Semaphore::new(2)),
         });
         tokio::spawn(watch_command_index(Arc::clone(&state)));
-        tokio::spawn(watch_health_feed());
+        health::start(state.keys.as_ref().map(|(_, store)| store.health_log()));
         tokio::select! {
             result = axum::serve(listener, router(state)).into_future() => result?,
             _ = shutdown_signal() => {},
@@ -1071,7 +1072,7 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket, commands: (
         }
         // A history sample goes even when nothing in it changed, marked as one, so open command
         // details refresh.
-        if sent.leave_out(&mut report, include_history)
+        if sent.prepare(&mut report, include_history)
             && !send_event(&mut socket, Message::Text(report.to_string().into())).await
         {
             break;
@@ -1084,6 +1085,8 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket, commands: (
 #[derive(Default)]
 struct Sent {
     sections: HashMap<&'static str, Value>,
+    /// Version of the event log already sent to this browser.
+    health_revision: Option<u64>,
     /// The rest of the last message: who the sign-in is, and what it may do.
     rest: Option<Value>,
     /// Each live terminal's managed recording, as the last history sample resolved it. The
@@ -1101,6 +1104,24 @@ const SECTIONS: [&[&str]; 5] = [
 ];
 
 impl Sent {
+    /// The log remains readable during a daemon outage. Resume with a full
+    /// live snapshot when the daemon comes back, without resending the log each tick.
+    fn prepare(&mut self, message: &mut Value, history: bool) -> bool {
+        let live = message["report"].is_object();
+        if !live {
+            message["report"] = json!({});
+            self.sections.retain(|name, _| *name == "notices");
+        }
+        if !self.sections.contains_key("notices") {
+            self.health_revision = None;
+        }
+        self.health_revision = Some(health::include(
+            &mut message["report"],
+            self.health_revision,
+        ));
+        self.leave_out(message, live && history)
+    }
+
     /// Leave out of `message` the sections this browser already has, and say whether what is
     /// left is worth sending: a history sample always is.
     fn leave_out(&mut self, message: &mut Value, history: bool) -> bool {
@@ -1320,7 +1341,9 @@ async fn send_event(socket: &mut WebSocket, message: Message) -> bool {
 }
 
 async fn status(Query(asked): Query<HashMap<String, String>>) -> Reply {
-    snapshot(true, (feed_size(&asked), feed_runs(&asked))).await
+    let Json(mut report) = snapshot(true, (feed_size(&asked), feed_runs(&asked))).await?;
+    health::include(&mut report, None);
+    Ok(Json(report))
 }
 
 /// How many of the latest commands a viewer asked to see: 25 unless said, 250 at most.
@@ -1407,9 +1430,7 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
             (sessions, running)
         })
         .await?;
-        let (notices, health_error) = HealthFeed::recent();
-        let mut report = json!({ "storage": storage, "sessions": sessions, "running": running,
-            "notices": notices, "health_error": health_error });
+        let mut report = json!({ "storage": storage, "sessions": sessions, "running": running });
         if let Some(history) = history {
             let (commands, history_error) = match history {
                 Ok(history) => (
@@ -1624,85 +1645,6 @@ async fn dashboard_call(call: impl Future<Output = anyhow::Result<Value>>) -> Re
             Err((code, said))
         }
         Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into())),
-    }
-}
-
-/// Most notices a snapshot shows, newest first.
-const HEALTH_SHOWN: usize = 12;
-
-/// The daemon's newest health notices, kept by one subscription for every snapshot. The
-/// daemon's stream never ends, so asking it anew each time meant waiting out a timeout.
-#[derive(Default)]
-struct HealthFeed {
-    notices: VecDeque<Value>,
-    /// Why there may be more than these: the subscription is down.
-    error: Option<String>,
-}
-
-static HEALTH: Mutex<Option<HealthFeed>> = Mutex::new(None);
-
-impl HealthFeed {
-    fn with<T>(change: impl FnOnce(&mut HealthFeed) -> T) -> T {
-        let mut feed = HEALTH
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        change(feed.get_or_insert_with(HealthFeed::default))
-    }
-
-    /// The newest notices, newest first, and why the list may be stale.
-    fn recent() -> (Vec<Value>, Option<String>) {
-        Self::with(|feed| {
-            (
-                feed.notices.iter().rev().cloned().collect(),
-                feed.error.clone(),
-            )
-        })
-    }
-
-    fn keep(&mut self, notice: Value) {
-        if self.notices.len() == HEALTH_SHOWN {
-            self.notices.pop_front();
-        }
-        self.notices.push_back(notice);
-    }
-}
-
-/// Follow the daemon's health notices for as long as the dashboard runs.
-async fn watch_health_feed() {
-    loop {
-        let stream = tokio::time::timeout(Duration::from_secs(3), async {
-            let mut daemon = crate::client::connect()
-                .await
-                .map_err(|_| "ttxd is not running".to_owned())?;
-            daemon
-                .watch_health(WatchHealthRequest::default())
-                .await
-                .map(tonic::Response::into_inner)
-                .map_err(|status| status.message().to_owned())
-        })
-        .await
-        .unwrap_or_else(|_| Err("ttxd did not respond".to_owned()));
-        let ended = match stream {
-            Ok(mut stream) => {
-                // The daemon sends its whole run again from the start.
-                HealthFeed::with(|feed| *feed = HealthFeed::default());
-                loop {
-                    match stream.message().await {
-                        Ok(Some(event)) => HealthFeed::with(|feed| {
-                            feed.keep(json!({
-                                "kind": event.kind, "message": event.text,
-                                "time_ms": event.unix_ns / 1_000_000,
-                            }));
-                        }),
-                        Ok(None) => break "ttxd closed the health stream".to_owned(),
-                        Err(status) => break status.message().to_owned(),
-                    }
-                }
-            }
-            Err(error) => error,
-        };
-        HealthFeed::with(|feed| feed.error = Some(ended));
-        tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
 
@@ -2259,17 +2201,6 @@ mod tests {
         assert!(!confirmed("abcdef", Some("abcdef")));
         // The last six bytes begin inside the crab: no tail, so nothing confirms.
         assert!(!confirmed("🦀abcde", None));
-    }
-
-    #[test]
-    fn the_health_feed_keeps_only_the_newest_notices() {
-        let mut feed = HealthFeed::default();
-        for n in 0..HEALTH_SHOWN + 3 {
-            feed.keep(json!(n));
-        }
-        let kept: Vec<_> = feed.notices.iter().cloned().collect();
-        let newest: Vec<_> = (3..HEALTH_SHOWN + 3).map(|n| json!(n)).collect();
-        assert_eq!(kept, newest);
     }
 
     #[test]
@@ -3245,6 +3176,22 @@ mod tests {
         // What the API answers is never kept.
         let status = ask("/api/status", None).await.unwrap();
         assert_eq!(status.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    #[test]
+    fn an_outage_still_serves_the_health_log_once_without_claiming_a_history_update() {
+        let mut sent = Sent::default();
+        let down = json!({"manage":false,"error":"daemon down"});
+        let mut first = down.clone();
+        assert!(sent.prepare(&mut first, true));
+        assert!(first["report"]["notices"].is_array());
+        assert!(first["report"].get("history").is_none());
+        assert!(!sent.prepare(&mut down.clone(), true));
+        let mut live = json!({"manage":false,"report":{"storage":{"raw_bytes":17}}});
+        assert!(sent.prepare(&mut live, false));
+        assert!(sent.prepare(&mut down.clone(), false));
+        assert!(sent.prepare(&mut live, false));
+        assert_eq!(live["report"]["storage"]["raw_bytes"], 17);
     }
 
     #[test]
