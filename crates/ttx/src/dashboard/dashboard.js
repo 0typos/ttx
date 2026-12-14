@@ -353,7 +353,26 @@ function render(report) {
 // Reports belong to this host. Only their identities are kept by the browser.
 // The daemon can report missed notices at the very same sequence as a real event.
 const ackKey = "ttx-health-acknowledged";
-const noticeId = item => JSON.stringify([item.run, item.seq ?? item.time_ms, item.kind]);
+let activity = [];
+let activityRequest = 0;
+const activityKey = "ttx-activity-cleared";
+const activityCleared = new Set();
+const activityTitles = {
+  "passkey-added": "Passkey registered",
+  "passkey-changed": "Passkey permissions changed",
+  "passkey-revoked": "Passkey revoked",
+  "sessions-revoked": "Dashboard sign-ins ended",
+  "issuer-extended": "Issuer expiry extended",
+  "dashboard-started": "Dashboard started",
+  "configuration-saved": "Configuration saved",
+  "restart-requested": "Daemon restart requested",
+  "capture-changed": "Capture settings changed",
+  "retention-changed": "Retention settings changed",
+  "recording-deleted": "Recording deleted",
+  "recordings-pruned": "Recording cleanup completed",
+  "store-reset": "Store reset requested",
+};
+const noticeId = item => item.id ?? JSON.stringify([item.run, item.seq ?? item.time_ms, item.kind]);
 const clearedKey = "ttx-health-cleared";
 const acknowledged = new Set();
 const cleared = new Set();
@@ -371,8 +390,10 @@ function mergeReportIds(storageKey, ids, items = []) {
 }
 mergeReportIds(ackKey, acknowledged);
 mergeReportIds(clearedKey, cleared);
+mergeReportIds(activityKey, activityCleared);
 window.addEventListener("storage", event => {
   if (event.key === ackKey) mergeReportIds(ackKey, acknowledged);
+  else if (event.key === activityKey) mergeReportIds(activityKey, activityCleared);
   else if (event.key === clearedKey) mergeReportIds(clearedKey, cleared);
   else return;
   if (key) renderNotices();
@@ -560,7 +581,8 @@ function noticeStates() {
 function clearButton(report) {
   const clear = button("Clear", () => clearReport(report, clear));
   clear.dataset.report = noticeId(report);
-  clear.setAttribute("aria-label", `Clear ${noticeKind(report.kind).title} · ${timestamp(report.time_ms)} · report ${report.seq}`);
+  const title = report.id ? `${activityTitles[report.kind]} · ${report.target}` : `${noticeKind(report.kind).title} · report ${report.seq}`;
+  clear.setAttribute("aria-label", `Clear ${title} · ${timestamp(report.time_ms)}`);
   return clear;
 }
 
@@ -568,7 +590,8 @@ function clearReport(report, control) {
   const list = control.closest("ul, ol");
   const controls = () => [...list.querySelectorAll("button[data-report]")].filter(el => el.checkVisibility());
   const index = controls().indexOf(control);
-  markReports([report], clearedKey, cleared);
+  if (report.id) markReports([report], activityKey, activityCleared);
+  else markReports([report], clearedKey, cleared);
   renderNotices();
   const buttons = controls();
   const next = buttons[index] ?? buttons[index - 1] ?? list.querySelector(".ack") ?? byId("health-log").querySelector("summary");
@@ -583,7 +606,7 @@ function eventRow(report) {
   row.querySelector("time").textContent = timestamp(report.time_ms);
   const amount = known.routine && /^(\d+) /.exec(report.message);
   const title = row.querySelector("b");
-  title.textContent = issueTitle(known, [report]);
+  title.textContent = report.id ? `${activityTitles[report.kind] ?? report.kind} · ${report.target}` : issueTitle(known, [report]);
   if (amount) {
     const single = amount[1] === "1";
     const unit = report.kind.startsWith("retention-output")
@@ -596,24 +619,50 @@ function eventRow(report) {
   details.ontoggle = () => {
     if (!details.open) return;
     details.ontoggle = null;
-    row.querySelector("code").textContent = report.message;
-    const batch = /^\d+ more of the above/.test(report.message) ? "Additional occurrences in the previous minute. " : "";
-    row.querySelector(".notice-impact").textContent = batch + (known.means ?? "");
-    row.querySelector(".notice-action").textContent = known.act;
-    row.querySelector(".event-origin").textContent = `${report.kind} · Report #${report.seq} · Daemon run ${report.run}`;
-    investigate(row.querySelector(".investigate"), known, report.time_ms);
+    const facts = row.querySelector(".event-facts");
+    const field = (name, text, mono = false) => {
+      if (!text) return;
+      const value = document.createElement("dd");
+      value.append(mono ? Object.assign(document.createElement("code"), { textContent: text }) : text);
+      facts.append(Object.assign(document.createElement("dt"), { textContent: name }), value);
+    };
+    const action = row.querySelector(".investigate");
+    if (report.id) {
+      field("Source", "Dashboard activity");
+      field("Actor", report.actor, true);
+      field("Target", report.target, true);
+      field("Previous access", report.before, true);
+      field("New access", report.after, true);
+      field("Result", report.message);
+      action.hidden = true;
+    } else {
+      const batch = /^\d+ more of the above/.test(report.message) ? "Additional occurrences in the previous minute. " : "";
+      field("Report", report.message, true);
+      field("Impact", batch + (known.means ?? ""));
+      field("Next step", known.act);
+      field("Source", `${report.kind} · Report #${report.seq}`, true);
+      field("Daemon run", report.run, true);
+      investigate(action, known, report.time_ms);
+    }
   };
   return row;
 }
 
 function renderHealthLog(states = noticeStates()) {
   const log = byId("health-events");
-  const removed = states.filter(state => state === "Cleared").length;
+  const source = byId("event-filter").value;
+  const entries = [];
+  if (source !== "activity") notices.forEach((report, i) => entries.push([report, states[i]]));
+  if (source !== "health") {
+    for (const event of activity) entries.push([event, activityCleared.has(event.id) ? "Cleared" : "Recorded"]);
+  }
+  const removed = entries.filter(([, state]) => state === "Cleared").length;
   const show = byId("show-cleared");
   show.parentElement.hidden = !removed;
   if (!removed) show.checked = false;
-  const visible = notices.length - (show.checked ? 0 : removed);
-  label("health-log-count", removed ? `· ${visible} shown · ${removed} cleared` : `· ${count(visible, "report")}`);
+  const visible = entries.length - (show.checked ? 0 : removed);
+  label("health-log-count", byId("health-log").open ? `· ${visible} shown${removed ? ` · ${removed} cleared` : ""}` : "· Capture health and dashboard activity");
+  label("all-cleared", removed ? "All reports cleared. Select Show cleared to read them again." : "No events from this source yet.");
   byId("all-cleared").hidden = visible !== 0;
   if (!byId("health-log").open) return log.replaceChildren();
 
@@ -621,18 +670,50 @@ function renderHealthLog(states = noticeStates()) {
   const previous = new Map([...log.children].map(row => [row.dataset.id, row]));
   const focused = log.contains(document.activeElement) ? document.activeElement : null;
   const rows = [];
-  notices.forEach((report, i) => {
-    const isCleared = states[i] === "Cleared";
+  entries.sort(([a], [b]) => b.time_ms - a.time_ms);
+  entries.forEach(([report, state]) => {
+    const isCleared = state === "Cleared";
     if (isCleared && !show.checked) return;
     const row = previous.get(noticeId(report)) ?? eventRow(report);
-    row.dataset.state = row.querySelector(".event-state").textContent = states[i];
+    row.dataset.state = row.querySelector(".event-state").textContent = state;
     row.querySelector("[data-report]").hidden = isCleared;
     rows.push(row);
   });
   log.replaceChildren(...rows);
   focused?.focus({ preventScroll: true });
 }
-byId("health-log").ontoggle = () => renderHealthLog();
+async function loadActivity() {
+  if (!key || !byId("health-log").open || byId("health-log").closest("[hidden]")) return;
+  const request = ++activityRequest;
+  try {
+    const result = await api("/api/activity");
+    if (!key || request !== activityRequest) return;
+    activity = result.events ?? [];
+    label("activity-status", result.missed ? "Some activity could not be saved. Check the dashboard service log."
+      : result.persistent === false ? "Dashboard activity is kept until this dashboard stops." : "");
+    renderHealthLog();
+  } catch (error) {
+    if (!key || request !== activityRequest) return;
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    label("activity-status", `Dashboard activity unavailable. ${error.message}`);
+  }
+}
+
+byId("event-filter").onchange = () => renderHealthLog();
+byId("health-log").ontoggle = () => {
+  renderHealthLog();
+  loadActivity();
+};
+for (const link of document.querySelectorAll(".open-events")) link.onclick = () => {
+  byId("event-filter").value = "activity";
+  storagePane("health");
+  go("storage");
+  const log = byId("health-log");
+  log.open = true;
+  renderHealthLog();
+  log.querySelector("summary").focus();
+  log.scrollIntoView({ block: "start" });
+};
 byId("show-cleared").onchange = () => renderHealthLog();
 
 function acknowledgeIssues(items) {
@@ -685,7 +766,6 @@ function renderNotices(listed = notices, error = healthError) {
   byId("health-guidance").hidden = !asking;
   byId("ack-all").hidden = !asking;
   byId("ack-all").onclick = () => acknowledgeIssues([...groups.values()].flat());
-  byId("health-log").hidden = !notices.length;
   renderHealthLog(states);
 }
 
@@ -698,20 +778,34 @@ function renderCapture(sample) {
   }
   const c = sample;
   label("capture-interval", `· ${timestamp(c.from_ms)} – ${clock(c.to_ms)}`);
+  const metric = (value, description, tone = "loss") => {
+    const part = document.createElement("span");
+    const number = document.createElement("b");
+    number.textContent = value ?? "—";
+    number.className = value == null || Number(value) === 0 ? "quiet" : tone;
+    const unit = Number(value) === 1 ? description.replace(/\b(calls|writes|bytes|events|lists|commands|records)\b/, word => word.slice(0, -1)) : description;
+    part.append(number, ` ${unit}`);
+    return part;
+  };
+  const sync = Object.assign(document.createElement("span"), {
+    className: c.synced_ms == null ? "loss" : "synced",
+    textContent: c.synced_ms == null ? "sync unconfirmed" : "Synced " + timestamp(c.synced_ms),
+  });
   const entries = [
-    ["PTY calls", `${c.pty_calls} calls · ${c.untracked_calls} skipped by policy`],
-    ["Terminal loss", `${c.incomplete_calls} incomplete writes · ${c.missing_pty_bytes} output bytes missed`],
-    ["Process tracking", `${c.lost_metadata} metadata events lost · ${c.lost_arguments} argument lists missed`],
-    ["Command output", `${c.unfollowed_commands} commands unfollowed · ${c.lost_output_records} records lost`],
-    ["Unsent bytes", `${c.missing_output_bytes} total · ${c.limited_output_bytes} outside the capture budget`],
-    ["Daemon", `${c.skipped_records} records skipped · ${c.synced_ms == null ? "sync unconfirmed" : "synced " + timestamp(c.synced_ms)}`],
-    ["Ring cursor", c.acknowledged_cursor == null ? "Unavailable without pinned receipts" : `${c.acknowledged_cursor} acknowledged`],
-    ["Generation", `Boot ${c.boot} · ring ${c.byte_map} · eBPF ${c.object}`],
+    ["PTY calls", metric(c.pty_calls, "calls", "total"), metric(c.untracked_calls, "skipped by policy", "total")],
+    ["Terminal loss", metric(c.incomplete_calls, "incomplete writes"), metric(c.missing_pty_bytes, "output bytes missed")],
+    ["Process tracking", metric(c.lost_metadata, "metadata events lost"), metric(c.lost_arguments, "argument lists missed")],
+    ["Command output", metric(c.unfollowed_commands, "commands unfollowed"), metric(c.lost_output_records, "records lost")],
+    ["Unsent bytes", metric(c.missing_output_bytes, "total"), metric(c.limited_output_bytes, "outside the capture budget", "total")],
+    ["Daemon", metric(c.skipped_records, "records skipped"), sync],
+    ["Ring cursor", c.acknowledged_cursor == null ? "Unavailable without pinned receipts" : metric(c.acknowledged_cursor, "acknowledged", "total")],
+    ["Boot ID", c.boot], ["Ring map", c.byte_map], ["eBPF object", c.object],
   ];
-  rows.replaceChildren(...entries.flatMap(([name, value]) => [
-    Object.assign(document.createElement("dt"), { textContent: name }),
-    Object.assign(document.createElement("dd"), { textContent: value }),
-  ]));
+  rows.replaceChildren(...entries.flatMap(([name, ...values]) => {
+    const dd = document.createElement("dd");
+    dd.append(...values.map(value => value ?? "—"));
+    return [Object.assign(document.createElement("dt"), { textContent: name }), dd];
+  }));
 }
 
 function renderStorage(storage) {
@@ -1011,6 +1105,8 @@ function showConfig(edits = {}) {
   const waiting = configRows.filter(row => !configOnStorage(row.key) && row.running !== row.value).length;
   label("config-pending", waiting ? `${count(waiting, "setting")} saved ${waiting === 1 ? "differs" : "differ"} from what the daemon is running with. Restart it to apply.` : "No restart required for saved settings.");
   byId("config-scope").hidden = manageRetention;
+  byId("config-actions").hidden = !manageRetention;
+  byId("config-pending").hidden = !waiting && !manageRetention;
   byId("config-save").disabled = !Object.keys(configEdits()).length;
   byId("config-restart").disabled = !manageRetention || !byId("config-error").hidden;
 }
@@ -1054,13 +1150,18 @@ byId("config-dialog").addEventListener("close", event => {
   if (event.target.returnValue === "go" && byId("config-confirm").value.trim() === "restart") saveConfig(configAsked, true);
 });
 
+let accessRequest = 0;
 async function loadAccess() {
+  const request = ++accessRequest;
   if (!accessData) label("access-status", "Loading…");
   try {
-    accessData = await api("/api/access");
+    const data = await api("/api/access");
+    if (request !== accessRequest || !key) return;
+    accessData = data;
     label("access-status", "");
     renderAccess();
   } catch (error) {
+    if (request !== accessRequest || !key) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
     label("access-status", error.message);
   }
@@ -1113,19 +1214,134 @@ function renderAccess() {
     }), tokens.length ? "No active tokens." : "No tokens.");
   });
   part("rules", "capture-rules", "rules-count", rules => {
+    byId("rules-help").hidden = !rules.length;
     label("rules-count", rules.length ? `· ${rules.length}, set by root` : "· none");
     byId("capture-rules").replaceChildren(...rules.map(rule => Object.assign(document.createElement("li"), { textContent: rule })));
   });
   const signins = accessData.signins;
+  if (editingKey && !editingKey.pending) {
+    const { name, version } = editingKey.item;
+    if (!signins?.passkeys.some(item => item.name === name && item.version === version)) {
+      closePasskeyEditor();
+      label("passkey-result", `${name} changed or was revoked. Review the list before making another change.`);
+    }
+  }
   label("signins-count", signins ? signins.sessions.length : "");
   label("passkeys-count", signins ? signins.passkeys.length : "");
   rowTable(byId("signins"), "minmax(0, 1.4fr) minmax(0, 1fr) 8rem 8rem 6rem", ["How", "May", "Since", "Last seen", "Id"],
     (signins?.sessions ?? []).map(item => ({ cells: [item.how, item.may, clock(item.created_ms), clock(item.last_seen_ms), item.id] })),
     signins ? "Nobody is signed in." : "This dashboard keeps its sign-ins in memory only, and does not list them.");
-  rowTable(byId("passkeys"), "minmax(0, 1.4fr) minmax(0, 1fr) 8rem", ["Passkey", "May", "Registered"],
-    (signins?.passkeys ?? []).map(item => ({ cells: [item.name, item.may, dayOf(item.created_ms)] })), signins ? "No passkeys registered." : "This dashboard does not list its passkeys.");
+  rowTable(byId("passkeys"), "minmax(0, 1.4fr) minmax(0, 1fr) 8rem auto", ["Passkey", "Access", "Registered", ""],
+    (signins?.passkeys ?? []).map(item => {
+      const actions = Object.assign(document.createElement("span"), { className: "acts" });
+      for (const revoke of [false, true]) {
+        const action = button(revoke ? "Revoke" : "Edit permissions", () => editPasskey(item, signins, revoke, action));
+        action.setAttribute("aria-label", `${action.textContent} for ${item.name}`);
+        if (revoke) action.classList.add("revoke");
+        actions.append(action);
+      }
+      return { cells: [item.name, item.may, dayOf(item.created_ms), actions] };
+    }), signins ? "No passkeys registered." : "Passkeys require a public HTTPS origin.");
   accessOverview();
 }
+
+const changeForm = byId("passkey-change");
+const changeAccess = byId("change-access");
+const changeCode = byId("change-code");
+const changeSubmit = byId("change-submit");
+let editingKey = null;
+
+function closePasskeyEditor() {
+  editingKey = null;
+  changeForm.reset();
+  byId("change-cancel").disabled = false;
+  changeForm.hidden = true;
+  for (const id of ["change-title", "change-current", "change-effect", "change-sessions", "change-command", "change-error"]) label(id, "");
+}
+
+function editPasskey(item, signins, revoke, opener) {
+  if (editingKey?.pending) return;
+  closePasskeyEditor();
+  label("passkey-result", "");
+  editingKey = { item, signins, revoke, opener, pending: false };
+  const sessions = signins.sessions.filter(session => session.how === `security key ${item.name}`);
+  const current = sessions.some(session => session.id === signins.current);
+  label("change-title", revoke ? `Revoke ${item.name}?` : `Edit permissions for ${item.name}`);
+  label("change-current", `Current access · ${item.may}`);
+  label("change-sessions", `All sign-ins with this key will end${current ? ", including this one" : ""}. ${sessions.length} active now.`);
+  changeAccess.disabled = changeAccess.parentElement.hidden = revoke;
+  for (const option of changeAccess.options) {
+    option.disabled = option.value === (item.may === "manage, delete" ? "delete" : item.may);
+  }
+  changeSubmit.classList.toggle("danger", revoke);
+  changeSubmit.textContent = revoke ? "Revoke passkey" : "Save permissions";
+  changeForm.hidden = false;
+  updateApproval();
+  (revoke ? byId("change-title") : changeAccess).focus();
+  changeForm.scrollIntoView({ block: "nearest" });
+}
+
+function updateApproval() {
+  const { item, signins, revoke } = editingKey;
+  const action = revoke ? "revoke" : changeAccess.value;
+  const effects = {
+    monitor: "Read recordings, name sessions and monitor live terminals.",
+    manage: "Monitor and change recording settings, retention and issuer expiry.",
+    delete: "Allow managing settings and permanently deleting recordings.",
+    revoke: "This key will lose access. To use it again, register it as a new passkey.",
+  };
+  label("change-effect", effects[action] ?? "");
+  label("change-command", action ? `sudo ttx dashboard code --port ${signins.port} --passkey ${item.name} --set-access ${action}` : "");
+  label("change-error", "");
+  changeCode.value = "";
+  changeCode.disabled = byId("change-approval").hidden = !action;
+  changeSubmit.disabled = true;
+}
+
+changeAccess.onchange = updateApproval;
+changeCode.oninput = () => { changeSubmit.disabled = !changeCode.value.trim(); };
+byId("copy-change").onclick = event => copy(event.currentTarget, byId("change-command").textContent);
+byId("change-cancel").onclick = () => {
+  const { opener } = editingKey;
+  closePasskeyEditor();
+  (opener.isConnected ? opener : byId("access-title")).focus();
+};
+changeForm.onsubmit = async event => {
+  event.preventDefault();
+  if (!editingKey || changeSubmit.disabled) return;
+  const edit = editingKey;
+  const { item: { name, version }, revoke } = edit;
+  const action = revoke ? "revoke" : changeAccess.value;
+  const session = key;
+  const code = changeCode.value;
+  changeCode.value = "";
+  edit.pending = true;
+  byId("change-cancel").disabled = changeSubmit.disabled = changeCode.disabled = changeAccess.disabled = true;
+  byId("passkeys").inert = true;
+  try {
+    const result = await api("/api/passkey/change", posted({ name, version, action, code }));
+    if (session !== key) return;
+    const message = `${name} ${revoke ? "revoked" : "permissions updated"}. ${count(result.ended, "sign-in")} ended.`;
+    if (result.signed_out) return lock(`${message} Sign in again.`);
+    if (edit === editingKey) {
+      closePasskeyEditor();
+      label("passkey-result", message);
+    }
+    await loadAccess();
+  } catch (error) {
+    if (session !== key) return;
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    if (edit !== editingKey) return;
+    changeAccess.disabled = revoke;
+    changeCode.disabled = false;
+    label("change-error", error.message);
+    changeCode.focus();
+  } finally {
+    edit.pending = false;
+    byId("passkeys").inert = false;
+    byId("change-cancel").disabled = false;
+  }
+};
 
 // Whether the ended rows of a list are shown: off until asked for, since what is live is what is looked for.
 const accessEnded = { keys: false, tokens: false };
@@ -3593,8 +3809,8 @@ function showFacts(panel) {
     ["Started", timestamp(item.started_ms)],
     ["Ended", item.ended_ms == null ? null : timestamp(item.ended_ms)],
     ["Took", item.ended_ms == null ? null : span(item.ended_ms - item.started_ms)],
-    ["Exit", exitOf(item)],
-    ["End evidence", endedBy[item.end_reason] ?? (item.ended ? "Unknown" : "Still open")],
+    ["Status", exitOf(item)],
+    ["End evidence", item.ended ? endedBy[item.end_reason] : null],
     ["Output count", [bytes, countSource[item.output_count_source]].filter(Boolean).join(" · ")],
     ["Index", { "indexed-preview": "Text preview available", empty: "No bytes counted", open: "Command still open", unknown: "No indexed preview" }[item.availability]],
     ["Directory", item.directory],
@@ -3961,7 +4177,9 @@ function showView(focus = false) {
   const view = ["history", "storage", "access", "config"].includes(requested) ? requested : "session-list";
   for (const id of ["session-list", "history", "storage", "access", "config"]) byId(id).hidden = id !== view;
   if (view === "access" && key) loadAccess();
+  if (view !== "access" && editingKey) closePasskeyEditor();
   if (view === "config" && key) loadConfig();
+  if (view === "storage") loadActivity();
   // The session cabinet belongs to the sessions it opens: every other page has the window to itself.
   document.body.dataset.view = view;
   if (overlayDrawer.matches && view !== "session-list") setDrawer(false, false);
@@ -3992,13 +4210,14 @@ async function refresh() {
   if (!key || refreshing || busy) return;
   refreshing = true;
   const version = mutation;
+  if (document.body.dataset.view === "access") loadAccess();
+  if (document.body.dataset.view === "storage") loadActivity();
   try {
     const report = await api(`/api/status?commands=${feedLimit}&runs=${Number(feedRuns)}`);
     if (version !== mutation || !key) return;
     render(report);
     // The stream leaves out what it has sent, which this answer may have drawn over: it sends all again.
     if (socket?.readyState === WebSocket.OPEN) socket.send("whole");
-    if (document.body.dataset.view === "access") loadAccess();
     if (document.body.dataset.view === "config") loadConfig(true);
     await refreshDetails(true);
   } catch (error) {
@@ -4026,6 +4245,10 @@ function lock(message = "") {
   control = null;
   stopTail();
   latest = baseline = null;
+  activityRequest++;
+  activity = [];
+  label("activity-status", "");
+  byId("event-filter").value = "all";
   renderNotices([], null);
   byId("health-log").open = false;
   dirty = false;
@@ -4041,6 +4264,10 @@ function lock(message = "") {
   viewing = "peek";
   renderViewing();
   // Nothing of who can reach what stays on a locked page.
+  accessRequest++;
+  byId("passkeys").inert = false;
+  closePasskeyEditor();
+  label("passkey-result", "");
   accessData = openedKey = null;
   liveGroups = [];
   groupsAt = 0;
@@ -5412,8 +5639,10 @@ async function clearRecordings(body, path = "/api/prune") {
 // The Storage page's parts, one in view at a time: the one last looked at, kept in this browser.
 // The Access page's are the same.
 function viewPane(view, name) {
+  if (view === "access" && name !== "passkeys" && editingKey) closePasskeyEditor();
   for (const tab of byId(`${view}-tabs`).children) tab.setAttribute("aria-selected", String(tab.dataset.pane === name));
   for (const pane of byId(view).querySelectorAll(".pane")) pane.hidden = pane.dataset.pane !== name;
+  if (view === "storage" && name === "health") loadActivity();
   try { localStorage.setItem(`ttx-${view}-pane`, name); } catch {}
 }
 function storagePane(name) { viewPane("storage", name); }
@@ -5425,8 +5654,6 @@ for (const view of ["storage", "access"]) {
     if ([...byId(`${view}-tabs`).children].some(tab => tab.dataset.pane === kept)) viewPane(view, kept);
   } catch {}
 }
-try {
-} catch {}
 byId("clear-link").addEventListener("click", () => storagePane("delete"));
 // The Storage badge leads straight to issues awaiting review.
 byId("notice-count").parentElement.addEventListener("click", () => { if (!byId("notice-count").hidden) storagePane("health"); });

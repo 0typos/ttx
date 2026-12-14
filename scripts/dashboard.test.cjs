@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { chromium } = require("playwright-core");
 
-function fixture({ empty = false, multiple = false, sizes = null, notices = [] }) {
+function fixture({ empty = false, multiple = false, sizes = null, notices = [], signins = null, activity = [] }) {
   sessionStorage.setItem("ttx-access", "fixture");
   const now = Date.now();
   const recording = "0195a83d-678b-7043-87ac-000000254102";
@@ -49,7 +49,7 @@ function fixture({ empty = false, multiple = false, sizes = null, notices = [] }
       return new Response(JSON.stringify({ version: 2, width: 80, height: 24, ttx_start_ms: now - 7000 }) + '\n[1,"o","é 東京 👩‍💻"]\n');
     }
     const result = { status: report, recordings: { recordings: [row], limit: 100 }, history: { commands },
-      commands: commands.find(c => c.id === url.split("/")[3]) ?? item, groups: { groups: [] }, access: { keys: [], tokens: [], rules: [] }, search: { hits: [] } };
+      commands: commands.find(c => c.id === url.split("/")[3]) ?? item, groups: { groups: [] }, access: { keys: [], tokens: [], rules: [], signins }, activity: { events: activity }, search: { hits: [] } };
     return Response.json(result[endpoint] ?? {});
   };
 }
@@ -548,5 +548,87 @@ test("clearing one report keeps its neighbours, recovery history and later repor
   await clear(rows.first());
   assert.ok(await log.getByText(/All reports cleared/).isVisible());
   assert.equal(await rows.count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("a key edit needs its own approval and recorded changes stay separate from health alerts", async t => {
+  const signins = {
+    port: 18792, current: "this",
+    sessions: [{ id: "this", how: "security key laptop", may: "manage", created_ms: 900, last_seen_ms: 1000 }],
+    passkeys: [{ name: "laptop", may: "manage", version: "v1", created_ms: 900 }],
+  };
+  const activity = [{ id: "mutation-1", kind: "passkey-changed", target: "laptop", actor: "Login UID 1000",
+    before: "monitor", after: "manage", message: "Sign-ins ended: 1", time_ms: 3000 }];
+  const { page, errors } = await dashboard(t, { signins, activity });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("http://127.0.0.1/#access");
+  await page.locator('#access-tabs [data-pane="passkeys"]').click();
+  const edit = page.getByRole("button", { name: "Edit permissions for laptop" });
+  const log = page.locator("#health-log");
+  const code = page.locator("#change-code");
+  await edit.click();
+  assert.match(await page.locator("#change-sessions").innerText(), /including this one/);
+  assert.ok(await page.locator("#change-submit").isDisabled());
+  await page.selectOption("#change-access", "delete");
+  assert.equal(await page.locator("#change-command").innerText(), "sudo ttx dashboard code --port 18792 --passkey laptop --set-access delete");
+  await code.fill("DEMO-ONLY");
+  await page.selectOption("#change-access", "monitor");
+  assert.equal(await code.inputValue(), "");
+  assert.ok(await page.locator("#change-submit").isDisabled());
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await code.fill("DEMO-ONLY");
+  await page.locator("#change-cancel").click();
+  assert.equal(await code.inputValue(), "");
+  await edit.click();
+  await page.selectOption("#change-access", "monitor");
+  await code.fill("DEMO-ONLY");
+  await page.evaluate(async () => {
+    const fetch = window.fetch;
+    window.fetch = async (url, options) => {
+      const response = await fetch(url, options);
+      if (url !== "/api/access") return response;
+      const data = await response.json();
+      data.signins.passkeys[0].version = "v2";
+      return Response.json(data);
+    };
+    await loadAccess();
+  });
+  assert.equal(await code.inputValue(), "");
+  assert.ok(await page.locator("#passkey-change").isHidden());
+  assert.match(await page.locator("#passkey-result").innerText(), /changed or was revoked/);
+  await page.locator("#access .open-events").click();
+  const row = log.locator("li").first();
+  await row.locator("summary").click();
+  await row.getByText("Login UID 1000").waitFor();
+  for (const text of ["Passkey permissions changed", "monitor", "manage", "Sign-ins ended: 1"]) {
+    assert.ok((await row.innerText()).includes(text));
+  }
+  assert.ok(await page.locator("#health-count").isHidden());
+  await row.getByRole("button", { name: /^Clear/ }).click();
+  assert.equal(await log.locator("li").count(), 0);
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify(localStorage)), /laptop|Login UID|DEMO-ONLY/);
+  await page.reload();
+  await log.locator(":scope > summary").click();
+  await log.getByLabel("Show cleared").check();
+  assert.equal(await log.getByText("Cleared", { exact: true }).count(), 1);
+  await page.locator('#dashboard-nav [href="#access"]').click();
+  await page.getByRole("button", { name: "Revoke for laptop" }).click();
+  assert.ok(await page.locator("#change-access").isHidden());
+  assert.match(await page.locator("#change-command").innerText(), /--set-access revoke/);
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    window.fetch = async (url, options) => {
+      if (url !== "/api/passkey/change") return fetch(url, options);
+      window.change = JSON.parse(options.body);
+      return Response.json({ signed_out: true, ended: 1 });
+    };
+  });
+  await code.fill("DEMO-ONLY");
+  await page.locator("#change-submit").click();
+  await page.locator("#unlock").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.change), { name: "laptop", action: "revoke", version: "v1", code: "DEMO-ONLY" });
+  assert.match(await page.locator("#unlock-error").innerText(), /laptop revoked/);
+  assert.equal(await code.inputValue(), "");
+  assert.equal(await log.locator("li").count(), 0);
   assert.deepEqual(errors, []);
 });

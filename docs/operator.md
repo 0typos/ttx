@@ -1017,8 +1017,8 @@ attestation. Under `--origin` every session, by key or by
 code, lasts a week, or a day without use, and outlives the launcher;
 `sudo ttx dashboard sessions` lists them, `sudo ttx dashboard revoke
 <id | all>` ends them at their next request, and `sudo ttx dashboard
-passkeys [remove NAME]` lists and removes keys (revoke a lost key's
-sessions as well). All of it is kept under `/var/lib/ttx-dashboard`, one
+passkeys [remove NAME]` lists keys or removes a named key and ends its sign-ins
+across dashboard hosts. All of it is kept under `/var/lib/ttx-dashboard`, one
 small root-only file each.
 
 To reach it from another device, put a TLS reverse proxy in front and name
@@ -1204,6 +1204,18 @@ rest.
   may do, and when it was last used. They are listed where the dashboard
   keeps them on disk; `sudo ttx dashboard revoke ID` ends one.
 
+Under **Access → Passkeys**, choose **Edit permissions** or **Revoke**.
+Pick **Monitor only**, **Manage**, or **Manage and delete recordings**.
+Each change ends all sign-ins made with that key on this dashboard, including
+your own if you used it. Revocation requires registering the key again to use it.
+
+Run the command shown in an unrecorded terminal on the dashboard host.
+For example, to downgrade `laptop` to monitoring, run
+`sudo ttx dashboard code --port 18792 --passkey laptop --set-access monitor`.
+Enter the resulting code in the change form within five minutes. It works once
+for the selected key, revision and action. It cannot sign you in. A normal
+sign-in code or managing access alone cannot approve the change.
+
 What an issuer or token may do is in the letters the CLI uses: `l` watch live,
 `r` read history, `w` write, `x` run.
 
@@ -1326,9 +1338,18 @@ in this browser and removes it from the issue count. **Show cleared** brings
 it back into view without reopening the issue. Clearing leaves the host log
 and the recordings intact.
 
-A dashboard with a configured public origin keeps the
-latest 256 reports in its private host directory across restarts. A temporary
-loopback dashboard keeps them in memory. A gap warning means the daemon no
+**Event log** also opens from **Access** and **Configuration**. Filter by
+**Dashboard activity** to review passkey registrations, permission changes,
+revocations, issuer extensions, dashboard starts, settings changes, restart
+requests and recording deletions. A key change shows who approved it, the
+previous and new access, and how many sign-ins ended. These entries leave
+health badges unchanged. Open the log or select **Refresh** to reload activity.
+
+A dashboard with a public origin keeps the latest 256 health reports and
+256 activity entries separately in its private host directory across restarts.
+Dashboard activity includes CLI passkey and sign-in revocations. For other
+changes made outside the dashboard, consult the daemon journal.
+A temporary loopback dashboard keeps both logs in memory. A gap warning means the daemon no
 longer held every report since the dashboard last connected.
 
 Above an open terminal's commands, **All output** reads a preview

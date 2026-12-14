@@ -7,6 +7,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::passkey::{Action, Change, Store};
 use anyhow::Context;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -51,6 +52,8 @@ pub struct Grant {
     pub approver: Option<u32>,
     /// The name a key the session registers gets; `None`: the first free default.
     pub enrol: Option<String>,
+    /// Approve exactly one key change instead of a sign-in.
+    pub change: Option<Change>,
 }
 
 impl Scope {
@@ -75,6 +78,7 @@ struct Login {
     /// The code root was given, until it is typed in: then `None`, and the
     /// secret is the signed-in browser's.
     code: Option<String>,
+    change: Option<Change>,
     secret: String,
     expires: Instant,
     scope: Scope,
@@ -91,7 +95,10 @@ struct Login {
 impl Login {
     /// Signed in, not expired, and held by whoever presents `presented`.
     fn held(&self, presented: &[u8], now: Instant) -> bool {
-        self.code.is_none() && self.expires > now && matches_secret(&self.secret, presented)
+        self.change.is_none()
+            && self.code.is_none()
+            && self.expires > now
+            && matches_secret(&self.secret, presented)
     }
 }
 
@@ -161,6 +168,7 @@ impl Logins {
             record.clone(),
             Login {
                 code: Some(code),
+                change: grant.change,
                 secret: random_hex::<32>()?,
                 expires: now + PENDING,
                 scope: grant.scope,
@@ -185,20 +193,7 @@ impl Logins {
         typed: &str,
         now: Instant,
     ) -> anyhow::Result<Option<(String, Scope, Option<u32>)>> {
-        self.failed.retain(|at| now.duration_since(*at) < MINUTE);
-        anyhow::ensure!(
-            self.failed.len() < FAILURES,
-            "too many wrong codes: try again in a minute"
-        );
-        let typed = normal(typed);
-        let Some(login) = self.logins.values_mut().find(|login| {
-            login.expires > now
-                && login
-                    .code
-                    .as_ref()
-                    .is_some_and(|code| matches_secret(code, typed.as_bytes()))
-        }) else {
-            self.failed.push(now);
+        let Some(login) = self.pending(typed, None, now)? else {
             return Ok(None);
         };
         // Spent, and every leave runs from the sign-in, not from the minting.
@@ -211,6 +206,50 @@ impl Logins {
             *until = now + ENROL;
         }
         Ok(Some((login.secret.clone(), login.scope, login.approver)))
+    }
+
+    /// An approval never opens a session, even if typed into the sign-in form.
+    pub fn approve(
+        &mut self,
+        typed: &str,
+        change: &Change,
+        now: Instant,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(login) = self.pending(typed, Some(change), now)? else {
+            return Ok(None);
+        };
+        login.code = None;
+        login.expires = now;
+        Ok(Some(login.approver.map_or_else(
+            || "root".into(),
+            |uid| format!("Login UID {uid}"),
+        )))
+    }
+
+    fn pending(
+        &mut self,
+        typed: &str,
+        change: Option<&Change>,
+        now: Instant,
+    ) -> anyhow::Result<Option<&mut Login>> {
+        self.failed.retain(|at| now.duration_since(*at) < MINUTE);
+        anyhow::ensure!(
+            self.failed.len() < FAILURES,
+            "too many wrong codes: try again in a minute"
+        );
+        let typed = normal(typed);
+        let Some(login) = self.logins.values_mut().find(|login| {
+            login.expires > now
+                && login.change.as_ref() == change
+                && login
+                    .code
+                    .as_ref()
+                    .is_some_and(|code| matches_secret(code, typed.as_bytes()))
+        }) else {
+            self.failed.push(now);
+            return Ok(None);
+        };
+        Ok(Some(login))
     }
 
     /// The record name and approver of a session that may delete recordings now, if it may.
@@ -482,9 +521,18 @@ async fn ask(
     grant: &Grant,
     port: u16,
 ) -> anyhow::Result<Minted> {
-    let name = grant.enrol.as_deref().unwrap_or_default();
-    let mut request = vec![letter(grant.scope, grant.control.is_some(), grant.delete)];
-    request.extend(grant.control.iter().flatten());
+    let (mut request, name) = if let Some(change) = &grant.change {
+        let byte = ACTIONS
+            .iter()
+            .find(|(_, action)| *action == change.action)
+            .expect("every action has a byte")
+            .0;
+        (vec![byte], change.name.as_str())
+    } else {
+        let mut request = vec![letter(grant.scope, grant.control.is_some(), grant.delete)];
+        request.extend(grant.control.iter().flatten());
+        (request, grant.enrol.as_deref().unwrap_or_default())
+    };
     request.push(u8::try_from(name.len()).context("the name is too long")?);
     request.extend(name.as_bytes());
     stream.write_all(&request).await?;
@@ -568,6 +616,14 @@ fn read_letter(byte: u8) -> Option<(Scope, bool, bool)> {
     Some((*scope, byte.is_ascii_uppercase(), *delete))
 }
 
+// Action bytes have no sign-in meaning, including on older dashboards.
+const ACTIONS: [(u8, Action); 4] = [
+    (b'1', Action::Monitor),
+    (b'2', Action::Manage),
+    (b'3', Action::Delete),
+    (b'4', Action::Revoke),
+];
+
 /// Accept bounded mint requests from local root credentials only.
 /// Each code is answered with the dashboard's `origin`, for the browser to open.
 pub async fn serve(
@@ -575,12 +631,17 @@ pub async fn serve(
     port: u16,
     origin: String,
     logins: std::sync::Arc<std::sync::Mutex<Logins>>,
+    store: Option<Store>,
 ) {
     while let Ok((mut stream, _)) = listener.accept().await {
         if stream.peer_cred().ok().map(|cred| cred.uid()) != Some(0) {
             continue;
         }
-        let _ = tokio::time::timeout(IO_LIMIT, answer(&mut stream, port, &origin, &logins)).await;
+        let _ = tokio::time::timeout(
+            IO_LIMIT,
+            answer(&mut stream, port, &origin, &logins, store.as_ref()),
+        )
+        .await;
     }
 }
 
@@ -590,10 +651,17 @@ async fn answer(
     port: u16,
     origin: &str,
     logins: &std::sync::Mutex<Logins>,
+    store: Option<&Store>,
 ) -> io::Result<()> {
     let mut first = [0];
     stream.read_exact(&mut first).await?;
-    let Some((scope, control, delete)) = read_letter(first[0]) else {
+    let action = ACTIONS
+        .iter()
+        .find(|(byte, _)| *byte == first[0])
+        .map(|(_, action)| *action);
+    let Some((scope, control, delete)) =
+        read_letter(first[0]).or_else(|| action.map(|_| (Scope::Monitor, false, false)))
+    else {
         return Ok(());
     };
     // Who minted the code: the user who logged in, whatever they became since.
@@ -615,12 +683,26 @@ async fn answer(
     stream.read_exact(&mut length).await?;
     let mut name = vec![0; usize::from(length[0])];
     stream.read_exact(&mut name).await?;
-    let enrol = match String::from_utf8(name) {
+    let mut enrol = match String::from_utf8(name) {
         Ok(name) if name.is_empty() => None,
         Ok(name) if super::passkey::named(&name) => Some(name),
         _ => return Ok(()),
     };
+    let change = if let Some(action) = action {
+        let Some((key, version)) = store.and_then(|store| store.key(enrol.as_deref()?).ok()) else {
+            return stream.write_all(&[FAILED]).await;
+        };
+        enrol = None;
+        Some(Change {
+            action,
+            version,
+            name: key.name,
+        })
+    } else {
+        None
+    };
     let grant = Grant {
+        change,
         scope,
         delete,
         control,
@@ -713,6 +795,7 @@ mod tests {
             control: Some([7; 16]),
             approver: Some(1000),
             enrol: Some("yubikey".into()),
+            change: None,
         };
         let (code, record) = logins.mint(3000, grant, now).unwrap().unwrap();
         // Nobody holds the session before the code is typed in.
@@ -873,6 +956,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approval_socket_binds_the_stored_key_and_action_and_never_grants_a_session() {
+        let kept = tempfile::tempdir().unwrap();
+        let store = Store::open(kept.path(), "ttx.example.net").unwrap();
+        let key = super::super::passkey::Passkey {
+            name: "laptop".into(),
+            id: vec![1],
+            key: vec![2; 65],
+            scope: Scope::Monitor,
+            delete: false,
+            created: 1,
+        };
+        store.enrol(&key).unwrap();
+        let logins = std::sync::Mutex::new(Logins::default());
+        for (_, action) in ACTIONS {
+            let grant = Grant {
+                change: Some(Change {
+                    name: key.name.clone(),
+                    action,
+                    version: String::new(),
+                }),
+                ..Default::default()
+            };
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let (asked, answered) = tokio::join!(ask(&mut client, &grant, 3000), async {
+                let reply = answer(
+                    &mut server,
+                    3000,
+                    "https://ttx.example.net",
+                    &logins,
+                    Some(&store),
+                )
+                .await;
+                drop(server);
+                reply
+            });
+            answered.unwrap();
+            let code = asked.unwrap().code;
+            let now = Instant::now();
+            let mut logins = logins.lock().unwrap();
+            assert!(logins.claim(&code, now).unwrap().is_none());
+            let change = Change {
+                name: key.name.clone(),
+                action,
+                version: store.key(&key.name).unwrap().1,
+            };
+            assert!(logins.approve(&code, &change, now).unwrap().is_some());
+            assert!(
+                logins
+                    .logins
+                    .values()
+                    .all(|entry| !entry.held(entry.secret.as_bytes(), now))
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_mint_request_carries_its_scope_terminal_and_key_name() {
         let logins = std::sync::Mutex::new(Logins::default());
         let grant = Grant {
@@ -881,10 +1020,12 @@ mod tests {
             control: Some([7; 16]),
             approver: None,
             enrol: Some("yubikey".into()),
+            change: None,
         };
         let (mut client, mut server) = UnixStream::pair().unwrap();
         let (asked, answered) = tokio::join!(ask(&mut client, &grant, 3000), async {
-            let answered = answer(&mut server, 3000, "https://ttx.example.net", &logins).await;
+            let answered =
+                answer(&mut server, 3000, "https://ttx.example.net", &logins, None).await;
             drop(server);
             answered
         });
@@ -915,7 +1056,7 @@ mod tests {
         };
         let (mut client, mut server) = UnixStream::pair().unwrap();
         let (asked, _) = tokio::join!(ask(&mut client, &bad, 3000), async {
-            let answered = answer(&mut server, 3000, "", &std::sync::Mutex::default()).await;
+            let answered = answer(&mut server, 3000, "", &std::sync::Mutex::default(), None).await;
             drop(server);
             answered
         },);
@@ -935,7 +1076,7 @@ mod tests {
         let (mut client, mut server) = UnixStream::pair().unwrap();
         let (asked, _) = tokio::join!(
             ask(&mut client, &grant, 3000),
-            answer(&mut server, 3000, "", &crowded),
+            answer(&mut server, 3000, "", &crowded, None),
         );
         let refused = asked.unwrap_err().to_string();
         assert!(refused.contains("wait to be typed in"), "{refused}");
@@ -967,6 +1108,7 @@ mod tests {
             3000,
             String::new(),
             std::sync::Arc::clone(&logins),
+            None,
         ));
         // A caller that is not root is dropped unanswered, and nothing is minted.
         let mut stream = UnixStream::connect(&path).await.unwrap();

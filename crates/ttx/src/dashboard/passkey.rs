@@ -6,10 +6,8 @@
 //! the one shape a P-256 public key has.
 //!
 //! State is one small root-only file per passkey and per session, under a
-//! directory named for the origin's host. A file is written once: enrolling
-//! or signing in creates one, revoking removes it, and a session's last use
-//! is its file's modification time. So the dashboard and the command line
-//! never rewrite each other's work.
+//! directory named for the origin's host. A permission change replaces the
+//! key file atomically while holding the same lock used to begin a sign-in.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
@@ -22,6 +20,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::rand::SecureRandom;
 use ring::{digest, hmac, rand, signature};
 
+use super::health::Event;
 use super::login::Scope;
 
 /// Where every dashboard's passkeys and sessions live, one directory a host.
@@ -88,6 +87,51 @@ pub struct Passkey {
     /// Whether such a sign-in may also delete recordings: only with managing.
     pub delete: bool,
     pub created: u64,
+}
+
+impl Passkey {
+    fn text(&self, revision: ttx_id::Id) -> String {
+        let scope = self.scope.as_str();
+        let delete = leave(self.delete && self.scope == Scope::Manage);
+
+        // A pending approval cannot revive when permissions change back or a name is reused.
+        format!(
+            "id {}\nkey {}\nscope {scope}\n{delete}created {}\nrevision {revision}\n",
+            hex(&self.id),
+            hex(&self.key),
+            self.created
+        )
+    }
+
+    fn parse(name: &str, text: &str) -> Option<Self> {
+        let field = |key: &str| text.lines().find_map(|line| line.strip_prefix(key));
+        Some(Self {
+            name: name.into(),
+            id: unhex(field("id ")?)?,
+            key: unhex(field("key ")?).filter(|key| key.len() == 65)?,
+            scope: Scope::named(field("scope ")?),
+            delete: field("delete ") == Some("yes"),
+            created: field("created ")?.parse().ok()?,
+        })
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Monitor,
+    Manage,
+    Delete,
+    Revoke,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct Change {
+    pub name: String,
+    pub action: Action,
+    pub version: String,
 }
 
 /// A name for a passkey that is also a safe file name.
@@ -358,6 +402,7 @@ pub struct Session {
 }
 
 /// The passkeys and sessions of one host's dashboard.
+#[derive(Clone)]
 pub struct Store(PathBuf);
 
 impl Store {
@@ -389,21 +434,41 @@ impl Store {
     }
 
     /// Every host's store under `state`, for the command line.
-    pub fn all(state: &Path) -> Vec<(String, Store)> {
-        let mut hosts: Vec<_> = fs::read_dir(state)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.path().is_dir())
-            .filter_map(|entry| Some((entry.file_name().into_string().ok()?, Store(entry.path()))))
-            .collect();
+    pub fn all(state: &Path) -> io::Result<Vec<(String, Store)>> {
+        let entries = match fs::read_dir(state) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            result => result?,
+        };
+        let mut hosts = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                continue;
+            }
+            let host = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| io::Error::other("invalid dashboard host"))?;
+            let store = Store::open(state, &host)?;
+            hosts.push((host, store));
+        }
         hosts.sort_by(|a, b| a.0.cmp(&b.0));
-        hosts
+        Ok(hosts)
     }
 
     /// The dashboard's event log shares its host's private directory.
     pub(super) fn health_log(&self) -> PathBuf {
         self.0.join("health.json")
+    }
+
+    pub(super) fn directory(&self) -> &Path {
+        &self.0
+    }
+
+    pub(super) fn lock_keys(&self) -> io::Result<File> {
+        let guard = File::open(self.passkeys())?;
+        guard.lock()?;
+        Ok(guard)
     }
 
     fn passkeys(&self) -> PathBuf {
@@ -434,63 +499,120 @@ impl Store {
 
     /// Keep a new passkey. Fails if one has that name or that credential already.
     pub fn enrol(&self, passkey: &Passkey) -> io::Result<()> {
+        let _guard = self.lock_keys()?;
+        if !named(&passkey.name) {
+            return Err(io::Error::other("invalid key name"));
+        }
         if self.list().iter().any(|known| known.id == passkey.id) {
             return Err(io::Error::other("that key is already registered"));
         }
-        let scope = passkey.scope.as_str();
-        let delete = leave(passkey.delete && passkey.scope == Scope::Manage);
         Self::create(
             &self.passkeys().join(&passkey.name),
-            &format!(
-                "id {}\nkey {}\nscope {scope}\n{delete}created {}\n",
-                hex(&passkey.id),
-                hex(&passkey.key),
-                passkey.created
-            ),
+            &passkey.text(ttx_id::Id::try_now()?),
         )
     }
 
-    pub fn list(&self) -> Vec<Passkey> {
-        let mut keys: Vec<Passkey> = fs::read_dir(self.passkeys())
+    /// Hash the exact file read, including its revision. Pre-revision keys work unchanged.
+    pub fn key(&self, name: &str) -> io::Result<(Passkey, String)> {
+        if !named(name) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let text = fs::read_to_string(self.passkeys().join(name))?;
+        let key = Passkey::parse(name, &text)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        let version = hex(digest::digest(&digest::SHA256, text.as_bytes()).as_ref());
+        Ok((key, version))
+    }
+
+    pub fn versioned(&self) -> Vec<(Passkey, String)> {
+        let mut keys: Vec<_> = fs::read_dir(self.passkeys())
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|entry| {
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .ok()
-                    .filter(|name| named(name))?;
-                let text = fs::read_to_string(entry.path()).ok()?;
-                let field = |key: &str| text.lines().find_map(|line| line.strip_prefix(key));
-                Some(Passkey {
-                    name,
-                    id: unhex(field("id ")?)?,
-                    key: unhex(field("key ")?).filter(|key| key.len() == 65)?,
-                    scope: Scope::named(field("scope ")?),
-                    delete: field("delete ") == Some("yes"),
-                    created: field("created ")?.parse().ok()?,
-                })
-            })
+            .filter_map(|entry| self.key(entry.file_name().to_str()?).ok())
             .collect();
-        keys.sort_by(|a, b| a.name.cmp(&b.name));
+        keys.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
         keys
     }
 
-    /// Forget a passkey, and end the sessions it began: what it was registered for goes
-    /// with it.
+    pub fn list(&self) -> Vec<Passkey> {
+        self.versioned().into_iter().map(|(key, _)| key).collect()
+    }
+
     pub fn remove(&self, name: &str) -> io::Result<()> {
-        if !named(name) {
-            return Err(io::Error::other("no such passkey"));
+        self.change(name, Action::Revoke, None, "root (CLI)")
+            .map(|_| ())
+    }
+
+    /// No sign-in may observe the old permissions and create a session after this sweep.
+    pub fn change(
+        &self,
+        name: &str,
+        action: Action,
+        version: Option<&str>,
+        actor: &str,
+    ) -> io::Result<usize> {
+        let guard = self.lock_keys()?;
+        let (mut key, current) = self.key(name)?;
+        if version.is_some_and(|v| v != current) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        fs::remove_file(self.passkeys().join(name))?;
-        let how = how(name);
-        for session in self.sessions_now() {
-            if session.how == how {
-                let _ = fs::remove_file(self.sessions().join(&session.id));
+        let before = may(key.scope, key.delete);
+        let after = match action {
+            Action::Revoke => "revoked",
+            _ => {
+                key.scope = if action == Action::Monitor {
+                    Scope::Monitor
+                } else {
+                    Scope::Manage
+                };
+                key.delete = action == Action::Delete;
+                may(key.scope, key.delete)
+            }
+        };
+        if before == after {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+
+        // Abort on an unreadable session or failed unlink. A concurrent logout is harmless.
+        let marker = format!("how {}", how(name));
+        let mut ended = 0;
+        for entry in fs::read_dir(self.sessions())? {
+            let path = entry?.path();
+            let text = match fs::read_to_string(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            if text.lines().any(|line| line == marker) {
+                match fs::remove_file(path) {
+                    Ok(()) => ended += 1,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                }
             }
         }
-        Ok(())
+        if ended > 0 {
+            File::open(self.sessions())?.sync_all()?;
+        }
+        let path = self.passkeys().join(name);
+        let kind = if action == Action::Revoke {
+            fs::remove_file(path)?;
+            "passkey-revoked"
+        } else {
+            let revision = ttx_id::Id::try_now()?;
+            let temp = self.passkeys().join(format!(".change-{revision}"));
+            Self::create(&temp, &key.text(revision))?;
+            fs::rename(&temp, path).inspect_err(|_| {
+                let _ = fs::remove_file(temp);
+            })?;
+            "passkey-changed"
+        };
+        Event::new(kind, actor, name)
+            .permissions(before, after)
+            .detail(format!("Sign-ins ended: {ended}"))
+            .record(Some(self));
+        guard.sync_all()?;
+        Ok(ended)
     }
 
     fn file(&self, secret: &[u8]) -> (PathBuf, String) {
@@ -575,7 +697,7 @@ impl Store {
         (session.delete && session.scope == Scope::Manage).then_some(session.id)
     }
 
-    fn session(&self, secret: &[u8]) -> Option<Session> {
+    pub(super) fn session(&self, secret: &[u8]) -> Option<Session> {
         let (path, hash) = self.file(secret);
         let now = now();
         let (session, kept) = Self::read(&path, now)?;
@@ -610,11 +732,26 @@ impl Store {
 
     /// End the session listed as `id`, or with `all` every one. Says how many ended.
     pub fn revoke(&self, id: &str) -> usize {
-        self.sessions_now()
+        let ended = self
+            .sessions_now()
             .iter()
             .filter(|session| id == "all" || session.id == id)
             .filter(|session| fs::remove_file(self.sessions().join(&session.id)).is_ok())
-            .count()
+            .count();
+        if ended > 0 {
+            Event::new(
+                "sessions-revoked",
+                "root (CLI)",
+                if id == "all" {
+                    "All sign-ins"
+                } else {
+                    "One sign-in"
+                },
+            )
+            .detail(format!("Sign-ins ended: {ended}"))
+            .record(Some(self));
+        }
+        ended
     }
 }
 
@@ -1040,6 +1177,35 @@ mod tests {
     }
 
     #[test]
+    fn old_keys_keep_working_but_an_approval_never_comes_back() {
+        let state = tempfile::tempdir().unwrap();
+        let store = Store::open(state.path(), "ttx.example.net").unwrap();
+        let file = store.passkeys().join("old");
+        Store::create(
+            &file,
+            &format!("id 01\nkey {}\nscope monitor\ncreated 5\n", "04".repeat(65)),
+        )
+        .unwrap();
+        let (key, initial) = store.key("old").unwrap();
+        store
+            .change("old", Action::Manage, Some(&initial), "root")
+            .unwrap();
+        let (_, changed) = store.key("old").unwrap();
+        store
+            .change("old", Action::Monitor, Some(&changed), "root")
+            .unwrap();
+        assert_eq!(store.list(), [key]);
+        assert_ne!(store.key("old").unwrap().1, initial);
+        assert!(
+            store
+                .change("old", Action::Delete, Some(&initial), "root")
+                .is_err()
+        );
+        assert!(!store.list()[0].delete);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
     fn passkeys_and_sessions_are_kept_one_file_each_and_end_by_removal_or_time() {
         let state = tempfile::tempdir().expect("tempdir");
         let store = Store::open(state.path(), "ttx.example.net").expect("store");
@@ -1105,7 +1271,7 @@ mod tests {
         assert!(Store::read(&path, now() + IDLE - 5).is_some());
         assert!(Store::read(&path, now() + IDLE).is_none());
         assert_eq!(store.scope(b"idle"), None);
-        assert_eq!(Store::all(state.path()).len(), 1);
+        assert_eq!(Store::all(state.path()).unwrap().len(), 1);
         assert_eq!(store.remove("yubikey").ok(), Some(()));
         assert!(store.list().is_empty());
     }

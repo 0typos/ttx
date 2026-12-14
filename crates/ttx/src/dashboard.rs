@@ -72,6 +72,12 @@ pub struct CodeArgs {
     /// (default: the first free of passkey, passkey-2, ...).
     #[arg(long, value_name = "KEY-NAME")]
     pub enroll: Option<String>,
+    /// Approve a change to this passkey in Access. This code cannot sign in.
+    #[arg(long, requires="set_access", conflicts_with_all=["enroll","manage_retention","control","delete","qr"])]
+    pub passkey: Option<String>,
+    /// New access for --passkey. Delete includes managing. Revoke removes the key.
+    #[arg(long, requires = "passkey")]
+    pub set_access: Option<passkey::Action>,
     /// Print the code and the address, without opening a browser.
     #[arg(long)]
     pub no_open: bool,
@@ -169,7 +175,7 @@ pub fn code(args: CodeArgs) -> anyhow::Result<()> {
     };
     // The name of the one security key the browser may register, which then signs in with this scope.
     let enrol = args.enroll;
-    if let Some(name) = &enrol {
+    if let Some(name) = enrol.as_ref().or(args.passkey.as_ref()) {
         anyhow::ensure!(
             passkey::named(name),
             "a key's name is 1 to 32 lowercase letters, digits and hyphens"
@@ -186,6 +192,15 @@ pub fn code(args: CodeArgs) -> anyhow::Result<()> {
                 control: control.map(|(_, id)| id),
                 approver: None,
                 enrol: enrol.clone(),
+                change: args
+                    .passkey
+                    .clone()
+                    .zip(args.set_access)
+                    .map(|(name, action)| passkey::Change {
+                        name,
+                        action,
+                        version: String::new(),
+                    }),
             },
         ))?;
     // Refused before the code is shown: it then goes unused, and expires.
@@ -195,6 +210,13 @@ pub fn code(args: CodeArgs) -> anyhow::Result<()> {
         minted.origin
     );
     println!("{}", minted.code);
+    if let (Some(name), Some(action)) = (args.passkey, args.set_access) {
+        println!(
+            "Approve {action:?} for passkey {name} at {} in Access within 5 minutes. This ends its sign-ins.",
+            minted.origin
+        );
+        return Ok(());
+    }
     println!(
         "Type it into the dashboard within 5 minutes; it signs in once, as {}, for {}{}.",
         minted.record,
@@ -343,7 +365,7 @@ pub fn kept(kept: Kept) -> anyhow::Result<()> {
         unsafe { libc::geteuid() } == 0,
         "usage: sudo ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]"
     );
-    let stores = passkey::Store::all(std::path::Path::new(passkey::STATE));
+    let stores = passkey::Store::all(std::path::Path::new(passkey::STATE))?;
     let ago = |then: u64| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -389,10 +411,21 @@ pub fn kept(kept: Kept) -> anyhow::Result<()> {
         Kept::Passkeys {
             action: Some(Passkeys::Remove { name }),
         } => {
-            let removed = stores
-                .iter()
-                .filter(|(_, store)| store.remove(&name).is_ok())
-                .count();
+            anyhow::ensure!(passkey::named(&name), "invalid passkey name");
+            let mut removed = 0;
+            let mut failures = Vec::new();
+            for (host, store) in &stores {
+                match store.remove(&name) {
+                    Ok(()) => removed += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => failures.push(format!("{host}: {e}")),
+                }
+            }
+            anyhow::ensure!(
+                failures.is_empty(),
+                "removed {name} on {removed} hosts. Check remaining hosts: {}",
+                failures.join(", ")
+            );
             anyhow::ensure!(removed > 0, "no security key {name}");
             println!("removed {name}, and ended the sessions it began");
         }
@@ -434,12 +467,6 @@ pub fn run(args: ServeArgs) -> anyhow::Result<()> {
         let port = address.port();
         let (_directory, codes) = login::SocketDir::bind(port)?;
         let logins = Arc::new(Mutex::new(login::Logins::default()));
-        tokio::spawn(login::serve(
-            codes,
-            port,
-            origin.clone(),
-            Arc::clone(&logins),
-        ));
         eprintln!("Open {origin}");
         // A security key signs in to one origin, and a session kept on disk
         // belongs to one: a dashboard on a loopback port of the day has neither.
@@ -452,6 +479,13 @@ pub fn run(args: ServeArgs) -> anyhow::Result<()> {
                 }
             }
         });
+        tokio::spawn(login::serve(
+            codes,
+            port,
+            origin.clone(),
+            Arc::clone(&logins),
+            keys.as_ref().map(|(_, store)| store.clone()),
+        ));
         let state = Arc::new(Dashboard {
             port,
             host,
@@ -468,6 +502,9 @@ pub fn run(args: ServeArgs) -> anyhow::Result<()> {
         });
         tokio::spawn(watch_command_index(Arc::clone(&state)));
         health::start(state.keys.as_ref().map(|(_, store)| store.health_log()));
+        health::Event::new("dashboard-started", "System", &state.host)
+            .publish(state.store())
+            .await;
         tokio::select! {
             result = axum::serve(listener, router(state)).into_future() => result?,
             _ = shutdown_signal() => {},
@@ -567,6 +604,8 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/groups", get(access::groups))
         .route("/api/keys/extend", post(access::extend))
         .route("/api/login", post(claim_login))
+        .route("/api/activity", get(activity))
+        .route("/api/passkey/change", post(change_passkey))
         .route("/api/passkey/begin", post(passkey_begin))
         .route("/api/passkey/finish", post(passkey_finish))
         .route("/api/passkey/enrol/begin", post(enrol_begin))
@@ -697,6 +736,10 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
             None => StatusCode::FORBIDDEN.into_response(),
         };
     }
+    // A signed-in viewer may submit a separate root-issued, action-specific approval.
+    if scope.is_some() && path == "/api/passkey/change" {
+        return next.run(request).await;
+    }
     // Registering a key takes its own leave too, given with the code.
     if scope.is_some() && path.starts_with("/api/passkey/enrol") {
         return match state.enrolling(access(headers)) {
@@ -810,6 +853,16 @@ async fn passkey_begin(State(state): State<Arc<Dashboard>>) -> Reply {
     ))
 }
 
+// A key operation can wait for the CLI or a disk sync. Never hold up live streams.
+async fn on_disk(work: impl FnOnce() -> Reply + Send + 'static) -> Reply {
+    tokio::task::spawn_blocking(work).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not complete the dashboard operation.".into(),
+        )
+    })?
+}
+
 /// Finish a sign-in with a security key. One answer for every way it can fail.
 async fn passkey_finish(State(state): State<Arc<Dashboard>>, Json(form): Json<Value>) -> Reply {
     let refused = || {
@@ -818,10 +871,11 @@ async fn passkey_finish(State(state): State<Arc<Dashboard>>, Json(form): Json<Va
             "the security key was not accepted".to_owned(),
         )
     };
-    let part = |name: &str| form[name].as_str().and_then(passkey::decode);
-    let signed_in = || {
+    let signed_in = move || {
+        let part = |name: &str| form[name].as_str().and_then(passkey::decode);
         let (site, store) = state.keys.as_ref()?;
         let id = part("id")?;
+        let _guard = store.lock_keys().ok()?;
         let key = store.list().into_iter().find(|key| key.id == id)?;
         let verified = site.signed_in(
             &key,
@@ -856,7 +910,7 @@ async fn passkey_finish(State(state): State<Arc<Dashboard>>, Json(form): Json<Va
         }
         Some(json!({ "secret": secret, "manage": scope == login::Scope::Manage }))
     };
-    signed_in().map(Json).ok_or_else(refused)
+    on_disk(move || signed_in().map(Json).ok_or_else(refused)).await
 }
 
 /// Start registering a security key, for a session approved to.
@@ -888,6 +942,10 @@ async fn enrol_finish(
     headers: axum::http::HeaderMap,
     Json(form): Json<Value>,
 ) -> Reply {
+    on_disk(move || register_passkey(&state, &headers, &form)).await
+}
+
+fn register_passkey(state: &Dashboard, headers: &HeaderMap, form: &Value) -> Reply {
     let refused = |why: &str| (StatusCode::BAD_REQUEST, why.to_owned());
     let (site, store) = state
         .keys
@@ -895,7 +953,7 @@ async fn enrol_finish(
         .ok_or_else(|| refused("security keys need a public origin"))?;
     // Held until the leave is used up, so one leave registers one key.
     let mut logins = state.logins()?;
-    let secret = access(&headers);
+    let secret = access(headers);
     let (name, scope) = logins.enrolling(secret, Instant::now()).ok_or((
         StatusCode::FORBIDDEN,
         "no leave to register a key".to_owned(),
@@ -922,10 +980,99 @@ async fn enrol_finish(
     })?;
     // Used up only once a key is kept, so a slip with the key can be tried again.
     logins.take_enrol(secret, Instant::now());
+    drop(logins);
+    state
+        .event(headers, "passkey-added", &name)
+        .permissions("", passkey::may(scope, delete))
+        .record(Some(store));
     Ok(Json(json!({ "name": name })))
 }
 
+async fn activity(State(state): State<Arc<Dashboard>>) -> Reply {
+    on_disk(move || {
+        let events = health::activity(state.store()).map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not read dashboard activity. Check the dashboard service log.".to_owned(),
+            )
+        })?;
+        Ok(Json(json!({
+            "events": events.iter().rev().collect::<Vec<_>>(),
+            "missed": health::missed(),
+            "persistent": state.store().is_some(),
+        })))
+    })
+    .await
+}
+
+async fn change_passkey(
+    State(state): State<Arc<Dashboard>>,
+    headers: HeaderMap,
+    Json(form): Json<Value>,
+) -> Reply {
+    let store = state.store().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Passkeys need a public origin.".into(),
+        )
+    })?;
+    let code = &form["code"];
+    let change: passkey::Change = serde::Deserialize::deserialize(&form).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Choose a key and permission.".to_owned(),
+        )
+    })?;
+    let actor = state
+        .logins()?
+        .approve(code.as_str().unwrap_or_default(), &change, Instant::now())
+        .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e.to_string()))?
+        .ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                "Use a fresh approval for this key and action. Refresh if the key changed."
+                    .to_owned(),
+            )
+        })?;
+    let store = store.clone();
+    on_disk(move || {
+        let ended = store
+            .change(&change.name, change.action, Some(&change.version), &actor)
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound => (
+                    StatusCode::CONFLICT,
+                    "The key changed or already has this access. Refresh and try again.".into(),
+                ),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not finish the change. Refresh to check permissions and sign-ins."
+                        .into(),
+                ),
+            })?;
+        Ok(Json(
+            json!({"ended":ended,"signed_out":store.scope(access(&headers)).is_none()}),
+        ))
+    })
+    .await
+}
+
 impl Dashboard {
+    fn store(&self) -> Option<&passkey::Store> {
+        self.keys.as_ref().map(|(_, store)| store)
+    }
+
+    fn event(&self, headers: &HeaderMap, kind: &str, target: &str) -> health::Event {
+        let actor = self
+            .store()
+            .and_then(|store| store.session(access(headers)))
+            .map(|s| s.how);
+        health::Event::new(
+            kind,
+            actor.as_deref().unwrap_or("Dashboard operator"),
+            target,
+        )
+    }
+
     /// The minted codes and sign-ins, or the reply for a poisoned lock.
     fn logins(&self) -> Result<MutexGuard<'_, login::Logins>, (StatusCode, String)> {
         self.logins.lock().map_err(|_| {
@@ -1656,7 +1803,11 @@ async fn daemon() -> Result<TtxdClient<Channel>, (StatusCode, String)> {
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
 }
 
-async fn retention(Json(form): Json<Value>) -> Reply {
+async fn retention(
+    State(state): State<Arc<Dashboard>>,
+    headers: HeaderMap,
+    Json(form): Json<Value>,
+) -> Reply {
     let bytes = |name: &str| {
         form[name]
             .as_str()
@@ -1694,12 +1845,20 @@ async fn retention(Json(form): Json<Value>) -> Reply {
             };
             (status, e.message().to_owned())
         })?;
+    state
+        .event(&headers, "retention-changed", "Storage limits and expiry")
+        .publish(state.store())
+        .await;
     Ok(Json(crate::client::storage_json(res.into_inner())))
 }
 
 /// Set what is recorded, and whether terminals may be typed into: a managing sign-in's to do,
 /// as retention is.
-async fn level(Json(form): Json<Value>) -> Reply {
+async fn level(
+    State(state): State<Arc<Dashboard>>,
+    headers: HeaderMap,
+    Json(form): Json<Value>,
+) -> Reply {
     let request = SetLevelRequest {
         level: Some(
             form["level"]
@@ -1722,6 +1881,15 @@ async fn level(Json(form): Json<Value>) -> Reply {
             (status, e.message().to_owned())
         })?
         .into_inner();
+    state
+        .event(&headers, "capture-changed", "Recording settings")
+        .detail(format!(
+            "Level {} · typing {}",
+            reply.level,
+            if reply.input { "allowed" } else { "off" }
+        ))
+        .publish(state.store())
+        .await;
     Ok(Json(json!({
         "level": reply.level, "input": reply.input, "detached": reply.detached, "notes": reply.notes,
     })))
@@ -1840,7 +2008,15 @@ async fn delete(
             "ttxd has not answered: it may still be deleting; refresh to see".to_owned(),
         )
     })??;
-    Ok(Json(json!({ "removed": reply.into_inner().removed })))
+    let removed = reply.into_inner().removed;
+    if !removed.is_empty() {
+        state
+            .event(&headers, "recording-deleted", "Recording")
+            .detail(format!("Recordings removed: {}", removed.len()))
+            .publish(state.store())
+            .await;
+    }
+    Ok(Json(json!({ "removed": removed })))
 }
 
 /// The daemon's configuration as it would start with now, beside what it runs with.
@@ -1869,7 +2045,11 @@ async fn config() -> Reply {
 /// Save the settings the page may set, for a managing sign-in, and with `restart` (and the
 /// word typed) start the daemon again by them. `set` is an object of key to a line of text,
 /// or null to leave the key to the file and the flags.
-async fn apply_config(Json(form): Json<Value>) -> Reply {
+async fn apply_config(
+    State(state): State<Arc<Dashboard>>,
+    headers: HeaderMap,
+    Json(form): Json<Value>,
+) -> Reply {
     let restart = form["restart"].as_bool() == Some(true);
     if restart && form["confirm"].as_str() != Some("restart") {
         return Err((
@@ -1899,6 +2079,7 @@ async fn apply_config(Json(form): Json<Value>) -> Reply {
                 "a setting is a line of text, or null".to_owned(),
             )
         })?;
+    let count = set.len();
     let request = ttx_api::v1::ApplyConfigRequest { set, restart };
     tokio::time::timeout(Duration::from_secs(30), async {
         crate::client::connect()
@@ -1920,6 +2101,19 @@ async fn apply_config(Json(form): Json<Value>) -> Reply {
             "ttxd has not answered: refresh to see what it runs with".to_owned(),
         )
     })??;
+    state
+        .event(
+            &headers,
+            if restart {
+                "restart-requested"
+            } else {
+                "configuration-saved"
+            },
+            "ttxd",
+        )
+        .detail(format!("Settings submitted: {count}"))
+        .publish(state.store())
+        .await;
     Ok(Json(json!({ "restart": restart })))
 }
 
@@ -1976,6 +2170,10 @@ async fn reset(
             "ttxd has not answered: refresh to see whether the store was reset".to_owned(),
         )
     })??;
+    state
+        .event(&headers, "store-reset", "Recording store")
+        .publish(state.store())
+        .await;
     Ok(Json(json!({ "reset": true })))
 }
 
@@ -2069,6 +2267,10 @@ async fn prune(
                 }
                 _ => {}
             }
+        }
+        if !preview {
+            state.event(&headers,"recordings-pruned","Recording store")
+                .detail(format!("Deleted: {deleted} · refused: {refused} · still being written: {still_written}")).publish(state.store()).await;
         }
         Ok(Json(json!({
             "deleted": deleted, "refused": refused, "still_written": still_written,
@@ -2404,6 +2606,27 @@ mod tests {
                 None,
                 StatusCode::UNAUTHORIZED,
             ),
+            (
+                "127.0.0.1:3000",
+                "/api/activity",
+                "",
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/activity",
+                &monitor,
+                None,
+                StatusCode::OK,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/passkey/change",
+                &manage,
+                Some("http://other.test"),
+                StatusCode::FORBIDDEN,
+            ),
             // Typing a code in is what one does before having a session.
             (
                 "127.0.0.1:3000",
@@ -2659,6 +2882,142 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_change_needs_its_own_approval_and_ends_only_the_affected_sign_ins() {
+        use passkey::{Action, Change};
+        const ORIGIN: &str = "https://ttx.example.net";
+        let kept = tempfile::tempdir().unwrap();
+        let site = passkey::Verifier::new(ORIGIN, false).unwrap();
+        let store = passkey::Store::open(kept.path(), site.host()).unwrap();
+        let now = Instant::now();
+        let mut logins = login::Logins::default();
+        let (code, _) = logins
+            .mint(3000, login::Grant::default(), now)
+            .unwrap()
+            .unwrap();
+        let state = Arc::new(Dashboard {
+            port: 8080,
+            host: "ttx.example.net".into(),
+            origin: ORIGIN.into(),
+            logins: Arc::new(Mutex::new(logins)),
+            keys: Some((site, store)),
+            command_epoch: AtomicU64::new(0),
+            requests: tokio::sync::Semaphore::new(4),
+            sockets: Arc::new(tokio::sync::Semaphore::new(1)),
+            lives: Arc::new(tokio::sync::Semaphore::new(1)),
+            replays: Arc::new(tokio::sync::Semaphore::new(1)),
+        });
+        let app = router(Arc::clone(&state));
+        let store = &state.keys.as_ref().unwrap().1;
+        let key = passkey::Passkey {
+            name: "laptop".into(),
+            id: vec![1],
+            key: vec![2; 65],
+            scope: login::Scope::Monitor,
+            delete: false,
+            created: 1,
+        };
+        store.enrol(&key).unwrap();
+        store
+            .begin(b"mine", login::Scope::Monitor, "security key laptop")
+            .unwrap();
+        store
+            .begin(b"other", login::Scope::Monitor, "security key spare")
+            .unwrap();
+        let mint = |action| {
+            let version = store.key("laptop").unwrap().1;
+            let change = Change {
+                name: "laptop".into(),
+                version: version.clone(),
+                action,
+            };
+            let approval = state
+                .logins()
+                .unwrap()
+                .mint(
+                    8080,
+                    login::Grant {
+                        change: Some(change),
+                        ..Default::default()
+                    },
+                    Instant::now(),
+                )
+                .unwrap()
+                .unwrap()
+                .0;
+            json!({"code":approval,"name":"laptop","version":version,"action":action})
+        };
+        let path = "/api/passkey/change";
+        let stale = mint(Action::Revoke);
+        let form = mint(Action::Delete);
+        let mut wrong = form.clone();
+        wrong["name"] = json!("another-key");
+        assert_eq!(
+            post(&app, path, "mine", wrong).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let mut wrong = form.clone();
+        wrong["code"] = json!(code);
+        assert_eq!(
+            post(&app, path, "mine", wrong).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(&app, path, "", form.clone()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let mut wrong = form.clone();
+        wrong["action"] = json!("revoke");
+        assert_eq!(
+            post(&app, path, "mine", wrong).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(&app, "/api/login", "", form.clone()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, result) = post(&app, path, "mine", form.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["signed_out"], true);
+        assert_eq!(result["ended"], 1);
+        assert_eq!(state.scope(b"mine"), None);
+        assert_eq!(state.scope(b"other"), Some(login::Scope::Monitor));
+        let reopened = passkey::Store::open(kept.path(), "ttx.example.net").unwrap();
+        assert!(reopened.list()[0].delete);
+        assert_eq!(
+            post(&app, path, "other", stale).await.0,
+            StatusCode::CONFLICT
+        );
+        for action in [Action::Manage, Action::Monitor, Action::Revoke] {
+            store
+                .begin_with(b"mine", login::Scope::Manage, true, "security key laptop")
+                .unwrap();
+            assert_eq!(
+                post(&app, path, "other", mint(action)).await.0,
+                StatusCode::OK
+            );
+            assert!(store.deleting(b"mine").is_none());
+            assert!(store.list().iter().all(|k| !k.delete));
+        }
+        assert!(reopened.list().is_empty());
+
+        // Reusing an approval is the fifth failed attempt. Sign-ins share the same limit.
+        assert_eq!(
+            post(&app, path, "other", form).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(&app, "/api/login", "", json!({"code":code})).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let events = health::activity(Some(&reopened)).unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events.front().unwrap().before, "monitor");
+        assert_eq!(events.front().unwrap().after, "manage, delete");
+        assert_eq!(events.back().unwrap().kind, "passkey-revoked");
+        assert!(!serde_json::to_string(&events).unwrap().contains(&code));
+    }
+
+    #[tokio::test]
     async fn a_security_key_signs_in_by_what_it_proved_and_kept_sessions_end_when_revoked() {
         use passkey::testing::{AT, Key, UP, UV, client};
         const ORIGIN: &str = "https://ttx.example.net";
@@ -2742,7 +3101,15 @@ mod tests {
         // A key has leave to delete only where the sign-in that registered it had.
         assert!(!store.list()[0].delete);
         // The key was registered by a monitoring code: make it one that may manage and delete.
+        let events = health::activity(Some(store)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "passkey-added");
+        assert_eq!(events[0].after, "monitor");
         store.remove("passkey").unwrap();
+        assert_eq!(
+            health::activity(Some(store)).unwrap().back().unwrap().kind,
+            "passkey-revoked"
+        );
         let mut managing = passkey::Passkey {
             name: "yubikey".into(),
             id: key.id.clone(),
@@ -2877,6 +3244,7 @@ mod tests {
             control: Some([7; 16]),
             approver: Some(1000),
             enrol: Some("yubikey".into()),
+            change: None,
         };
         let (code, record) = logins.mint(3000, grant, now).unwrap().unwrap();
         let (other, _) = logins

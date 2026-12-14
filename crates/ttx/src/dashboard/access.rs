@@ -27,15 +27,19 @@ use crate::client::connect;
 
 /// Everything the Access page lists. Each part is asked for on its own: a daemon that refuses
 /// or does not know one leaves the others to be shown, with what it said in that part's place.
-pub(super) async fn listing(State(state): State<Arc<Dashboard>>) -> Reply {
+pub(super) async fn listing(
+    State(state): State<Arc<Dashboard>>,
+    headers: axum::http::HeaderMap,
+) -> Reply {
     // Sign-ins are listed only where they are kept on disk: with one public origin.
     let signins = state.keys.as_ref().map(|(_, store)| {
         json!({
+            "port": state.port, "current": store.id_of(super::access(&headers)),
             "sessions": store.sessions_now().iter().map(session_json).collect::<Vec<_>>(),
-            "passkeys": store.list().iter().map(passkey_json).collect::<Vec<_>>(),
+            "passkeys": store.versioned().iter().map(|(key, version)| passkey_json(key, version)).collect::<Vec<_>>(),
         })
     });
-    dashboard_call(async move {
+    let reply = dashboard_call(async {
         let mut daemon = connect().await?;
         // The dashboard runs on the host it shows: its own account names serve.
         let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
@@ -46,10 +50,21 @@ pub(super) async fn listing(State(state): State<Arc<Dashboard>>) -> Reply {
             "tokens": part(tokens.map(|reply| reply.into_inner().grants.iter().map(token_json).collect())),
             "keys": part(keys.map(|reply| reply.into_inner().keys.iter().map(|key| key_json(key, &users)).collect())),
             "rules": part(rules.map(|reply| reply.into_inner().rules.into_iter().map(Value::String).collect())),
-            "signins": signins,
         }))
     })
-    .await
+    .await;
+
+    // A daemon outage must not prevent revoking access to the dashboard itself.
+    let mut listing = match reply {
+        Ok(Json(listing)) => listing,
+        Err((_, error)) if signins.is_some() => {
+            let unavailable = json!({"error":error});
+            json!({"keys":unavailable,"tokens":unavailable,"rules":unavailable})
+        }
+        Err(e) => return Err(e),
+    };
+    listing["signins"] = json!(signins);
+    Ok(Json(listing))
 }
 
 /// The groups each running `ttx shell` session has joined since it started, for a session's own
@@ -69,7 +84,11 @@ pub(super) async fn groups() -> Reply {
 /// Move a key's expiry later, to a time from now. It changes something, so the middleware lets
 /// only a managing sign-in reach it. `ttx issuer extend` can also move an expiry earlier, which ends
 /// the tokens the key was exchanged for: that is revoking by another name, and stays with the CLI.
-pub(super) async fn extend(Json(form): Json<Value>) -> Reply {
+pub(super) async fn extend(
+    State(state): State<Arc<Dashboard>>,
+    headers: axum::http::HeaderMap,
+    Json(form): Json<Value>,
+) -> Reply {
     let request = extension(&form)?;
     let wait = Duration::from_secs(5);
     let mut daemon = daemon().await?;
@@ -112,6 +131,11 @@ pub(super) async fn extend(Json(form): Json<Value>) -> Reply {
         .await?
         .map_err(refused)?
         .into_inner();
+    state
+        .event(&headers, "issuer-extended", &key.name)
+        .detail(format!("Owner UID {}", key.owner_uid))
+        .publish(state.store())
+        .await;
     Ok(Json(
         json!({ "name": key.name, "expires_ms": key.expires_unix_ns / 1_000_000 }),
     ))
@@ -222,9 +246,9 @@ fn session_json(session: &Session) -> Value {
 }
 
 /// A registered passkey: its name and what signing in with it allows, not its key.
-fn passkey_json(passkey: &Passkey) -> Value {
+fn passkey_json(passkey: &Passkey, version: &str) -> Value {
     json!({
-        "name": passkey.name, "may": super::passkey::may(passkey.scope, passkey.delete),
+        "version": version, "name": passkey.name, "may": super::passkey::may(passkey.scope, passkey.delete),
         "created_ms": passkey.created.saturating_mul(1000),
     })
 }

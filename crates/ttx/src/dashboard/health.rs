@@ -5,9 +5,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
+use super::passkey::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -43,46 +45,155 @@ fn feed() -> MutexGuard<'static, Feed> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-impl Feed {
-    /// Leave an unreadable log intact. Its absence is normal on first use.
-    fn load(path: &Path) -> io::Result<Self> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e),
+/// Leave an unreadable log intact. Its absence is normal on first use.
+fn read_log<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<VecDeque<T>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(VecDeque::new()),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return Err(io::Error::other("invalid event log"));
+    }
+    let notices: VecDeque<T> = serde_json::from_reader(BufReader::new(file.take(MAX_BYTES)))?;
+    if notices.len() > KEEP + 1 {
+        return Err(io::Error::other("too many events"));
+    }
+    Ok(notices)
+}
+
+/// The host's private directory is verified at dashboard startup.
+fn write_log<T: Serialize>(path: &Path, entries: &VecDeque<T>) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("no event directory"))?;
+    if fs::symlink_metadata(parent)?.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other("event directory is not private"));
+    }
+    let bytes = serde_json::to_vec(entries)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(io::Error::other("event log too large"));
+    }
+    crate::indexd::write_atomic(path, &bytes)
+}
+
+// Keep administrative events independent of the daemon's resume cursor and report limit.
+// Loopback dashboards have no persistent host identity.
+static LOCAL: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+static MISSED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Event {
+    id: String,
+    time_ms: u64,
+    pub kind: String,
+    actor: String,
+    target: String,
+    pub before: String,
+    pub after: String,
+    message: String,
+}
+
+pub(super) fn activity(store: Option<&Store>) -> io::Result<VecDeque<Event>> {
+    match store {
+        Some(store) => read_log(&store.directory().join("activity.json")),
+        None => Ok(LOCAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()),
+    }
+}
+
+pub(super) fn missed() -> bool {
+    MISSED.load(Ordering::Relaxed)
+}
+
+impl Event {
+    // Only explicit, human-readable fields. Never retain a request body or credential.
+    pub fn new(kind: &str, actor: &str, target: &str) -> Self {
+        Self {
+            id: String::new(),
+            time_ms: 0,
+            kind: kind.into(),
+            actor: actor.into(),
+            target: target.into(),
+            before: String::new(),
+            after: String::new(),
+            message: String::new(),
+        }
+    }
+
+    pub fn permissions(mut self, before: &str, after: &str) -> Self {
+        self.before = before.into();
+        self.after = after.into();
+        self
+    }
+
+    pub fn detail(mut self, message: String) -> Self {
+        self.message = message;
+        self
+    }
+
+    /// Keep the single-threaded dashboard responsive during file locks and fsync.
+    pub async fn publish(self, store: Option<&Store>) {
+        let store = store.cloned();
+        if let Err(error) = tokio::task::spawn_blocking(move || self.record(store.as_ref())).await {
+            MISSED.store(true, Ordering::Relaxed);
+            eprintln!("ttx: dashboard activity writer: {error}");
+        }
+    }
+
+    /// A failed log write must not invite a retry of a completed mutation.
+    pub fn record(self, store: Option<&Store>) {
+        if let Err(error) = self.append(store) {
+            MISSED.store(true, Ordering::Relaxed);
+            eprintln!("ttx: could not record dashboard activity: {error}");
+        }
+    }
+
+    fn append(mut self, store: Option<&Store>) -> io::Result<()> {
+        let push = |events: &mut VecDeque<Event>| -> io::Result<()> {
+            let id = ttx_id::Id::try_now()?;
+            self.id = id.to_string();
+            self.time_ms = id.unix_millis();
+            events.push_back(self);
+            while events.len() > KEEP {
+                events.pop_front();
+            }
+            Ok(())
         };
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() > MAX_BYTES {
-            return Err(io::Error::other("invalid health log"));
-        }
-        let notices: VecDeque<Notice> =
-            serde_json::from_reader(BufReader::new(file.take(MAX_BYTES)))?;
-        if notices.len() > KEEP + 1 {
-            return Err(io::Error::other("too many health reports"));
-        }
+        let Some(store) = store else {
+            return push(
+                &mut LOCAL
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        };
+
+        // CLI revocations and dashboard changes may race. Lock a stable inode across rename.
+        let guard = fs::File::open(store.directory())?;
+        guard.lock()?;
+        let mut events = activity(Some(store))?;
+        push(&mut events)?;
+        write_log(&store.directory().join("activity.json"), &events)
+    }
+}
+
+impl Feed {
+    fn load(path: &Path) -> io::Result<Self> {
         Ok(Self {
-            notices,
+            notices: read_log(path)?,
             ..Self::default()
         })
     }
 
-    /// The host's private directory is verified at dashboard startup.
     fn save(&self, path: &Path) -> io::Result<()> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| io::Error::other("no health directory"))?;
-        if fs::symlink_metadata(parent)?.permissions().mode() & 0o077 != 0 {
-            return Err(io::Error::other("health directory is not private"));
-        }
-        let bytes = serde_json::to_vec(&self.notices)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(io::Error::other("health log too large"));
-        }
-        crate::indexd::write_atomic(path, &bytes)
+        write_log(path, &self.notices)
     }
 
     /// A new daemon ignores the old run's cursor and supplies its backlog.
@@ -248,6 +359,37 @@ mod tests {
             unix_ns: 123_000_000,
             text: "test report".into(),
         }
+    }
+
+    #[test]
+    fn activity_has_its_own_limit_and_leaves_unreadable_logs_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "test.example").unwrap();
+        let path = store.directory().join("activity.json");
+        let old = Event::new("dashboard-started", "System", "test.example");
+        write_log(&path, &VecDeque::from(vec![old; KEEP])).unwrap();
+        std::thread::scope(|threads| {
+            for key in ["one", "two"] {
+                let store = &store;
+                threads.spawn(move || {
+                    Event::new("passkey-added", "root", key)
+                        .append(Some(store))
+                        .unwrap()
+                });
+            }
+        });
+        let log = activity(Some(&store)).unwrap();
+        assert_eq!(log.len(), KEEP);
+        assert_ne!(log[KEEP - 1].target, log[KEEP - 2].target);
+        assert_ne!(log[KEEP - 1].id, log[KEEP - 2].id);
+        assert!(!store.health_log().exists());
+        fs::write(&path, b"invalid").unwrap();
+        assert!(
+            Event::new("dashboard-started", "System", "host")
+                .append(Some(&store))
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"invalid");
     }
 
     #[test]

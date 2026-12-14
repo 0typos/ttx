@@ -302,6 +302,8 @@ details.command-facts { min-width: 0; margin: 0; padding: 0; border: 0; color: i
 .command-facts summary, #environment summary { cursor: pointer; }
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: .1rem .8rem; max-block-size: 14rem; overflow: auto; margin: .3rem 0 0; font: .78rem var(--mono); }
 .facts dt { color: var(--muted); }
+.command-facts .facts { gap: .18rem 1rem; }
+.command-facts dd:not(.variable) { border-inline-start: 1px solid var(--stroke); padding-inline-start: .65rem; }
 .facts dt.variable { color: var(--cyan); }
 .facts dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Keep controls outside the transcript so the first line is never obscured. */
@@ -375,7 +377,6 @@ button.play-command, #terminal-replay, #replay-open { color: var(--magenta); bor
 
 #search-results { margin-top: .75rem; }
 .search-order { display: flex; align-items: center; gap: .6rem; margin-block-start: .65rem; font-size: .875rem; }
-#capture-counters dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 #search { max-width: 56rem; }
 #search-query { min-height: 2.6rem; font-size: 1rem; }
 #result-summary { display: flex; flex-wrap: wrap; gap: .25rem 1.3rem; font: .82rem/1.55 var(--mono); border-block-end: 1px solid var(--stroke); padding-block: .55rem; }
@@ -398,6 +399,21 @@ details { margin-top: 1rem; padding: .65rem 0; border-top: 1px solid var(--strok
 summary { cursor: pointer; }
 .options { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .4rem .9rem; }
 .options dd { margin: 0; }
+#capture-counters, .daemon-options { gap: .45rem 1.5rem; font-size: .86rem; }
+:is(#capture-counters, .daemon-options) dt { color: var(--muted); }
+.daemon-options dt code { margin-inline-start: .4rem; color: var(--ink); font-size: .8rem; }
+.daemon-options dd, #capture-counters dd { color: var(--cyan); font: .82rem/1.5 var(--mono); overflow-wrap: anywhere; }
+#capture-counters dd:has(span) { display: grid; grid-template-columns: minmax(14rem, 19rem) minmax(0, 1fr); gap: .2rem 1rem; font: inherit; color: var(--ink); }
+#capture-counters dd > :only-child { grid-column: 1 / -1; }
+#capture-counters b { font-family: var(--mono); margin-inline-end: .22rem; }
+#capture-counters .quiet { color: var(--muted); }
+#capture-counters .total { color: var(--cyan); }
+#capture-counters .loss { color: var(--yellow); }
+#capture-counters .synced { color: var(--green); }
+@media (max-width: 52rem) {
+  #capture-counters dd:has(span) { grid-template-columns: minmax(0, 1fr); }
+  :is(#capture-counters, .daemon-options) dt { margin-block-start: .3rem; }
+}
 /* Review issues in place. Acknowledgement changes their badge, never the log. */
 .health-section { margin-block: .4rem 1rem; }
 #health-title .meta { font-weight: 400; color: var(--yellow); }
@@ -417,6 +433,8 @@ summary { cursor: pointer; }
 #notices summary { padding-block: .3rem; }
 #notices summary:hover { color: var(--ink); }
 #notices details p { display: flex; align-items: center; justify-content: space-between; gap: .7rem; font: .78rem/1.5 var(--mono); }
+#health-log { scroll-margin-top: var(--header-offset); }
+#activity-status:empty, #passkey-result:empty, #change-error:empty { display: none; }
 #health-log .toolbar > span { flex: 1 1 28rem; }
 #health-log label { cursor: pointer; white-space: nowrap; font-size: .85rem; }
 #health-events { list-style: none; padding: 0; font-size: .83rem; font-variant-numeric: tabular-nums; }
@@ -426,14 +444,19 @@ summary { cursor: pointer; }
 .event-heading { display: inline-grid; vertical-align: top; width: calc(100% - 1.4rem); grid-template-columns: 13rem 7.5rem minmax(0, 1fr); gap: .2rem .6rem; }
 .event-heading b { font-weight: 600; color: var(--ink); }
 #health-events summary:hover b, #health-events .investigate { color: var(--cyan); }
+#health-events [data-state="Recorded"] .event-state { color: var(--cyan); }
 #health-events [data-state="New"] .event-state { color: var(--yellow); }
 #health-events [data-state="Recovered"] .event-state { color: var(--green); }
 #health-events button { min-height: 1.9rem; font-size: .8rem; }
 .event-body { padding: .4rem .8rem .6rem; border-inline-start: 2px solid var(--stroke); max-width: 95ch; }
-.event-body code { font-size: .8rem; white-space: pre-wrap; color: var(--ink); }
-.event-body .notice-action { color: var(--ink); }
-.event-body p { margin: .35rem 0; }
-.event-origin { font: .75rem/1.45 var(--mono); }
+.event-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .35rem 1rem; margin: 0 0 .6rem; }
+.event-facts dt { font-weight: 600; color: var(--muted); }
+.event-facts dd { margin: 0; color: var(--ink); }
+.event-facts code { font-size: .8rem; white-space: pre-wrap; color: var(--cyan); }
+@media (max-width: 38rem) {
+  .event-facts { grid-template-columns: minmax(0, 1fr); gap: .15rem; }
+  .event-facts dd { margin-block-end: .35rem; }
+}
 @media (max-width: 52rem) {
   .event-heading { grid-template-columns: 1fr auto; }
   .event-heading b { grid-column: 1 / -1; }
@@ -529,6 +552,7 @@ button.danger:disabled { opacity: .45; }
 #config .rows b { display: block; color: var(--ink); }
 #config .rows .doc { display: block; max-inline-size: 62ch; margin-block-start: .2rem; font: .78rem/1.45 var(--sans, system-ui, sans-serif); color: var(--muted); }
 #config .rows > div > :nth-child(4) { color: var(--muted); }
+#config .rows > div:not(.head, .group, .differs) > :nth-child(2) { color: var(--cyan); }
 #config .rows > .differs > :nth-child(2) { color: var(--yellow); }
 #config .rows input[type=text] { inline-size: min(100%, 26rem); }
 #config .rows .pending { display: block; color: var(--yellow); }
@@ -687,6 +711,20 @@ details.fold > summary:hover, .rail-heading:hover { color: var(--ink); }
 .rows > .soon > :nth-child(5) { color: var(--yellow); }
 :is(#keys, #tokens, #signins, #passkeys) > div:not(.head, .gone) > :nth-child(2) { color: var(--cyan); }
 .rows > p { grid-column: 1 / -1; }
+#passkeys .revoke { color: var(--red); }
+#passkeys button { min-height: 2rem; }
+#passkey-change { max-inline-size: 53rem; margin-block: 1rem; padding: 1rem; background: var(--surface); border: 1px solid var(--stroke); border-radius: .4rem; font-size: .9rem; overflow-wrap: anywhere; }
+#passkey-change h2 { margin-block: 0 .7rem; }
+#passkey-change p:not(:empty) { margin-block: .55rem; }
+#passkey-change .toolbar { gap: .55rem 1rem; }
+#passkey-change label { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+#passkey-change :is(input, select) { max-width: 100%; }
+#change-sessions, #activity-status { color: var(--yellow); }
+#change-approval { margin-block: .8rem; }
+#change-approval .toolbar { margin-block: .6rem .9rem; }
+#change-command { color: var(--cyan); user-select: all; }
+#change-code { width: 10rem; font-family: var(--mono); }
+#passkey-result { color: var(--cyan); }
 .rows .acts { display: flex; gap: .3rem; justify-content: end; }
 .rows button { min-height: 1.5rem; padding: .05rem .45rem; font-size: .74rem; }
 #access details.fold > :not(summary) { margin-block: .4rem; }
