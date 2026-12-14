@@ -296,7 +296,9 @@ summary.command-head:hover, .command-fold[open] > .command-head { background: va
 .preview-tools button { font-size: .8rem; }
 .command-status { margin: .2rem 0 0; font-size: .8rem; }
 .command-status:empty { display: none; }
-details.command-facts { margin: 0; padding: 0; border: 0; color: inherit; }
+.command-info { display: flex; justify-content: space-between; align-items: start; gap: .4rem; }
+.command-info .prompt-toggle { flex-shrink: 0; }
+details.command-facts { min-width: 0; margin: 0; padding: 0; border: 0; color: inherit; }
 .command-facts summary, #environment summary { cursor: pointer; }
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: .1rem .8rem; max-block-size: 14rem; overflow: auto; margin: .3rem 0 0; font: .78rem var(--mono); }
 .facts dt { color: var(--muted); }
@@ -312,8 +314,8 @@ details.command-facts { margin: 0; padding: 0; border: 0; color: inherit; }
 #whole-copy { margin-inline-start: auto; }
 .command-output { font-variant-ligatures: none; tab-size: 8; unicode-bidi: plaintext; }
 /* A command with nothing recorded of what it printed keeps its tools, in line. */
-.command-screen:has(.command-output[hidden]) { border: 0; background: none; padding: 0; }
-.command-screen:has(.command-output[hidden]) .screen-tools { border-bottom: none; }
+.command-screen:has(.command-output[hidden]):not(:has(.inspection)) { border: 0; background: none; padding: 0; }
+.command-screen:has(.command-output[hidden]):not(:has(.inspection)) .screen-tools { border-bottom: none; }
 button.icon { position: relative; display: grid; place-items: center; min-height: 0; inline-size: 1.6rem; block-size: 1.6rem; padding: 0; color: var(--muted); background: var(--raised); border: 1px solid var(--stroke); border-radius: .2rem; }
 button.icon:hover, button.icon:focus-visible { color: var(--ink); }
 button.icon svg { inline-size: 1rem; block-size: 1rem; }
@@ -322,8 +324,8 @@ button.icon.text-toggle[aria-pressed=true] { color: var(--base); background: var
 /* Each says what it does as soon as it is pointed at or reached by keyboard, and what came of it once used. */
 button.icon[aria-label]:hover::after, button.icon[aria-label]:focus-visible::after, button.icon[data-said]::after { content: attr(aria-label); position: absolute; z-index: 2; inset-block-start: calc(100% + .25rem); inset-inline-end: 0; padding: .15rem .45rem; color: var(--base); background: var(--ink); border-radius: .2rem; font: 400 .7rem var(--mono); letter-spacing: 0; text-transform: none; white-space: nowrap; pointer-events: none; }
 button.icon[data-said]::after { content: attr(data-said); }
-.screen-tools button.icon[aria-label]::after { inset-block: auto calc(100% + .25rem); white-space: normal; width: max-content; max-width: 12rem; }
-.screen-tools :is(.prompt-toggle,.text-view,[data-whole=text],[data-whole=styled],.styled-view)[aria-label]::after { inset-inline: 0 auto; }
+:is(.command-info, .screen-tools) button.icon[aria-label]::after { inset-block: auto calc(100% + .25rem); white-space: normal; width: max-content; max-width: 12rem; }
+.screen-tools :is(.text-view,[data-whole=text],[data-whole=styled],.styled-view)[aria-label]::after { inset-inline: 0 auto; }
 button.icon[hidden] { display: none; }
 button.play-command, #terminal-replay, #replay-open { color: var(--magenta); border-color: color-mix(in srgb, var(--magenta) 48%, var(--stroke)); }
 
@@ -414,15 +416,31 @@ summary { cursor: pointer; }
 #notices details[open] { flex-basis: 100%; }
 #notices summary { padding-block: .3rem; }
 #notices summary:hover { color: var(--ink); }
-#notices details p { font: .78rem/1.5 var(--mono); }
-#health-events { list-style: none; padding: 0; font-size: .83rem; }
-#health-events li { display: grid; grid-template-columns: 13rem 7.5rem minmax(0, 1fr); gap: .2rem 1rem; color: var(--muted); overflow-wrap: anywhere; }
-#health-events b { display: block; font-weight: 600; color: var(--ink); }
-#health-events [data-state="New"] > :nth-child(2) { color: var(--yellow); }
-#health-events [data-state="Recovered"] > :nth-child(2) { color: var(--green); }
+#notices details p { display: flex; align-items: center; justify-content: space-between; gap: .7rem; font: .78rem/1.5 var(--mono); }
+#health-log .toolbar > span { flex: 1 1 28rem; }
+#health-log label { cursor: pointer; white-space: nowrap; font-size: .85rem; }
+#health-events { list-style: none; padding: 0; font-size: .83rem; font-variant-numeric: tabular-nums; }
+#health-events li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: .5rem; border-top: 1px solid var(--stroke); padding: .3rem 0; overflow-wrap: anywhere; }
+#health-events details { margin: 0; padding: 0; border: 0; }
+#health-events summary { padding-block: .4rem; }
+.event-heading { display: inline-grid; vertical-align: top; width: calc(100% - 1.4rem); grid-template-columns: 13rem 7.5rem minmax(0, 1fr); gap: .2rem .6rem; }
+.event-heading b { font-weight: 600; color: var(--ink); }
+#health-events summary:hover b, #health-events .investigate { color: var(--cyan); }
+#health-events [data-state="New"] .event-state { color: var(--yellow); }
+#health-events [data-state="Recovered"] .event-state { color: var(--green); }
+#health-events button { min-height: 1.9rem; font-size: .8rem; }
+.event-body { padding: .4rem .8rem .6rem; border-inline-start: 2px solid var(--stroke); max-width: 95ch; }
+.event-body code { font-size: .8rem; white-space: pre-wrap; color: var(--ink); }
+.event-body .notice-action { color: var(--ink); }
+.event-body p { margin: .35rem 0; }
+.event-origin { font: .75rem/1.45 var(--mono); }
+@media (max-width: 52rem) {
+  .event-heading { grid-template-columns: 1fr auto; }
+  .event-heading b { grid-column: 1 / -1; }
+}
 @media (max-width: 44rem) {
-  #health-events li { grid-template-columns: 1fr auto; }
-  #health-events li > :last-child { grid-column: 1 / -1; }
+  .event-heading { grid-template-columns: 1fr; }
+  .event-body { padding-inline: .5rem 0; }
   #notices li { padding-inline: .7rem; }
 }
 
@@ -675,26 +693,21 @@ details.fold > summary:hover, .rail-heading:hover { color: var(--ink); }
 .config-rules { margin: 1.4rem 0 .2rem; font-size: .95rem; }
 .capture-rules { padding: 0; list-style: none; font: .8rem var(--mono); }
 .capture-rules li { padding: .2rem; }
-#inspect-output { inline-size: min(39rem, 94vw); padding: 1rem; color: var(--ink); background: var(--surface); border: 1px solid var(--stroke); border-radius: .4rem; }
-#inspect-output::backdrop { background: rgb(0 0 0 / .6); }
-#inspect-output header, #inspect-pages { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
-#inspect-output h2 { margin: 0; font-size: 1.05rem; }
-#inspect-output .toolbar { margin-block-start: .7rem; }
-#inspect-output [aria-pressed=true] { background: var(--cyan); color: var(--base); }
-#inspect-copy { margin-inline-start: auto; }
-#inspect-note { margin-block: .6rem; }
-#inspect-scroll { overflow: auto; max-block-size: min(53dvh, 31rem); background: var(--base); border: 1px solid var(--stroke); }
+.inspection .toolbar { gap: .4rem; padding: .35rem .6rem; justify-content: space-between; }
+.inspection .toolbar button { font-size: .78rem; min-height: 1.9rem; }
+.inspect-note { flex: 1 1 14rem; font-size: .8rem; }
+.inspect-scroll { overflow: auto; max-block-size: min(53dvh, 31rem); background: var(--base); border-block-start: 1px solid var(--stroke); }
 /* Keep the paging buttons still on a short final page. */
-#inspect-scroll:has(+ #inspect-pages:not([hidden])) { block-size: min(53dvh, 31rem); }
-#code-points { width: 100%; border-collapse: collapse; table-layout: fixed; font: .8rem var(--mono); }
-#code-points th { position: sticky; top: 0; background: var(--raised); color: var(--muted); text-align: start; font: 600 .75rem system-ui; }
-#code-points th:first-child { width: 31%; }
-#code-points th:nth-child(2) { width: 3.5rem; }
-#code-points td, #code-points th { padding: .35rem .55rem; border-bottom: 1px solid var(--stroke); overflow-wrap: anywhere; }
-#code-points td:first-child { white-space: pre-wrap; unicode-bidi: isolate; }
-#code-points td:nth-child(2) { color: var(--muted); }
-#code-points td:last-child { color: var(--cyan); }
-#byte-dump { margin: 0; padding: .5rem; font-size: clamp(.73rem, 3vw, .86rem); line-height: 1.55; white-space: pre; }
+.inspect-scroll:has(+ .inspect-pages:not([hidden])) { block-size: min(53dvh, 31rem); }
+.code-points { width: 100%; border-collapse: collapse; table-layout: fixed; font: .8rem var(--mono); }
+.code-points th { position: sticky; top: 0; background: var(--raised); color: var(--muted); text-align: start; font: 600 .75rem system-ui; }
+.code-points th:first-child { width: 31%; }
+.code-points th:nth-child(2) { width: 3.5rem; }
+.code-points td, .code-points th { padding: .35rem .55rem; border-bottom: 1px solid var(--stroke); overflow-wrap: anywhere; }
+.code-points td:first-child { white-space: pre-wrap; unicode-bidi: isolate; }
+.code-points td:nth-child(2) { color: var(--muted); }
+.code-points td:last-child { color: var(--cyan); }
+.byte-dump { margin: 0; padding: .5rem; font-size: clamp(.73rem, 3vw, .86rem); line-height: 1.55; white-space: pre; }
 #key-dialog { inline-size: min(46rem, 94vw); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--stroke); border-radius: .4rem; }
 #key-dialog::backdrop { background: rgb(0 0 0 / .55); }
 #key-dialog header { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }

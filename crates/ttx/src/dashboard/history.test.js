@@ -18,7 +18,7 @@ function page(names, overrides = {}) {
     label(id, text) { byId(id).textContent = text; },
     ...overrides,
   });
-  for (const name of names.split(" ")) {
+  for (const name of (names + " inspectInline clearInspection").split(" ")) {
     const fn = source.match(new RegExp("^(?:async )?function " + name + "\\([\\s\\S]*?^}", "m"));
     assert.ok(fn, name);
     vm.runInContext(fn[0], context);
@@ -302,7 +302,8 @@ test("an expired live command keeps only its indexed preview across refresh", as
   await p.refreshCommand(panel);
   assert.match(p.byId(".command-status").textContent, /indexed preview.*expired/i);
   assert.equal(p.byId(".command-output").textContent, "indexed");
-  assert.ok(p.byId(".inspect-toggle").hidden);
+  assert.ok(p.byId(".hex-view").hidden);
+  assert.ok(p.byId(".unicode-view").hidden);
 });
 
 test("an interrupted response does not look like a complete or empty recording", async () => {

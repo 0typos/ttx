@@ -1320,12 +1320,18 @@ example, two reports of 9 and 17 missed writes count as one issue affecting
 **Acknowledge all** covers all issues currently listed. Acknowledgement leaves
 capture settings alone. A new report of the same kind raises the badge again.
 Open **Event log** to review earlier reports and routine cleanup without
-changing the badges. A dashboard with a configured public origin keeps the
+changing the badges. Expand a report to see its original message, impact,
+next step, daemon run and report number. **Clear** hides only that report
+in this browser and removes it from the issue count. **Show cleared** brings
+it back into view without reopening the issue. Clearing leaves the host log
+and the recordings intact.
+
+A dashboard with a configured public origin keeps the
 latest 256 reports in its private host directory across restarts. A temporary
 loopback dashboard keeps them in memory. A gap warning means the daemon no
 longer held every report since the dashboard last connected.
 
-Above an open terminal's commands, **All output as text** reads a preview
+Above an open terminal's commands, **All output** reads a preview
 from the recording, including output outside commands. It opens automatically
 when there are no commands or the initial command has no visible text and no
 command filters are active. The preview keeps up to 4,194,304 UTF-16 code
@@ -1351,17 +1357,18 @@ can occupy two columns. **ANSI** keeps colours and styling. Scroll sideways to
 read long lines. **Raw** shows the decoded stream before edits with visible
 control characters, such as `␛` for Escape and `␍` for carriage return.
 
-Choose **Hex** beside **Raw** to see up to the first 64 KiB of retained
+**Hex** and **Unicode** open below the same controls, for either one command
+or the whole terminal. **Hex** reads up to the first 64 KiB of retained
 output before UTF-8 decoding. Hex starts at the beginning even when viewing
 a tail. Gaps are marked and offsets count retained bytes. For pipes, stdout
 comes first, then stderr. If the command boundaries are approximate, choose
-**Terminal hex** to read bytes from the start of the session.
+**Show terminal hex** to read bytes from the start of the session.
 
-Inside the viewer, **Code points** shows graphemes, their expected terminal
-widths and Unicode code points, including invisible characters. It uses the
-decoded preview before cursor edits. For an estimated command, **Command
-code points** always uses that command's preview. Switching back to Hex
-reuses the bytes already loaded until you close the viewer.
+**Unicode** shows graphemes, their expected terminal widths and code points,
+including invisible characters. It uses the decoded preview before cursor
+edits. For an estimated command, Unicode still uses the command preview even
+after viewing terminal hex. Switching between these two formats reuses the
+loaded bytes until you select another format or close the output.
 
 Use **Replay output** under the session name for full-screen programs, timing and
 resizes. A paused replay skips initial silence to show the first text.

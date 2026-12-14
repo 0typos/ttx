@@ -354,35 +354,39 @@ function render(report) {
 // The daemon can report missed notices at the very same sequence as a real event.
 const ackKey = "ttx-health-acknowledged";
 const noticeId = item => JSON.stringify([item.run, item.seq ?? item.time_ms, item.kind]);
-let acknowledged = new Set();
+const clearedKey = "ttx-health-cleared";
+const acknowledged = new Set();
+const cleared = new Set();
 let oldCutoff = 0;
 let notices = [];
 let healthError = null;
 try { oldCutoff = Number(localStorage.getItem("ttx-notices-cleared")) || 0; } catch {}
 
-function readAcknowledgements() {
+function mergeReportIds(storageKey, ids, items = []) {
   try {
-    for (const id of JSON.parse(localStorage.getItem(ackKey) ?? "[]")) acknowledged.add(id);
+    for (const id of JSON.parse(localStorage.getItem(storageKey) ?? "[]")) ids.add(id);
   } catch {}
+  for (const item of items) ids.add(noticeId(item));
+  while (ids.size > 512) ids.delete(ids.values().next().value);
 }
-readAcknowledgements();
+mergeReportIds(ackKey, acknowledged);
+mergeReportIds(clearedKey, cleared);
 window.addEventListener("storage", event => {
-  if (event.key !== ackKey) return;
-  readAcknowledgements();
+  if (event.key === ackKey) mergeReportIds(ackKey, acknowledged);
+  else if (event.key === clearedKey) mergeReportIds(clearedKey, cleared);
+  else return;
   if (key) renderNotices();
 });
 
 // Store only the reports the viewer saw. An event arriving during the click stays new.
-function acknowledge(items) {
-  readAcknowledgements();
-  for (const item of items) acknowledged.add(noticeId(item));
-  acknowledged = new Set([...acknowledged].slice(-512));
+function markReports(items, storageKey, ids) {
+  mergeReportIds(storageKey, ids, items);
   try {
-    localStorage.setItem(ackKey, JSON.stringify([...acknowledged]));
-    if (oldCutoff) localStorage.removeItem("ttx-notices-cleared");
+    localStorage.setItem(storageKey, JSON.stringify([...ids]));
+    if (oldCutoff && storageKey === ackKey) localStorage.removeItem("ttx-notices-cleared");
     label("ack-error", "");
   } catch {
-    label("ack-error", "This browser could not save acknowledgements. They apply only to this tab until reload.");
+    label("ack-error", "This browser could not save report changes. They apply only to this tab until reload.");
   }
 }
 
@@ -455,10 +459,18 @@ const noticeKinds = {
   "lost": { title: "Some health reports were missed",
     means: "The dashboard was behind the daemon’s report buffer. This alone does not imply lost recordings.",
     act: "Check the daemon journal for earlier notices that are missing from this log." },
-  "retention-output": { routine: true, title: "Old command output removed at its size limit" },
-  "retention-output-age": { routine: true, title: "Command output expired by age" },
-  "retention-text": { routine: true, title: "Old searchable text removed at its size limit" },
-  "retention-age": { routine: true, title: "Recordings expired by age" },
+  "retention-output": { routine: true, title: "Command output expired at the size limit", target: "config",
+    means: "Cleanup removed older output to meet a user’s output limit. Command history can still show what ran.",
+    act: "Check retention.output_cap in Configuration to see how much output each user can keep." },
+  "retention-output-age": { routine: true, title: "Command output expired by age", target: "config",
+    means: "Saved stdout or stderr reached its age limit. The command may still appear in history without its original bytes.",
+    act: "Check retention.output_max_age in Configuration to see how long output is kept." },
+  "retention-text": { routine: true, title: "Searchable text expired at the size limit", target: "usage",
+    means: "Cleanup removed older text segments to stay within the search budget. Searches may no longer find their contents.",
+    act: "Review the searchable text limit if searches need to reach further back." },
+  "retention-age": { routine: true, title: "Recordings expired by age", target: "usage",
+    means: "Recording segments reached their maximum age. Indexed text may still be searchable after replay expires.",
+    act: "Review the age limits for shells, terminals and pipes if you need longer replay history." },
 };
 const noticeKind = kind => Object.hasOwn(noticeKinds, kind) ? noticeKinds[kind] : {
   title: kind, act: "Check the original report and the daemon journal around this time.",
@@ -523,7 +535,10 @@ function issueRow(items, expanded) {
     details.append("Host-wide counts cannot identify the affected terminal.");
   }
   for (const report of items) {
-    details.append(Object.assign(document.createElement("p"), { textContent: `${timestamp(report.time_ms)} · ${report.message}` }));
+    const line = document.createElement("p");
+    const text = `${timestamp(report.time_ms)} · ${report.message}`;
+    line.append(Object.assign(document.createElement("span"), { textContent: text }), clearButton(report));
+    details.append(line);
   }
   return row;
 }
@@ -534,6 +549,7 @@ function noticeStates() {
   const recovered = new Set();
   return notices.map(item => {
     if (item.kind === "storage-recovered") recovered.add(item.run);
+    if (cleared.has(noticeId(item))) return "Cleared";
     if (noticeKind(item.kind).routine) return "Routine";
     if (acknowledged.has(noticeId(item))) return "Acknowledged";
     if (item.kind === "storage-failing" && recovered.has(item.run)) return "Recovered";
@@ -541,23 +557,86 @@ function noticeStates() {
   });
 }
 
+function clearButton(report) {
+  const clear = button("Clear", () => clearReport(report, clear));
+  clear.dataset.report = noticeId(report);
+  clear.setAttribute("aria-label", `Clear ${noticeKind(report.kind).title} · ${timestamp(report.time_ms)} · report ${report.seq}`);
+  return clear;
+}
+
+function clearReport(report, control) {
+  const list = control.closest("ul, ol");
+  const controls = () => [...list.querySelectorAll("button[data-report]")].filter(el => el.checkVisibility());
+  const index = controls().indexOf(control);
+  markReports([report], clearedKey, cleared);
+  renderNotices();
+  const buttons = controls();
+  const next = buttons[index] ?? buttons[index - 1] ?? list.querySelector(".ack") ?? byId("health-log").querySelector("summary");
+  next.focus({ preventScroll: true });
+  label("announce", "Report cleared in this browser. Show cleared in the event log to read it again.");
+}
+
+function eventRow(report) {
+  const row = byId("event-row").content.firstElementChild.cloneNode(true);
+  const known = noticeKind(report.kind);
+  row.dataset.id = noticeId(report);
+  row.querySelector("time").textContent = timestamp(report.time_ms);
+  const amount = known.routine && /^(\d+) /.exec(report.message);
+  const title = row.querySelector("b");
+  title.textContent = issueTitle(known, [report]);
+  if (amount) {
+    const single = amount[1] === "1";
+    const unit = report.kind.startsWith("retention-output")
+      ? (single ? "command or run" : "commands or runs")
+      : (single ? "segment" : "segments");
+    title.append(` · ${amount[1]} ${unit}`);
+  }
+  row.append(clearButton(report));
+  const details = row.querySelector("details");
+  details.ontoggle = () => {
+    if (!details.open) return;
+    details.ontoggle = null;
+    row.querySelector("code").textContent = report.message;
+    const batch = /^\d+ more of the above/.test(report.message) ? "Additional occurrences in the previous minute. " : "";
+    row.querySelector(".notice-impact").textContent = batch + (known.means ?? "");
+    row.querySelector(".notice-action").textContent = known.act;
+    row.querySelector(".event-origin").textContent = `${report.kind} · Report #${report.seq} · Daemon run ${report.run}`;
+    investigate(row.querySelector(".investigate"), known, report.time_ms);
+  };
+  return row;
+}
+
 function renderHealthLog(states = noticeStates()) {
   const log = byId("health-events");
+  const removed = states.filter(state => state === "Cleared").length;
+  const show = byId("show-cleared");
+  show.parentElement.hidden = !removed;
+  if (!removed) show.checked = false;
+  const visible = notices.length - (show.checked ? 0 : removed);
+  label("health-log-count", removed ? `· ${visible} shown · ${removed} cleared` : `· ${count(visible, "report")}`);
+  byId("all-cleared").hidden = visible !== 0;
   if (!byId("health-log").open) return log.replaceChildren();
-  log.replaceChildren(...notices.map((report, i) => {
-    const row = document.createElement("li");
-    row.dataset.state = states[i];
-    const cell = textContent => Object.assign(document.createElement("span"), { textContent });
-    const info = cell(report.message);
-    info.prepend(Object.assign(document.createElement("b"), { textContent: issueTitle(noticeKind(report.kind), [report]) }));
-    row.append(cell(timestamp(report.time_ms)), cell(states[i]), info);
-    return row;
-  }));
+
+  // Reuse expanded reports across feed refreshes, including their focused controls.
+  const previous = new Map([...log.children].map(row => [row.dataset.id, row]));
+  const focused = log.contains(document.activeElement) ? document.activeElement : null;
+  const rows = [];
+  notices.forEach((report, i) => {
+    const isCleared = states[i] === "Cleared";
+    if (isCleared && !show.checked) return;
+    const row = previous.get(noticeId(report)) ?? eventRow(report);
+    row.dataset.state = row.querySelector(".event-state").textContent = states[i];
+    row.querySelector("[data-report]").hidden = isCleared;
+    rows.push(row);
+  });
+  log.replaceChildren(...rows);
+  focused?.focus({ preventScroll: true });
 }
 byId("health-log").ontoggle = () => renderHealthLog();
+byId("show-cleared").onchange = () => renderHealthLog();
 
 function acknowledgeIssues(items) {
-  acknowledge(items);
+  markReports(items, ackKey, acknowledged);
   renderNotices();
   const next = byId("notices").querySelector(".ack") ?? byId("health-log").querySelector("summary");
   next.focus({ preventScroll: true });
@@ -571,7 +650,7 @@ function renderNotices(listed = notices, error = healthError) {
   // Migrate the old "Clear notices" cutoff once. A timestamp alone must
   // never suppress a future event with the same time or after a clock change.
   if (oldCutoff && notices.length) {
-    acknowledge(notices.filter(item => item.time_ms <= oldCutoff));
+    markReports(notices.filter(item => item.time_ms <= oldCutoff), ackKey, acknowledged);
     oldCutoff = 0;
   }
   const states = noticeStates();
@@ -589,7 +668,10 @@ function renderNotices(listed = notices, error = healthError) {
   list.replaceChildren(...[...groups.values()].map(items => issueRow(items, expanded)));
   if (kind) {
     const current = [...list.children].find(el => el.dataset.kind === kind);
-    current?.querySelector(focused.matches("summary") ? "summary" : focused.matches(".ack") ? ".ack" : ".investigate").focus({ preventScroll: true });
+    const report = current && focused.dataset.report &&
+      [...current.querySelectorAll("[data-report]")].find(el => el.dataset.report === focused.dataset.report);
+    const selector = focused.matches("summary") ? "summary" : focused.matches(".ack") ? ".ack" : ".investigate";
+    (report ?? current?.querySelector(selector))?.focus({ preventScroll: true });
   }
   const asking = groups.size;
   for (const id of ["notice-count", "health-count"]) {
@@ -604,7 +686,6 @@ function renderNotices(listed = notices, error = healthError) {
   byId("ack-all").hidden = !asking;
   byId("ack-all").onclick = () => acknowledgeIssues([...groups.values()].flat());
   byId("health-log").hidden = !notices.length;
-  label("health-log-count", `· ${count(notices.length, "report")}`);
   renderHealthLog(states);
 }
 
@@ -2304,6 +2385,12 @@ function commandEntries(id, commands, keepExpanded = false) {
             removeOutput(fold);
             row.remove();
             list.querySelector("summary")?.focus();
+          } else {
+            const panel = outputPanels.get(fold);
+            if (panel?.inspection) {
+              panel.view = "text";
+              showOutput(panel);
+            }
           }
         };
         row.append(fold);
@@ -2714,6 +2801,7 @@ function showWhole() {
   const ready = Boolean(page?.loaded || page?.note);
   if (recording === whole.recording && (!ready || whole.ready)) return;
   whole.abort?.abort();
+  clearInspection(whole);
   whole = { recording, raw: "", text: "", view: whole.view, ready };
   if (ready) renderMeta();
   fold.parentElement.scrollTop = 0;
@@ -2729,6 +2817,10 @@ function showWhole() {
 function drawWhole() {
   for (const toggle of document.querySelectorAll("[data-whole]")) toggle.setAttribute("aria-pressed", String(toggle.dataset.whole === whole.view));
   const output = byId("whole-text");
+  if (inspectInline(whole, output)) {
+    output.hidden = byId("whole-copy").hidden = true;
+    return;
+  }
   if (whole.view === "styled") output.replaceChildren(styledText(whole.raw));
   else output.textContent = whole.view === "raw" ? pictured(whole.raw) : whole.text;
   output.hidden = byId("whole-copy").hidden = whole.view !== "raw" && !Transcript.visible(whole.text);
@@ -2762,6 +2854,7 @@ async function loadWhole(fresh = false) {
     if (error.status === 401) return lock("The session expired. Sign in again.");
     if (error.status === 404 || error.status === 410) {
       invalidateReplay(recording, error.message);
+      clearInspection(whole);
       whole.raw = whole.text = "";
       byId("whole-text").replaceChildren();
       byId("whole-text").parentElement.hidden = true;
@@ -2774,13 +2867,18 @@ byId("whole-output").addEventListener("toggle", event => {
   if (event.target.open) {
     whole.initial = null;
     loadWhole();
-  } else whole.abort?.abort();
+  } else {
+    whole.abort?.abort();
+    if (whole.inspection) {
+      whole.view = "text";
+      drawWhole();
+    }
+  }
 });
 for (const toggle of document.querySelectorAll("[data-whole]")) toggle.addEventListener("click", () => {
-  whole.view = whole.view === toggle.dataset.whole ? "text" : toggle.dataset.whole;
+  whole.view = toggle.dataset.whole;
   drawWhole();
 });
-byId("whole-inspect").onclick = () => inspectOutput(whole.raw, whole.recording);
 byId("whole-copy").addEventListener("click", event => copy(event.currentTarget, byId("whole-text").textContent));
 
 function renderTape() {
@@ -3195,6 +3293,7 @@ function removeOutput(fold) {
   panel?.read?.abort();
   panel?.download?.abort();
   panel?.detail?.abort();
+  clearInspection(panel);
   outputPanels.delete(fold);
 }
 
@@ -3205,12 +3304,10 @@ function openCommand(item, fold) {
     panel = { fold, element, item, loaded: false, loading: false };
     outputPanels.set(fold, panel);
     showFacts(panel);
-    for (const view of ["text", "raw", "styled"]) element.querySelector(`.${view}-view`).onclick = () => {
-      panel.view = panel.view === view ? "text" : view;
+    for (const view of ["text", "styled", "raw", "hex", "unicode"]) element.querySelector(`.${view}-view`).onclick = () => {
+      panel.view = view;
       showOutput(panel);
     };
-    element.querySelector(".inspect-toggle").onclick = () => inspectOutput(panel.raw, panel.item.recording,
-      panel.item.id, Boolean(panel.exact && panel.item.ended && !panel.live), panel.tail);
     element.querySelector(".prompt-toggle").onclick = () => setPrompts(!showPrompt);
     element.querySelector(".play-command").onclick = () => {
       const { recording, started_ms } = panel.item;
@@ -3298,97 +3395,114 @@ async function refreshCommand(panel) {
   }
 }
 
-// Inspect a snapshot of the decoded preview. Only Hex asks the exporter
-// for bytes, and never substitutes the session for an approximate command.
-const inspector = byId("inspect-output");
-let inspection = null;
-
-function clearInspection() {
-  inspection?.read?.abort();
-  inspection = null;
-  byId("code-points").tBodies[0].replaceChildren();
-  label("byte-dump", "");
-  label("inspect-note", "");
+// Each open output owns its snapshot. Leaving both byte views releases it.
+function clearInspection(panel) {
+  if (!panel?.inspection) return;
+  panel.inspection.read?.abort();
+  panel.inspection.root.remove();
+  panel.inspection = null;
+  if (panel.view === "hex" || panel.view === "unicode") panel.view = "text";
 }
-inspector.addEventListener("close", () => { if (!inspector.open) clearInspection(); });
 
-function inspectOutput(raw, recording, command = null, exact = true, tail = false) {
-  clearInspection();
-  inspection = { raw, recording, command, exact, tail, starts: [0] };
-  label("inspect-hex", exact ? "Hex" : "Terminal hex");
-  label("inspect-unicode", exact ? "Code points" : "Command code points");
-  if (exact) showHex();
-  else {
-    // Only an explicit choice of Terminal hex may widen the scope of a command.
-    inspectionMode(null);
-    label("inspect-note", "No exact byte range for this command. Terminal hex starts at the beginning of the session. Code points use the command preview.");
+function inspectInline(panel, output) {
+  const { item, view, raw, tail } = panel;
+  if (!raw || (view !== "hex" && view !== "unicode")) {
+    if (panel.inspection) clearInspection(panel);
+    return false;
   }
-  inspector.showModal();
-}
+  const exact = !item || Boolean(panel.exact && item.ended && !panel.live);
+  let inspection = panel.inspection;
 
-function inspectionMode(mode) {
+  // Live writes must not move a reader's Unicode page or trigger another export.
+  if (!inspection || inspection.exact !== exact || inspection.tail !== tail ||
+      (!panel.live && inspection.raw !== raw)) {
+    if (inspection) {
+      clearInspection(panel);
+      panel.view = view;
+    }
+    const root = byId("inspection-template").content.firstElementChild.cloneNode(true);
+    output.after(root);
+    const find = name => root.querySelector("." + name);
+    inspection = panel.inspection = {
+      root, find, raw, exact, tail, starts: [0], recording: item?.recording ?? panel.recording,
+      command: item?.id, live: panel.live,
+    };
+    find("inspect-prev").onclick = () => { inspection.starts.pop(); showUnicode(inspection); };
+    find("inspect-next").onclick = () => { inspection.starts.push(inspection.next); showUnicode(inspection); };
+    find("inspect-copy").onclick = event => copy(event.currentTarget, find("byte-dump").textContent);
+    find("terminal-hex").onclick = () => {
+      panel.element.querySelector(".hex-view").focus({ preventScroll: true });
+      showHex(inspection);
+    };
+  }
+  if (inspection.view === view) return true;
   inspection.read?.abort();
-  const hex = mode === "hex", unicode = mode === "unicode";
-  const terminal = inspection.command === null || (hex && !inspection.exact);
-  label("inspect-title", terminal ? "Terminal output" : "Command output");
-  byId("inspect-unicode").setAttribute("aria-pressed", String(unicode));
-  byId("inspect-hex").setAttribute("aria-pressed", String(hex));
-  byId("inspect-scroll").hidden = mode === null;
-  byId("inspect-pages").hidden = byId("code-points").hidden = !unicode;
-  byId("byte-dump").hidden = !hex;
-  byId("inspect-copy").hidden = true;
-  byId("inspect-scroll").scrollTo(0, 0);
+  inspection.view = view;
+  const { find } = inspection;
+  const unicode = view === "unicode";
+  find("inspect-scroll").hidden = true;
+  find("inspect-copy").hidden = find("inspect-pages").hidden = true;
+  find("code-points").hidden = !unicode;
+  find("byte-dump").hidden = unicode;
+  find("terminal-hex").hidden = unicode || exact;
+  if (unicode) showUnicode(inspection);
+  else if (exact || inspection.dump) showHex(inspection);
+  else {
+    find("inspect-note").textContent = "No exact byte range for this command. Terminal hex starts at the beginning of the session.";
+  }
+  return true;
 }
 
-function showUnicode() {
-  inspectionMode("unicode");
-  const { raw, starts, exact, tail } = inspection;
+function showUnicode(inspection) {
+  const { raw, starts, exact, tail, live, find } = inspection;
   const { rows, next } = Transcript.unicodePage(raw, starts.at(-1));
   inspection.next = next;
-  const body = byId("code-points").tBodies[0];
+  const body = find("code-points").tBodies[0];
   body.replaceChildren();
   for (const { display, size, codes } of rows) {
     const row = body.insertRow();
     for (const value of [display, size, codes]) row.insertCell().textContent = value;
   }
-  const source = !exact ? "Estimated command output" : tail ? "Decoded tail" : "Decoded preview";
-  label("inspect-note", source + " · before cursor edits. Cells show the expected terminal width.");
-  label("inspect-page", "Page " + starts.length);
-  byId("inspect-prev").disabled = starts.length === 1;
-  byId("inspect-next").disabled = next >= raw.length;
-  byId("inspect-pages").hidden = starts.length === 1 && next >= raw.length;
+  const source = live ? "Live snapshot" : !exact ? "Estimated command output" : tail ? "Decoded tail" : "Decoded preview";
+  find("inspect-note").textContent = source + " · before cursor edits. Cells show the expected terminal width.";
+  find("inspect-page").textContent = "Page " + starts.length;
+  find("inspect-prev").disabled = starts.length === 1;
+  find("inspect-next").disabled = next >= raw.length;
+  find("inspect-pages").hidden = starts.length === 1 && next >= raw.length;
+  find("inspect-scroll").hidden = false;
+  find("inspect-scroll").scrollTo(0, 0);
 }
-byId("inspect-unicode").onclick = showUnicode;
-byId("inspect-prev").onclick = () => { inspection.starts.pop(); showUnicode(); };
-byId("inspect-next").onclick = () => { inspection.starts.push(inspection.next); showUnicode(); };
-byId("inspect-copy").onclick = event => copy(event.currentTarget, byId("byte-dump").textContent);
 
-byId("inspect-hex").onclick = showHex;
-async function showHex() {
-  inspectionMode("hex");
-  const { recording, command, exact, tail } = inspection;
+async function showHex(inspection) {
+  const { recording, command, exact, tail, find } = inspection;
+  find("terminal-hex").hidden = true;
+  const note = find("inspect-note");
   inspection.read = new AbortController();
   const { signal } = inspection.read;
   try {
-    // A successful read belongs to this dialog only. Switching formats keeps the same bytes.
     if (!inspection.dump) {
       const params = new URLSearchParams({ inspect_bytes: "true" });
-      if (exact && command !== null) params.set("command", command);
-      label("inspect-note", "Loading up to 64 KiB of original output…");
+      if (exact && command) params.set("command", command);
+      note.textContent = "Loading up to 64 KiB of original output…";
       const preview = await api(`${replayPath(recording)}?${params}`, { signal });
       if (signal.aborted) return;
       inspection.dump = { ...Transcript.hexDump(preview), cut: preview.cut };
     }
     const { bytes, text, cut } = inspection.dump;
-    label("inspect-note", (cut ? "First " : "") + bytes.toLocaleString() + " retained bytes · hexadecimal offsets."
-      + (exact && tail ? " Hex starts at the beginning." : ""));
-    label("byte-dump", text || "No retained output bytes.");
-    byId("inspect-copy").hidden = !text;
+    note.textContent = (command && exact ? "Command output" : "Terminal output") + " · "
+      + (cut ? "First " : "") + bytes.toLocaleString() + " retained bytes · hexadecimal offsets."
+      + (!exact || tail ? " Hex starts at the beginning." : "");
+    find("byte-dump").textContent = text || "No retained output bytes.";
+    find("inspect-copy").hidden = !text;
+    find("inspect-scroll").hidden = false;
+    find("inspect-scroll").scrollTo(0, 0);
   } catch (error) {
     if (signal.aborted) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
-    label("inspect-note", error.status === 429 ? "The server is busy. Select the hex view to retry."
-      : "Original bytes unavailable. Check that the recording is retained and the exporter supports Hex.");
+    inspection.view = null;
+    find("terminal-hex").hidden = exact;
+    note.textContent = error.status === 429 ? "The server is busy. Select Hex to retry."
+      : "Original bytes unavailable. Check that the recording is retained and the exporter supports Hex.";
   }
 }
 
@@ -3438,17 +3552,23 @@ function showOutput(panel, value = panel.text) {
   const from = own ? (showPrompt && !panel.prompt ? Math.max(0, own.from - 1) : own.from) : 0;
   const to = own && !showPrompt ? own.to : Infinity;
   panel.shown = (lead ? `${plainText(lead)}\n` : "") + (lines ? lines.slice(from, to).join("\n") : value ?? "");
-  element.querySelector(".inspect-toggle").hidden = !panel.raw;
-  for (const name of ["text", "raw", "styled"]) {
+  for (const name of ["text", "styled", "raw", "hex", "unicode"]) {
     const toggle = element.querySelector(`.${name}-view`);
     // A full-screen program's bytes draw a screen, not lines: there is nothing to colour line by line.
     toggle.hidden = !panel.raw || (name === "styled" && panel.screen);
     toggle.setAttribute("aria-pressed", String(view === name));
   }
+  const output = element.querySelector(".command-output");
+  const inspecting = inspectInline(panel, output);
   const prompt = element.querySelector(".prompt-toggle");
   prompt.hidden = !lines && !panel.prompt;
+  prompt.disabled = inspecting;
   prompt.setAttribute("aria-pressed", String(showPrompt));
-  const output = element.querySelector(".command-output");
+  element.querySelector(".preview-copy").hidden = inspecting;
+  if (inspecting) {
+    output.hidden = element.querySelector("[data-copy=output]").hidden = true;
+    return;
+  }
   if (view === "styled") output.replaceChildren(lead ? styledText(lead + panel.raw) : styledText(panel.raw, from, to));
   else output.textContent = view === "raw" ? pictured(lead + panel.raw) : panel.shown;
   output.hidden = view === "raw" ? !output.textContent : !Transcript.visible(output.textContent);
@@ -3899,8 +4019,7 @@ async function refreshDetails(force = false) {
 }
 
 function lock(message = "") {
-  inspector.close();
-  clearInspection();
+  clearInspection(whole);
   key = "";
   manageRetention = false;
   mayDelete = false;
@@ -4542,7 +4661,7 @@ async function seekReplay(state, ms, play, row = null) {
   const time = ms === 0 ? 0 : ms === null ? null : castTime(state, ms);
   if (ms && time === null) return replayNote(state, "The retained recording does not cover this moment.");
   replayNote(state, [
-    state.firstText == null && state.blank ? state.blank + " Choose Raw under All output as text." : "",
+    state.firstText == null && state.blank ? state.blank + " Choose Raw under All output." : "",
     ms && !state.exactSeek ? "Approximate position · no matching shell marker." : "",
   ].filter(Boolean).join(" "));
   if (time !== null || !play) {
