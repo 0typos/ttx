@@ -107,6 +107,7 @@ pub fn spawn(
             // Every line of the ledgers at the first pass, then what is new.
             let mut removed = ttx_log::packs::Levelling::default();
             let mut packed = Packed::default();
+            let mut packing = Packing::default();
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(EVERY);
                 // Read before the lock, from what the last read left off: the host segments only
@@ -151,7 +152,7 @@ pub fn spawn(
                 }
                 // A pack that cannot be read or written: what it holds is not counted or does
                 // not expire, the rest goes on, and the first is said once a pass.
-                let mut pack_failed = pack_ended(&data, PACK_WITHIN, &mut removed).1;
+                let mut pack_failed = packing.pack_ended(&data, PACK_WITHIN, &mut removed).1;
                 let (policy, output_cap) = {
                     let status = storage
                         .lock()
@@ -700,40 +701,79 @@ fn output_done(path: &Path) -> bool {
 /// How long one pass may spend moving ended output into packs, deletions waiting on it.
 const PACK_WITHIN: Duration = Duration::from_secs(3);
 
-/// Move what has ended from its file into its run's pack (P72), each user's oldest runs
-/// first, for `within`: what is left is the next pass's, and so is the store's backlog.
-/// Returns how many went and the first run that failed, which stops no other.
-// shortcut: every run's directory is listed each pass, as `evict` lists it; hold the runs
-// found with nothing left by their directory's stamp if that is ever slow.
-fn pack_ended(
-    data: &Path,
-    within: Duration,
-    owed: &mut ttx_log::packs::Levelling,
-) -> (usize, Option<String>) {
-    let until = std::time::Instant::now() + within;
-    let (mut moved, mut failed) = (0, None);
-    let users = subdirs(&data.join("runs")).into_iter().filter(|user| {
+fn run_users(data: &Path) -> impl Iterator<Item = PathBuf> {
+    // Under `runs/` only a user's directory, by its number, holds runs.
+    subdirs(&data.join("runs")).into_iter().filter(|user| {
         user.file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.parse::<u32>().is_ok())
-    });
-    for user in users {
-        let mut runs = subdirs(&user);
-        // A run's id begins with its time.
-        runs.sort_unstable();
-        for run in runs {
-            match ttx_log::packs::pack(&run, until, owed) {
-                Ok((n, _)) => moved += n,
-                Err(e) => {
-                    failed.get_or_insert(format!("pack {}: {e}", run.display()));
-                }
-            }
-            if std::time::Instant::now() >= until {
-                return (moved, failed);
+    })
+}
+
+/// A round keeps only the remaining users and one user's runs. A growing first
+/// user's backlog cannot keep the others waiting forever. No open handles or
+/// decisions about what may be packed survive the lock.
+#[derive(Default)]
+struct Packing {
+    users: std::vec::IntoIter<PathBuf>,
+    runs: std::vec::IntoIter<PathBuf>,
+}
+
+impl Packing {
+    fn visit(
+        &mut self,
+        data: &Path,
+        mut ready: impl FnMut() -> bool,
+        mut visit: impl FnMut(&Path),
+    ) {
+        if self.users.len() == 0 && self.runs.len() == 0 {
+            let mut users: Vec<_> = run_users(data).collect();
+            users.sort_unstable();
+            self.users = users.into_iter();
+        }
+
+        // Check again after listing a large directory. A run we had no
+        // time even to start stays at the front for the next pass.
+        while ready() {
+            if let Some(run) = self.runs.next() {
+                visit(&run);
+            } else if let Some(user) = self.users.next() {
+                // A run's id begins with its time.
+                let mut runs = subdirs(&user);
+                runs.sort_unstable();
+                self.runs = runs.into_iter();
+            } else {
+                break;
             }
         }
     }
-    (moved, failed)
+
+    /// Move ended output into packs (P72). Revisit partial runs and failures
+    /// next round, giving later runs their turn even when one exhausts the budget.
+    fn pack_ended(
+        &mut self,
+        data: &Path,
+        within: Duration,
+        owed: &mut ttx_log::packs::Levelling,
+    ) -> (usize, Option<String>) {
+        let until = std::time::Instant::now() + within;
+        let (mut moved, mut failed) = (0, None);
+        self.visit(
+            data,
+            || std::time::Instant::now() < until,
+            |run| {
+                match ttx_log::packs::pack(run, until, owed) {
+                    Ok((n, _)) => moved += n,
+                    // A run can disappear between passes.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !run.exists() => {}
+                    Err(e) => {
+                        failed.get_or_insert_with(|| format!("pack {}: {e}", run.display()));
+                    }
+                }
+            },
+        );
+        (moved, failed)
+    }
 }
 
 /// Expire what a run has in its pack, and stamp its directory: the indexer holds a run it
@@ -868,13 +908,7 @@ fn recordings(data: &Path) -> Vec<PathBuf> {
 /// recordings that are deleted and still there, from the one walk.
 fn covered(data: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut out = subdirs(&data.join("terminals"));
-    // Under `runs/` only a user's directory, by its number, holds runs.
-    let users = subdirs(&data.join("runs")).into_iter().filter(|user| {
-        user.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.parse::<u32>().is_ok())
-    });
-    for uid in users {
+    for uid in run_users(data) {
         out.extend(subdirs(&uid));
     }
     let (deleted, mut out): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -2361,6 +2395,35 @@ mod tests {
     }
 
     #[test]
+    fn short_packing_passes_reach_every_user_and_revisit_unfinished_runs() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = data.path().join("runs");
+        for name in ["1000/b", "1000/a", "1001/c", "packs/other"] {
+            fs::create_dir_all(root.join(name)).expect("run");
+        }
+        let mut packing = Packing::default();
+        let mut visited = Vec::new();
+        for turn in 0..4 {
+            if turn == 1 {
+                fs::create_dir(root.join("1000/new")).expect("new run during round");
+            }
+            let ready = std::cell::Cell::new(true);
+            packing.visit(
+                data.path(),
+                || ready.get(),
+                |run| {
+                    visited.push(run.strip_prefix(&root).unwrap().to_owned());
+                    ready.set(false);
+                },
+            );
+        }
+        assert_eq!(
+            visited,
+            ["1000/a", "1000/b", "1001/c", "1000/a"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
     fn ended_output_is_packed_for_as_long_as_a_pass_may_and_a_run_that_fails_stops_no_other() {
         use ttx_log::{packs, piped};
         let data = tempfile::tempdir().expect("tempdir");
@@ -2389,11 +2452,12 @@ mod tests {
         fs::create_dir_all(pack.parent().expect("dir")).expect("packs");
         fs::write(&pack, b"not a database, and long enough to be read as one").expect("junk");
         let mut owed = packs::Levelling::default();
+        let mut packing = Packing::default();
         assert_eq!(
-            pack_ended(data.path(), Duration::ZERO, &mut owed),
+            packing.pack_ended(data.path(), Duration::ZERO, &mut owed),
             (0, None)
         );
-        let (moved, failed) = pack_ended(data.path(), Duration::from_secs(60), &mut owed);
+        let (moved, failed) = packing.pack_ended(data.path(), Duration::from_secs(60), &mut owed);
         assert_eq!(moved, 2);
         assert!(failed.is_some_and(|said| said.contains("pack ")));
         assert!(piped::path(&stuck, 5, 0).exists());

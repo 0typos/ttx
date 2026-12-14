@@ -51,10 +51,12 @@ check-spikes:
 # Tests kept out of `check` for their cost, not for privilege: run when what they pin changes.
 check-slow:
     cargo test -p ttxd --bin ttxd -- --ignored a_users_file_count
+    cargo test --release -p ttx-index -- --ignored --nocapture six_months
 
 # The privileged paths unit tests cannot reach, in a disposable KVM guest on this host's
 # kernel (no root needed): the control plane end to end, kernel ring loss across restarts,
 # and mixed pipe and terminal load. Prints PASS/FAIL per scenario; name some to run fewer.
+# Opt in to sustained capture, search and restart with TTX_KVM_TIMEOUT=180 just kvm-acceptance soak.
 kvm-acceptance *scenarios:
     cargo build --release --locked -p ttx
     cargo build --release --locked -p ttxd

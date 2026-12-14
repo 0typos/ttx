@@ -1869,6 +1869,8 @@ impl Index {
                 (i64::MIN, i64::MIN),
             )
         };
+        const FIRST_STRETCH: i64 = 4096;
+        const PROBE_ROWS: i64 = 1000;
         let deadline = page.budget.map(|budget| Instant::now() + budget);
         let _snapshot = self.conn.unchecked_transaction()?;
         self.conn.execute_batch(
@@ -1916,10 +1918,12 @@ impl Index {
                      ) r WHERE TRUE {filter} ORDER BY r.last_unix_ns {order},r.id {order}"
                 )
             };
-            // Filtered hits may be far apart. Sample up to the same 1,000
-            // rows as the largest time probe, still subject to the byte cap.
-            let sample_limit = if exact || probe_scope.is_some() {
-                1000
+            // A command predicate can leave just a handful of hits in the
+            // first stretch. Try them before expanding a prefix across history.
+            let sample_limit = if first_stream && exact {
+                FIRST_STRETCH
+            } else if exact || probe_scope.is_some() {
+                PROBE_ROWS
             } else {
                 limit * 4
             };
@@ -1927,36 +1931,37 @@ impl Index {
                 &format!("INSERT INTO temp.picks(ref,last_unix_ns) {candidates}"),
                 params![at.0, at.1, sample_limit],
             )?;
-            if self.page_fts()? {
-                let (joins, predicates, mut args) = if exact {
-                    (
-                        format!(
-                            "LEFT JOIN executions cmd ON cmd.id = {command_of} {COMMAND_PARTS}"
-                        ),
-                        format!("{kinds} {COMMAND_FILTERS}"),
-                        metadata.params().to_vec(),
-                    )
-                } else {
-                    (String::new(), String::new(), Vec::new())
-                };
-                args.extend_from_slice(named_params! { ":query": query, ":cap": limit });
-                self.conn.execute(
-                    &format!("DELETE FROM temp.picks WHERE n NOT IN (
+            let mut complete = (probe_scope.is_some() || !only_allowed)
+                && i64::try_from(sampled).unwrap_or(i64::MAX) < sample_limit;
+            if exact {
+                // Bound the text sample even when almost every command passes.
+                // A truncated sample cannot prove the search is exhausted.
+                let removed = self.conn.execute(
+                    &format!(
+                        "DELETE FROM temp.picks WHERE n NOT IN (
                        SELECT p.n FROM temp.picks p CROSS JOIN chunk_refs r ON r.id=p.ref
-                       {joins}
-                       WHERE r.chunk IN (SELECT rowid FROM temp.page_fts WHERE page_fts MATCH :query)
-                       {predicates}
-                       ORDER BY p.n LIMIT :cap)"),
-                    args.as_slice(),
+                       LEFT JOIN executions cmd ON cmd.id = {command_of} {COMMAND_PARTS}
+                       WHERE TRUE {kinds} {COMMAND_FILTERS}
+                       ORDER BY p.n LIMIT {PROBE_ROWS})"
+                    ),
+                    metadata.params().as_slice(),
+                )?;
+                complete &= i64::try_from(sampled - removed).unwrap_or(i64::MAX) < PROBE_ROWS;
+            }
+            if self.page_fts()? {
+                self.conn.execute(
+                    "DELETE FROM temp.picks WHERE n NOT IN (
+                       SELECT p.n FROM temp.picks p CROSS JOIN chunk_refs r ON r.id=p.ref
+                       WHERE r.chunk IN (SELECT rowid FROM temp.page_fts WHERE page_fts MATCH ?1)
+                       ORDER BY p.n LIMIT ?2)",
+                    params![query, limit],
                 )?;
                 let picked: i64 =
                     self.conn
                         .query_row("SELECT count(*) FROM temp.picks", [], |r| r.get(0))?;
 
                 // A filtered time sample may be short even with later hits.
-                exhausted = picked < limit
-                    && (probe_scope.is_some() || !only_allowed)
-                    && i64::try_from(sampled).unwrap_or(i64::MAX) < sample_limit;
+                exhausted = picked < limit && complete;
                 local = exhausted || picked == limit || (first_stream && picked > 0);
             }
             if !local {
@@ -2052,7 +2057,7 @@ impl Index {
             })?;
             // A stretch grows while it finds too little, and stays small enough under a
             // command predicate that the deadline is looked at between its lookups.
-            let mut stretch = 4096_i64;
+            let mut stretch = FIRST_STRETCH;
             let longest = if broad {
                 stretch
             } else if exact {
@@ -2424,6 +2429,138 @@ mod tests {
                     first.hits.into_iter().chain(rest.hits).collect::<Vec<_>>(),
                     all.hits
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_filtered_prefix_streams_the_first_stretch_before_later_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open(&dir.path().join("index.sqlite")).unwrap();
+        let filler = "x".repeat(1024);
+        idx.replace(
+            "a",
+            "s",
+            &chunks(&[(seen("a", 0), "result"), (seen("a", 1), &filler)]),
+        )
+        .unwrap();
+
+        // Sparse exits need a wide time window. Dense exits need a bounded
+        // sample of the text or its size forces a global prefix expansion.
+        for (count, near, far, dense) in [(6000, 1500, 4500, false), (3000, 50, 2950, true)] {
+            idx.conn.execute_batch(&format!(
+                "DELETE FROM executions;
+                 DELETE FROM chunk_refs;
+                 WITH RECURSIVE times(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM times WHERE t<{count})
+                 INSERT INTO chunk_refs(chunk,place,kind,first_unix_ns,last_unix_ns,from_segment,from_offset)
+                 SELECT id,1,'piped',t,t,zeroblob(16),t FROM times JOIN text_chunks
+                   ON (text='result') = (t IN ({near},{far}));
+                 INSERT INTO executions(id,place,start_segment,start_offset,start_byte,start_ns,exit,method,rule_version)
+                 SELECT CAST(printf('%016d',id) AS BLOB),place,from_segment,from_offset,0,first_unix_ns,
+                        {dense} OR from_offset IN ({near},{far}),'kernel-argv',1 FROM chunk_refs;",
+            )).unwrap();
+            let filters = CommandFilters {
+                exit: Some(1),
+                ..Default::default()
+            };
+            for oldest_first in [false, true] {
+                let mut page = SearchPage {
+                    oldest_first,
+                    budget: Some(Duration::from_secs(60)),
+                    after: None,
+                };
+                let expected = if oldest_first {
+                    [near, far]
+                } else {
+                    [far, near]
+                };
+                for at in expected {
+                    let result = idx.search_page("res*", None, 10, &filters, &page).unwrap();
+                    assert_eq!(result.hits.len(), 1, "dense={dense}");
+                    assert_eq!(result.hits[0].seen.last_unix_ns, at);
+                    page.after = result.next;
+                }
+                assert!(page.after.is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "builds a six-month index with a million commands"]
+    fn six_months_of_output_stream_in_both_directions_during_a_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("index.sqlite");
+        let mut writer = Index::open(&path).unwrap();
+
+        // One distinct line every 15 seconds for 180 days. A common prefix
+        // has a million expansions, but only every 4096th command failed.
+        writer.conn.execute_batch(
+            "BEGIN;
+             CREATE TEMP TABLE nums(n INTEGER PRIMARY KEY);
+             WITH RECURSIVE i(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM i WHERE n<1036800)
+             INSERT INTO nums SELECT n FROM i;
+             INSERT INTO places SELECT n, printf('runs/1000/%d',n) FROM nums WHERE n<=1037;
+             INSERT INTO text_chunks SELECT n,randomblob(32),printf('build result%07d ',n) ||
+                CASE WHEN n%4096=0 THEN 'failed' ELSE 'okay' END FROM nums;
+             INSERT INTO text_fts(rowid,text) SELECT id,text FROM text_chunks;
+             INSERT INTO chunk_refs(id,chunk,place,kind,first_unix_ns,last_unix_ns,from_segment,from_offset)
+             SELECT n,n,1+(n-1)/1000,'piped',n*15000000000,n*15000000000,zeroblob(16),n FROM nums;
+             INSERT INTO executions(id,place,start_segment,start_offset,start_byte,start_ns,
+                                    end_ns,exit,method,rule_version)
+             SELECT cast(printf('%016d',id) AS blob),place,from_segment,from_offset,0,first_unix_ns,
+                    first_unix_ns+1,id%4096=0,'kernel-argv',1 FROM chunk_refs;
+             DROP TABLE nums;
+             COMMIT;"
+        ).unwrap();
+
+        // The reader should still see failures while a writer is clearing them.
+        let tx = writer.conn.transaction().unwrap();
+        tx.execute("UPDATE executions SET exit=0 WHERE exit=1", [])
+            .unwrap();
+        let reader = Index::open_read(&path).unwrap();
+        for (query, exit, stride) in [
+            ("build", None, 1),
+            ("failed", None, 4096),
+            ("build", Some(1), 4096),
+            ("result*", Some(1), 4096),
+        ] {
+            let filters = CommandFilters {
+                exit,
+                ..Default::default()
+            };
+            for oldest_first in [false, true] {
+                let mut page = SearchPage {
+                    oldest_first,
+                    budget: Some(Duration::from_secs(1)),
+                    after: None,
+                };
+                let (mut seen, mut pages) = (0, 0);
+                let start = Instant::now();
+                while seen < 20 {
+                    let found = reader
+                        .search_page(query, None, 10, &filters, &page)
+                        .unwrap();
+                    pages += 1;
+                    if pages == 1 {
+                        eprintln!(
+                            "{query} {exit:?} oldest={oldest_first} first {:?} hits={}",
+                            start.elapsed(),
+                            found.hits.len()
+                        );
+                    }
+                    for hit in found.hits {
+                        let position = if oldest_first {
+                            seen + 1
+                        } else {
+                            1036800 / stride - seen
+                        };
+                        assert_eq!(hit.seen.last_unix_ns, position * stride * 15_000_000_000);
+                        seen += 1;
+                    }
+                    page.after = found.next;
+                    assert!(page.after.is_some() && pages < 1000);
+                }
+                eprintln!("  {seen} hits in {pages} pages: {:?}", start.elapsed());
             }
         }
     }

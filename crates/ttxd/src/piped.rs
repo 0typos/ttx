@@ -226,7 +226,14 @@ impl Piped {
         mut held: [Option<File>; 2],
     ) {
         use v1::stdio::Kind as K;
-        if self.cmds.contains_key(&cid) || self.cmds.len() >= FOLLOWED {
+        if self.cmds.contains_key(&cid) {
+            return;
+        }
+
+        // An exec in place (or a reused pid) ends the previous command even if its
+        // destinations are still draining. Give their ends the usual grace period.
+        self.exited(tgid);
+        if self.cmds.len() >= FOLLOWED {
             return;
         }
         let mut slots: [Option<Dest>; 2] = [None, None];
@@ -265,8 +272,7 @@ impl Piped {
     pub(crate) fn forget(&mut self, cid: u64, dir: &std::path::Path) {
         // Where it was followed into, which a sealed run makes another than `dir`.
         let mut dir = dir.to_owned();
-        if let Some(cmd) = self.cmds.remove(&cid) {
-            self.tgids.remove(&cmd.tgid);
+        if let Some(cmd) = self.take_command(cid) {
             for dest in cmd.slots.into_iter().flatten() {
                 self.tail_held -= dest.charge();
             }
@@ -339,6 +345,7 @@ impl Piped {
                 self.failed += 1;
                 self.tail_held -= dest.charge();
                 cmd.slots[usize::from(slot)] = None;
+                self.forget_if_done(cid);
                 return;
             }
             at += n as u64;
@@ -434,10 +441,9 @@ impl Piped {
 
     /// Stop following a command, finishing what it has unless its run was deleted.
     fn cut(&mut self, cid: u64, now_unix_ns: u64) {
-        let Some(mut cmd) = self.cmds.remove(&cid) else {
+        let Some(mut cmd) = self.take_command(cid) else {
             return;
         };
-        self.tgids.remove(&cmd.tgid);
         let deleted = tombstone::is_tombstoned(&cmd.dir);
         for slot in 0..2u8 {
             if let Some(dest) = cmd.slots[usize::from(slot)].take() {
@@ -463,10 +469,19 @@ impl Piped {
             .cmds
             .get(&cid)
             .is_some_and(|cmd| cmd.slots.iter().all(Option::is_none))
-            && let Some(cmd) = self.cmds.remove(&cid)
         {
+            self.take_command(cid);
+        }
+    }
+
+    fn take_command(&mut self, cid: u64) -> Option<Cmd> {
+        let cmd = self.cmds.remove(&cid)?;
+
+        // An end can arrive after a new command has taken over this process id.
+        if self.tgids.get(&cmd.tgid) == Some(&cid) {
             self.tgids.remove(&cmd.tgid);
         }
+        Some(cmd)
     }
 
     /// Write a destination's tail and its end; or, where it is a local file the kernel did not
@@ -1054,6 +1069,54 @@ mod tests {
         let p = kept(run.path(), 7, 0);
         assert!(p.records.iter().all(|r| r.kind == Kind::Data));
         assert_eq!(p.seen(), Some(4));
+    }
+
+    #[test]
+    fn a_late_end_after_exec_does_not_lose_the_next_commands_exit() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let mut piped = Piped::new(64);
+        let tgid = std::process::id();
+        let out = [stdio(1, v1::stdio::Kind::Pipe)];
+        for cid in [1, 2, 3] {
+            piped.follow(cid, (tgid, own()), run.path().into(), &out, [None, None]);
+            piped.data(1, cid, 0, 0, b"hi");
+        }
+
+        // One end comes late, one is lost. The third program is still running.
+        piped.end(2, 1, 0, 2);
+        let wait = |piped: &mut Piped| {
+            for cmd in piped.cmds.values_mut() {
+                if let Some(at) = &mut cmd.exited {
+                    *at -= END_WAIT;
+                }
+            }
+            piped.sync(3);
+        };
+        wait(&mut piped);
+        assert!(piped.run_of(3).is_some());
+        piped.exited(tgid);
+        wait(&mut piped);
+        assert!(piped.active_dirs().next().is_none());
+        for (cid, kind) in [(1, Kind::End), (2, Kind::Cut), (3, Kind::Cut)] {
+            assert_eq!(kept(run.path(), cid, 0).end.map(|e| e.kind), Some(kind));
+        }
+    }
+
+    #[test]
+    fn a_failed_write_releases_the_command_only_after_its_last_destination() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let mut piped = Piped::new(64);
+        let both = [
+            stdio(1, v1::stdio::Kind::Pipe),
+            stdio(2, v1::stdio::Kind::Pipe),
+        ];
+        piped.follow(1, (50, own()), run.path().into(), &both, [None, None]);
+        for slot in 0..2 {
+            fs::create_dir(piped::path(run.path(), 1, slot)).expect("block write");
+            piped.data(1, 1, slot, 0, b"hi");
+            assert_eq!(piped.run_of(1).is_some(), slot == 0);
+        }
+        assert_eq!(piped.failed, 2);
     }
 
     #[test]
