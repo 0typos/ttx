@@ -16,8 +16,8 @@ use ttx_log::unsearchable::Unsearchable;
 use crate::labels::Labels;
 
 use super::{
-    RecordingKey, allowed_keys, canonical_uid, history_child, owners_cached, resolve_store_hit,
-    retain_recordings,
+    RecordingKey, allowed_keys, canonical_uid, history_child, owners_cached, recording_filter,
+    resolve_store_hit,
 };
 
 /// What root's rules keep out of search in each recording a reply names, read once a reply:
@@ -116,6 +116,21 @@ pub(super) fn restrict_recording(
     Ok(())
 }
 
+/// Drop unrelated kinds without opening segments or output packs.
+fn retain_kinds(data: &Path, keys: &mut Vec<String>, kinds: &[String]) {
+    if kinds.is_empty() {
+        return;
+    }
+    let owners = owners_cached(data);
+    let terminals = data.join("terminals");
+    keys.retain(|key| {
+        RecordingKey::parse(key).is_some_and(|key| {
+            let kind = crate::retention_policy::kind_of(&key.dir(data), &terminals, Some(&owners));
+            kinds.iter().any(|k| k == kind.name())
+        })
+    });
+}
+
 /// Run one search in the sandboxed child and keep only hits it may show.
 pub(super) fn search_child(
     binary: &Path,
@@ -152,10 +167,15 @@ pub(super) fn search_child(
         let keys = keys.get_or_insert_with(|| recording_keys(data, false));
         retain_window(data, keys, window, true);
     }
-    if let Some(filters) = filters.as_ref().filter(|f| f.on_recordings()) {
-        let mut kept = keys.unwrap_or_else(|| live_recording_keys(data));
-        retain_recordings(data, &mut kept, filters);
-        keys = Some(kept);
+    if let Some(keys) = &mut keys
+        && let Some(filters) = filters.as_ref().filter(|f| f.on_recordings())
+    {
+        retain_kinds(data, keys, &filters.kinds);
+        if let [only] = keys.as_slice()
+            && !recording_filter(data, filters)(only)
+        {
+            keys.clear();
+        }
     }
     if keys.as_ref().is_some_and(Vec::is_empty) {
         return Ok(SearchStoreReply {
@@ -176,6 +196,15 @@ pub(super) fn search_child(
         ..Default::default()
     };
     let keys: Option<std::collections::HashSet<_>> = keys.map(|keys| keys.into_iter().collect());
+
+    // Measuring a recording can require opening its pack. Check only recordings
+    // with authorized hits. A single recording was checked in full above.
+    let matches = request
+        .filters
+        .as_ref()
+        .filter(|f| f.on_recordings() && request.keys.len() != 1)
+        .map(|filters| recording_filter(data, filters));
+    let mut checked = HashMap::new();
     let mut unsearchable = Unsearchables::default();
     let started = Instant::now();
     // The page before, where it held nothing to show: what the caller gets if the
@@ -183,6 +212,7 @@ pub(super) fn search_child(
     let mut reached = None;
     loop {
         let paging = !request.search_cursor.is_empty() || oldest_first;
+        let before = checked.len();
         let mut reply: SearchStoreReply =
             match history_child(binary, data, "__search", request.clone()) {
                 Ok(reply) => reply,
@@ -193,7 +223,7 @@ pub(super) fn search_child(
                 "update ttx to apply output search metadata filters",
             ));
         }
-        if paging && !reply.paged {
+        if (paging || matches.is_some()) && !reply.paged {
             return Err(Status::failed_precondition("update ttx to page a search"));
         }
         reply.filters_applied = filtered || windowed;
@@ -204,6 +234,11 @@ pub(super) fn search_child(
             !unsearchable.hides_hit(data, hit)
                 && !removed_output(data, hit)
                 && resolve_store_hit(data, hit, requires_root)
+                && matches.as_ref().is_none_or(|matches| {
+                    *checked
+                        .entry(hit.recording.clone())
+                        .or_insert_with(|| matches(&hit.recording))
+                })
         });
 
         // A page none of whose hits may be shown is not handed back empty while there is
@@ -214,6 +249,24 @@ pub(super) fn search_child(
             || started.elapsed() > Duration::from_millis(1500)
         {
             return Ok(reply);
+        }
+
+        // A common word can fill thousands of pages from a rejected run.
+        // Narrow the remaining search once we know that is possible. The
+        // cursor is a position in time, independent of the recording list.
+        if checked.len() > before
+            && let Some(filters) = &request.filters
+        {
+            if request.all {
+                request.keys = recording_keys(data, false);
+                retain_kinds(data, &mut request.keys, &filters.kinds);
+                request.all = false;
+            }
+            request.keys.retain(|key| checked.get(key) != Some(&false));
+            if request.keys.is_empty() {
+                reply.next_cursor.clear();
+                return Ok(reply);
+            }
         }
         request.search_cursor.clone_from(&reply.next_cursor);
         reached = Some(reply);
@@ -302,7 +355,8 @@ pub(super) fn commands_child(
         retain_window(data, &mut keys, window, !req.recordings_only);
     }
     if let Some(filters) = req.filters.as_ref().filter(|f| f.on_recordings()) {
-        retain_recordings(data, &mut keys, filters);
+        let matches = recording_filter(data, filters);
+        keys.retain(|key| matches(key));
     }
     if req.recordings_only {
         let recordings = list_recordings(
@@ -1013,6 +1067,38 @@ exec /bin/cat "$index/reply-next"
     }
 
     #[test]
+    fn a_single_granted_recording_that_fails_its_filters_never_starts_a_search() {
+        let store = tempfile::tempdir().unwrap();
+        let id = Id::from_u128(1);
+        let dir = store.path().join(format!("owned/1000/{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("one.seg"), [0; 16]).unwrap();
+        for filters in [
+            CommandFilters {
+                kinds: vec!["pipes".into()],
+                ..Default::default()
+            },
+            CommandFilters {
+                smaller_than_bytes: Some(16),
+                ..Default::default()
+            },
+        ] {
+            let reply = search_child(
+                Path::new("/unused"),
+                store.path(),
+                HistoryScope::OwnedRecording { uid: 1000, id },
+                ttx_api::v1::SearchStoreRequest {
+                    query: "match".into(),
+                    filters: Some(filters),
+                    ..Default::default()
+                },
+            )
+            .expect("empty before the worker starts");
+            assert!(reply.filters_applied && reply.hits.is_empty() && reply.next_cursor.is_empty());
+        }
+    }
+
+    #[test]
     fn search_validates_a_query_even_when_the_scope_is_empty() {
         let store = tempfile::tempdir().expect("store");
         let search = |query, filters| {
@@ -1630,6 +1716,74 @@ exec /bin/cat "$index/reply-next"
                     id: vec![1; 16],
                 })
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "runs the production history sandbox inside a disposable user namespace"]
+    fn sandboxed_search_filters_matching_recordings_and_resumes_after_rejected_hits() {
+        with_history_runtime(|| {
+            let store = tempfile::tempdir().unwrap();
+            let data = store.path();
+            let run = format!("runs/1000/{}", Id::from_u128(1));
+            let large = format!("runs/1000/{}", Id::from_u128(2));
+            let owned = format!("owned/1000/{}", Id::from_u128(3));
+            for (key, size) in [(&run, 9), (&large, 10), (&owned, 9)] {
+                let dir = data.join(key);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("one.out"), vec![0; size]).unwrap();
+            }
+            let filters = CommandFilters {
+                kinds: vec!["pipes".into()],
+                smaller_than_bytes: Some(10),
+                ..Default::default()
+            };
+
+            // Root's index lookup should need no inventory of the store.
+            let mut request = SearchChildRequest {
+                all: true,
+                query: "match".into(),
+                limit: 2,
+                filters: Some(filters.clone()),
+                oldest_first: true,
+                ..Default::default()
+            };
+            let hit = |recording| StoreHit {
+                recording,
+                ..Default::default()
+            };
+            let mut reply = SearchStoreReply {
+                hits: vec![hit(owned), hit(large)],
+                filters_applied: true,
+                paged: true,
+                next_cursor: vec![1; 44],
+            };
+            let worker = history_worker(data, "__search", &request, &reply);
+            request.search_cursor = reply.next_cursor;
+
+            // After a rejected page, skip all other hits from those recordings.
+            request.all = false;
+            request.keys = vec![run.clone()];
+            reply.next_cursor = vec![2; 44];
+            reply.hits = vec![hit(run.clone())];
+            std::fs::write(data.join("index/expected-next"), request.encode_to_vec()).unwrap();
+            std::fs::write(data.join("index/reply-next"), reply.encode_to_vec()).unwrap();
+            let result = search_child(
+                &worker,
+                data,
+                HistoryScope::All,
+                ttx_api::v1::SearchStoreRequest {
+                    query: "match".into(),
+                    limit: 2,
+                    filters: Some(filters),
+                    oldest_first: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(result.hits.len(), 1);
+            assert_eq!(result.hits[0].recording, run);
+            assert_eq!(result.next_cursor, [2; 44]);
         });
     }
 

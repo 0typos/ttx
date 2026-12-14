@@ -646,8 +646,11 @@ user under `<data>/runs/<uid>/`, one recording (a run) per launcher for at
 most a day, and never in the host log. `sudo ttx debug dump` prints a run's
 segment; remove a run with `ttx store delete`, never by hand under `<data>/runs`. Each becomes a command in the index (found by `kernel-argv`, with
 its line, directory, exit and duration, and nothing of what it printed), so
-`ttx index commands`, search and the dashboard have them; a run of 2,000 commands
-is continued in another. In the dashboard a run is a row under **no
+`ttx index commands`, search and the dashboard have them. A run holds at most
+2,000 program launches. Normally new commands move to the next run after
+1,980 launches, leaving 20 slots for programs that replace themselves with
+`exec`. This keeps a wrapper, the program it runs, and its exit together.
+In the dashboard a run is a row under **no
 terminal** in the cabinet, in the day it started, with the program that launched its
 commands (`claude`, `codex`, `make`) as its kind; a run `ttx exec` launched is under
 **ttx exec** instead. A run's commands are listed as the

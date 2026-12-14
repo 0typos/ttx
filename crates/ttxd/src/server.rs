@@ -4455,15 +4455,17 @@ fn of_kind_age_size(
         .then_some((last_write_unix_ms, bytes))
 }
 
-/// Keep those of `keys` whose recordings pass the recording filters (kind, age, size) of
-/// `filters` now: what search and command listing look in.
-fn retain_recordings(data: &Path, keys: &mut Vec<String>, filters: &ttx_api::v1::CommandFilters) {
+/// Match recording kind, age and size at one cutoff for a search or listing.
+fn recording_filter<'a>(
+    data: &'a Path,
+    filters: &'a ttx_api::v1::CommandFilters,
+) -> impl Fn(&str) -> bool + 'a {
     let now_ms = now_unix_ns() / 1_000_000;
     let cutoff_ms = filters.older_than_secs.map_or(u64::MAX, |secs| {
         now_ms.saturating_sub(secs.saturating_mul(1000))
     });
     let owners = owners_cached(data);
-    keys.retain(|key| {
+    move |key| {
         RecordingKey::parse(key).is_some_and(|parsed| {
             of_kind_age_size(
                 data,
@@ -4475,7 +4477,7 @@ fn retain_recordings(data: &Path, keys: &mut Vec<String>, filters: &ttx_api::v1:
             )
             .is_some()
         })
-    });
+    }
 }
 
 /// Of the recordings `keys`, those `of_kind_age_size` passes, with their size, and apart the
@@ -5613,7 +5615,8 @@ mod tests {
         // What search looks in: the same kind, age and size, open or not.
         let searched = |filters: ttx_api::v1::CommandFilters| {
             let mut kept = keys.clone();
-            retain_recordings(data.path(), &mut kept, &filters);
+            let matches = recording_filter(data.path(), &filters);
+            kept.retain(|key| matches(key));
             kept
         };
         let pipes = ttx_api::v1::CommandFilters {

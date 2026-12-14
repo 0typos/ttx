@@ -36,9 +36,12 @@ pub(crate) const CLOSED: &str = ttx_log::tombstone::RUN_CLOSED;
 const RUN_AGE: Duration = Duration::from_secs(24 * 3600);
 /// And at this size: short of a segment's, so a run is one segment.
 const RUN_BYTES: u64 = 60 << 20;
-/// And at this many commands: the indexer reads a run that is still open whole at each pass,
+/// And at this many argument frames: the indexer reads an open run whole at each pass,
 /// so a long build under one launcher is several runs, each naming the one before.
 const RUN_COMMANDS: usize = 2000;
+/// Reserve the last 1% for execs of already recorded commands. A launcher
+/// can start another run, but a wrapper and its replacement must stay together.
+const ROTATE_AT: usize = RUN_COMMANDS - RUN_COMMANDS / 100;
 /// New runs a user may have opened between two syncs: each costs a directory and, sealed,
 /// four waits on the disk, on the thread that drains every terminal. Past it, a new launcher
 /// uses the catch-all until the next sync.
@@ -304,7 +307,9 @@ impl Runs {
                 return Ok(0);
             }
         } else if let Some(run) = self.open.get(&key)
-            && (run.full() || tombstone::is_tombstoned(&self.dir(uid, run.id)))
+            && (run.full()
+                || (run.commands >= ROTATE_AT && draining < RUNS_PER_UID)
+                || tombstone::is_tombstoned(&self.dir(uid, run.id)))
         {
             if draining >= RUNS_PER_UID && self.still_writing(uid, run.id) {
                 self.skipped += 1;
@@ -1522,6 +1527,58 @@ mod tests {
             fs::read_to_string(both[0].join(LAUNCHER)).expect("launcher"),
             "5\n\n\nboot 77\n"
         );
+    }
+
+    #[test]
+    fn a_launch_near_rotation_keeps_its_exec_output_and_exit_together() {
+        use ttx_log::piped::{Found, find};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut runs = Runs::open(root.path(), "boot".into()).unwrap();
+        runs.piped = Some(crate::piped::Piped::new(256));
+        for n in 1..ROTATE_AT as u32 {
+            runs.args(time(n.into()), &header(1000 + n, 5, 77), b"", false, None)
+                .unwrap();
+            runs.gone(1000 + n).unwrap();
+        }
+
+        // The wrapper takes the last ordinary slot. Another launch rotates
+        // the run before the wrapper replaces itself, keeping the same cid.
+        let start = ROTATE_AT as u64;
+        let wrapper = piped_command(10, 80, 0);
+        runs.args(time(start), &wrapper, b"sh\0", false, None)
+            .unwrap();
+        runs.args(time(start + 1), &header(11, 5, 77), b"other\0", false, None)
+            .unwrap();
+        runs.args(time(start + 2), &wrapper, b"cat\0", false, None)
+            .unwrap();
+        let output = runs.piped.as_mut().unwrap();
+        output.data(start + 3, 80, 0, 0, b"hi");
+        output.end(start + 4, 80, 0, 2);
+        runs.exit(time(start + 5), &process(10), 7).unwrap();
+        runs.sync().unwrap();
+
+        assert_eq!(
+            runs.skipped, 0,
+            "a wrapper filled the run and lost its exec"
+        );
+        let [original, next]: [PathBuf; 2] =
+            runs_of(root.path(), 1000, (5, 77)).try_into().unwrap();
+        let recorded = frames(&original);
+        let programs: Vec<_> = recorded
+            .iter()
+            .filter_map(|frame| match frame {
+                Body::Args(args) if args.tgid == 10 => Some(args.argv[0].as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(programs, ["sh", "cat"]);
+        assert!(matches!(recorded.last(), Some(Body::Exit(e)) if e.exit_code == 7));
+        assert!(matches!(frames(&next).last(), Some(Body::Args(a)) if a.tgid == 11));
+        let Found::Piped(bytes) = find(&original, 80, 0) else {
+            panic!("missing exec output")
+        };
+        assert_eq!(bytes.text(|_| panic!("unexpected gap")), b"hi");
     }
 
     #[test]
