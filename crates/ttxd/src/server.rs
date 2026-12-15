@@ -300,40 +300,34 @@ impl Drop for UserSlot {
 #[derive(Default)]
 struct OwnersCache {
     /// Per host segment: where reading stopped, and the records found before there.
-    read: HashMap<PathBuf, (u64, Vec<(String, frame::Owner)>)>,
+    read: HashMap<PathBuf, (u64, Vec<crate::delete::OwnerRecord>)>,
     merged: Arc<crate::delete::Owners>,
 }
 
 static OWNERS: LazyLock<Mutex<OwnersCache>> = LazyLock::new(Default::default);
 
-pub(crate) fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
+/// Without a complete scan no observed terminal has a proven owner.
+fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
+    try_owners_cached(data).unwrap_or_default()
+}
+
+/// Destructive operations must distinguish missing evidence from a failed scan.
+pub(crate) fn try_owners_cached(data: &Path) -> io::Result<Arc<crate::delete::Owners>> {
     // Held across the walk: sizes read before another caller advanced the cache would
     // pass for shrunken segments and have them read again from the start.
     let mut cache = OWNERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut segs: Vec<(PathBuf, u64)> = Vec::new();
-    let mut stack = vec![data.join("host")];
-    while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
-            match e.metadata() {
-                Ok(m) if m.is_dir() => stack.push(p),
-                // As offsets count it: a sealed segment is not a shrunken one.
-                Ok(m) if p.extension().is_some_and(|x| x == "seg") => {
-                    let len = ttx_log::logical_len(&p).unwrap_or(m.len());
-                    segs.push((p, len));
-                }
-                _ => {}
-            }
-        }
-    }
-    segs.sort();
+    let segs = crate::delete::host_segments(data)?
+        .into_iter()
+        .map(|path| ttx_log::logical_len(&path).map(|len| (path, len)))
+        .collect::<io::Result<Vec<_>>>()?;
     let before = cache.read.len();
     cache
         .read
         .retain(|path, _| segs.binary_search_by(|(seg, _)| seg.cmp(path)).is_ok());
     let mut changed = cache.read.len() != before;
+    let mut pending = Vec::new();
     for (path, len) in &segs {
         let (stopped, records) = cache.read.entry(path.clone()).or_default();
         // A segment shorter than it was read is another file by that name.
@@ -342,11 +336,61 @@ pub(crate) fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
             records.clear();
         }
         if *stopped < *len {
-            let (more, at) = crate::delete::owners_from(path, *stopped);
-            changed |= !more.is_empty();
-            records.extend(more);
-            *stopped = at;
+            pending.push((path, *stopped, None));
         }
+    }
+
+    // A cold scan decompresses independent host segments. Leave capacity for
+    // capture and limit simultaneous frame buffers even on a large machine.
+    // The usual single growing tail stays on the caller's thread.
+    if pending.len() > 1 {
+        let readers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().div_ceil(2))
+            .min(6)
+            .min(pending.len());
+        let queue = Mutex::new(pending.iter_mut());
+        let read = || loop {
+            let next = queue.lock().expect("owner scan queue").next();
+            let Some((path, offset, result)) = next else {
+                break;
+            };
+            *result = crate::delete::owners_from(path, *offset).ok();
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..readers {
+                // If a thread cannot start, the caller drains its work too.
+                if std::thread::Builder::new()
+                    .name("ttxd-owners".into())
+                    .spawn_scoped(scope, read)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            read();
+        });
+    }
+
+    // Retry failed parallel opens with no other readers competing for file
+    // descriptors. Cache successful reads but never serve a partial merge.
+    let mut failure = None;
+    for (path, offset, result) in pending {
+        let (more, at) = match result {
+            Some(read) => read,
+            None => match crate::delete::owners_from(path, offset) {
+                Ok(read) => read,
+                Err(error) => {
+                    failure.get_or_insert_with(|| {
+                        io::Error::other(format!("read {}: {error}", path.display()))
+                    });
+                    continue;
+                }
+            },
+        };
+        let (stopped, records) = cache.read.get_mut(path).expect("queued host segment");
+        changed |= !more.is_empty();
+        records.extend(more);
+        *stopped = at;
     }
     if changed {
         let mut merged = crate::delete::Owners::default();
@@ -357,7 +401,14 @@ pub(crate) fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
         }
         cache.merged = Arc::new(merged);
     }
-    Arc::clone(&cache.merged)
+    failure.map_or_else(|| Ok(Arc::clone(&cache.merged)), Err)
+}
+
+/// A user's runs are its own by where they are kept: the daemon alone files them.
+fn run_keys(data: &Path, uid: u32) -> impl Iterator<Item = String> {
+    recording_ids(data, &data.join("runs").join(uid.to_string()))
+        .into_iter()
+        .map(move |id| format!("runs/{uid}/{id}"))
 }
 
 /// The recordings `uid` may search: its owned ones, and the observed ones
@@ -368,12 +419,7 @@ fn allowed_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<St
         .into_iter()
         .map(|id| format!("owned/{uid}/{id}"))
         .collect();
-    // Its runs are its own by where they are kept: the daemon alone files them.
-    keys.extend(
-        recording_ids(data, &data.join("runs").join(uid.to_string()))
-            .into_iter()
-            .map(|id| format!("runs/{uid}/{id}")),
-    );
+    keys.extend(run_keys(data, uid));
     keys.extend(
         owners
             .iter()
@@ -2495,7 +2541,8 @@ impl Ttxd for Service {
                 }
                 let data = deleter.data_dir();
                 // One read of who owns what: the host segments only grow.
-                let records = owners_cached(data);
+                let records = try_owners_cached(data)
+                    .map_err(|_| Status::unavailable("cannot verify recording ownership"))?;
                 let mut keys = if uid == 0 {
                     live_recording_keys(data)
                 } else {
@@ -4434,20 +4481,39 @@ fn held(dir: &Path) -> Option<(u64, u64)> {
     Some((u64::try_from(since.as_millis()).ok()?, bytes))
 }
 
+/// Only an observed terminal can change kind with the host log. Its proxy matters
+/// only when the query accepts one of ptys and shells but not both.
+fn matches_kind<'a>(
+    data: &Path,
+    dir: &Path,
+    kinds: &[String],
+    owners: impl FnOnce() -> &'a crate::delete::Owners,
+) -> bool {
+    use crate::retention_policy::{Kind, kind_of};
+
+    if kinds.is_empty() {
+        return true;
+    }
+    let accepts = |kind: Kind| kinds.iter().any(|k| k == kind.name());
+    let terminals = data.join("terminals");
+    let distinguish =
+        dir.parent() == Some(&terminals) && accepts(Kind::Ptys) != accepts(Kind::Shells);
+    accepts(kind_of(dir, &terminals, distinguish.then(owners)))
+}
+
 /// When the recording at `dir` was last written (Unix milliseconds) and the bytes it holds, if
 /// it is of one of `kinds` (any, for none), last written before `cutoff_ms` and holding fewer
 /// than `smaller_than` bytes (any size, for none). A kind is what retention counts it as, by
 /// `owners`. Pruning and search share it.
-fn of_kind_age_size(
+fn of_kind_age_size<'a>(
     data: &Path,
     dir: &Path,
     kinds: &[String],
     cutoff_ms: u64,
     smaller_than: Option<u64>,
-    owners: &crate::delete::Owners,
+    owners: impl FnOnce() -> &'a crate::delete::Owners,
 ) -> Option<(u64, u64)> {
-    let kind = crate::retention_policy::kind_of(dir, &data.join("terminals"), Some(owners)).name();
-    if !kinds.is_empty() && !kinds.iter().any(|k| k == kind) {
+    if !matches_kind(data, dir, kinds, owners) {
         return None;
     }
     let (last_write_unix_ms, bytes) = held(dir)?;
@@ -4464,7 +4530,7 @@ fn recording_filter<'a>(
     let cutoff_ms = filters.older_than_secs.map_or(u64::MAX, |secs| {
         now_ms.saturating_sub(secs.saturating_mul(1000))
     });
-    let owners = owners_cached(data);
+    let owners = LazyLock::new(|| owners_cached(data));
     move |key| {
         RecordingKey::parse(key).is_some_and(|parsed| {
             of_kind_age_size(
@@ -4473,7 +4539,7 @@ fn recording_filter<'a>(
                 &filters.kinds,
                 cutoff_ms,
                 filters.smaller_than_bytes,
-                &owners,
+                || &owners,
             )
             .is_some()
         })
@@ -4502,7 +4568,7 @@ fn prune_candidates(
         // segments all expired) is taken too: it is still listed, and still holds its text.
         let any = cutoff_ms == u64::MAX && kinds.is_empty() && smaller_than.is_none();
         let Some((last_write_unix_ms, bytes)) =
-            of_kind_age_size(data, &dir, kinds, cutoff_ms, smaller_than, owners)
+            of_kind_age_size(data, &dir, kinds, cutoff_ms, smaller_than, || owners)
                 .or(any.then_some((0, 0)))
         else {
             continue;

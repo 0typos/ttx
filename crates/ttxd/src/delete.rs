@@ -600,56 +600,74 @@ fn proxy_noted(dir: &Path) -> Option<(String, u32, u64)> {
     ))
 }
 
-/// Every owner record in the host segments, by recording id.
 /// Owner records by recording id.
 pub(crate) type Owners = std::collections::HashMap<String, Vec<ttx_frame::v1::Owner>>;
 
+/// One owner record with the canonical id of its recording.
+pub(crate) type OwnerRecord = (String, ttx_frame::v1::Owner);
+
+/// The entire log must be readable to establish sole ownership.
 pub(crate) fn owners(data: &Path) -> Owners {
     let mut out = Owners::default();
-    for seg in host_segments(data) {
-        for (id, owner) in owners_in(&seg) {
+    let Ok(segments) = host_segments(data) else {
+        return out;
+    };
+    for seg in segments {
+        let Ok((records, _)) = owners_from(&seg, 0) else {
+            return Owners::default();
+        };
+        for (id, owner) in records {
             out.entry(id).or_default().push(owner);
         }
     }
     out
 }
 
-/// The host segments, oldest first.
-fn host_segments(data: &Path) -> Vec<PathBuf> {
+/// Enumerate host segments in order. A missing host log is an empty store,
+/// but a partial listing could omit a conflicting owner.
+pub(crate) fn host_segments(data: &Path) -> io::Result<Vec<PathBuf>> {
     let host = data.join("host");
-    let mut segs: Vec<PathBuf> = Vec::new();
-    for e in fs::read_dir(&host).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            segs.extend(
-                fs::read_dir(&p)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path()),
-            );
-        } else {
-            segs.push(p);
+    let mut stack = vec![host.clone()];
+    let mut segs = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Err(e) if dir == host && e.kind() == io::ErrorKind::NotFound => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "seg") {
+                segs.push(path);
+            }
         }
     }
-    segs.retain(|p| p.extension().is_some_and(|e| e == "seg"));
     segs.sort();
-    segs
+    Ok(segs)
 }
 
-/// One host segment's owner records, each with its recording's id.
-fn owners_in(seg: &Path) -> Vec<(String, ttx_frame::v1::Owner)> {
-    owners_from(seg, 0).0
-}
-
-/// A host segment's owner records from `offset` on, and where the reading stopped: the next
-/// frame's offset, for a later call to go on from as the segment grows.
-pub(crate) fn owners_from(seg: &Path, offset: u64) -> (Vec<(String, ttx_frame::v1::Owner)>, u64) {
+/// Read owners from a frame boundary. A writer's unfinished tail will be
+/// retried from that boundary. Other read failures invalidate the scan.
+pub(crate) fn owners_from(
+    seg: &Path,
+    offset: u64,
+) -> Result<(Vec<OwnerRecord>, u64), ttx_log::ReadError> {
     let mut out = Vec::new();
-    let Ok(mut reader) = Reader::open_at(seg, offset) else {
-        return (out, offset);
-    };
-    while let Some(Ok(payload)) = reader.next() {
+    let mut reader = Reader::open_at(seg, offset)?;
+    for payload in reader.by_ref() {
+        let payload = match payload {
+            Err(ttx_log::ReadError::Truncated { .. }) => break,
+            payload => payload?,
+        };
+
+        // The length-delimited Frame.owner field (17) starts with 0x8a,
+        // even in a non-minimal varint. Only rule out impossible frames:
+        // the full decoder still resolves nested fields and oneof order.
+        if !payload.contains(&0x8a) {
+            continue;
+        }
         if let Ok(ttx_frame::v1::Frame {
             body: Some(Body::Owner(o)),
             ..
@@ -659,7 +677,7 @@ pub(crate) fn owners_from(seg: &Path, offset: u64) -> (Vec<(String, ttx_frame::v
             out.push((ttx_id::Id::from_bytes(id).to_string(), o));
         }
     }
-    (out, reader.offset())
+    Ok((out, reader.offset()))
 }
 
 /// The directories of `data` that hold recordings, each with a ledger of removals of its
@@ -1017,6 +1035,43 @@ mod tests {
         fs::create_dir_all(&d).expect("mkdir");
         fs::write(d.join("a.seg"), b"screen").expect("write");
         id
+    }
+
+    #[test]
+    fn scanning_owners_preserves_protobuf_field_order_and_nonminimal_keys() {
+        let store = tempfile::tempdir().unwrap();
+        let path = store.path().join("host.seg");
+        let id = Id::from_u128(1);
+        let owner = v1::Owner {
+            id: id.to_bytes().to_vec(),
+            uids: vec![1000],
+            ..Default::default()
+        };
+        let encoded = ttx_frame::encode(&v1::Frame {
+            time: None,
+            body: Some(Body::Owner(owner.clone())),
+        });
+        assert_eq!(&encoded[..2], &[0x8a, 0x01], "Frame.owner wire key");
+        let mut writer = ttx_log::Writer::create(&path, id).unwrap();
+
+        // An empty marker replaces a preceding owner in the oneof. An owner
+        // inside an unknown length-delimited field isn't a top-level owner.
+        let marker = [0x6a, 0];
+        writer
+            .append(&[encoded.as_slice(), &marker].concat())
+            .unwrap();
+        let nested = [0xaa, 0x01, u8::try_from(encoded.len()).unwrap()];
+        writer
+            .append(&[nested.as_slice(), &encoded].concat())
+            .unwrap();
+
+        // Same field, longer key, following another body.
+        let key = [0x8a, 0x81, 0x00];
+        writer
+            .append(&[marker.as_slice(), &key, &encoded[2..]].concat())
+            .unwrap();
+        writer.flush().unwrap();
+        assert_eq!(owners_from(&path, 0).unwrap().0, [(id.to_string(), owner)]);
     }
 
     #[test]

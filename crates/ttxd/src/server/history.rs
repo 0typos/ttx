@@ -2,12 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tonic::Status;
 use ttx_api::v1::{
-    ListStoreCommandsReply, ListStoreCommandsRequest, SearchStoreReply, StoreRecordings,
+    CommandFilters, ListStoreCommandsReply, ListStoreCommandsRequest, SearchStoreReply,
+    StoreRecordings,
 };
 use ttx_id::Id;
 use ttx_log::tombstone::{is_tombstoned, no_links};
@@ -16,8 +17,8 @@ use ttx_log::unsearchable::Unsearchable;
 use crate::labels::Labels;
 
 use super::{
-    RecordingKey, allowed_keys, canonical_uid, history_child, owners_cached, recording_filter,
-    resolve_store_hit,
+    RecordingKey, allowed_keys, canonical_uid, history_child, matches_kind, owners_cached,
+    recording_filter, resolve_store_hit, run_keys,
 };
 
 /// What root's rules keep out of search in each recording a reply names, read once a reply:
@@ -91,6 +92,35 @@ impl HistoryScope {
             Self::OwnedRecording { uid, id } => Some(vec![format!("owned/{uid}/{id}")]),
         }
     }
+
+    /// A named recording can be authorized directly. A pipes-only query can
+    /// never include an observed terminal, even if it has a sole owner.
+    fn query_keys(
+        self,
+        data: &Path,
+        recording: Option<String>,
+        filters: Option<&CommandFilters>,
+    ) -> Result<Option<Vec<String>>, Status> {
+        if let Self::Owner(uid) = self {
+            let pipes_only = filters
+                .is_some_and(|f| !f.kinds.is_empty() && f.kinds.iter().all(|kind| kind == "pipes"));
+            if let Some(name) = recording {
+                let key = RecordingKey::parse(&name)
+                    .ok_or_else(|| Status::invalid_argument("invalid recording key"))?;
+                let allowed = (!pipes_only || matches!(key, RecordingKey::Run(..)))
+                    && key.owned_by(uid, data)
+                    && recording_available(data, &key.dir(data));
+                return Ok(Some(allowed.then_some(name).into_iter().collect()));
+            }
+            if pipes_only {
+                return Ok(Some(run_keys(data, uid).collect()));
+            }
+            return Ok(self.keys(data));
+        }
+        let mut keys = self.keys(data);
+        restrict_recording(data, &mut keys, recording)?;
+        Ok(keys)
+    }
 }
 
 /// Intersect a request's recording with its already authorized scope.
@@ -121,13 +151,10 @@ fn retain_kinds(data: &Path, keys: &mut Vec<String>, kinds: &[String]) {
     if kinds.is_empty() {
         return;
     }
-    let owners = owners_cached(data);
-    let terminals = data.join("terminals");
+    let owners = LazyLock::new(|| owners_cached(data));
     keys.retain(|key| {
-        RecordingKey::parse(key).is_some_and(|key| {
-            let kind = crate::retention_policy::kind_of(&key.dir(data), &terminals, Some(&owners));
-            kinds.iter().any(|k| k == kind.name())
-        })
+        RecordingKey::parse(key)
+            .is_some_and(|key| matches_kind(data, &key.dir(data), kinds, || &owners))
     });
 }
 
@@ -158,9 +185,8 @@ pub(super) fn search_child(
         filters.validate().map_err(Status::invalid_argument)?;
     }
     let filtered = filters.is_some();
-    let mut keys = scope.keys(data);
-    let requires_root = keys.is_some();
-    restrict_recording(data, &mut keys, recording)?;
+    let requires_root = !matches!(scope, HistoryScope::All);
+    let mut keys = scope.query_keys(data, recording, filters.as_ref())?;
     let window = (started_since_unix_ns, started_before_unix_ns);
     let windowed = window != (None, None);
     if windowed {
@@ -306,8 +332,7 @@ pub(super) fn commands_child(
     }
     let window = (req.started_since_unix_ns, req.started_before_unix_ns);
     let windowed = window != (None, None);
-    let mut keys = scope.keys(data);
-    restrict_recording(data, &mut keys, req.recording.clone())?;
+    let keys = scope.query_keys(data, req.recording.clone(), req.filters.as_ref())?;
     let limit = req.limit.clamp(1, 250);
     let child_request = |keys: Vec<String>, all: bool| ttx_api::v1::SearchChildRequest {
         keys,
@@ -566,11 +591,7 @@ fn list_recordings(
         .filter_map(|key| Some((key.clone(), labels.get(key)?.clone())))
         .collect();
     // Whose each terminal was, by the store's own records of it.
-    let owners = if req.facts {
-        owners_cached(data)
-    } else {
-        Arc::default()
-    };
+    let owners = LazyLock::new(|| owners_cached(data));
     let facts = keys
         .iter()
         .filter(|_| req.facts)
@@ -950,8 +971,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use ttx_api::v1::{
-        CommandFilters, CommandPageBefore, RecordingFacts, SearchChildRequest, StoreCommand,
-        StoreHit,
+        CommandPageBefore, RecordingFacts, SearchChildRequest, StoreCommand, StoreHit,
     };
     use ttx_frame::{Message, v1, v1::frame::Body};
 
@@ -1023,8 +1043,26 @@ exec /bin/cat "$index/reply-next"
         let own = format!("owned/1000/{id}");
         let run = format!("runs/1000/{id}");
         let other = format!("owned/1001/{id}");
-        for recording in [&own, &run, &other] {
+        let other_run = format!("runs/1001/{id}");
+        for recording in [&own, &run, &other, &other_run] {
             std::fs::create_dir_all(data.join(recording)).expect("recording");
+        }
+        let pipes = CommandFilters {
+            kinds: vec!["pipes".into()],
+            ..Default::default()
+        };
+        let query = |recording, filters| {
+            HistoryScope::Owner(1000)
+                .query_keys(data, recording, filters)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(query(None, Some(&pipes)), std::slice::from_ref(&run));
+        for key in [&run, &own] {
+            assert_eq!(query(Some(key.clone()), None), std::slice::from_ref(key));
+        }
+        for key in [other, other_run] {
+            assert!(query(Some(key), None).is_empty());
         }
         assert_eq!(HistoryScope::All.keys(data), None);
         assert_eq!(
@@ -1064,6 +1102,142 @@ exec /bin/cat "$index/reply-next"
                 .code(),
             tonic::Code::InvalidArgument
         );
+    }
+
+    #[test]
+    fn an_unreadable_host_segment_withholds_observed_access_until_repaired() {
+        let store = tempfile::tempdir().unwrap();
+        let data = store.path();
+        let host = data.join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        let id = Id::from_u128(1);
+        std::fs::create_dir_all(data.join("terminals").join(id.to_string())).unwrap();
+        write_segment(
+            &host,
+            id,
+            Body::Owner(v1::Owner {
+                id: id.to_bytes().to_vec(),
+                uids: vec![1000],
+                ..Default::default()
+            }),
+        );
+        let broken = host.join("broken.seg");
+        std::fs::write(&broken, [0; 32]).unwrap();
+        let key = RecordingKey::Observed(id);
+        assert!(!key.owned_by(1000, data));
+        assert_eq!(HistoryScope::Owner(1000).keys(data), Some(Vec::new()));
+
+        std::fs::remove_file(broken).unwrap();
+        assert!(key.owned_by(1000, data));
+    }
+
+    #[test]
+    fn conflicting_owners_in_separate_segments_never_authorize_a_recording() {
+        let store = tempfile::tempdir().unwrap();
+        let data = store.path();
+        let host = data.join("host/boot");
+        std::fs::create_dir_all(&host).unwrap();
+        let id = Id::from_u128(1);
+        std::fs::create_dir_all(data.join("terminals").join(id.to_string())).unwrap();
+        for n in (1..=12).rev() {
+            write_segment(
+                &host,
+                Id::from_u128(n),
+                Body::Owner(v1::Owner {
+                    id: id.to_bytes().to_vec(),
+                    uids: vec![if n == 7 { 1001 } else { 1000 }],
+                    proxy_pid: n as u32,
+                    ..Default::default()
+                }),
+            );
+        }
+        let owners = owners_cached(data);
+        let proxies: Vec<_> = owners[&id.to_string()]
+            .iter()
+            .map(|o| o.proxy_pid)
+            .collect();
+        assert_eq!(proxies, (1..=12).collect::<Vec<_>>());
+        for recording in [None, Some(id.to_string())] {
+            assert_eq!(
+                HistoryScope::Owner(1000)
+                    .query_keys(data, recording, None)
+                    .unwrap(),
+                Some(vec![])
+            );
+        }
+    }
+
+    #[test]
+    fn only_distinguishing_observed_shells_from_ptys_reads_the_host_log_for_kind() {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+
+        let store = tempfile::tempdir().unwrap();
+        let data = store.path();
+        let host = data.join("host");
+        std::fs::create_dir(&host).unwrap();
+        let id = Id::from_u128(1);
+        let observed = id.to_string();
+        let run = format!("runs/1000/{id}");
+        let shell = format!("owned/1000/{id}");
+        for key in [&observed, &run, &shell] {
+            let dir = RecordingKey::parse(key).unwrap().dir(data);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("one.seg"), [0; 16]).unwrap();
+        }
+        write_segment(
+            &host,
+            id,
+            Body::Owner(v1::Owner {
+                id: id.to_bytes().to_vec(),
+                uids: vec![1000],
+                proxy_pid: 42,
+                ..Default::default()
+            }),
+        );
+        let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(&watch, &host, WatchFlags::OPEN).unwrap();
+        let check = |kinds: &[&str], key: &str| {
+            let filters = CommandFilters {
+                kinds: kinds.iter().map(|s| s.to_string()).collect(),
+                smaller_than_bytes: Some(17),
+                ..Default::default()
+            };
+            let mut keys = vec![key.to_string()];
+            retain_kinds(data, &mut keys, &filters.kinds);
+            let matches = recording_filter(data, &filters)(key);
+            assert_eq!(matches, !keys.is_empty());
+            matches
+        };
+        assert!(check(&["pipes"], &run));
+        assert!(check(&["shells"], &shell));
+        assert!(!check(&["ptys"], &run));
+        assert!(check(&[], &observed));
+        assert!(check(&["ptys", "shells"], &observed));
+        assert!(!check(&["pipes"], &observed));
+        let pipes = CommandFilters {
+            kinds: vec!["pipes".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            HistoryScope::Owner(1000)
+                .query_keys(data, None, Some(&pipes))
+                .unwrap(),
+            Some(vec![run])
+        );
+        assert_eq!(
+            HistoryScope::Owner(1000)
+                .query_keys(data, Some(shell.clone()), None)
+                .unwrap(),
+            Some(vec![shell])
+        );
+        assert_eq!(
+            rustix::io::read(&watch, &mut [0u8; 512]),
+            Err(rustix::io::Errno::WOULDBLOCK)
+        );
+
+        assert!(check(&["shells"], &observed));
+        assert!(!check(&["ptys"], &observed));
+        assert!(rustix::io::read(&watch, &mut [0u8; 512]).is_ok());
     }
 
     #[test]

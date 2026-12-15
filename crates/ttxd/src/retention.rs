@@ -113,7 +113,7 @@ pub fn spawn(
                 // Read before the lock, from what the last read left off: the host segments only
                 // grow, and a stale read does no more than keep a copy, or a pty's count, a pass
                 // longer.
-                let owners = crate::server::owners_cached(&data);
+                let owners = crate::server::try_owners_cached(&data);
                 // Compressed before the lock, which capture's mirror waits on too.
                 let sealing = compressor
                     .as_mut()
@@ -169,7 +169,7 @@ pub fn spawn(
                     pack_failed.get_or_insert(format!("count: {e}"));
                 }
                 let mut raw_held = None;
-                match evict(
+                match owners.and_then(|owners| evict(
                     &data,
                     &policy,
                     now,
@@ -177,7 +177,7 @@ pub fn spawn(
                     Some(&health),
                     Some(owners.as_ref()),
                     &packed,
-                ) {
+                )) {
                     Ok(pass) => {
                         notify(&health, &policy, &pass);
                         pack_failed = pack_failed.or(pass.pack_failed);
@@ -620,17 +620,18 @@ fn expire_kept_output(
             continue;
         }
         // A run's directory, for what it has in its pack; else a file.
+        let user = user.path();
         let mut files: Vec<(PathBuf, u64, SystemTime)> = packed
             .runs
             .iter()
-            .filter(|(run, _)| run.parent() == Some(user.path().as_path()))
+            .filter(|(run, _)| run.parent() == Some(user.as_path()))
             .map(|(run, &(bytes, ended_ns))| {
                 let ended = SystemTime::UNIX_EPOCH + Duration::from_nanos(ended_ns);
                 (run.clone(), bytes, ended)
             })
             .collect();
         // A user's directory can go mid-pass, as a run's can.
-        let Ok(runs) = fs::read_dir(user.path()) else {
+        let Ok(runs) = fs::read_dir(user) else {
             continue;
         };
         for run in runs.flatten() {
@@ -639,8 +640,11 @@ fn expire_kept_output(
             };
             files.extend(entries.flatten().filter_map(|e| {
                 let path = e.path();
+                if path.extension()? != piped::EXT {
+                    return None;
+                }
                 let meta = e.metadata().ok()?;
-                (meta.is_file() && path.extension().is_some_and(|x| x == piped::EXT)).then(|| {
+                meta.is_file().then(|| {
                     (
                         path,
                         meta.len(),
@@ -1074,7 +1078,7 @@ fn evict(
     candidates.sort_by_key(|c| c.mtime);
     let mut kept = Vec::with_capacity(candidates.len());
     for c in candidates {
-        let dir = c.dir().to_path_buf();
+        let dir = c.dir();
         // Per-user upload capacity can run out before any store-wide limit.
         // Only reclaim logged, sealed evidence and charge the replacement marker.
         if let Some(user) = dir.parent()
@@ -1098,12 +1102,12 @@ fn evict(
                 continue;
             }
         }
-        let over = run_owner(&dir)
+        let over = run_owner(dir)
             .filter(|_| !c.output)
             .and_then(|uid| per_user.get_mut(&uid))
             .filter(|bytes| policy.runs_cap != 0 && **bytes > policy.runs_cap);
         match over {
-            Some(bytes) if !(c.newest && protect_newest(&dir, &terminals, open)) => {
+            Some(bytes) if !(c.newest && protect_newest(dir, &terminals, open)) => {
                 let why = format!(
                     "retention at {now_ns}: over a user's cap for runs of {} bytes\n",
                     policy.runs_cap
