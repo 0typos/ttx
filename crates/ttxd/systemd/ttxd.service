@@ -35,8 +35,10 @@ ProtectHostname=yes
 ReadOnlyPaths=/sys /proc/sys /proc/sysrq-trigger
 # Let ttxd validate the existing store without systemd changing its owner or mode.
 ReadWritePaths=/sys/fs/bpf /var/lib/ttx
+# RestrictSUIDSGID blocks openat2, required for safe text retention and
+# spool lookup in a proxy's root. Keep executable code out of writable paths.
+NoExecPaths=/var/lib/ttx /run/ttx /sys/fs/bpf
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native

@@ -63,6 +63,13 @@ Before the first start, create the store below if it is absent. An existing
 store must already be trusted, root-owned and mode `0700`. The service uses
 systemd's boot-time bpffs and tracefs mounts.
 
+The recorder needs `openat2` to open text segments without following
+symlinks and to keep spool lookups inside the managed shell's root.
+On this system `RestrictSUIDSGID=yes` blocks that call, so the recorder
+unit keeps the store, runtime directory and BPF mount non-executable
+inside its mount namespace. This leaves set-ID file creation unrestricted
+by that setting. Keep the store private. The dashboard has its own policy.
+
 ```sh
 sudo mkdir -m 0700 /var/lib/ttx
 ```

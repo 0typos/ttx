@@ -79,6 +79,8 @@ for scenario in "${scenarios[@]}"; do
         mkdir -m 0700 "$guest/var/lib/ttx"
         printf '[Service]\nStandardOutput=append:/run/services.log\n' >"$units/ttxd.service.d/output.conf"
         cp "$units/ttxd.service.d/output.conf" "$units/ttx-dashboard@.service.d/"
+        cc -O1 -Wall -Wextra -Werror -o "$guest/bin/paths" "$here/paths.c"
+        printf '[Service]\nExecStartPre=/bin/paths\n' >"$units/ttxd.service.d/paths.conf"
         cp "$here/services.sh" "$guest/init"
     else
         cat "$here/prelude.sh" "$here/$scenario.sh" >"$root/init"
