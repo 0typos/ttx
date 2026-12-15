@@ -28,6 +28,26 @@ function page(names, overrides = {}) {
 
 const item = { recording: "session", id: "018c256f-0000-7567-8201-410123458920", started_ns: "9000000000" };
 
+test("the recovery report preserves a crash bound and the journal covers the whole interval", () => {
+  const p = page("recoveryTimes investigate");
+  const crash = {
+    kind: "unclean-start",
+    message: "Recorder stopped unexpectedly. Last confirmed at 2026-12-15T01:00:00.000Z. Ready at 2026-12-15T02:00:00.000Z. Recorder offline for at most 60 min 0 s. Ready 4.000 s after boot.",
+  };
+  const times = p.recoveryTimes(crash);
+  assert.equal(times.label, "Last confirmed");
+  assert.equal(times.duration, "at most 60 min 0 s");
+  assert.equal(times.note, "Ready 4.000 s after boot.");
+  const button = {};
+  p.investigate(button, {}, times.ready, times);
+  assert.ok(button.title.includes(`--since @${times.from / 1000 - 300}`));
+  assert.equal(p.recoveryTimes({ ...crash, message: "Previous time unknown." }), null);
+  assert.equal(p.recoveryTimes({
+    kind: "recorder-restarted",
+    message: "Stopped at 2026-12-15T01:00:00.000Z. Ready at 2026-12-15T01:00:00.115Z. Recorder offline for 0.115 s.",
+  }).duration, "0.115 s");
+});
+
 test("a tail beginning at an event boundary still has the preceding grapheme context", async () => {
   const cast = [{}, [0, "o", "a".repeat(65535) + "e"], [1, "o", "\u0301abc"]];
   const p = page("castEvents", {

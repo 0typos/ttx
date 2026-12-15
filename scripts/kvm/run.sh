@@ -18,6 +18,7 @@ root=$work/root
 mkdir -p "$root"/{bin,lib64,dev,proc,sys,run,tmp,var}
 # A program and the libraries it loads, the loader at the path the program names.
 install_program() {
+    local root=${2:-$root}
     cp "$1" "$root/bin/"
     ldd "$1" | while read -r name arrow path _; do
         if [[ "$arrow" == "=>" && -f "$path" ]]; then
@@ -46,14 +47,53 @@ cc -O1 -shared -fPIC -o "$root/lib64/libttx-stall.so" "$here/stall.c"
 failed=0
 for scenario in "${scenarios[@]}"; do
     [[ -r "$here/$scenario.sh" ]] || { echo "no scenario $scenario" >&2; exit 2; }
-    cat "$here/prelude.sh" "$here/$scenario.sh" >"$root/init"
-    chmod +x "$root/init"
-    (cd "$root" && find . -print0 | cpio --quiet --null -o -H newc | gzip -1) >"$work/initramfs.gz"
+    boots=1
+    disk=()
+    guest=$root
+    if [[ $scenario == services ]]; then
+        boots=2
+        guest=$(mktemp -d "$work/services.XXXXXX")
+        cp -a "$root/." "$guest/"
+        truncate -s 128M "$work/state"
+        disk=(-drive "file=$work/state,format=raw,if=virtio")
+        for tool in systemctl ip tar sync jq curl; do install_program "$(command -v "$tool")" "$guest"; done
+        units=$guest/etc/systemd/system
+        mkdir -p "$units" "$guest"/{etc/ttx,usr/lib/systemd,usr/local/bin,var/tmp,var/lib}
+        for tool in systemd systemd-executor; do
+            install_program "/usr/lib/systemd/$tool" "$guest"
+            mv "$guest/bin/$tool" "$guest/usr/lib/systemd/"
+        done
+        mv "$guest"/bin/ttx{,d} "$guest/usr/local/bin/"
+        cp /usr/lib/systemd/system/{basic,sysinit,multi-user,local-fs,sockets,paths,timers,slices,swap}.target "$units/"
+        cp /usr/lib/systemd/system/sys-kernel-tracing.mount "$units/"
+        cp "$repo"/crates/ttxd/systemd/*.service "$units/"
+        echo 'NAME=TTX' >"$guest/etc/os-release"
+        echo 'root:x:0:0:root:/:/bin/bash' >"$guest/etc/passwd"
+        echo 'root:x:0:' >"$guest/etc/group"
+        echo 'TTX_DASHBOARD_ORIGIN=https://ttx.example.com' >"$guest/etc/ttx/dashboard-18792.conf"
+        systemctl --root="$guest" --no-reload --quiet enable ttxd.service ttx-dashboard@18792.service
+        ln -s ../bin "$guest/usr/bin"
+        ln -s ../check.service "$units/multi-user.target.wants/check.service"
+        cp -L /usr/lib64/libseccomp.so.2 "$guest/lib64/"
+        mkdir -p "$units/ttxd.service.d" "$units/ttx-dashboard@.service.d"
+        mkdir -m 0700 "$guest/var/lib/ttx"
+        printf '[Service]\nStandardOutput=append:/run/services.log\n' >"$units/ttxd.service.d/output.conf"
+        cp "$units/ttxd.service.d/output.conf" "$units/ttx-dashboard@.service.d/"
+        cp "$here/services.sh" "$guest/init"
+    else
+        cat "$here/prelude.sh" "$here/$scenario.sh" >"$root/init"
+    fi
+    chmod +x "$guest/init"
+    (cd "$guest" && find . -print0 | cpio --quiet --owner=0:0 --null -o -H newc | gzip -1) >"$work/initramfs.gz"
     # TTX_KVM_CPUS pins the guest to host CPUs (a bench's numbers are steadier).
-    timeout "${TTX_KVM_TIMEOUT:-120}" ${TTX_KVM_CPUS:+taskset -c "$TTX_KVM_CPUS"} qemu-system-x86_64 -enable-kvm -cpu host -m 1536 -smp 4 -nodefaults \
-        -serial stdio -display none -nic none -no-reboot -kernel "$kernel" \
-        -initrd "$work/initramfs.gz" -append 'console=ttyS0 quiet panic=-1' \
-        </dev/null >"$work/$scenario.log" 2>&1 || true
+    : >"$work/$scenario.log"
+    for ((boot=1; boot<=boots; boot++)); do
+        timeout "${TTX_KVM_TIMEOUT:-120}" ${TTX_KVM_CPUS:+taskset -c "$TTX_KVM_CPUS"} qemu-system-x86_64 -enable-kvm -cpu host -m 1536 -smp 4 -nodefaults \
+            -serial stdio -display none -nic none -no-reboot -kernel "$kernel" "${disk[@]}" \
+            -initrd "$work/initramfs.gz" -append "console=ttyS0 quiet panic=-1 ttx_boot=$boot" \
+            </dev/null >>"$work/$scenario.log" 2>&1 || true
+        if ((boot < boots)) && ! grep -aq 'TTX-REBOOT' "$work/$scenario.log"; then break; fi
+    done
     grep -a '^TTX-BENCH' "$work/$scenario.log" || true
     [[ -z ${TTX_KVM_KEEP:-} ]] || cp "$work/$scenario.log" "$TTX_KVM_KEEP/"
     if grep -aq 'TTX-CONTROL-OK' "$work/$scenario.log" && grep -aq 'TTX-GUEST-EXIT=0' "$work/$scenario.log"; then

@@ -381,6 +381,18 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     // taken a release off the ring without its frame reaching the disk.
     let clean_file = data_dir.join(CLEAN_STOP);
     let clean = read_counters(&clean_file);
+    let heartbeat = data_dir.join("recorder-alive");
+    let previous = if clean.is_some() {
+        &clean_file
+    } else {
+        &heartbeat
+    };
+    let last_seen = fs::symlink_metadata(previous)
+        .ok()
+        .filter(|m| m.is_file())
+        .and_then(|m| m.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|age| u64::try_from(age.as_nanos()).ok());
     match std::fs::remove_file(&clean_file) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(e).with_context(|| format!("remove {}", clean_file.display()));
@@ -395,7 +407,6 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             &receipt_file,
             &data_dir,
             &mut store,
-            &health,
         )?;
     }
     program::set_ttx(opts.indexer.clone().or_else(indexer::default_binary));
@@ -641,8 +652,33 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     stored(&mut store, |s| s.reopen_spans(&held, &mut totals))
         .context("reopen the spans of held processes")?;
 
+    // Report only once the replacement can drain events. The old marker is
+    // evidence about the previous process, never a reason to refuse a start.
+    if had_store {
+        health.restarted(
+            clean.is_some(),
+            last_seen,
+            health::unix_ns(),
+            clock_ns(libc::CLOCK_BOOTTIME),
+            took_over,
+        );
+    }
+    let heartbeat = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .mode(0o600)
+        .open(heartbeat)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now())?;
+            Ok(file)
+        })
+        .inspect_err(|e| eprintln!("ttxd: recorder check-in unavailable: {e}"))
+        .ok();
     let mut daemon = Daemon {
         evidence: Evidence {
+            heartbeat,
             storage,
             boot: boot_id,
             object: format!(
@@ -844,14 +880,12 @@ fn raise_fd_limit() {
     }
 }
 
-/// Close the recordings an unclean stop left open, with what its receipts show was lost, and
-/// say so. Returns the pinned byte map's id and the output loss counted against it.
+/// Close recordings after a crash. Return the pinned byte map's id and the loss counted against it.
 fn end_unclean_run(
     pin_dir: Option<&Path>,
     receipt_file: &Path,
     data_dir: &Path,
     store: &mut Store,
-    health: &health::Health,
 ) -> anyhow::Result<Option<(u32, u64)>> {
     let mut loss = recover_receipts(pin_dir, receipt_file, data_dir)?;
     // Written and on record, not acknowledged: the drain passes over them.
@@ -860,13 +894,7 @@ fn end_unclean_run(
     let mut counted = loss.kernel.map(|k| k.1);
     stored(store, |s| s.end_unclean(loss).map(|last| counted = last))
         .context("close recordings after an unclean stop")?;
-    let recovered_kernel = map_id.zip(counted);
-    health.emit(
-        "unclean-start",
-        1,
-        "ttxd did not stop cleanly last time: what it missed meanwhile shows as gaps",
-    );
-    Ok(recovered_kernel)
+    Ok(map_id.zip(counted))
 }
 
 /// The byte, metadata, and output drop counts this run continues from (see [`seed_drops`]).
@@ -987,6 +1015,7 @@ struct Daemon {
 
 /// Sampling stays off the hot drain path. Never block capture on a status reader.
 struct Evidence {
+    heartbeat: Option<File>,
     storage: Arc<Mutex<ttx_api::v1::StorageStatus>>,
     boot: String,
     object: String,
@@ -1052,6 +1081,13 @@ impl Evidence {
             return;
         }
         self.sampled = Instant::now();
+        // The drop checkpoint can stay unchanged for days. Refresh only
+        // metadata at the existing ten-second cadence, without another fsync.
+        if !run.store.in_outage()
+            && let Some(file) = &self.heartbeat
+        {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
         let next = Sample::read(&run.cap, &run.totals);
         let Ok(mut storage) = self.storage.try_lock() else {
             return;
@@ -2413,12 +2449,17 @@ fn write_byte(
 
 /// `CLOCK_MONOTONIC` now, as `bpf_ktime_get_ns` stamps events.
 fn monotonic_ns() -> u64 {
+    clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+/// Kernel time in nanoseconds. Only the boot clock includes suspended time.
+fn clock_ns(clock: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: clock_gettime writes the timespec it is given.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    unsafe { libc::clock_gettime(clock, &mut ts) };
     u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
 }
 

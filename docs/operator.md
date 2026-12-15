@@ -104,7 +104,8 @@ Installing the binaries and unit places files on disk. Enabling and
 starting the unit runs host-wide capture. The daemon also starts an
 adjacent `ttx` as the indexer when available, unless started with
 `--no-indexer`. Managed recording begins when you invoke `ttx shell`.
-The dashboard starts separately with `ttx dashboard serve`. Typing into
+The dashboard starts separately with `ttx dashboard serve` or its
+[system service](#start-the-dashboard-at-boot). Typing into
 observed terminals requires `sudo ttx capture level --input on` (or `ttxd
 --allow-input` at first start) and terminal-specific approval.
 
@@ -313,11 +314,12 @@ sudo systemctl start ttxd.service
 ttx list
 ```
 
-From a committed checkout, `just deploy` does this in one step: it builds both
-binaries, installs them with `sudo`, restarts the daemon with the flags it ran
-with (`TTXD_EXTRA` adds more) and a `ttx-dashboard-*` unit on its own port
-(`DASHBOARD_EXTRA` adds flags to it; both take flags without a value),
-and puts the old binaries back if either does not come up. The old ones are
+From a committed checkout, `just deploy` builds both binaries, installs them
+with `sudo`, restarts the running recorder and dashboard, and puts the old
+binaries back if either fails its checks. Installed services keep their
+unit files and configuration. Update those separately. For transient units
+only, `TTXD_EXTRA` and `DASHBOARD_EXTRA` add flags without values to the
+existing command lines. The old binaries are
 kept under `/usr/local/libexec/ttx/<commit>-<time>/`. A daemon from before
 `/etc/ttx/ttxd.toml` ignores the file, so a rollback to one runs on its
 flags and defaults alone.
@@ -1035,6 +1037,32 @@ approved by root on this host. Anyone the proxy admits can, however, use up
 the sign-in and live-update slots and keep others out, so admit only
 networks you trust.
 
+#### Start the dashboard at boot
+
+For a dashboard behind a proxy, install the template alongside `ttxd.service`.
+Use your existing origin and port. Each port has its own root-owned configuration.
+Stop any temporary dashboard on that port before starting the service.
+
+```bash
+set -euo pipefail
+sudo install -m 0644 crates/ttxd/systemd/ttx-dashboard@.service /etc/systemd/system/
+sudo install -d -m 0755 /etc/ttx
+printf '%s\n' 'TTX_DASHBOARD_ORIGIN=https://ttx.example.com' | sudo tee /etc/ttx/dashboard-18792.conf
+sudo systemctl daemon-reload
+sudo systemctl enable --now ttx-dashboard@18792.service
+systemctl is-active ttxd.service ttx-dashboard@18792.service
+```
+
+Keep the origin unchanged to reuse its passkeys, sessions and event log.
+If this dashboard already accepts synced passkeys, preserve that choice with
+`TTX_DASHBOARD_FLAGS=--allow-synced-keys` in the same file. Both services
+restart on failure. The dashboard can serve the saved log while the recorder
+is unavailable and reconnects when it returns.
+
+The disposable test `just kvm-acceptance services` boots both units, kills
+both processes, verifies fresh terminal output and the crash report, then
+boots again with the same store and checks capture and event history.
+
 The dashboard shows active terminals, recent indexed commands and capture
 notices, effective retention targets, and storage measurements. Open
 **Daemon startup options** to see the configured capture pins, indexer, and
@@ -1354,6 +1382,16 @@ Dashboard activity includes CLI passkey and sign-in revocations. For other
 changes made outside the dashboard, consult the daemon journal.
 A temporary loopback dashboard keeps both logs in memory. A gap warning means the daemon no
 longer held every report since the dashboard last connected.
+
+On recovery the recorder reports its ready time and the interval since
+its last clean stop. A clean restart is routine. An unexpected stop is an
+issue to review. The last successful check-in (normally every ten seconds)
+gives an upper bound on the interruption after a crash. If the timestamp
+is missing or the wall clock moved behind it, the duration is unknown.
+When the interval crosses a boot, the report also shows the time from boot
+to readiness. Time offline can include a powered-off host, and pinned
+hooks can buffer events during a restart. Check individual recordings for
+actual gaps.
 
 Above an open terminal's commands, **All output** reads a preview
 from the recording, including output outside commands. It opens automatically

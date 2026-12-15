@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -373,15 +373,26 @@ pub fn code_socket(port: u16) -> PathBuf {
     socket_dir(port).join(SOCKET)
 }
 
-/// Delete only the uniquely created private directory and its socket.
+/// The private sign-in socket directory for one bound port.
 pub struct SocketDir(PathBuf);
 
 impl SocketDir {
     pub fn bind(port: u16) -> io::Result<(Self, UnixListener)> {
         let directory = socket_dir(port);
-        // The caller holds the port, so a directory left by a killed launcher has no owner.
-        clear(&directory);
-        DirBuilder::new().mode(0o700).create(&directory)?;
+        // The caller holds the port. A managed runtime directory is a
+        // writable mount under ProtectSystem=strict and cannot be replaced.
+        if std::env::var_os("RUNTIME_DIRECTORY").as_deref() == Some(directory.as_os_str()) {
+            let meta = fs::symlink_metadata(&directory)?;
+            if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o077 != 0 {
+                return Err(io::Error::other(
+                    "dashboard runtime directory is not private to root",
+                ));
+            }
+            let _ = fs::remove_file(directory.join(SOCKET));
+        } else {
+            clear(&directory);
+            DirBuilder::new().mode(0o700).create(&directory)?;
+        }
         let owned = Self(directory);
         let socket = UnixListener::bind(owned.0.join(SOCKET))?;
         Ok((owned, socket))

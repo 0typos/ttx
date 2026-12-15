@@ -4,6 +4,7 @@
 use std::io::Write;
 
 use serde_json::{Map, Value, json};
+pub(crate) use ttx_api::rfc3339;
 
 /// The object `schema` names: `schema` first, then `body`'s fields.
 pub(crate) fn object(schema: &str, body: Value) -> Value {
@@ -123,29 +124,6 @@ pub(crate) fn time(unix_ns: u64) -> Value {
     } else {
         rfc3339(unix_ns).into()
     }
-}
-
-/// RFC 3339 UTC to the nanosecond: `2026-11-25T22:33:11.123456789Z`.
-pub(crate) fn rfc3339(unix_ns: u64) -> String {
-    let secs = unix_ns / 1_000_000_000;
-    let nanos = unix_ns % 1_000_000_000;
-    let (days, rem) = (secs / 86_400, secs % 86_400);
-    // Howard Hinnant's civil_from_days, for days since 1970-01-01 (never negative here).
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z % 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{nanos:09}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
 }
 
 /// An id's UUID text, null unless it is 16 bytes.

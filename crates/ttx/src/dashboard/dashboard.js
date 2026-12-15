@@ -453,9 +453,12 @@ const noticeKinds = {
   "retention-age-unindexed": { title: "Age limits need the history indexer", target: "usage",
     means: "Most recordings cannot expire by age until their text is indexed.",
     act: "Check the history indexer setting below. Enable indexing or review the configured maximum ages." },
-  "unclean-start": { title: "The recorder restarted after an unexpected stop",
-    means: "Recordings in progress may have gaps between the stop and restart.",
-    act: "If the restart was unexpected, check the daemon journal just before this report." },
+  "recorder-restarted": { routine: true, title: "Recorder restarted after a clean stop",
+    means: "The recorder is back online. The interval can include time the host was powered off.",
+    act: "For an unexpected delay, check when ttxd started in the system journal." },
+  "unclean-start": { title: "Recorder recovered after an unexpected stop",
+    means: "The last check-in can precede the crash. An interruption does not establish how much output was lost.",
+    act: "Check the journal for ttxd exits and host reboots. Look for gap markers in recordings from this interval." },
   "indexer": { title: "The search indexer stopped",
     means: "New commands may take longer to appear in search. Recording can continue while the indexer restarts.",
     act: "The recorder retries automatically. If this repeats, check the exit reason in the journal and the indexer path below." },
@@ -508,7 +511,26 @@ function issueTitle(known, items) {
   return `${total.toLocaleString()} ${known.unit}${total === 1n ? "" : "s"} missed`;
 }
 
-function investigate(control, { target }, time) {
+// Older recorders and unavailable timestamps still show the original report.
+function recoveryTimes(report) {
+  const crash = report.kind === "unclean-start";
+  if (!crash && report.kind !== "recorder-restarted") return null;
+  const times = /(?:Stopped|Last confirmed) at (\S+)\. Ready at (\S+)\. Recorder offline for (.+?)\.(?: |$)(.*)$/.exec(report.message);
+  if (!times) return null;
+  const from = Date.parse(times[1]), ready = Date.parse(times[2]);
+  if (!Number.isFinite(from) || !Number.isFinite(ready) || ready < from) return null;
+  return { from, ready, label: crash ? "Last confirmed" : "Stopped", duration: times[3], note: times[4] };
+}
+
+// A fast restart can start and finish in the same second.
+function recoveryStamp(ms) {
+  return new Date(ms).toLocaleString(undefined, {
+    year: "numeric", month: "numeric", day: "numeric", hour: "numeric",
+    minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3,
+  });
+}
+
+function investigate(control, { target }, time, recovery) {
   const panes = { usage: "Review usage and limits", recorded: "Check recording settings" };
   if (target === "evidence") {
     control.textContent = "View capture evidence";
@@ -525,7 +547,8 @@ function investigate(control, { target }, time) {
   } else {
     const at = Math.floor(time / 1000);
     control.textContent = "Copy journal command";
-    control.title = `journalctl -u ttxd --since @${Math.max(0, at - 300)} --until @${at + 60}`;
+    const start = Math.floor((recovery?.from ?? time) / 1000);
+    control.title = `journalctl -u ttxd --since @${Math.max(0, start - 300)} --until @${at + 60}`;
     control.onclick = () => copy(control, control.title);
   }
 }
@@ -536,7 +559,8 @@ function issueRow(items, expanded) {
   const row = byId("notice-row").content.firstElementChild.cloneNode(true);
   row.dataset.kind = kind;
   const title = issueTitle(known, items);
-  row.querySelector("h3").textContent = title;
+  const recovery = recoveryTimes(items[0]);
+  row.querySelector("h3").textContent = recovery ? `${title} · ${recovery.duration}` : title;
   row.querySelector(".notice-impact").textContent = known.means ?? message;
   row.querySelector(".notice-action").textContent = known.act;
   if (["indexer", "storage-recovered", "rules", "retention-failed", "private-quota", "lost"].includes(kind)) {
@@ -546,7 +570,7 @@ function issueRow(items, expanded) {
   const ack = row.querySelector(".ack");
   ack.setAttribute("aria-label", `Acknowledge ${title}`);
   ack.onclick = () => acknowledgeIssues(items);
-  investigate(row.querySelector(".investigate"), known, time_ms);
+  investigate(row.querySelector(".investigate"), known, time_ms, recovery);
   const details = row.querySelector("details");
   details.open = expanded.has(kind);
   const first = items.at(-1).time_ms;
@@ -604,9 +628,11 @@ function eventRow(report) {
   const known = noticeKind(report.kind);
   row.dataset.id = noticeId(report);
   row.querySelector("time").textContent = timestamp(report.time_ms);
+  const recovery = recoveryTimes(report);
   const amount = known.routine && /^(\d+) /.exec(report.message);
   const title = row.querySelector("b");
   title.textContent = report.id ? `${activityTitles[report.kind] ?? report.kind} · ${report.target}` : issueTitle(known, [report]);
+  if (recovery) title.append(` · ${recovery.duration.replace(/(\d) /g, "$1\u00a0")}`);
   if (amount) {
     const single = amount[1] === "1";
     const unit = report.kind.startsWith("retention-output")
@@ -637,12 +663,17 @@ function eventRow(report) {
       action.hidden = true;
     } else {
       const batch = /^\d+ more of the above/.test(report.message) ? "Additional occurrences in the previous minute. " : "";
-      field("Report", report.message, true);
+      if (recovery) {
+        field(recovery.label, recoveryStamp(recovery.from));
+        field("Ready", recoveryStamp(recovery.ready));
+        field("Time offline", recovery.duration);
+        field("Details", recovery.note);
+      } else field("Report", report.message, true);
       field("Impact", batch + (known.means ?? ""));
       field("Next step", known.act);
       field("Source", `${report.kind} · Report #${report.seq}`, true);
       field("Daemon run", report.run, true);
-      investigate(action, known, report.time_ms);
+      investigate(action, known, report.time_ms, recovery);
     }
   };
   return row;

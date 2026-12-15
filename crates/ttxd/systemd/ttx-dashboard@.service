@@ -1,0 +1,49 @@
+[Unit]
+Description=TTX dashboard on loopback port %i
+Wants=ttxd.service
+After=ttxd.service
+StartLimitIntervalSec=120s
+StartLimitBurst=5
+
+[Service]
+Type=exec
+Environment=TTX_DASHBOARD_FLAGS=
+EnvironmentFile=/etc/ttx/dashboard-%i.conf
+ExecStart=/usr/local/bin/ttx dashboard serve --port %i --origin ${TTX_DASHBOARD_ORIGIN} $TTX_DASHBOARD_FLAGS
+Restart=on-failure
+RestartSec=3s
+
+# Only root may mint codes and open the existing per-origin passkey store.
+RuntimeDirectory=ttx-dashboard-%i
+RuntimeDirectoryMode=0700
+StateDirectory=ttx-dashboard
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# Live session details need /proc/<pid> for the terminal's owner.
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

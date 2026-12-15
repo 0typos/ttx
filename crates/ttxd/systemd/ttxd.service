@@ -10,6 +10,8 @@ StartLimitBurst=5
 [Service]
 Type=exec
 ExecStart=/usr/local/bin/ttxd
+# Let the daemon drain and sync before reaping remaining helpers.
+KillMode=mixed
 Restart=on-failure
 RestartSec=2s
 

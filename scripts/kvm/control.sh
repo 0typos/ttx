@@ -162,6 +162,8 @@ ask 0 'pts0 tracked again' ttx capture track pts0
 a 'echo LIT-FIVE'; kept 'LIT-FIVE'
 [[ $(ls $data/terminals | wc -l) == "$recordings" ]] || fail "the resumed terminal began another recording"
 host; grep -qF 'unclean' /tmp/host.txt && fail "a clean stop was recorded as unclean"
+count 'recorder-restarted: Stopped at' 1
+said 'Pinned hooks stayed attached'
 
 ###### A kill, then a start that must not trust what it finds.
 stop KILL
@@ -171,7 +173,8 @@ said 'taking over pinned programs'; said '0 terminals to resume'
 a 'echo LIT-SIX'; kept 'LIT-SIX'; kept 'DOWN-ONE'
 [[ $(ls $data/terminals | wc -l) == $((recordings + 1)) ]] || fail "the killed daemon's recording was resumed"
 count 'unclean daemon stop' 1
-[[ "$(ttx notices 2>&1)" == *"did not stop cleanly"* ]] || true
+count 'unclean-start: Recorder stopped unexpectedly. Last confirmed at' 1
+said 'at most'
 
 ###### Programs pinned by another build are drained, then replaced.
 stop; [[ "$stopped" == 0 ]] || fail "second clean stop exited $stopped"

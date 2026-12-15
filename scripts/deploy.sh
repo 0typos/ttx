@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Root: put the ttx and ttxd in <bin> in place of the running ones, labelled <commit>. The
-# daemon comes back with the flags it ran with, plus any in TTXD_EXTRA; a dashboard running as
-# a ttx-dashboard-* unit comes back on its own port and origin, plus any flags in DASHBOARD_EXTRA.
+# temporary daemon keeps its flags (plus TTXD_EXTRA). A temporary dashboard keeps its own
+# port and origin, plus any flags in DASHBOARD_EXTRA.
+# Installed services always restart with their unit configuration.
 # Roll back the whole set if any check fails. Schema upgrades need a separate migration plan.
 set -euo pipefail
 bin=$1
@@ -22,6 +23,10 @@ for arg in "${extra[@]}"; do
 done
 transient=false
 [[ $(systemctl show ttxd -p FragmentPath --value) == /run/systemd/transient/* ]] && transient=true
+if ! $transient && [[ -n ${TTXD_EXTRA:-} ]]; then
+    echo "set recorder flags in the installed service or configuration" >&2
+    exit 1
+fi
 # Caps as numbers: the ttx being replaced may print them as decimal strings (before ttx.store.status/1).
 shape='{data_dir, raw_cap_bytes: (.raw_cap_bytes | tonumber), text_cap_bytes: (.text_cap_bytes | tonumber), pin_dir, relay_commands}'
 # The installed ttx may predate `store status --json`: before it, `store status` printed
@@ -50,8 +55,13 @@ PY
 }
 target=$("$bin/ttx" __indexd --schema-version)
 [[ $target =~ ^[1-9][0-9]*$ && $(schema) == "$target" ]] || { echo "index needs a separate migration and backup" >&2; exit 1; }
-prior_unit=$(systemctl list-units --type=service --state=active --no-legend --plain 'ttx-dashboard-*' | awk '{print $1}')
+prior_unit=$(systemctl list-units --type=service --state=active --no-legend --plain 'ttx-dashboard-*' 'ttx-dashboard@*.service' | awk '{print $1}')
 [[ $prior_unit != *$'\n'* ]] || { echo "multiple dashboards active" >&2; exit 1; }
+managed=false
+if [[ -n $prior_unit && $(systemctl show "$prior_unit" -p FragmentPath --value) != /run/systemd/transient/* ]]; then
+    managed=true
+    [[ -z ${DASHBOARD_EXTRA:-} ]] || { echo "set flags in the installed dashboard configuration" >&2; exit 1; }
+fi
 dash_changed=false
 install -d -o root -g root -m 0755 "$dir"
 install -o root -g root -m 0755 "$cli" "$dir/ttx.before"
@@ -70,13 +80,33 @@ start_daemon() {
         systemctl restart ttxd
     fi
 }
+port=18792 origin=""
 if [[ -n $prior_unit ]]; then
     command -v node >/dev/null
     dash_pid=$(systemctl show "$prior_unit" -p MainPID --value)
+    original_dash_pid=$dash_pid
     mapfile -d '' -t dash_args <"/proc/$dash_pid/cmdline"
     dash_args=("${dash_args[@]:1}")
     place "/proc/$dash_pid/exe" "$dir/dashboard.before"
+    for ((i = 0; i < ${#dash_args[@]}; i++)); do
+        [[ ${dash_args[i]} == --port ]] && port=${dash_args[i + 1]}
+        [[ ${dash_args[i]} == --origin ]] && origin=${dash_args[i + 1]}
+    done
 fi
+host=${origin#https://}
+asset() {
+    curl --noproxy '*' --fail --silent --max-time 5 ${host:+-H "Host: $host"} "http://127.0.0.1:$port/$1"
+}
+dashboard_up() {
+    local i
+    for ((i = 0; i < 40; i++)); do
+        if asset "" | grep -F 'id="search-order"' >/dev/null; then
+            return 0
+        fi
+        sleep .25
+    done
+    return 1
+}
 sha256sum "$dir"/*.before >"$dir/before.sha256"
 # Allow for recovery of an existing store before the socket answers.
 up() {
@@ -95,12 +125,18 @@ back() {
     set +e
     place "$dir/ttx.before" "$cli" || echo "CLI restoration failed" >&2
     place "$dir/ttxd.before" "$dest" || echo "daemon binary restoration failed" >&2
+    systemctl reset-failed ttxd 2>/dev/null || true
     if start_daemon "${args_before[@]}" && up; then
         echo "previous daemon restored" >&2
     else
         echo "daemon restoration failed" >&2
     fi
-    if $dash_changed && ! systemctl is-active --quiet "$prior_unit"; then
+    if $managed && { $dash_changed || [[ $(systemctl show "$prior_unit" -p MainPID --value) != "$original_dash_pid" ]]; }; then
+        systemctl reset-failed "$prior_unit" 2>/dev/null || true
+        if ! systemctl restart "$prior_unit" || ! dashboard_up; then
+            echo "dashboard restoration failed" >&2
+        fi
+    elif $dash_changed && ! systemctl is-active --quiet "$prior_unit"; then
         systemd-run --unit="$prior_unit" --collect --service-type=exec "$dir/dashboard.before" "${dash_args[@]}" || echo "dashboard restoration failed" >&2
     fi
 }
@@ -147,14 +183,9 @@ printf 'ttxd %s replaced by %s; capture was down %.1f s\n' "$old" "$new" \
 # The same port and origin, from this build.
 if [[ -z $prior_unit ]]; then
     trap - EXIT
-    echo "no ttx-dashboard-* unit running: dashboard left alone"
+    echo "no dashboard unit running: dashboard left alone"
     exit 0
 fi
-port=18792 origin=""
-for ((i = 0; i < ${#dash_args[@]}; i++)); do
-    [[ ${dash_args[i]} == --port ]] && port=${dash_args[i + 1]}
-    [[ ${dash_args[i]} == --origin ]] && origin=${dash_args[i + 1]}
-done
 # An older ttx served on a bare `ttx dashboard`; this one needs `dashboard serve`.
 new_args=("${dash_args[@]}")
 [[ ${new_args[0]} == dashboard && ${new_args[1]:-} != serve ]] && new_args=(dashboard serve "${new_args[@]:1}")
@@ -162,25 +193,20 @@ read -r -a dash_extra <<<"${DASHBOARD_EXTRA:-}"
 for arg in "${dash_extra[@]}"; do
     [[ " ${new_args[*]} " == *" $arg "* ]] || new_args+=("$arg")
 done
-unit=ttx-dashboard-${dir##*/}
-install -o root -g root -m 0755 "$bin/ttx" "$dir/ttx"
-if command -v restorecon >/dev/null; then restorecon "$dir/ttx"; fi
-dash_changed=true
-systemctl stop "$prior_unit"
-systemd-run --unit="$unit" --collect --service-type=exec "$dir/ttx" "${new_args[@]}"
-host=${origin#https://}
-asset() {
-    curl --noproxy '*' --fail --silent --max-time 5 ${host:+-H "Host: $host"} "http://127.0.0.1:$port/$1"
-}
-ok=""
-for ((i = 0; i < 40; i++)); do
-    if asset "" | grep -F 'id="search-order"' >/dev/null; then
-        ok=1
-        break
-    fi
-    sleep .25
-done
-test -n "$ok"
+if $managed; then
+    unit=$prior_unit
+    dash_changed=true
+    systemctl restart "$unit"
+else
+    unit=ttx-dashboard-${dir##*/}
+    install -o root -g root -m 0755 "$bin/ttx" "$dir/ttx"
+    if command -v restorecon >/dev/null; then restorecon "$dir/ttx"; fi
+    dash_changed=true
+    systemctl stop "$prior_unit"
+    systemd-run --unit="$unit" --collect --service-type=exec "$dir/ttx" "${new_args[@]}"
+    sha256sum "$dir/ttx" >>"$dir/installed.sha256"
+fi
+dashboard_up
 systemctl is-active --quiet "$unit"
 dash_pid=$(systemctl show "$unit" -p MainPID --value)
 cmp "$cli" "/proc/$dash_pid/exe"
@@ -188,6 +214,5 @@ for file in filters.js widths.js terminal.js dashboard.js; do
     asset "$file" | cmp - "crates/ttx/src/dashboard/$file"
     asset "$file" | node --check
 done
-sha256sum "$dir/ttx" >>"$dir/installed.sha256"
 trap - EXIT
-printf 'dashboard %s replaced by %s on 127.0.0.1:%s\n' "$prior_unit" "$unit" "$port"
+printf 'dashboard %s running on 127.0.0.1:%s\n' "$unit" "$port"

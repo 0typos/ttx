@@ -118,6 +118,9 @@ pub(crate) enum History {
 impl History {
     /// A reconnect uses its cursor. The terminal also skips old notices on a new run.
     fn includes(self, notice: &HealthNotice, first_since: Option<u64>) -> bool {
+        if notice.kind == "recorder-restarted" {
+            return false;
+        }
         match self {
             Self::Desktop => {
                 first_since.is_none_or(|since| notice.unix_ns >= since && notice.kind != "lost")
@@ -226,6 +229,16 @@ pub(crate) fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clean_restart_is_logged_without_interrupting_the_terminal_or_desktop() {
+        let n = HealthNotice {
+            kind: "recorder-restarted".into(),
+            ..Default::default()
+        };
+        assert!(!History::Desktop.includes(&n, None));
+        assert!(!History::Terminal(0).includes(&n, None));
+    }
 
     #[test]
     fn desktop_replays_missed_notices_while_the_terminal_keeps_its_start_boundary() {

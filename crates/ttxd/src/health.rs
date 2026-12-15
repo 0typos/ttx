@@ -89,6 +89,53 @@ impl Health {
         }
     }
 
+    /// A clean stop timestamps the end. After a crash the last known
+    /// check-in only bounds the interruption, even if hooks stayed attached.
+    pub fn restarted(
+        &self,
+        clean: bool,
+        previous: Option<u64>,
+        ready: u64,
+        uptime: u64,
+        took_over: bool,
+    ) {
+        let kind = if clean {
+            "recorder-restarted"
+        } else {
+            "unclean-start"
+        };
+        let mut text = if let Some(start) = previous.filter(|&t| t > 0 && t <= ready) {
+            let (label, bound) = if clean {
+                ("Stopped", "")
+            } else {
+                ("Last confirmed", "at most ")
+            };
+            let elapsed = ready - start;
+            let mut interval = format!(
+                "{label} at {}. Ready at {}. Recorder offline for {bound}{}.",
+                utc(start),
+                utc(ready),
+                elapsed_text(elapsed),
+            );
+            if uptime > 0 && elapsed > uptime {
+                interval.push_str(&format!(" Ready {} after boot.", elapsed_text(uptime)));
+            }
+            interval
+        } else {
+            format!(
+                "Ready at {}. Previous stop time and duration unknown.",
+                utc(ready)
+            )
+        };
+        if !clean {
+            text.insert_str(0, "Recorder stopped unexpectedly. ");
+        }
+        if took_over {
+            text.push_str(" Pinned hooks stayed attached and may have buffered events.");
+        }
+        self.emit(kind, 1, &text);
+    }
+
     /// Where notice markers go from now on; those held go first.
     pub fn record_to(&self, tx: Recorder) {
         let mut r = self
@@ -253,6 +300,25 @@ fn log(lines: &[(String, String)]) {
     }
 }
 
+/// Timestamps in operator notices are UTC to the millisecond.
+fn utc(ns: u64) -> String {
+    let mut text = ttx_api::rfc3339(ns);
+    text.truncate(23);
+    text.push('Z');
+    text
+}
+
+/// Round up so a reported upper bound never understates the interval.
+fn elapsed_text(ns: u64) -> String {
+    let ms = ns.div_ceil(1_000_000);
+    if ms < 60_000 {
+        format!("{}.{:03} s", ms / 1000, ms % 1000)
+    } else {
+        let secs = ms.div_ceil(1000);
+        format!("{} min {} s", secs / 60, secs % 60)
+    }
+}
+
 pub fn unix_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -265,6 +331,49 @@ mod tests {
 
     fn texts(h: &Health) -> Vec<String> {
         h.after(0).0.into_iter().map(|n| n.text).collect()
+    }
+
+    #[test]
+    fn a_restart_across_boot_separates_total_downtime_from_startup_delay() {
+        let h = Health::new("new".into());
+        h.restarted(
+            true,
+            Some(1_000_000_000),
+            301_000_000_000,
+            7_000_000_000,
+            false,
+        );
+        let notices = h.after(0).0;
+        assert_eq!(notices[0].kind, "recorder-restarted");
+        assert_eq!(
+            notices[0].text,
+            "Stopped at 1970-01-01T00:00:01.000Z. Ready at 1970-01-01T00:05:01.000Z. Recorder offline for 5 min 0 s. Ready 7.000 s after boot."
+        );
+    }
+
+    #[test]
+    fn a_crash_only_bounds_the_gap_and_never_claims_lost_output() {
+        let h = Health::new("new".into());
+        h.restarted(
+            false,
+            Some(1_000_000_000),
+            4_000_000_001,
+            5_000_000_000,
+            true,
+        );
+        let notices = h.after(0).0;
+        assert_eq!(notices[0].kind, "unclean-start");
+        assert!(notices[0].text.contains("at most 3.001 s. Pinned hooks"));
+        assert!(!notices[0].text.contains("after boot"));
+    }
+
+    #[test]
+    fn a_missing_or_future_check_in_cannot_establish_duration() {
+        for previous in [None, Some(500)] {
+            let h = Health::new("new".into());
+            h.restarted(false, previous, 400, 100, false);
+            assert!(texts(&h)[0].contains("duration unknown"));
+        }
     }
 
     #[test]
