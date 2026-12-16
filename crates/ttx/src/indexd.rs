@@ -14,7 +14,7 @@
 //! what leaves no bytes behind (assertions, releases, expiry of derived
 //! text). A waiting indexer does no work, and a pass the kernel brought
 //! on visits only the recordings it named. A burst is one larger pass, and
-//! each pass is followed by a rest ten times its length.
+//! repeated work is paced separately from the one-time startup scan.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -37,10 +37,7 @@ use crate::textlog::TextLog;
 
 /// The longest wait between passes, when no recording has grown.
 const EVERY: Duration = Duration::from_secs(60);
-/// The shortest wait between passes, however busy the terminals are. A
-/// slow pass waits ten times its own length instead, so a chatty terminal
-/// costs the indexer a tenth of a core at most. Only the minute's own
-/// sweep, when it took under six seconds, is followed by this short wait.
+/// The shortest wait between passes, however busy the terminals are.
 const SOONEST: Duration = Duration::from_millis(100);
 /// How often a waiting indexer looks for growth when the kernel cannot tell it.
 const LOOK: Duration = Duration::from_secs(1);
@@ -75,6 +72,22 @@ struct Open {
     indexed_prefix: Option<ttx_index::LivePrefix>,
 }
 
+/// Time until we can take a change, and until another full scan is due.
+/// A cold start may take minutes. Its cost says nothing about a warm pass.
+/// Pace a scheduled sweep against the next sweep, leaving the watch free
+/// to deliver just the recordings that changed while we were scanning.
+fn pauses(elapsed: Duration, startup: bool, scheduled: bool) -> (Duration, Duration) {
+    if startup {
+        return (SOONEST, EVERY);
+    }
+    let cost = elapsed * 10;
+    if scheduled {
+        (SOONEST, EVERY.max(cost).saturating_sub(elapsed))
+    } else {
+        (cost.clamp(SOONEST, EVERY), EVERY.saturating_sub(elapsed))
+    }
+}
+
 pub fn run(args: &[String]) -> anyhow::Result<()> {
     if args == ["--schema-version"] {
         println!("{}", ttx_index::SCHEMA_VERSION);
@@ -99,7 +112,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let mut told = false;
     // The recordings the next pass visits; `None` is every one.
     let mut dirty: Option<HashSet<PathBuf>> = None;
-    let mut full = Instant::now();
+    let mut next_sweep = Instant::now();
+    let mut startup = true;
     // The minute's own visit to everything, which no burst of terminals brought on.
     let mut sweep = false;
     // What the file says already, so a restart that changed nothing wakes nobody.
@@ -116,7 +130,6 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         let started = Instant::now();
         if dirty.is_none() {
             notify(index_notice::BEGIN);
-            full = started;
         }
         // Watched or measured first, so bytes that land during the pass bring the next one.
         let covered = watch.as_mut().is_some_and(|watch| match &dirty {
@@ -128,7 +141,6 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         if !covered {
             if dirty.take().is_some() {
                 notify(index_notice::BEGIN);
-                full = started;
             }
             // No watch to say a file changed under an unchanged directory.
             settled.clear();
@@ -163,29 +175,26 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             head = Some(now);
         }
         let waiting = Instant::now();
-        // The sweep comes once a minute whatever the load, so a quick one earns no
-        // long rest: a command typed during it should not wait ten times its length.
-        let took = started.elapsed() * 10;
-        let quick = took <= EVERY;
-        let rest = if std::mem::take(&mut sweep) && quick {
-            SOONEST
-        } else {
-            SOONEST.max(took)
-        };
+        let (rest, delay) = pauses(waiting.duration_since(started), startup, sweep && covered);
+        if dirty.is_none() {
+            next_sweep = waiting + delay;
+        }
+        startup = false;
+        sweep = false;
         std::thread::sleep(rest);
         dirty = None;
         match &mut watch {
             Some(watch) if covered => {
                 // What leaves no bytes in a recording is found by visiting them all,
-                // every minute however busy the terminals are.
-                let wait = EVERY.saturating_sub(full.elapsed());
+                // even when a steady stream of changes keeps us busy.
+                let wait = next_sweep.saturating_duration_since(Instant::now());
                 match watch.wait(wait) {
                     Some(Changed::Some(dirs)) => {
                         // An event is a change, whatever the directory's stamp says.
                         for dir in &dirs {
                             settled.remove(dir);
                         }
-                        if full.elapsed() < EVERY {
+                        if Instant::now() < next_sweep {
                             dirty = Some(dirs);
                         } else {
                             sweep = true;
@@ -1192,6 +1201,19 @@ mod tests {
 
     fn hits(idx: &Index, word: &str) -> usize {
         idx.search(word, 100).expect("search").len()
+    }
+
+    #[test]
+    fn cold_and_periodic_scans_do_not_put_new_recordings_to_sleep() {
+        let cold = Duration::from_secs(67);
+        assert_eq!(pauses(cold, true, false), (SOONEST, EVERY));
+        let (rest, next) = pauses(cold, false, true);
+        assert_eq!(rest, SOONEST);
+        assert_eq!(cold + next, 10 * cold);
+        let quick = Duration::from_millis(200);
+        assert_eq!(pauses(quick, false, true), (SOONEST, EVERY - quick));
+        assert_eq!(pauses(quick, false, false).0, 10 * quick);
+        assert_eq!(pauses(cold, false, false).0, EVERY);
     }
 
     #[test]

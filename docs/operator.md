@@ -1536,10 +1536,12 @@ that shell so the daemon can record its owner. From the checkout, use
 `target/release/ttx list` to see your terminals and start
 `target/release/ttx shell`. Inside that shell, type
 `target/release/ttx search --store --pretty 'a phrase from the build error'`.
-The store index refreshes a fraction of a second after a terminal speaks, and at
-least once a minute. A busy store is indexed in larger passes, each
-followed by a rest ten times its length, so indexing stays near a tenth
-of one core. Use `target/release/ttx index commands --store`
+The first scan can take minutes on a large store. After startup the indexer
+checks for changes after 100 ms. A watched store normally gets a full scan
+every minute. A slow scheduled scan delays the next full scan while changed
+recordings can still be indexed. To limit CPU use, event-driven passes pause
+for ten times their duration, up to one minute.
+Use `target/release/ttx index commands --store`
 for recent derived commands. With `TTX_TOKEN` set, both use the token's
 `r` bit and cover its owned recording.
 
