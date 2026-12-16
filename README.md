@@ -143,6 +143,9 @@ whole recordings last written longer ago than that, and deletes them with `--yes
 `--smaller-than 4K`, `--command 'ls *'` (every command must match), `--no-commands`
 and the rest of search's filters narrow it.
 
+`ttx store compact` previews [lossless compaction of saved pipe output](docs/operator.md#compact-saved-command-output).
+Add `--yes` to share repeated bytes and compress each hourly pack where it saves space.
+
 ## Open the dashboard
 
 ```sh

@@ -54,6 +54,8 @@ service Ttxd {
   // together, each recording streamed back once it is; the summary comes last.
   // A caller that goes away stops it before the next recording is marked.
   rpc PruneRecordings(PruneRecordingsRequest) returns (stream PruneEvent);
+  // Work on one owner's hourly pipe packs. Disconnect to stop between packs.
+  rpc CompactStore(CompactStoreRequest) returns (stream CompactProgress);
   // Reset the store (P77): everything recorded goes at once, with the index, the host's
   // own log and the labels; keys, grants, the machine's id and the daemon's settings stay.
   // The daemon stops as on a signal and starts itself again, emptying the store before it
@@ -1060,6 +1062,27 @@ message PrunedRecording {
   string refused = 4;
   // The ids deleted with it: itself, and a managed recording's observed copy.
   repeated string removed = 5;
+}
+
+message CompactStoreRequest {
+  bool apply = 1; // Default is a read-only preview.
+  optional uint32 owner_uid = 2; // Caller by default. Only root may select another.
+  bool restore = 3; // Recreate v1 packs for downgrade.
+}
+
+// Cumulative. Only a done event means the walk finished. Sizes are SQLite
+// file lengths of eligible packs (committed packs for apply), not disk usage.
+message CompactProgress {
+  uint32 owner_uid = 1;
+  uint64 checked = 2;
+  uint64 changed = 3;
+  uint64 deferred = 4;
+  uint64 failed = 5;
+  uint64 before_bytes = 6;
+  uint64 after_bytes = 7;
+  uint64 workspace_bytes = 8;
+  bool done = 9;
+  string last_error = 10;
 }
 
 message PruneSummary {

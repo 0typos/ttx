@@ -617,6 +617,7 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/send", post(send))
         .route("/api/delete", post(delete))
         .route("/api/prune", post(prune))
+        .route("/api/compact", post(compact))
         .route("/api/reset", post(reset))
         .route("/api/config", get(config).post(apply_config))
         .layer(DefaultBodyLimit::max(4096))
@@ -1803,6 +1804,76 @@ async fn daemon() -> Result<TtxdClient<Channel>, (StatusCode, String)> {
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
 }
 
+/// Only management sign-ins pass the POST middleware. A dashboard runs
+/// as root, so require an explicit numeric owner even for a dry run.
+async fn compact(
+    State(state): State<Arc<Dashboard>>,
+    headers: HeaderMap,
+    Json(form): Json<Value>,
+) -> Response {
+    use axum::body::Body;
+    use futures_util::stream;
+    use std::io;
+
+    let Some(owner) = form["uid"].as_u64().and_then(|uid| u32::try_from(uid).ok()) else {
+        return (StatusCode::BAD_REQUEST, "Choose a numeric owner UID.").into_response();
+    };
+    let apply = form["apply"].as_bool() == Some(true);
+    let request = ttx_api::v1::CompactStoreRequest {
+        owner_uid: Some(owner),
+        apply,
+        restore: false,
+    };
+    let Ok(mut client) = daemon().await else {
+        return (StatusCode::BAD_GATEWAY, "Daemon unavailable").into_response();
+    };
+    let secret = access(&headers).to_vec();
+    if state.scope(&secret) != Some(login::Scope::Manage) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let events =
+        match tokio::time::timeout(Duration::from_secs(5), client.compact_store(request)).await {
+            Ok(Ok(events)) => events.into_inner(),
+            Ok(Err(e)) => return (StatusCode::BAD_GATEWAY, e.message().to_owned()).into_response(),
+            Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
+        };
+    if apply {
+        state
+            .event(
+                &headers,
+                "compact-requested",
+                &format!("Pipe output for UID {owner}"),
+            )
+            .publish(state.store())
+            .await;
+    }
+    let body = stream::try_unfold(events, move |mut events| {
+        let state = Arc::clone(&state);
+        let secret = secret.clone();
+        async move {
+            let Some(p) = tokio::time::timeout(Duration::from_secs(60), events.message())
+                .await
+                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?
+            else {
+                return Ok::<_, io::Error>(None);
+            };
+            if state.scope(&secret) != Some(login::Scope::Manage) {
+                return Err(io::Error::other("dashboard management access ended"));
+            }
+            let update = json!({"checked":p.checked, "changed":p.changed, "deferred":p.deferred,
+                "failed":p.failed, "before":p.before_bytes, "after":p.after_bytes,
+                "workspace":p.workspace_bytes, "done":p.done, "error":p.last_error});
+            Ok(Some((format!("{update}\n"), events)))
+        }
+    });
+    (
+        [(header::CONTENT_TYPE, "application/x-ndjson")],
+        Body::from_stream(body),
+    )
+        .into_response()
+}
+
 async fn retention(
     State(state): State<Arc<Dashboard>>,
     headers: HeaderMap,
@@ -2648,6 +2719,20 @@ mod tests {
                 &monitor,
                 Some("http://127.0.0.1:3000"),
                 StatusCode::FORBIDDEN,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/compact",
+                &monitor,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/compact",
+                &manage,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ),
             // So is how long a key lives.
             (

@@ -1,0 +1,263 @@
+//! Compaction must be invisible to readers, except for disk usage.
+
+use super::tests::{records, run_at};
+use super::*;
+
+fn fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf, Vec<u8>) {
+    let first = run_at(root, 1, 1);
+    let last = run_at(root, 1, 2);
+    let (path, id) = place(&first).unwrap();
+    let db = writer(&path).unwrap();
+    let raw = records(&"file-1\nfile-2\nfile-3\n".repeat(4096));
+    insert(&db, &id, 1, 0, 9, &raw).unwrap();
+    let mut changed = raw.clone();
+    changed[0] = 17;
+    changed[30] = b'9';
+    insert(&db, &place(&last).unwrap().1, 2, 1, 10, &changed).unwrap();
+    insert(&db, &id, 3, 0, 11, &records("tiny")).unwrap();
+    (first, last, path, raw)
+}
+
+fn rewrite(path: &Path, restore: bool) -> Rewrite {
+    Rewrite::prepare(path, true, restore)
+        .unwrap()
+        .expect("eligible")
+}
+
+#[test]
+fn version_two_survives_late_writes_and_round_trips_through_version_one() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b, path, raw) = fixture(root.path());
+    let old = Pack::open(&a).unwrap().unwrap();
+    let before = old.list().unwrap();
+    let totals = live(&path).unwrap();
+    let replay = piped::find(&b, 2, 1);
+    let original = fs::read(&path).unwrap();
+    let preview = Rewrite::prepare(&path, false, false)
+        .unwrap()
+        .unwrap()
+        .sizes();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let change = rewrite(&path, false);
+    assert_eq!(change.sizes(), preview);
+    assert!(preview.1 < preview.0 / 2);
+    change.commit().unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), preview.1);
+    assert_eq!(before, old.list().unwrap());
+    assert_eq!(totals, live(&path).unwrap());
+    assert_eq!(old.find(1, 0), Found::Piped(piped::decode(&raw)));
+    assert_eq!(
+        old.find(3, 0),
+        Found::Piped(piped::decode(&records("tiny")))
+    );
+    assert!(Rewrite::prepare(&path, true, false).unwrap().is_none());
+    let db = writer(&path).unwrap();
+    assert!(
+        db.query_row("SELECT max(refs)>1 FROM content", [], |r| r
+            .get::<_, bool>(0))
+            .unwrap()
+    );
+    insert(&db, &place(&a).unwrap().1, 1, 0, 13, &records("later")).unwrap();
+    assert_eq!(
+        old.find(1, 0),
+        Found::Piped(piped::decode(&records("later")))
+    );
+    assert_eq!(piped::find(&b, 2, 1), replay);
+    expire(&a).unwrap();
+    assert_eq!(old.find(1, 0), Found::Expired);
+    rewrite(&path, true).commit().unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        VERSION
+    );
+    assert_eq!(piped::find(&b, 2, 1), replay);
+    assert_eq!(old.find(3, 0), Found::Expired);
+}
+
+#[test]
+fn obsolete_rewrite_and_busy_reader_cannot_replace_the_pack() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b, path, raw) = fixture(root.path());
+    let change = rewrite(&path, false);
+    remove(&b, None).unwrap();
+    assert_eq!(
+        change.commit().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(piped::find(&b, 2, 1), Found::None);
+    let change = rewrite(&path, false);
+    let db = writer(&path).unwrap();
+    db.execute_batch("BEGIN; SELECT run FROM output").unwrap();
+    assert!(change.commit().is_err());
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(piped::find(&a, 1, 0), Found::Piped(piped::decode(&raw)));
+    assert!(Rewrite::prepare(&path, true, true).unwrap().is_none());
+}
+
+#[test]
+fn removal_and_expiry_collect_only_the_last_reference() {
+    for mode in ["expire", "marker", "replace", "delete"] {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b, path, _) = fixture(root.path());
+        let second = piped::find(&b, 2, 1);
+        let old = Pack::open(&a).unwrap().unwrap();
+        rewrite(&path, false).commit().unwrap();
+        remove(&a, Some(1)).unwrap();
+        assert_eq!(old.find(1, 0), Found::None);
+        assert_eq!(piped::find(&b, 2, 1), second);
+        let db = writer(&path).unwrap();
+        let id = place(&b).unwrap().1;
+        match mode {
+            "expire" => expire(&b).unwrap(),
+            "marker" => {
+                let marker = b.join("2-1.expired");
+                fs::write(&marker, b"expired").unwrap();
+                let meta = fs::metadata(&marker).unwrap();
+                take_markers(&db, &id, &[(2, 1, marker, meta)]).unwrap();
+            }
+            "replace" => insert(&db, &id, 2, 1, 12, &records("later")).unwrap(),
+            _ => remove(&b, None).unwrap(),
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM content", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn missing_or_corrupt_chunks_are_never_expired_or_replayed() {
+    for sql in [
+        "DELETE FROM content",
+        "UPDATE content SET data=x'ff'",
+        "UPDATE output SET records=x'54545832'",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (a, _, path, _) = fixture(root.path());
+        rewrite(&path, false).commit().unwrap();
+        writer(&path).unwrap().execute_batch(sql).unwrap();
+        assert_eq!(piped::find(&a, 1, 0), Found::Unreadable);
+        assert!(Rewrite::prepare(&path, true, true).is_err());
+    }
+}
+
+#[test]
+fn file_gaps_timing_and_distinct_write_boundaries_survive() {
+    use crate::piped::{Kind, encode_into};
+    let root = tempfile::tempdir().unwrap();
+    let (a, _, path, _) = fixture(root.path());
+    let mut raw = Vec::new();
+    encode_into(&mut raw, 1, 0, Kind::Data, &[0xff; 300]);
+    encode_into(&mut raw, 3, 1900, Kind::File, &[0; 3000]);
+    encode_into(&mut raw, 2, 105, Kind::Data, &[1; 400]);
+    encode_into(&mut raw, 4, 5100, Kind::Cut, &[]);
+    insert(
+        &writer(&path).unwrap(),
+        &place(&a).unwrap().1,
+        9,
+        1,
+        4,
+        &raw,
+    )
+    .unwrap();
+    rewrite(&path, false).commit().unwrap();
+    assert_eq!(piped::find(&a, 9, 1), Found::Piped(piped::decode(&raw)));
+}
+
+#[test]
+fn an_unrecognized_column_is_never_discarded() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, _, path, _) = fixture(root.path());
+    writer(&path)
+        .unwrap()
+        .execute_batch("ALTER TABLE output ADD COLUMN more BLOB; UPDATE output SET more=x'1234'")
+        .unwrap();
+    let original = fs::read(&path).unwrap();
+    assert!(Rewrite::prepare(&path, true, false).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn damaged_count_rolls_back_collection_instead_of_losing_a_survivor() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b, path, _) = fixture(root.path());
+    let kept = piped::find(&b, 2, 1);
+    rewrite(&path, false).commit().unwrap();
+    writer(&path)
+        .unwrap()
+        .execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE content SET refs=1 WHERE refs>1")
+        .unwrap();
+    assert!(remove(&a, None).is_err());
+    assert_eq!(piped::find(&b, 2, 1), kept);
+}
+
+#[test]
+fn restore_accepts_late_growth_and_skips_large_v1() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, _, path, raw) = fixture(root.path());
+    rewrite(&path, false).commit().unwrap();
+    let db = writer(&path).unwrap();
+    // Stand in for a large late write without a large fixture on disk.
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let len = file.metadata().unwrap().len();
+    file.set_len(Rewrite::MAX_BYTES + 4096).unwrap();
+    let restore = rewrite(&path, true);
+    restore.commit().unwrap();
+    assert_eq!(piped::find(&a, 1, 0), Found::Piped(piped::decode(&raw)));
+    file.set_len(Rewrite::MAX_BYTES + 4096).unwrap();
+    assert!(Rewrite::prepare(&path, true, true).unwrap().is_none());
+    assert!(len < Rewrite::MAX_BYTES);
+    drop(db);
+}
+
+#[test]
+fn incompressible_output_skips_the_rewrite() {
+    let root = tempfile::tempdir().unwrap();
+    let run = run_at(root.path(), 1, 1);
+    let (path, id) = place(&run).unwrap();
+    let mut state = 42u64;
+    let mut raw = vec![0; 96 * 1024];
+    for b in &mut raw {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *b = state.to_be_bytes()[0];
+    }
+    let records = piped::Record {
+        ts_unix_ns: 1,
+        offset: 0,
+        kind: piped::Kind::Data,
+        data: raw,
+    }
+    .encode();
+    insert(&writer(&path).unwrap(), &id, 1, 0, 1, &records).unwrap();
+    assert!(Rewrite::prepare(&path, true, false).unwrap().is_none());
+    assert_eq!(
+        piped::find(&run, 1, 0),
+        Found::Piped(piped::decode(&records))
+    );
+}
+
+#[test]
+fn data_version_catches_a_same_size_change_with_the_same_timestamp() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, _, path, _) = fixture(root.path());
+    let stamp = fs::metadata(&path).unwrap();
+    let prepared = rewrite(&path, false);
+    let db = writer(&path).unwrap();
+    insert(&db, &place(&a).unwrap().1, 3, 0, 11, &records("more")).unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(stamp.modified().unwrap())
+        .unwrap();
+    assert_eq!(stamp.len(), fs::metadata(&path).unwrap().len());
+    assert_eq!(
+        prepared.commit().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        piped::find(&a, 3, 0),
+        Found::Piped(piped::decode(&records("more")))
+    );
+}

@@ -807,9 +807,7 @@ fn forget_packed(
 ) -> io::Result<()> {
     // Its two rows asked for, not the run's every row listed: this is the capture thread.
     let packed = ttx_log::packs::Pack::open(dir).map_or(true, |pack| {
-        pack.is_some_and(|pack| {
-            (0..2).any(|slot| pack.find(cid, slot) != ttx_log::piped::Found::None)
-        })
+        pack.is_some_and(|pack| (0..2).any(|slot| pack.may_contain(cid, slot)))
     });
     let place = dir
         .parent()

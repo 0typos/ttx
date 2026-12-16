@@ -64,6 +64,8 @@ use crate::sockets::Sockets;
 
 #[path = "server/access.rs"]
 mod access;
+#[path = "server/compact.rs"]
+mod compact;
 #[path = "server/history.rs"]
 mod history;
 #[path = "server/keys.rs"]
@@ -2491,6 +2493,20 @@ impl Ttxd for Service {
                 Err(s)
             }
         }
+    }
+
+    type CompactStoreStream = ReceiverStream<Result<ttx_api::v1::CompactProgress, Status>>;
+
+    async fn compact_store(
+        &self,
+        request: Request<ttx_api::v1::CompactStoreRequest>,
+    ) -> Result<Response<Self::CompactStoreStream>, Status> {
+        let (uid, _) = caller(&request)?;
+        if uid != 0 {
+            person(&peer_handle(&request), "output packs are compacted")?;
+        }
+        let events = compact::start(self.tracking()?, uid, request.into_inner())?;
+        Ok(Response::new(events))
     }
 
     type PruneRecordingsStream = ReceiverStream<Result<PruneEvent, Status>>;

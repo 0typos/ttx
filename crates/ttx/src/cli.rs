@@ -652,6 +652,18 @@ pub enum Store {
     /// List, or with --yes delete, whole recordings last written more than an age ago; with
     /// command filters, only those that hold commands, every one passing them.
     Prune(client::PruneArgs),
+    /// Preview lossless compression and sharing of finished command output.
+    Compact {
+        /// Apply changes one pack at a time. Interrupt to stop after the current pack.
+        #[arg(long)]
+        yes: bool,
+        /// One owner's numeric UID. Defaults to yours. Only root can select another.
+        #[arg(long)]
+        uid: Option<u32>,
+        /// Expand compacted packs to version 1 before downgrading.
+        #[arg(long)]
+        restore: bool,
+    },
     /// Delete a whole owned recording, tombstoned.
     Delete {
         /// The recording id (`ttx list --tree` shows them).
@@ -977,6 +989,30 @@ mod tests {
                 "{group}"
             );
         }
+    }
+
+    #[test]
+    fn compact_defaults_to_an_owner_preview() {
+        assert!(matches!(
+            parse(&["store", "compact"]).command,
+            Command::Store {
+                command: Store::Compact {
+                    yes: false,
+                    restore: false,
+                    uid: None
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&["store", "compact", "--uid", "1024", "--restore", "--yes"]).command,
+            Command::Store {
+                command: Store::Compact {
+                    yes: true,
+                    restore: true,
+                    uid: Some(1024)
+                }
+            }
+        ));
     }
 
     #[test]

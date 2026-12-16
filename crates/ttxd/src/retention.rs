@@ -17,13 +17,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use crate::retention_policy::{PACK_IDLE, filesystem_bytes};
 use ttx_api::v1::StorageStatus;
 use ttx_id::Id;
 use ttx_log::tombstone;
@@ -383,23 +383,6 @@ fn notify(health: &crate::health::Health, policy: &Policy, pass: &Pass) {
             ),
         );
     }
-}
-
-/// Bytes available to unprivileged writers and total bytes on the store volume.
-fn filesystem_bytes(data: &Path) -> Option<(u64, u64)> {
-    let file = fs::File::open(data).ok()?;
-    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: the descriptor stays open, and fstatvfs writes the struct on success.
-    let stats = unsafe {
-        if libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) != 0 {
-            return None;
-        }
-        stats.assume_init()
-    };
-    Some((
-        stats.f_bavail.saturating_mul(stats.f_frsize),
-        stats.f_blocks.saturating_mul(stats.f_frsize),
-    ))
 }
 
 /// Whether the newest segment could still grow. A managed recording closes
@@ -827,9 +810,6 @@ fn expire_packed(run: &Path, failed: &mut Option<String>) -> bool {
 /// A pack is believed as it was last counted once its stamp has been still this long: a
 /// write in the same tick of the clock as the count would otherwise never be seen.
 const STILL: Duration = Duration::from_secs(2);
-
-/// Let late writes settle before considering an expired pack or retrying a busy one.
-const PACK_IDLE: Duration = Duration::from_secs(3600);
 
 /// A pack as it was counted.
 struct Counted {

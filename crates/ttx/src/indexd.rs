@@ -3543,11 +3543,11 @@ mod tests {
                 ts_unix_ns: 2 * S,
                 offset: 0,
                 kind: Kind::Data,
-                data: b"packedword\n".to_vec(),
+                data: [b"packedword\n".as_slice(), &[b' '; 65536]].concat(),
             },
             Record {
                 ts_unix_ns: 3 * S,
-                offset: 11,
+                offset: 65536 + 11,
                 kind: Kind::End,
                 data: Vec::new(),
             },
@@ -3588,6 +3588,16 @@ mod tests {
         assert!(!loose.exists() && !marker.exists());
         assert!(!small_run(data.path(), &dir).unwrap());
         let (pack, _) = ttx_log::packs::place(&dir).unwrap();
+
+        // Deduplication changes neither the source stamp nor the search hits.
+        ttx_log::packs::Rewrite::prepare(&pack, true, false)
+            .unwrap()
+            .unwrap()
+            .commit()
+            .unwrap();
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        assert_eq!(idx.ingested(&key).unwrap(), source);
+        assert_eq!(hits(&idx, "packedword"), 1);
         let good = fs::read(&pack).unwrap();
         fs::write(&pack, b"not sqlite").unwrap();
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();

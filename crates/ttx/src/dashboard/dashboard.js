@@ -375,6 +375,7 @@ const activityTitles = {
   "retention-changed": "Retention settings changed",
   "recording-deleted": "Recording deleted",
   "recordings-pruned": "Recording cleanup completed",
+  "compact-requested": "Output compaction requested",
   "store-reset": "Store reset requested",
 };
 const noticeId = item => item.id ?? JSON.stringify([item.run, item.seq ?? item.time_ms, item.kind]);
@@ -951,6 +952,7 @@ function renderStorage(storage) {
   label("relay-commands", latest.relay_commands?.join(", ") || "None");
   label("interactive-programs", latest.interactive_programs?.join(", ") || "None");
   if (!dirty && !busy) fill();
+  byId("compact-panel").hidden = !manageRetention;
   byId("limit-fields").disabled = !manageRetention;
   byId("retention-scope").hidden = manageRetention;
   showLevel();
@@ -2545,6 +2547,8 @@ async function refreshRecordings(force = false) {
       recordingRows = [...rows.values()];
     } else recordingRows = data.recordings;
     listedSessions = new Map(recordingRows.map(item => [item.recording, item]));
+    const owners = new Set(recordingRows.map(item => /^runs\/(\d+)\//.exec(item.recording)?.[1]).filter(Boolean));
+    byId("compact-owners").replaceChildren(...[...owners].map(uid => new Option(uid, uid)));
     listingVersion = listingWindowed ? null : data.version ?? null;
     label("recording-status", !recordingRows.length ? (listingWindowed ? "No sessions match." : "No recorded sessions yet.")
       : [true, false].some(run => recordingRows.filter(item => item.commands !== 0 && isRun(item) === run).length >= data.limit) ? `Showing the newest ${data.limit} sessions with commands. Find by text for older ones.` : "");
@@ -4332,6 +4336,11 @@ async function refreshDetails(force = false) {
 
 function lock(message = "") {
   clearInspection(whole);
+  compaction?.abort();
+  resetCompaction();
+  byId("compact-uid").value = "";
+  byId("compact-owners").replaceChildren();
+  byId("compact-panel").open = false;
   key = "";
   manageRetention = false;
   mayDelete = false;
@@ -6022,6 +6031,87 @@ byId("level-form").addEventListener("submit", async (event) => {
     showLevel();
   }
 });
+// Applying always targets the owner just previewed. The daemon rechecks
+// each pack since capture, deletion and expiry can continue during a scan.
+let compaction = null;
+let previewOwner = null;
+
+function resetCompaction() {
+  previewOwner = null;
+  byId("compact-apply").hidden = true;
+  label("compact-state", "");
+  label("compact-result", "");
+}
+
+async function compactOutput(apply) {
+  const input = byId("compact-uid");
+  const uid = Number(input.value);
+  if (!manageRetention || compaction || (apply && uid !== previewOwner)) return;
+  if (!input.value || !Number.isInteger(uid) || uid < 0 || uid > 4294967295) {
+    label("compact-result", "Choose a valid numeric owner UID.");
+    return;
+  }
+  const task = new AbortController();
+  compaction = task;
+  resetCompaction();
+  input.disabled = byId("compact-preview").disabled = true;
+  byId("compact-stop").hidden = false;
+  label("compact-state", apply ? "Compacting…" : "Checking…");
+  try {
+    const response = await fetch("/api/compact", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Ttx-Access": key },
+      body: JSON.stringify({ uid, apply }), signal: task.signal, cache: "no-store",
+    });
+    if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let rest = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      task.signal.throwIfAborted();
+      if (done) throw new Error("Connection closed before the final count.");
+      const lines = (rest + value).split("\n");
+      rest = lines.pop();
+      for (const line of lines) {
+        if (!line) continue;
+        const p = JSON.parse(line);
+        const saved = size(p.before - p.after);
+        const details = [`UID ${uid}`, `${p.checked} checked`, `${p.changed} ${apply ? "compacted" : "eligible"}`];
+        if (p.changed) {
+          details.push(`${size(p.before)} → ${size(p.after)}`);
+          if (!apply) details.push(`${size(p.workspace)} free required including capture reserve`);
+        }
+        if (p.deferred) details.push(`${p.deferred} deferred`);
+        if (p.failed) details.push(`${p.failed} failed`);
+        if (p.error) details.push(p.error);
+        byId("compact-result").replaceChildren(...details.map(textContent =>
+          Object.assign(document.createElement("span"), { textContent })));
+        if (!p.done) continue;
+        label("compact-state", p.changed ? `${saved} ${apply ? "smaller" : "potential savings"}` : "No changes");
+        if (!apply && p.changed) {
+          previewOwner = uid;
+          byId("compact-apply").hidden = false;
+        }
+        return;
+      }
+    }
+  } catch (error) {
+    if (compaction !== task || !key) return;
+    label("compact-state", task.signal.aborted ? "Stopped" : "Interrupted");
+    label("compact-result", [task.signal.aborted ? "" : error.message,
+      apply ? "Completed packs are kept. Preview again to see what remains." : "No packs changed."].filter(Boolean).join(" "));
+  } finally {
+    if (compaction === task) {
+      compaction = null;
+      input.disabled = byId("compact-preview").disabled = false;
+      byId("compact-stop").hidden = true;
+    }
+  }
+}
+byId("compact-form").onsubmit = event => { event.preventDefault(); compactOutput(false); };
+byId("compact-uid").oninput = resetCompaction;
+byId("compact-apply").onclick = () => compactOutput(true);
+byId("compact-stop").onclick = () => compaction?.abort();
+
 byId("retention").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!manageRetention || save.disabled || busy) return;

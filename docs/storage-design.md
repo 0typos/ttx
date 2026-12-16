@@ -2,8 +2,9 @@
 
 Status: the owner approved the staged roadmap on 2026-11-25; the refinements
 below (hints, star baselines, the owner boundary) were proposed after the
-measurements and are not separately confirmed. For current segment sealing
-and pack retention, see the [operator guide](operator.md). The original
+measurements and are not separately confirmed. The original delta history proposal for pipe output
+was superseded by [manual output compaction](#manual-output-compaction).
+For segment sealing and retention see the [operator guide](operator.md). The original
 roadmap steps are ordered so each is useful alone, and each names the end
 state it leads to (decision 44 in [Discovery](../DISCOVERY.md)).
 
@@ -84,7 +85,7 @@ delta = zstd 19 `--patch-from` the baseline:
 - Reconstruction runs at roughly 700 MB/s. Encoding at level 19 takes about
   8 s per 66 MB, acceptable only in the background compactor.
 
-## Design
+## Original design proposal
 
 - **Hot tier:** the append-only segment log, unchanged. Capture, attach and
   live reads stay on it.
@@ -133,6 +134,67 @@ delta = zstd 19 `--patch-from` the baseline:
 - **Recovery:** block checksums with a scrub that reports damage the way
   gaps are reported today, and an extra copy of baselines with many
   dependents (damage to a baseline reaches every dependent).
+
+## Manual output compaction
+
+The implemented format supersedes the baseline proposal above for pipe
+output. It operates entirely within a single SQLite pack. No particular
+filesystem, block sharing, mount option or external compression tool is
+required. See [the operator guide](operator.md#compact-saved-command-output)
+for the request, cancellation and downgrade procedures.
+
+Each version 2 destination retains its original size, end metadata and
+CRC-32C. A null blob still means expired. A full-length blob is raw. A
+shorter blob contains `TTX2`, CRC-32C of its ID list, the number of IDs,
+the IDs and all the original 24-byte record headers. Integers in the
+manifest are little-endian u32. Concatenating payloads before splitting
+allows reuse across different write boundaries. Payloads below 32 B stay
+inline. From 256 B onward a line whose CRC-32C is divisible by 16 closes
+a chunk. The maximum is 4 KiB. A transient map compares actual bytes.
+Each distinct chunk gets a pack-local ID and is stored raw or as a
+level-3 Zstandard frame, whichever is shorter.
+
+A reader resolves only the destination requested in one SQLite snapshot,
+reassembles the original bytes and checks the original CRC. The index
+source still uses the same names and logical sizes. Deletion, expiry,
+replacement and late expiry markers release links in the same transaction
+as the row change. The last reference removes the chunk. An inverse count
+guards against an isolated count error. Damage to a shared chunk can affect
+several outputs. The reader reports them as unreadable. In a five-seed
+prototype, removing a baseline while forbidding database growth failed
+every time. Independent chunks removed that dependency. A rollback journal
+can still require free space.
+
+A single lower-priority worker copies a snapshot into memory and prepares
+a candidate outside the daemon writer lock. File size and live record bytes
+are each bounded at 64 MiB. The snapshot, dictionary, rebuilt database and
+decoding buffers coexist during parts of a rewrite, so the bound on input
+is smaller than peak memory use. Only candidates saving at least 16 KiB
+and 5% of the original file qualify. The worker compares every field and
+reconstructed record, checks space and tries the writer lock. It rejects a
+changed inode, timestamp, length or SQLite data version. SQLite backup
+commits in place through the rollback journal. An open reader follows later
+deletions. A busy reader can defer the commit. A slow disk can prolong the
+lock even with a zero busy timeout. Raw late arrivals never increase the
+amount of linked data a downgrade must reconstruct.
+
+### Release measurements on 2026-12-16
+
+Five synthetic trials each packed 100 listings of 264 KiB with 4,096
+entries and ten file size edits per run. Median SQLite length went from
+25.88 MiB to 476 KiB. The two environments ran the same release code.
+
+| Measurement | Before | After | Median publication |
+|---|---:|---:|---:|
+| Uncompressed tmpfs allocation, stat blocks | 25.88 MiB | 476 KiB | 3.4 ms |
+| Compressed Btrfs allocation, compsize | 3.24 MiB | 368 KiB | 29.7 ms |
+
+Median preparation took 72 ms in both environments. The median of five
+95th-percentile warm replay times after compaction was below 0.4 ms in
+both, measured over 500 lookups per trial. These timings exclude network,
+search and browser rendering. The tmpfs test measures uncompressed
+allocation and does not model persistent disk latency. A separate daemon
+round trip checked all 500 outputs and metadata after downgrade.
 
 ## Expired output packs
 

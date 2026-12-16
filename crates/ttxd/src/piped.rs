@@ -798,7 +798,7 @@ impl Piped {
             let slot = i as u8;
             let path = piped::path(dir, cid, slot);
             if tombstone::expired_marker(&path).exists()
-                || pack.is_some_and(|p| p.find(cid, slot) != piped::Found::None)
+                || pack.is_some_and(|p| p.may_contain(cid, slot))
             {
                 continue;
             }

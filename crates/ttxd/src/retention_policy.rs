@@ -2,12 +2,34 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::Duration;
 
 use ttx_api::v1::{SetRetentionRequest, StorageStatus};
 
 const FILE: &str = "retention-policy";
+
+/// Bytes available to unprivileged writers and total bytes on the store volume.
+pub(crate) fn filesystem_bytes(data: &Path) -> Option<(u64, u64)> {
+    let file = fs::File::open(data).ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the descriptor stays open, and fstatvfs writes the struct on success.
+    let stats = unsafe {
+        if libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stats.assume_init()
+    };
+    Some((
+        stats.f_bavail.saturating_mul(stats.f_frsize),
+        stats.f_blocks.saturating_mul(stats.f_frsize),
+    ))
+}
+
+/// Let late writes settle before considering an expired pack or retrying a busy one.
+pub(crate) const PACK_IDLE: Duration = Duration::from_secs(3600);
 
 /// What a recording is, for its own limits; in the order kinds give way over the raw cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

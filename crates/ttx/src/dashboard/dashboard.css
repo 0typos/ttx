@@ -393,6 +393,11 @@ mark { color: var(--base); background: var(--yellow); }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .confirm { display: flex; align-items: start; gap: .45rem; }
 #retention .toolbar, #level-form .toolbar { margin-top: .8rem; }
+#compact-form { margin-block: .75rem; }
+#compact-uid { width: 10rem; }
+#compact-result { font-variant-numeric: tabular-nums; color: var(--ink); overflow-wrap: anywhere; }
+#compact-result:not(:empty) { display: flex; flex-wrap: wrap; gap: .3rem .85rem; }
+#compact-result span:first-child { color: var(--cyan); }
 #level-fields { display: grid; gap: .45rem; }
 #level-form .confirm { color: inherit; }
 details { margin-top: 1rem; padding: .65rem 0; border-top: 1px solid var(--stroke); color: var(--muted); }

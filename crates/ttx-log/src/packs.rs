@@ -8,9 +8,16 @@
 //! the store is mounted read-only. A writer that died mid-transaction leaves a journal a
 //! read-only reader cannot roll back: the daemon opens such a pack at start.
 //!
-//! A row is a destination. Its `records` are the bytes its loose file held
+//! A row is a destination. Its `records` hold or reconstruct the original loose file
 //! ([`crate::piped`]), checked by `crc` when read. Expiry empties `records` and keeps the
 //! row (P74), so "expired" still reads apart from "never kept".
+
+mod rewrite;
+mod shared;
+#[cfg(test)]
+mod tests_shared;
+
+pub use rewrite::Rewrite;
 
 use std::fs::{self, File, Permissions};
 use std::io;
@@ -18,7 +25,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use tempfile::{Builder, TempPath};
 use ttx_id::Id;
 
@@ -28,7 +35,7 @@ use crate::piped::{self, Found};
 /// directory is a run.
 pub const DIR: &str = "packs";
 
-/// The schema's number, in the file's `user_version`: a pack of another is refused.
+/// New packs start raw. Only an explicit compaction creates a shared pack.
 const VERSION: i64 = 1;
 
 const SCHEMA: &str = "
@@ -115,22 +122,42 @@ impl Pack {
     /// A pack that cannot be read now (its writer died mid-transaction, or it is damaged)
     /// and records that fail their checksum are `Found::Unreadable`.
     pub fn find(&self, cid: u64, slot: u8) -> Found {
-        let row = self
+        self.lookup(cid, slot).unwrap_or(Found::Unreadable)
+    }
+
+    /// Hold the row cursor through every chunk lookup.
+    fn lookup(&self, cid: u64, slot: u8) -> io::Result<Found> {
+        let mut query = self
             .db
-            .query_row(
-                "select records, crc from output where run = ?1 and cid = ?2 and slot = ?3",
-                params![self.run, cid as i64, slot],
-                |row| Ok((row.get::<_, Option<Vec<u8>>>(0)?, row.get::<_, u32>(1)?)),
+            .prepare_cached(
+                "SELECT records, crc, bytes FROM output WHERE run=? AND cid=? AND slot=?",
             )
-            .optional();
-        match row {
-            Ok(Some((Some(records), crc))) if crate::crc32c(&records) == crc => {
-                Found::Piped(piped::decode(&records))
-            }
-            Ok(Some((None, _))) => Found::Expired,
-            Ok(None) => Found::None,
-            Ok(Some((Some(_), _))) | Err(_) => Found::Unreadable,
-        }
+            .map_err(other)?;
+        let mut rows = query
+            .query(params![self.run, cid as i64, slot])
+            .map_err(other)?;
+        let Some(row) = rows.next().map_err(other)? else {
+            return Ok(Found::None);
+        };
+        Ok(match shared::records(&self.db, row)? {
+            Some(bytes) => Found::Piped(piped::decode(&bytes)),
+            None => Found::Expired,
+        })
+    }
+
+    /// Capture only needs to know whether to protect an existing destination.
+    /// A busy or damaged pack must be treated as possibly containing it.
+    pub fn may_contain(&self, cid: u64, slot: u8) -> bool {
+        self.db
+            .busy_timeout(Duration::ZERO)
+            .and_then(|()| {
+                self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM output WHERE run=? AND cid=? AND slot=?)",
+                    params![self.run, cid as i64, slot],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap_or(true)
     }
 
     /// Whether this run has any rows, including expired output. Check one
@@ -279,9 +306,10 @@ pub fn writer(path: &Path) -> io::Result<Connection> {
     match version {
         0 => initialize(&db)?,
         VERSION => {}
+        shared::VERSION if recognized(&db).map_err(other)? => {}
         _ => {
             return Err(io::Error::other(format!(
-                "{}: a pack of version {version}, not {VERSION}",
+                "{}: unrecognized output pack (version {version})",
                 path.display()
             )));
         }
@@ -300,15 +328,18 @@ pub fn remove(run: &Path, cid: Option<u64>) -> io::Result<()> {
         return Ok(());
     }
     let db = writer(&path)?;
-    match cid {
-        Some(cid) => db.execute(
-            "delete from output where run = ?1 and cid = ?2",
-            params![id, cid as i64],
-        ),
-        None => db.execute("delete from output where run = ?1", params![id]),
+    let tx = db.unchecked_transaction().map_err(other)?;
+    let cid = cid.map(|n| n as i64);
+    let (predicate, keys) = match &cid {
+        Some(_) => ("run=? AND cid=?", params![id, cid]),
+        None => ("run=?", params![id]),
+    };
+    if shared::enabled(&tx)? {
+        shared::release(&tx, predicate, keys)?;
     }
-    .map(|_| ())
-    .map_err(other)
+    tx.execute(&format!("DELETE FROM output WHERE {predicate}"), keys)
+        .map_err(other)?;
+    tx.commit().map_err(other)
 }
 
 /// What each run holds in the pack at `pack` and has not expired: its id, the bytes of its
@@ -322,9 +353,9 @@ pub fn live(pack: &Path) -> io::Result<Vec<(Id, u64, u64)>> {
     let version: i64 = db
         .query_row("pragma user_version", [], |row| row.get(0))
         .map_err(other)?;
-    if version != VERSION {
+    if version != VERSION && (version != shared::VERSION || !recognized(&db).map_err(other)?) {
         return Err(io::Error::other(format!(
-            "{}: a pack of version {version}, not {VERSION}",
+            "{}: unrecognized output pack (version {version})",
             pack.display()
         )));
     }
@@ -364,6 +395,25 @@ pub fn compact_expired(path: &Path) -> io::Result<bool> {
     })
 }
 
+/// Reject unrelated files and extra schema objects before any maintenance.
+fn recognized(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT (SELECT journal_mode FROM pragma_journal_mode)='delete'
+          AND EXISTS (SELECT 1 FROM pragma_table_list WHERE schema='main' AND name='output' AND type='table' AND wr=1 AND ncol=9)
+          AND (SELECT group_concat(name||pk,',' ORDER BY cid) FROM pragma_table_xinfo('output'))
+              ='run1,cid2,slot3,bytes0,ended_ns0,crc0,seen0,kind0,records0'
+          AND CASE (SELECT user_version FROM pragma_user_version)
+            WHEN ?1 THEN (SELECT count(*) FROM sqlite_schema)=1
+            WHEN ?2 THEN (SELECT count(*) FROM sqlite_schema)=2
+              AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='content')
+              AND (SELECT group_concat(name||pk,',' ORDER BY cid) FROM pragma_table_xinfo('content'))
+                  ='id1,refs0,bytes0,data0,inverse0'
+            ELSE 0 END",
+        [VERSION, shared::VERSION],
+        |r| r.get(0),
+    )
+}
+
 /// FULL auto-vacuum returns free pages. Expiry leaves a short row on each
 /// partially occupied page, so those pages can only be reclaimed by repacking.
 fn compact(path: &Path, bytes: u64) -> rusqlite::Result<bool> {
@@ -375,16 +425,7 @@ fn compact(path: &Path, bytes: u64) -> rusqlite::Result<bool> {
         "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;
          PRAGMA synchronous=EXTRA; PRAGMA secure_delete=ON;",
     )?;
-    let pack: bool = db.query_row(
-        "SELECT (SELECT user_version FROM pragma_user_version) = ?1
-            AND (SELECT journal_mode FROM pragma_journal_mode) = 'delete'
-            AND (SELECT count(*) FROM sqlite_schema) = 1
-            AND EXISTS (SELECT 1 FROM pragma_table_list
-                        WHERE schema='main' AND name='output' AND type='table' AND wr=1)",
-        [VERSION],
-        |row| row.get(0),
-    )?;
-    if !pack {
+    if !recognized(&db)? {
         return Ok(false);
     }
 
@@ -413,13 +454,17 @@ pub fn expire(run: &Path) -> io::Result<()> {
     if !path.try_exists()? {
         return Ok(());
     }
-    writer(&path)?
-        .execute(
-            "update output set records = null where run = ?1 and records is not null",
-            params![id],
-        )
-        .map(|_| ())
-        .map_err(other)
+    let db = writer(&path)?;
+    let tx = db.unchecked_transaction().map_err(other)?;
+    if shared::enabled(&tx)? {
+        shared::release(&tx, "run=?", params![id])?;
+    }
+    tx.execute(
+        "update output set records = null where run = ?1 and records is not null",
+        params![id],
+    )
+    .map_err(other)?;
+    tx.commit().map_err(other)
 }
 
 /// Brings the packs level with the ledgers of removals: what each line names is taken
@@ -572,8 +617,18 @@ pub fn pack(
     let (mut batch, mut held) = (Vec::new(), 0);
     let mut write = |db: &Connection, batch: &mut Vec<(u64, u8, u64, Vec<u8>)>| {
         let rows = db.unchecked_transaction().map_err(other)?;
+        // Most batches are in a current, raw-only pack. One version read
+        // per batch keeps a second primary-key lookup off that path.
+        let shared = shared::enabled(&rows)?;
         for (cid, slot, ended_ns, records) in batch.iter() {
-            insert(&rows, &id, *cid, *slot, *ended_ns, records)?;
+            if shared {
+                shared::release(
+                    &rows,
+                    "run=? AND cid=? AND slot=?",
+                    params![id, *cid as i64, *slot],
+                )?;
+            }
+            write_raw(&rows, &id, *cid, *slot, *ended_ns, records)?;
         }
         rows.commit().map_err(other)?;
         let ended: Vec<(u64, u8)> = batch.drain(..).map(|(cid, slot, ..)| (cid, slot)).collect();
@@ -660,6 +715,11 @@ fn take_markers(
             .modified()
             .ok()
             .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+        shared::release(
+            &rows,
+            "run=? AND cid=? AND slot=?",
+            params![id, *cid as i64, slot],
+        )?;
         rows.execute(
             "insert into output (run, cid, slot, bytes, ended_ns, crc, records)
              values (?1, ?2, ?3, ?4, ?5, 0, null)
@@ -725,22 +785,45 @@ pub fn insert(
     ended_ns: u64,
     records: &[u8],
 ) -> io::Result<()> {
+    if db.is_autocommit() {
+        let tx = db.unchecked_transaction().map_err(other)?;
+        insert(&tx, run, cid, slot, ended_ns, records)?;
+        return tx.commit().map_err(other);
+    }
+    shared::release(
+        db,
+        "run=? AND cid=? AND slot=?",
+        params![run, cid as i64, slot],
+    )?;
+    write_raw(db, run, cid, slot, ended_ns, records)
+}
+
+/// The enclosing transaction has already released any previous links.
+fn write_raw(
+    db: &Connection,
+    run: &[u8; 16],
+    cid: u64,
+    slot: u8,
+    ended_ns: u64,
+    records: &[u8],
+) -> io::Result<()> {
     let end = piped::decode(records).end;
-    db.execute(
+    db.prepare_cached(
         "insert or replace into output (run, cid, slot, bytes, ended_ns, crc, seen, kind, records)
          values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            run,
-            cid as i64,
-            slot,
-            records.len() as i64,
-            ended_ns as i64,
-            crate::crc32c(records),
-            end.as_ref().map(|end| end.offset as i64),
-            end.as_ref().map(|end| end.kind as u8),
-            records
-        ],
     )
+    .map_err(other)?
+    .execute(params![
+        run,
+        cid as i64,
+        slot,
+        records.len() as i64,
+        ended_ns as i64,
+        crate::crc32c(records),
+        end.as_ref().map(|end| end.offset as i64),
+        end.as_ref().map(|end| end.kind as u8),
+        records
+    ])
     .map(|_| ())
     .map_err(other)
 }
@@ -750,7 +833,7 @@ mod tests {
     use super::*;
     use crate::piped::{Kind, Record};
 
-    fn records(word: &str) -> Vec<u8> {
+    pub(super) fn records(word: &str) -> Vec<u8> {
         [
             Record {
                 ts_unix_ns: 1,
@@ -771,7 +854,7 @@ mod tests {
     }
 
     /// A run of uid 1000, the `n`th made in the hour `hours` after the epoch.
-    fn run_at(data: &Path, hours: u64, n: u128) -> PathBuf {
+    pub(super) fn run_at(data: &Path, hours: u64, n: u128) -> PathBuf {
         let id = Id::from_parts(hours * 3_600_000 + 5, n);
         let run = data.join("runs/1000").join(id.to_string());
         std::fs::create_dir_all(&run).expect("run");

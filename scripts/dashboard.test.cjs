@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { chromium } = require("playwright-core");
 
-function fixture({ empty = false, multiple = false, sizes = null, notices = [], signins = null, activity = [] }) {
+function fixture({ manage = false, empty = false, multiple = false, sizes = null, notices = [], signins = null, activity = [] }) {
   sessionStorage.setItem("ttx-access", "fixture");
   const now = Date.now();
   const recording = "0195a83d-678b-7043-87ac-000000254102";
@@ -28,7 +28,7 @@ function fixture({ empty = false, multiple = false, sizes = null, notices = [], 
     storage: { data_dir: "/fixture", level: "pipes", raw_bytes: "12345", text_bytes: "456", raw_cap_bytes: "102400", text_cap_bytes: "409600" } };
   window.WebSocket = class extends EventTarget {
     constructor() { super(); setTimeout(() => this.dispatchEvent(new Event("open")), 20); }
-    send() { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ report, manage: false }) })); }
+    send() { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ report, manage }) })); }
     close() {}
   };
   window.replayReads = 0;
@@ -679,5 +679,37 @@ test("a key edit needs its own approval and recorded changes stay separate from 
   assert.match(await page.locator("#unlock-error").innerText(), /laptop revoked/);
   assert.equal(await code.inputValue(), "");
   assert.equal(await log.locator("li").count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("compaction previews a single owner and streams pack savings before apply", async t => {
+  const { page, errors } = await dashboard(t, { manage: true });
+  await page.goto("http://127.0.0.1/#storage");
+  await page.locator("#compact-panel summary").click();
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.compactRequests = [];
+    window.fetch = (url, options) => {
+      if (url !== "/api/compact") return original(url, options);
+      window.compactRequests.push(JSON.parse(options.body));
+      const p = { checked: 3, changed: 2, deferred: 0, failed: 0, before: 4194304, after: 1048576, workspace: 273678336 };
+      return new Response(JSON.stringify({ ...p, done: false }) + "\n" + JSON.stringify({ ...p, done: true }) + "\n");
+    };
+  });
+  const input = page.locator("#compact-uid"), apply = page.locator("#compact-apply");
+  await input.fill("1000");
+  await page.locator("#compact-preview").click();
+  await apply.waitFor();
+  assert.match(await page.locator("#compact-state").innerText(), /3 MiB potential savings/);
+  await input.fill("1001");
+  assert.equal(await apply.isVisible(), false);
+  await page.locator("#compact-preview").click();
+  await apply.click();
+  await page.getByText("3 MiB smaller", { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.compactRequests), [
+    { uid: 1000, apply: false }, { uid: 1001, apply: false }, { uid: 1001, apply: true }
+  ]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await page.locator("#compact-panel").evaluate(el => el.scrollWidth > el.clientWidth), false);
   assert.deepEqual(errors, []);
 });

@@ -404,6 +404,20 @@
         <p id="retention-scope" class="meta" hidden>This sign-in can read storage. Changing limits needs a code from <code>ttx dashboard code --manage-retention</code>.</p>
         <p id="save-result" role="status"></p>
       </form>
+      <details class="fold" id="compact-panel" hidden>
+        <summary>Compact command output <span id="compact-state"></span></summary>
+        <p class="meta">Share repeated bytes within each hour of one user's saved pipe output. Recordings, replay timing and retention charges stay the same. Only packs idle for an hour qualify.</p>
+        <form id="compact-form" class="toolbar">
+          <label for="compact-uid">Owner UID</label>
+          <input id="compact-uid" type="text" inputmode="numeric" list="compact-owners" pattern="[0-9]{1,10}" required maxlength="10" size="10" placeholder="e.g. 1000">
+          <datalist id="compact-owners"></datalist>
+          <button id="compact-preview" type="submit" class="secondary">Preview savings</button>
+          <button id="compact-apply" type="button" hidden>Compact output</button>
+          <button id="compact-stop" type="button" class="secondary" hidden>Stop after this pack</button>
+        </form>
+        <p id="compact-result" role="status"></p>
+        <p class="meta">Savings are measured in pack file sizes. Filesystem compression and snapshots affect free space. Older versions of ttx need these packs restored before downgrade.</p>
+      </details>
       <details class="fold">
         <summary>When the store fills</summary>
         <ul class="fill-order">

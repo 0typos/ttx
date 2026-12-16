@@ -1079,6 +1079,86 @@ fn bury_either(
     }
 }
 
+/// Stream progress for the owner selected by the daemon. A disconnect can
+/// leave completed packs in place and must never look like a full success.
+pub fn compact(apply: bool, owner_uid: Option<u32>, restore: bool) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+    with_daemon(async |mut client| {
+        let request = ttx_api::v1::CompactStoreRequest {
+            apply,
+            owner_uid,
+            restore,
+        };
+        let mut stream = client
+            .compact_store(request)
+            .await
+            .map_err(json::status)?
+            .into_inner();
+        let interactive = std::io::stderr().is_terminal();
+        let mut last_error = String::new();
+        while let Some(p) = stream.message().await.map_err(json::status)? {
+            if !p.last_error.is_empty() && p.last_error != last_error {
+                eprintln!("ttx: {}", p.last_error);
+                last_error = p.last_error;
+            }
+            if !p.done {
+                if interactive {
+                    eprint!(
+                        "\rUID {} · {} packs checked · {} {}   ",
+                        p.owner_uid,
+                        p.checked,
+                        p.changed,
+                        if apply { "rewritten" } else { "eligible" }
+                    );
+                }
+                continue;
+            }
+            if interactive && p.checked > 0 {
+                eprintln!();
+            }
+            println!(
+                "UID {} · {} checked · {} {} · {} deferred · {} failed",
+                p.owner_uid,
+                p.checked,
+                p.changed,
+                if apply { "rewritten" } else { "eligible" },
+                p.deferred,
+                p.failed
+            );
+            if p.changed > 0 {
+                println!(
+                    "{} {} → {} ({} {})",
+                    if restore && !apply {
+                        "Estimated pack files"
+                    } else {
+                        "Pack files"
+                    },
+                    human(p.before_bytes),
+                    human(p.after_bytes),
+                    human(p.before_bytes.abs_diff(p.after_bytes)),
+                    if p.before_bytes >= p.after_bytes {
+                        "smaller"
+                    } else {
+                        "larger"
+                    }
+                );
+                if !apply {
+                    println!(
+                        "Preview only. Allow {} free including the capture reserve. Repeat with --yes to apply.",
+                        human(p.workspace_bytes)
+                    );
+                }
+            }
+            anyhow::ensure!(
+                p.failed == 0 && !(restore && p.deferred > 0),
+                "some packs could not be processed"
+            );
+            return Ok(());
+        }
+        anyhow::bail!("compaction stream ended early. Previously committed packs remain in place")
+    })
+}
+
 /// `ttx store prune`'s arguments: an age, and the filters search takes. With a command
 /// filter, a recording goes only if it holds a command and every one passes.
 #[derive(clap::Args, Debug)]

@@ -10,7 +10,7 @@ rust-version.workspace = true
 thiserror.workspace = true
 libc = "0.2"
 ttx-id = { path = "../ttx-id" }
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 # libzstd, built with the C compiler the bundled SQLite already needs: no pure-Rust
 # compressor reaches the levels a sealed segment is written at.
 zstd = { version = "0.13", default-features = false }

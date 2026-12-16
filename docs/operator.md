@@ -134,7 +134,7 @@ as its caller, as it saw `sudo ttx` before. A refused or cancelled sudo is
 reported as such (`sudo exited 1: no root connection`).
 
 A command whose answer differs for root (`ttx list`, `shell list` and `stop`, `status`, `search
---store`, `store prune`, `delete` and `label`, `index ... --store`,
+--store`, `store prune`, `store compact`, `delete` and `label`, `index ... --store`,
 tracking and pausing your own terminal) runs as you unless you type `sudo`.
 `ttx dashboard serve`, `sessions`, `revoke` and `passkeys` are root's work
 as a whole and still need `sudo` in front. Set `TTX_NO_SUDO=1` to have
@@ -150,8 +150,8 @@ as good as full root. Grant it only to those who could have root anyway.
 
 Some commands a user runs without a token only once a person is shown to be
 there: `ttx token issue`, `ttx issuer create`, `add`, `extend`, `revoke` and
-the decisions on issuer requests, `ttx shell group add`, `ttx store delete`
-and `prune`, `search --store`, store command listings, watches and export,
+the decisions on issuer requests, `ttx shell group add`, `ttx store delete`,
+`prune` and `compact`, `search --store`, store command listings, watches and export,
 `ttx capture mute`, labelling a recording after it started, preempting a
 lock, and `ttx send` with no token. An agent or script running as the user
 is not to do these for itself.
@@ -594,6 +594,39 @@ The SQLite search index stores each identical rendered text chunk once,
 with a reference for every occurrence. The raw recording segments and
 derived-text archive are uncompressed unless `retention.compress` is set.
 There is no raw-output deduplication yet.
+
+### Compact saved command output
+
+Run `ttx store compact` for a read-only preview of your finished pipe
+output. Run `ttx store compact --yes` to apply it. Root can select one
+owner with `--uid 1000`. Without that option even root sees only its own
+packs. In the dashboard, a managing sign-in can open **Storage → Usage
+and limits → Compact command output**, choose an owner UID, preview
+savings and apply them. Changing the UID clears the preview.
+
+Compaction runs only on request. It shares unchanged parts of similar
+outputs within each owner's hour and compresses them with Zstandard.
+It works on filesystems that support the store's SQLite locking and
+durability requirements. Capture, search order, replay timing, command
+history and retention charges stay the same. The savings shown are
+reductions in pack file lengths. Filesystem compression, block allocation
+and snapshots can change how much free space actually returns.
+
+Only one job runs at a time. A pack must have been idle for an hour and
+fit the [rewrite budget](storage-design.md#manual-output-compaction).
+Apply checks eligibility again, so the final totals can differ. The free
+space estimate includes a 256 MiB capture reserve. Stop the command or use
+the dashboard stop button to finish after the current pack. Completed packs
+stay committed. Retry busy or changed packs later. A pack over the size
+budget remains readable in its existing format.
+
+**Before downgrading** to an earlier ttx or ttxd, run
+`ttx store compact --restore` to estimate the required space and
+`ttx store compact --restore --yes` to expand the shared records. Do this
+for each affected UID on the newer daemon. Resolve failures and deferred
+packs, then verify another restore preview reports zero eligible packs.
+Older clients cannot reconstruct shared records and older daemons refuse
+version 2 packs. Installing the new binaries alone never converts a pack.
 
 ### Open the local dashboard
 
