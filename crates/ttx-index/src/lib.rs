@@ -2004,7 +2004,17 @@ impl Index {
                     .map(|_| "chunk_refs r INDEXED BY chunk_refs_place")
             };
             let selection = scope.as_deref().unwrap_or(filter);
-            let source = sorted.unwrap_or("chunk_refs r INDEXED BY chunk_refs_time");
+            // Even a small match set can touch thousands of cold pages. Give
+            // streamed searches one contiguous stretch first. On a miss, keep
+            // the bounded sort for the rest instead of walking the whole store.
+            const BY_TIME: &str = "chunk_refs r INDEXED BY chunk_refs_time";
+            let leading = timed
+                && first_stream
+                && !prefix
+                && !exact
+                && matches > 0
+                && sorted == Some(BY_MATCH);
+            let source = sorted.unwrap_or(BY_TIME);
             // A broad term needs an FTS lookup per reference. With a command
             // predicate, defer it until the command passes. CASE keeps SQLite
             // from moving the lookup ahead of the join on executions.
@@ -2015,8 +2025,9 @@ impl Index {
                 (true, false) => LOOKUP,
                 (true, true) => "TRUE",
             };
-            let mut fill = self.conn.prepare(&format!(
-                "INSERT INTO temp.hits(ref, chunk, place, kind, first_unix_ns, last_unix_ns,
+            let prepare_fill = |source: &str| {
+                self.conn.prepare(&format!(
+                    "INSERT INTO temp.hits(ref, chunk, place, kind, first_unix_ns, last_unix_ns,
                                    from_segment, range_start, from_offset)
              SELECT r.id, r.chunk, r.place, r.kind, r.first_unix_ns, r.last_unix_ns,
                     r.from_segment, r.range_start, r.from_offset
@@ -2025,9 +2036,10 @@ impl Index {
                 AND (r.last_unix_ns, r.id) {within} (:edge_t, :edge_id)
                 {selection} {kinds} AND {matching}
               ORDER BY r.last_unix_ns {order}, r.id {order} LIMIT :cap"
-            ))?;
-            let mut edge_of = sorted
-                .is_none()
+                ))
+            };
+            let mut fill = prepare_fill(if leading { BY_TIME } else { source })?;
+            let mut edge_of = (leading || sorted.is_none())
                 .then(|| {
                     self.conn.prepare(&format!(
                         "SELECT last_unix_ns, id FROM chunk_refs INDEXED BY chunk_refs_time
@@ -2119,6 +2131,12 @@ impl Index {
                     break Some(edge);
                 }
                 at = edge;
+                if leading {
+                    // No picks in the leading stretch. The sort below has no
+                    // next edge and starts strictly beyond the stretch.
+                    edge_of = None;
+                    fill = prepare_fill(source)?;
+                }
                 stretch = (stretch * 4).min(longest);
             };
             drop((fill, edge_of, pick));
@@ -2397,8 +2415,8 @@ mod tests {
              SELECT chunk,place,kind,t,t+1 FROM times JOIN chunk_refs
              ON first_unix_ns = CASE WHEN t%1500=0 THEN 0 ELSE 1 END",
         ).unwrap();
-        idx.sorted = 1;
-        for query in ["needle", "nee*"] {
+        for (query, threshold) in [("needle", SORTED), ("needle", 1), ("nee*", 1)] {
+            idx.sorted = threshold;
             for oldest_first in [false, true] {
                 let filters = CommandFilters::default();
                 let mut page = SearchPage {
@@ -2430,6 +2448,42 @@ mod tests {
                     all.hits
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_sparse_stream_falls_back_to_matching_rows_after_a_leading_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = Index::open(&dir.path().join("index.sqlite")).unwrap();
+        idx.conn
+            .execute_batch(
+                "INSERT INTO places VALUES(1,'a'),(2,'b');
+             INSERT INTO text_chunks VALUES(1,randomblob(32),'needle'),(2,randomblob(32),'other');
+             INSERT INTO text_fts(rowid,text) SELECT id,text FROM text_chunks;
+             WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n<10000)
+             INSERT INTO chunk_refs(id,chunk,place,kind,first_unix_ns,last_unix_ns)
+             SELECT n,CASE WHEN n IN (1,5000,10000) THEN 1 ELSE 2 END,
+                    CASE WHEN n=5000 THEN 1 ELSE 2 END,'piped',n,n FROM r;",
+            )
+            .unwrap();
+        for oldest_first in [true, false] {
+            let page = SearchPage {
+                oldest_first,
+                budget: Some(Duration::from_secs(1)),
+                after: None,
+            };
+            let found = idx
+                .search_page(
+                    "needle",
+                    Some(&["a".into()]),
+                    10,
+                    &CommandFilters::default(),
+                    &page,
+                )
+                .unwrap();
+            assert_eq!(found.hits.len(), 1);
+            assert_eq!(found.hits[0].seen.last_unix_ns, 5000);
+            assert!(found.next.is_none());
         }
     }
 
@@ -2563,6 +2617,95 @@ mod tests {
                 eprintln!("  {seen} hits in {pages} pages: {:?}", start.elapsed());
             }
         }
+    }
+
+    #[test]
+    #[ignore = "builds 20 million output references and streams four searches beside a writer"]
+    fn concurrent_history_streams_preserve_order_under_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let mut writer = Index::open(&path).unwrap();
+        const ROWS: u64 = 20_000_000;
+        // Keep the 8,192 active index leaves resident during fixture generation.
+        writer
+            .conn
+            .pragma_update(None, "cache_size", -65536)
+            .unwrap();
+        writer
+            .conn
+            .execute_batch(&format!(
+                "BEGIN;
+             WITH RECURSIVE p(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM p WHERE n<20000)
+             INSERT INTO places SELECT n,printf('runs/1000/%d',n) FROM p;
+             WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM t WHERE n<8192)
+             INSERT INTO text_chunks SELECT n,randomblob(32),printf('build step%04d ',n) ||
+                CASE WHEN n%4096=0 THEN 'failed' ELSE 'okay' END FROM t;
+             INSERT INTO text_fts(rowid,text) SELECT id,text FROM text_chunks;
+             WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n<{ROWS})
+             INSERT INTO chunk_refs(id,chunk,place,kind,first_unix_ns,last_unix_ns)
+             SELECT n,1+(n-1)%8192,1+(n-1)/1000,'piped',n,n FROM r;
+             COMMIT;"
+            ))
+            .unwrap();
+
+        // All four connections must still see the committed endpoints.
+        let tx = writer.conn.transaction().unwrap();
+        let deleted = tx
+            .execute(
+                "DELETE FROM chunk_refs WHERE id IN (1, 4096, ?1 - (?1 % 4096), ?1)",
+                [ROWS as i64],
+            )
+            .unwrap();
+        assert_eq!(deleted, 4);
+        let gate = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for (query, stride) in [("build", 1), ("failed", 4096)] {
+                for oldest_first in [false, true] {
+                    let (gate, path) = (&gate, &path);
+                    scope.spawn(move || {
+                        gate.wait();
+                        let start = Instant::now();
+                        let reader = Index::open_read(path).unwrap();
+                        let mut page = SearchPage {
+                            oldest_first,
+                            budget: Some(Duration::from_secs(1)),
+                            after: None,
+                        };
+                        let mut seen = 0;
+                        for _ in 0..1000 {
+                            let found = reader
+                                .search_page(query, None, 50, &CommandFilters::default(), &page)
+                                .unwrap();
+                            for hit in found.hits {
+                                if seen == 0 {
+                                    eprintln!(
+                                        "{query} oldest={oldest_first} first hit {:?}",
+                                        start.elapsed()
+                                    );
+                                }
+                                let position = if oldest_first {
+                                    seen + 1
+                                } else {
+                                    ROWS / stride - seen
+                                };
+                                assert_eq!(hit.seen.last_unix_ns, position * stride);
+                                seen += 1;
+                            }
+                            if seen >= 200 {
+                                break;
+                            }
+                            page.after = found.next;
+                            assert!(page.after.is_some());
+                        }
+                        assert!(seen >= 200);
+                        eprintln!(
+                            "{query} oldest={oldest_first} {seen} hits {:?}",
+                            start.elapsed()
+                        );
+                    });
+                }
+            }
+        });
     }
 
     #[test]

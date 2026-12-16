@@ -51,7 +51,8 @@ check-spikes:
 # Tests kept out of `check` for their cost, not for privilege: run when what they pin changes.
 check-slow:
     cargo test -p ttxd --bin ttxd -- --ignored a_users_file_count
-    cargo test --release -p ttx-index -- --ignored --nocapture six_months
+    cargo test --release -p ttxd --bin ttxd -- --ignored --nocapture quiet_retention_cost
+    cargo test --release -p ttx-index -- --ignored --nocapture six_months concurrent_history_streams
 
 # The privileged paths unit tests cannot reach, in a disposable KVM guest on this host's
 # kernel (no root needed): the control plane end to end, kernel ring loss across restarts,

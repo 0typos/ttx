@@ -239,6 +239,29 @@ test("the dashboard keeps the transcript independent and binds confirmation to o
   });
   for (const text of ["9 output bytes", "4 outside", "12345678901234567890", "sync unconfirmed"]) assert.ok(evidence.includes(text));
 
+  const scans = await page.evaluate(() => {
+    const snapshot = storage => {
+      renderService(storage, 300000);
+      return [byId("scan-summary").textContent, byId("scan-summary").classList.contains("warn"),
+        byId("service-summary").textContent, byId("service-facts").textContent];
+    };
+    const normal = snapshot({ index_progress: { completed_ms: 282000, duration_ms: 240 },
+      service: { cpu_millicores: 185, memory_bytes: 1073741824, anon_bytes: 104857600, file_bytes: 524288000,
+        reclaimable_slab_bytes: 314572800, memory_high_bytes: null, high_events: 0 } });
+    return [normal, snapshot({ index_progress: { started_ms: 290000 } }),
+      snapshot({ index_progress: { completed_ms: 100000 } }), snapshot({ index_progress: { retrying: true } }),
+      snapshot({ indexer: "ttx" }), snapshot({})];
+  });
+  assert.match(scans[0][0], /Full scan 18.0 s ago/);
+  assert.equal(scans[0][1], false);
+  assert.match(scans[0][2], /18.5%.*1 GiB/);
+  assert.match(scans[0][3], /240 ms.*100 MiB.*500 MiB.*300 MiB.*throttles0/);
+  assert.match(scans[1][0], /Scanning/);
+  assert.equal(scans[2][1], true);
+  assert.match(scans[3][0], /Retrying/);
+  assert.match(scans[4][0], /Waiting/);
+  assert.deepEqual(scans[5], ["· Indexer disabled", false, "", ""]);
+
   const origins = await page.evaluate(() => {
     const run = { recording: "runs/1000/" + replay.recording, commands: 1, created_ms: Date.now(), label: "Unidentified job" };
     recordingRows = [run];

@@ -15,11 +15,17 @@
 //! permission bits allow.
 
 use std::ffi::{CStr, CString};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use ttx_api::{
+    index_notice,
+    v1::{IndexProgress, StorageStatus},
+};
 
 const FIRST_PAUSE: Duration = Duration::from_secs(10);
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
@@ -34,7 +40,8 @@ pub fn default_binary() -> Option<PathBuf> {
 pub fn spawn(
     binary: PathBuf,
     data: PathBuf,
-    health: std::sync::Arc<crate::health::Health>,
+    health: Arc<crate::health::Health>,
+    storage: Arc<Mutex<StorageStatus>>,
     stop: &'static AtomicBool,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
@@ -43,7 +50,13 @@ pub fn spawn(
             let mut pause = FIRST_PAUSE;
             while !stop.load(Ordering::SeqCst) {
                 let started = std::time::Instant::now();
-                match run_once(&binary, &data) {
+                let result = run_once(&binary, &data, &storage);
+                notice(
+                    &storage,
+                    index_notice::FAILED,
+                    crate::health::unix_ns() / 1_000_000,
+                );
+                match result {
                     Ok(status) => health.emit(
                         "indexer",
                         1,
@@ -66,10 +79,51 @@ pub fn spawn(
     Ok(())
 }
 
-fn run_once(binary: &Path, data: &Path) -> std::io::Result<std::process::ExitStatus> {
+fn run_once(
+    binary: &Path,
+    data: &Path,
+    storage: &Mutex<StorageStatus>,
+) -> std::io::Result<std::process::ExitStatus> {
     let mut cmd = sandboxed(binary, data, true)?;
-    cmd.arg("__indexd").arg(data);
-    cmd.spawn()?.wait()
+    cmd.arg("__indexd")
+        .arg(data)
+        .env(index_notice::ENV, "1")
+        .stdout(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+
+    // The child is sandboxed. Never parse arbitrary lines or use its clock.
+    // Drop the pipe on a read error and always reap the process.
+    if let Some(mut pipe) = child.stdout.take() {
+        let mut event = [0];
+        while pipe.read_exact(&mut event).is_ok() {
+            notice(storage, event[0], crate::health::unix_ns() / 1_000_000);
+        }
+    }
+    child.wait()
+}
+
+fn notice(storage: &Mutex<StorageStatus>, event: u8, now: u64) {
+    let mut status = storage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let progress = status.index_progress.get_or_insert_default();
+    match event {
+        index_notice::BEGIN => progress.started_ms = Some(now),
+        index_notice::COMPLETE => {
+            if let Some(start) = progress.started_ms.take() {
+                *progress = IndexProgress {
+                    completed_ms: Some(now),
+                    duration_ms: now.checked_sub(start),
+                    ..Default::default()
+                };
+            }
+        }
+        index_notice::FAILED => {
+            progress.started_ms = None;
+            progress.retrying = true;
+        }
+        _ => {}
+    }
 }
 
 /// `binary` to run in the indexer's sandbox: writable only `<data>/index/`,
@@ -267,4 +321,29 @@ unsafe fn sandbox(text: Option<&CStr>, index: &CStr) -> std::io::Result<()> {
         ))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_sweep_clears_a_failed_recording_or_restart() {
+        let storage = Mutex::new(StorageStatus::default());
+        let progress = || storage.lock().unwrap().index_progress.unwrap();
+        notice(&storage, index_notice::BEGIN, 100);
+        notice(&storage, index_notice::COMPLETE, 120);
+        assert_eq!(progress().duration_ms, Some(20));
+        notice(&storage, index_notice::FAILED, 140);
+        notice(&storage, index_notice::COMPLETE, 150);
+        assert!(progress().retrying);
+        assert_eq!(progress().completed_ms, Some(120));
+        notice(&storage, index_notice::BEGIN, 170);
+        notice(&storage, index_notice::FAILED, 180);
+        assert_eq!(progress().started_ms, None);
+        notice(&storage, index_notice::BEGIN, 200);
+        notice(&storage, index_notice::COMPLETE, 230);
+        assert!(!progress().retrying);
+        assert_eq!(progress().completed_ms, Some(230));
+    }
 }

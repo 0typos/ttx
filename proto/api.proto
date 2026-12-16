@@ -494,6 +494,28 @@ message StorageStatus {
   optional uint64 pipes_bytes = 25;
   // Root only, measured independently of retention sweeps.
   CaptureWindow capture = 27;
+  IndexProgress index_progress = 28;
+  ServiceUsage service = 29;
+}
+
+// A successful full pass is a freshness signal even on a completely idle host.
+// A partial pass cannot clear an error left by a different recording.
+message IndexProgress {
+  optional uint64 started_ms = 1;
+  optional uint64 completed_ms = 2;
+  optional uint64 duration_ms = 3;
+  bool retrying = 4;
+}
+
+// The daemon's own systemd cgroup, including its workers. Sampled with retention.
+message ServiceUsage {
+  optional uint64 cpu_millicores = 1;
+  uint64 memory_bytes = 2;
+  uint64 anon_bytes = 3;
+  uint64 file_bytes = 4;
+  uint64 reclaimable_slab_bytes = 5;
+  optional uint64 memory_high_bytes = 6;
+  optional uint64 high_events = 7;
 }
 
 // Host-wide deltas between two samples of the same generation. A missing

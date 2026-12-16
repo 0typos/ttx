@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use ttx_id::Id;
 use ttx_log::{Sealing, tombstone};
 
-use super::protect_newest;
+use super::{QuietRuns, protect_newest};
 
 /// Segment bytes compressed in one pass: about eight seconds of one core at the level
 /// a segment is sealed at, beside capture.
@@ -66,43 +66,69 @@ impl Compressor {
 
     /// Compress segments that can no longer grow, up to the pass's budget. Nothing in
     /// the store changes: that is [`commit`](Self::commit), under the lock.
-    pub(super) fn prepare(&mut self, data: &Path, open: &Mutex<HashSet<Id>>) -> Vec<Sealing> {
+    pub(super) fn prepare(
+        &mut self,
+        data: &Path,
+        open: &Mutex<HashSet<Id>>,
+        quiet: &QuietRuns,
+    ) -> Vec<Sealing> {
         // A reset takes the directory with the rest of the store.
         let _ = fs::DirBuilder::new().mode(0o700).create(&self.scratch);
         self.failed = None;
-        let mut seen = HashSet::new();
+        let mut settled = HashSet::new();
         let mut prepared = Vec::new();
         let mut left = BUDGET;
-        for dir in recording_dirs(data) {
-            for segment in finished(&dir, data, open) {
-                seen.insert(segment.clone());
-                if left == 0 || self.settled.contains(&segment) {
-                    continue;
+        let raw = raw_dirs(data).into_iter().flat_map(|dir| {
+            // A cache hit can only skip work. Any segment still needing
+            // compression goes through all normal checks before sealing.
+            if let Some(seg) = quiet.unchanged(&dir)
+                && seg.iter().all(|s| self.settled.contains(s))
+            {
+                return seg.to_vec();
+            }
+            finished(&dir, data, open)
+        });
+        let text = data.join("text");
+        for segment in raw.chain(super::text_segments(data).flatten()) {
+            if self.settled.contains(&segment) {
+                settled.insert(segment);
+                continue;
+            }
+            if left == 0 {
+                continue;
+            }
+            // Avoid taking a lease on every settled log every minute.
+            // Commit checks both the path and the writer again.
+            if segment.starts_with(&text)
+                && (!tombstone::no_links(data, &segment)
+                    || tombstone::expired_marker(&segment).exists()
+                    || !ttx_log::unwritten(&segment))
+            {
+                continue;
+            }
+            match Sealing::prepare(&segment, &self.scratch) {
+                Ok(Some(sealing)) => {
+                    left = left.saturating_sub(sealing.len());
+                    prepared.push(sealing);
                 }
-                match Sealing::prepare(&segment, &self.scratch) {
-                    Ok(Some(sealing)) => {
-                        left = left.saturating_sub(sealing.len());
-                        prepared.push(sealing);
-                    }
-                    Ok(None) => {
-                        self.settled.insert(segment);
-                    }
-                    // Gone meanwhile, or a name still in the scratch directory: next pass.
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
-                        ) => {}
-                    // A full or read-only disk fails every one after its compressing:
-                    // the pass ends here, and eviction is not kept waiting.
-                    Err(e) => {
-                        self.failed = Some(format!("{}: {e}", segment.display()));
-                        left = 0;
-                    }
+                Ok(None) => {
+                    settled.insert(segment);
+                }
+                // Gone meanwhile, or a name still in the scratch directory: next pass.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+                    ) => {}
+                // A full or read-only disk fails every one after its compressing:
+                // the pass ends here, and eviction is not kept waiting.
+                Err(e) => {
+                    self.failed = Some(format!("{}: {e}", segment.display()));
+                    left = 0;
                 }
             }
         }
-        self.settled.retain(|segment| seen.contains(segment));
+        self.settled = settled;
         prepared
     }
 
@@ -152,8 +178,8 @@ impl Compressor {
 }
 
 /// The directories whose segments are sealed: a terminal's, a run's, a boot's host log,
-/// which the daemon alone writes, and the text log's, which the indexer writes. Not `owned/`, whose store copy grows by byte append from a spool.
-fn recording_dirs(data: &Path) -> Vec<PathBuf> {
+/// which the daemon alone writes. Owned spools still grow by byte append.
+fn raw_dirs(data: &Path) -> Vec<PathBuf> {
     let children = |dir: PathBuf| {
         fs::read_dir(dir)
             .into_iter()
@@ -165,7 +191,6 @@ fn recording_dirs(data: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = children(data.join("terminals"))
         .chain(children(data.join("host")))
         .chain(children(data.join("runs")).flat_map(children))
-        .chain(super::text_dirs(data))
         .collect();
     dirs.sort();
     dirs
@@ -260,7 +285,7 @@ mod tests {
         let (before, untouched) = (sizes(&closed), sizes(&running));
 
         let mut compressor = Compressor::new(data.path()).expect("compressor");
-        let prepared = compressor.prepare(data.path(), &open);
+        let prepared = compressor.prepare(data.path(), &open, &QuietRuns::default());
         assert_eq!(prepared.len(), 1);
         assert_eq!(sizes(&closed), before, "nothing in place before the commit");
         let sealed = compressor.commit(prepared, data.path(), &open);
@@ -271,7 +296,9 @@ mod tests {
         assert_eq!(frames(&closed), written);
         assert_eq!(sizes(&running), untouched);
         assert!(
-            compressor.prepare(data.path(), &open).is_empty(),
+            compressor
+                .prepare(data.path(), &open, &QuietRuns::default())
+                .is_empty(),
             "sealed once"
         );
     }
@@ -285,7 +312,7 @@ mod tests {
         let (expired_seg, deleted_seg) = (segment(&expired), segment(&deleted));
 
         let mut compressor = Compressor::new(data.path()).expect("compressor");
-        let prepared = compressor.prepare(data.path(), &open);
+        let prepared = compressor.prepare(data.path(), &open, &QuietRuns::default());
         assert_eq!(prepared.len(), 2);
 
         // An expiry has written its marker and not yet unlinked; a delete has marked.
@@ -338,7 +365,7 @@ mod tests {
         let open = Mutex::new(HashSet::from([live]));
 
         let mut compressor = Compressor::new(data.path()).expect("compressor");
-        let prepared = compressor.prepare(data.path(), &open);
+        let prepared = compressor.prepare(data.path(), &open, &QuietRuns::default());
         compressor.commit(prepared, data.path(), &open);
         assert_eq!(compressor.failed, None);
 
@@ -366,7 +393,7 @@ mod tests {
         };
         let mut compressor = Compressor::new(data.path()).expect("compressor");
         let mut pass = || {
-            let prepared = compressor.prepare(data.path(), &open);
+            let prepared = compressor.prepare(data.path(), &open, &QuietRuns::default());
             compressor.commit(prepared, data.path(), &open);
             segments.iter().map(sealed).collect::<Vec<_>>()
         };
@@ -397,7 +424,11 @@ mod tests {
         // A file where the scratch directory should be: nothing can be written in it.
         fs::remove_dir(data.path().join(SCRATCH)).expect("remove");
         fs::write(data.path().join(SCRATCH), b"").expect("block");
-        assert!(compressor.prepare(data.path(), &open).is_empty());
+        assert!(
+            compressor
+                .prepare(data.path(), &open, &QuietRuns::default())
+                .is_empty()
+        );
         assert!(compressor.failed.is_some());
         assert!(
             compressor.settled.is_empty(),

@@ -409,6 +409,22 @@ alone, and its new id is made from its old one (the same time, with the v7 bits 
   while both spellings are present. Upgrading again renames what the older binaries
   wrote.
 
+### Check search freshness and memory use
+
+Open **Storage → Search and resources** for the latest successful full scan
+and its duration. Changes between scans normally reach search sooner. If the
+indexer is retrying or the last scan stays overdue, check the service journal
+with `sudo journalctl -u ttxd.service --since "10 min ago"`. Check the free
+space on the store before retrying an interrupted operation.
+
+Service memory includes the indexer and searches. Compare anonymous memory
+with file cache and reclaimable kernel memory before choosing a limit. To
+test a soft limit on a host where 5 GiB leaves room for bursts, use
+`sudo systemctl set-property --runtime ttxd.service MemoryHigh=5G`. This can
+slow capture as well as search. Watch memory throttles, capture evidence
+and time to first result under load. Restore the previous value on regression
+(`MemoryHigh=infinity` for the default). A runtime setting lasts until reboot.
+
 ### Choose a storage budget
 
 Run `sudo ttx store status` to see the effective retention targets, the last

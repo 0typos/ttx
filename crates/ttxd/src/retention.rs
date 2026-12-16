@@ -18,6 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,7 @@ use crate::owned;
 use crate::retention_policy::{Kind, Policy, kind_of, run_owner};
 
 mod compress;
+mod usage;
 
 const EVERY: Duration = Duration::from_secs(60);
 
@@ -108,6 +110,9 @@ pub fn spawn(
             let mut removed = ttx_log::packs::Levelling::default();
             let mut packed = Packed::default();
             let mut packing = Packing::default();
+            let mut usage = usage::Sampler::default();
+            let first = usage.sample();
+            storage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).service = first;
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(EVERY);
                 // Read before the lock, from what the last read left off: the host segments only
@@ -117,7 +122,7 @@ pub fn spawn(
                 // Compressed before the lock, which capture's mirror waits on too.
                 let sealing = compressor
                     .as_mut()
-                    .map(|compressor| compressor.prepare(&data, &open));
+                    .map(|compressor| compressor.prepare(&data, &open, &packed.quiet));
                 // A mirror pass and an eviction wait for each other.
                 let _pass = mirror
                     .lock()
@@ -152,7 +157,7 @@ pub fn spawn(
                 }
                 // A pack that cannot be read or written: what it holds is not counted or does
                 // not expire, the rest goes on, and the first is said once a pass.
-                let mut pack_failed = packing.pack_ended(&data, PACK_WITHIN, &mut removed).1;
+                let mut pack_failed = packing.pack_ended(&data, PACK_WITHIN, &mut removed, &packed.quiet).1;
                 let (policy, output_cap) = {
                     let status = storage
                         .lock()
@@ -176,7 +181,7 @@ pub fn spawn(
                     &open,
                     Some(&health),
                     Some(owners.as_ref()),
-                    &packed,
+                    &mut packed,
                 )) {
                     Ok(pass) => {
                         notify(&health, &policy, &pass);
@@ -274,9 +279,11 @@ pub fn spawn(
                     );
                 }
                 let filesystem = filesystem_bytes(&data);
+                let service = usage.sample();
                 let mut status = storage
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                status.service = service;
                 status.raw_bytes = raw_held.map(|held| held.iter().sum());
                 // Shares of `raw_bytes`: the pipes cap counts `output_bytes` beside its share.
                 [status.pipes_bytes, status.ptys_bytes, status.shells_bytes] =
@@ -401,32 +408,33 @@ fn protect_newest(dir: &Path, terminals: &Path, open: &Mutex<HashSet<Id>>) -> bo
         .is_none_or(|id| open.lock().map_or(true, |ids| ids.contains(&id)))
 }
 
-/// The derived-text log's directories under `<data>/text/`, written by the
+/// Segments grouped by log under `<data>/text/`, written by the
 /// sandboxed indexer: walked without following a link.
-fn text_dirs(data: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+fn text_segments(data: &Path) -> impl Iterator<Item = Vec<PathBuf>> {
     let mut todo = vec![(data.join("text"), 0)];
-    while let Some((dir, depth)) = todo.pop() {
-        if depth > 3 {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut has_segments = false;
-        for e in entries.flatten() {
-            let Ok(t) = e.file_type() else { continue };
-            if t.is_dir() {
-                todo.push((e.path(), depth + 1));
-            } else if t.is_file() && e.path().extension().is_some_and(|x| x == "seg") {
-                has_segments = true;
+    std::iter::from_fn(move || {
+        loop {
+            let (dir, depth) = todo.pop()?;
+            if depth > 3 {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut segments = Vec::new();
+            for e in entries.flatten() {
+                let Ok(t) = e.file_type() else { continue };
+                if t.is_dir() {
+                    todo.push((e.path(), depth + 1));
+                } else if t.is_file() && e.path().extension().is_some_and(|x| x == "seg") {
+                    segments.push(e.path());
+                }
+            }
+            if !segments.is_empty() {
+                return Some(segments);
             }
         }
-        if has_segments {
-            out.push(dir);
-        }
-    }
-    out
+    })
 }
 
 /// The derived text past its cap (decision 13: kept much longer than raw,
@@ -441,13 +449,13 @@ fn evict_text(
 ) -> std::io::Result<(usize, u64)> {
     let mut held = 0u64;
     let mut candidates = Vec::new();
-    for dir in text_dirs(data) {
-        let mut segs: Vec<(PathBuf, fs::Metadata)> = fs::read_dir(&dir)?
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "seg"))
-            .filter_map(|p| fs::symlink_metadata(&p).ok().map(|m| (p, m)))
+    for paths in text_segments(data) {
+        let mut segs: Vec<_> = paths
+            .into_iter()
+            .filter_map(|p| {
+                let m = fs::symlink_metadata(&p).ok()?;
+                m.is_file().then_some((p, m))
+            })
             .collect();
         segs.sort_by(|a, b| a.0.cmp(&b.0));
         let newest = segs.len().saturating_sub(1);
@@ -635,7 +643,11 @@ fn expire_kept_output(
             continue;
         };
         for run in runs.flatten() {
-            let Ok(entries) = fs::read_dir(run.path()) else {
+            let run = run.path();
+            if packed.quiet.unchanged(&run).is_some() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(run) else {
                 continue;
             };
             files.extend(entries.flatten().filter_map(|e| {
@@ -759,6 +771,7 @@ impl Packing {
         data: &Path,
         within: Duration,
         owed: &mut ttx_log::packs::Levelling,
+        quiet: &QuietRuns,
     ) -> (usize, Option<String>) {
         let until = std::time::Instant::now() + within;
         let (mut moved, mut failed) = (0, None);
@@ -766,6 +779,9 @@ impl Packing {
             data,
             || std::time::Instant::now() < until,
             |run| {
+                if quiet.unchanged(run).is_some() {
+                    return;
+                }
                 match ttx_log::packs::pack(run, until, owed) {
                     Ok((n, _)) => moved += n,
                     // A run can disappear between passes.
@@ -811,11 +827,80 @@ struct Counted {
     runs: Vec<(PathBuf, u64, u64)>,
 }
 
+/// A directory change invalidates the list, including a rename over an old path.
+/// Take the stamp before enumeration and leave recent directories uncached so
+/// two changes in one filesystem clock tick cannot conceal a new file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RunStamp {
+    dev: u64,
+    ino: u64,
+    modified: SystemTime,
+    changed: (i64, i64),
+}
+
+fn run_stamp(dir: &Path) -> Option<RunStamp> {
+    let m = fs::symlink_metadata(dir).ok()?;
+    let modified = m.modified().ok()?;
+    (m.is_dir() && modified.elapsed().ok()? > STILL).then(|| RunStamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        modified,
+        changed: (m.ctime(), m.ctime_nsec()),
+    })
+}
+
+/// Only the names of closed, single-segment runs without loose output or
+/// expiry markers. Never cache a byte count, tombstone or eviction decision.
+#[derive(Default)]
+struct QuietRuns(HashMap<PathBuf, (RunStamp, Option<PathBuf>)>);
+
+impl QuietRuns {
+    fn unchanged(&self, dir: &Path) -> Option<&[PathBuf]> {
+        let (stamp, seg) = self.0.get(dir)?;
+        (Some(*stamp) == run_stamp(dir)).then_some(seg.as_slice())
+    }
+
+    fn files(&mut self, previous: &Self, dir: &Path, kind: Kind) -> std::io::Result<Vec<PathBuf>> {
+        // Cap both the number of keys and the number of names per key.
+        const LIMIT: usize = 65_536;
+        let stamp = (kind == Kind::Pipes && self.0.len() < LIMIT)
+            .then(|| run_stamp(dir))
+            .flatten();
+        if let Some(stamp) = stamp
+            && let Some((before, seg)) = previous.0.get(dir)
+            && *before == stamp
+        {
+            self.0.insert(dir.to_owned(), (stamp, seg.clone()));
+            return Ok(seg.iter().cloned().collect());
+        }
+        let names = fs::read_dir(dir)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        if let Some(stamp) = stamp
+            && !names.iter().any(|p| {
+                p.extension()
+                    .is_some_and(|e| e == ttx_log::piped::EXT || e == "expired")
+            })
+            && dir.join(crate::runs::CLOSED).is_file()
+        {
+            let mut segs = names
+                .iter()
+                .filter(|p| p.extension().is_some_and(|e| e == "seg"));
+            let first = segs.next();
+            if segs.next().is_none() {
+                self.0.insert(dir.to_owned(), (stamp, first.cloned()));
+            }
+        }
+        Ok(names)
+    }
+}
+
 /// What each run holds in its pack and has not expired, counted again only for a pack
 /// that has changed: the packs of past hours are never read twice. Every writer of a pack
 /// holds the lock the pass does, so none changes under a count.
 #[derive(Default)]
 struct Packed {
+    quiet: QuietRuns,
     packs: HashMap<PathBuf, Counted>,
     /// By run directory: the bytes of its records and when the last of them ended.
     runs: HashMap<PathBuf, (u64, u64)>,
@@ -898,8 +983,8 @@ fn subdirs(d: &Path) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
         .collect()
 }
 
@@ -931,56 +1016,11 @@ fn owned_recordings(data: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Expire what the limits in `policy` take at `now_ns`: a user's runs over their own cap,
-/// what is past its kind's age, each kind over its own cap, then the store over the raw cap.
-fn evict(
-    data: &Path,
-    policy: &Policy,
-    now_ns: u128,
-    open: &Mutex<HashSet<Id>>,
-    health: Option<&crate::health::Health>,
-    owners: Option<&crate::delete::Owners>,
-    packed: &Packed,
-) -> std::io::Result<Pass> {
-    let mut pass = Pass::default();
-    let mut candidates = Vec::new();
-    let terminals = data.join("terminals");
-    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
-    let (dirs, deleted) = covered(data);
-    let owned_root = data.join("owned");
-    // Include retained tombstones, exactly as the upload admission check does.
-    let mut private: HashMap<_, _> = subdirs(&owned_root)
-        .into_iter()
-        .map(|user| {
-            let usage = owned::private_usage(&user);
-            (user, usage)
-        })
-        .collect();
-    pass.deleted = deleted;
-    for dir in dirs {
-        if dir.parent() != Some(terminals.as_path())
-            && run_owner(&dir).is_none()
-            && let Some(boot) = &boot
-            && tombstone::no_links(data, &dir)
-        {
-            match owned::close_ended_private(&dir, boot.trim()) {
-                Ok(true) => {
-                    if let Some(health) = health {
-                        health.proxy_interrupted();
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => eprintln!("ttxd: cannot close {}: {error}", dir.display()),
-            }
-        }
-        let kind = kind_of(&dir, &terminals, owners);
-        let names: Vec<PathBuf> = fs::read_dir(&dir)?.flatten().map(|e| e.path()).collect();
-        let mut segs: Vec<(PathBuf, fs::Metadata)> = names
-            .iter()
-            .filter(|p| p.extension().is_some_and(|e| e == "seg"))
-            .filter_map(|p| fs::metadata(p).ok().map(|m| (p.clone(), m)))
-            .collect();
-        segs.sort_by(|a, b| a.0.cmp(&b.0));
+/// Read a recording's current watermark only when an eviction is possible.
+/// Candidates are still grouped by recording and in segment order here.
+fn check_rendered(data: &Path, candidates: &mut [Candidate]) {
+    for group in candidates.chunk_by_mut(|a, b| a.dir() == b.dir()) {
+        let dir = group[0].dir();
         // Observed copies of an owned recording have no watermark.
         let text = dir
             .strip_prefix(data)
@@ -1001,21 +1041,82 @@ fn evict(
                 .is_some_and(|w| seg.file_name().is_some_and(|n| n <= w.as_os_str()))
         };
         // The indexer logs a run's kept output once the run is sealed, with its last segment.
-        let output_logged = kind == Kind::Pipes
+        let output_logged = group[0].kind == Kind::Pipes
             && dir.join(crate::runs::CLOSED).is_file()
-            && segs
-                .last()
-                .map_or(watermark.is_some(), |(seg, _)| covered(seg));
+            && group
+                .iter()
+                .rfind(|c| !c.output)
+                .map_or(watermark.is_some(), |c| covered(&c.seg));
+        for c in group {
+            c.rendered = if c.output {
+                output_logged
+            } else {
+                covered(&c.seg)
+            };
+        }
+    }
+}
+
+/// Expire what the limits in `policy` take at `now_ns`: a user's runs over their own cap,
+/// what is past its kind's age, each kind over its own cap, then the store over the raw cap.
+fn evict(
+    data: &Path,
+    policy: &Policy,
+    now_ns: u128,
+    open: &Mutex<HashSet<Id>>,
+    health: Option<&crate::health::Health>,
+    owners: Option<&crate::delete::Owners>,
+    packed: &mut Packed,
+) -> std::io::Result<Pass> {
+    let mut pass = Pass::default();
+    let mut candidates = Vec::new();
+    let terminals = data.join("terminals");
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
+    let (dirs, deleted) = covered(data);
+    let owned_root = data.join("owned");
+    // Include retained tombstones, exactly as the upload admission check does.
+    let mut private: HashMap<_, _> = subdirs(&owned_root)
+        .into_iter()
+        .map(|user| {
+            let usage = owned::private_usage(&user);
+            (user, usage)
+        })
+        .collect();
+    pass.deleted = deleted;
+    let previous = std::mem::take(&mut packed.quiet);
+    for dir in dirs {
+        if dir.parent() != Some(terminals.as_path())
+            && run_owner(&dir).is_none()
+            && let Some(boot) = &boot
+            && tombstone::no_links(data, &dir)
+        {
+            match owned::close_ended_private(&dir, boot.trim()) {
+                Ok(true) => {
+                    if let Some(health) = health {
+                        health.proxy_interrupted();
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => eprintln!("ttxd: cannot close {}: {error}", dir.display()),
+            }
+        }
+        let kind = kind_of(&dir, &terminals, owners);
+        let names = packed.quiet.files(&previous, &dir, kind)?;
+        let mut segs: Vec<(PathBuf, fs::Metadata)> = names
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+            .filter_map(|p| fs::metadata(p).ok().map(|m| (p.clone(), m)))
+            .collect();
+        segs.sort_by(|a, b| a.0.cmp(&b.0));
         let newest = segs.len().saturating_sub(1);
         for (i, (seg, m)) in segs.into_iter().enumerate() {
             let bytes = m.len() + fs::metadata(seg.with_extension("idx")).map_or(0, |m| m.len());
             pass.held[kind as usize] += bytes;
-            let rendered = covered(&seg);
             candidates.push(Candidate {
                 seg,
                 mtime: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                 bytes,
-                rendered,
+                rendered: false,
                 newest: i == newest,
                 copy: false,
                 kind,
@@ -1039,7 +1140,7 @@ fn evict(
                         seg: path,
                         mtime: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                         bytes: m.len(),
-                        rendered: output_logged,
+                        rendered: false,
                         newest: false,
                         copy: false,
                         kind,
@@ -1056,7 +1157,7 @@ fn evict(
                     seg: dir.clone(),
                     mtime: SystemTime::UNIX_EPOCH + Duration::from_nanos(ended_ns),
                     bytes,
-                    rendered: output_logged,
+                    rendered: false,
                     newest: false,
                     copy: false,
                     kind,
@@ -1075,6 +1176,33 @@ fn evict(
             *per_user.entry(uid).or_default() += c.bytes + RUN_FLOOR;
         }
     }
+    let now =
+        SystemTime::UNIX_EPOCH + Duration::from_nanos(u64::try_from(now_ns).unwrap_or(u64::MAX));
+    let old = |c: &Candidate| {
+        let age = policy.kind_max_ages[c.kind as usize];
+        age != 0
+            && now
+                .duration_since(c.mtime)
+                .is_ok_and(|since| since.as_secs() >= age)
+    };
+    let aging = candidates.iter().any(old);
+    let over_limit = |pass: &Pass| {
+        pass.raw() > policy.raw_cap
+            || Kind::ALL.into_iter().any(|kind| {
+                let cap = policy.kind_caps[kind as usize];
+                cap != 0 && pass.kind_held(kind) > cap
+            })
+    };
+    if !aging
+        && !over_limit(&pass)
+        && !private
+            .values()
+            .any(|&(bytes, files)| owned::needs_room(bytes, files))
+        && (policy.runs_cap == 0 || per_user.values().all(|&bytes| bytes <= policy.runs_cap))
+    {
+        return Ok(pass);
+    }
+    check_rendered(data, &mut candidates);
     candidates.sort_by_key(|c| c.mtime);
     let mut kept = Vec::with_capacity(candidates.len());
     for c in candidates {
@@ -1133,12 +1261,7 @@ fn evict(
         }
     }
     let mut candidates = kept;
-    let aging = policy.kind_max_ages.iter().any(|&age| age != 0);
-    let kind_over = Kind::ALL.into_iter().any(|kind| {
-        let cap = policy.kind_caps[kind as usize];
-        cap != 0 && pass.kind_held(kind) > cap
-    });
-    if !aging && !kind_over && pass.raw() <= policy.raw_cap {
+    if !aging && !over_limit(&pass) {
         return Ok(pass);
     }
     // What is held twice goes before what is held once, indexed or not: the index never read it.
@@ -1150,24 +1273,20 @@ fn evict(
     }
     candidates.sort_by_key(|c| (!c.copy, c.kind, c.mtime));
     if aging {
-        let now = SystemTime::UNIX_EPOCH
-            + Duration::from_nanos(u64::try_from(now_ns).unwrap_or(u64::MAX));
         let mut kept = Vec::with_capacity(candidates.len());
         for c in candidates {
-            let age = policy.kind_max_ages[c.kind as usize];
-            let old = age != 0
-                && now
-                    .duration_since(c.mtime)
-                    .is_ok_and(|since| since.as_secs() >= age);
             // Age is never a reason to take text the index has not logged.
-            let why = format!(
-                "retention at {now_ns}: older than the {} maximum age of {age} seconds\n",
-                c.kind.name()
-            );
-            if old
+            if old(&c)
                 && c.rendered
                 && may_go(&c, &terminals, open)
-                && c.expire(&why, &mut pass.pack_failed)?
+                && c.expire(
+                    &format!(
+                        "retention at {now_ns}: older than the {} maximum age of {} seconds\n",
+                        c.kind.name(),
+                        policy.kind_max_ages[c.kind as usize]
+                    ),
+                    &mut pass.pack_failed,
+                )?
             {
                 pass.release(&c);
                 pass.aged += 1;
@@ -1454,7 +1573,7 @@ mod tests {
             open,
             health,
             owners,
-            &Packed::default(),
+            &mut Packed::default(),
         )?;
         let raw = pass.raw();
         Ok((pass.gone.into_iter().map(|(s, r, _)| (s, r)).collect(), raw))
@@ -1713,7 +1832,7 @@ mod tests {
             &Mutex::default(),
             None,
             None,
-            &Packed::default(),
+            &mut Packed::default(),
         )
         .expect("evict");
         assert!(oldest.join("only.seg").is_file());
@@ -1853,7 +1972,7 @@ mod tests {
             &Mutex::default(),
             None,
             None,
-            &Packed::default(),
+            &mut Packed::default(),
         )
         .expect("evict");
         // Ptys hold 300: the oldest pty goes, then the next, while the older shell stays.
@@ -1887,7 +2006,7 @@ mod tests {
                 &Mutex::default(),
                 None,
                 None,
-                &Packed::default(),
+                &mut Packed::default(),
             )
             .expect("evict");
             let kept = dirs.map(|dir| dir.join("only.seg").is_file());
@@ -1922,7 +2041,8 @@ mod tests {
         // and its newest stays; unlogged text waits for the indexer, or the raw cap's hard
         // limit. The run and the shell, each over a cap of a byte, keep the segments still
         // being written.
-        let pass = evict(root, &policy, 7, &open, None, None, &Packed::default()).expect("evict");
+        let pass =
+            evict(root, &policy, 7, &open, None, None, &mut Packed::default()).expect("evict");
         assert_eq!(pass.gone, [(open_pty.join("o1.seg"), true, Kind::Ptys)]);
         for kept in [
             open_pty.join("o2.seg"),
@@ -1968,8 +2088,16 @@ mod tests {
         };
         let open = Mutex::new(HashSet::from([live]));
         let now_ns = u128::from(now) * 1_000_000_000;
-        let pass =
-            evict(root, &policy, now_ns, &open, None, None, &Packed::default()).expect("evict");
+        let pass = evict(
+            root,
+            &policy,
+            now_ns,
+            &open,
+            None,
+            None,
+            &mut Packed::default(),
+        )
+        .expect("evict");
         assert_eq!((pass.aged, pass.gone.len()), (2, 0));
         let why = fs::read_to_string(long.join("l1.expired")).expect("marker");
         assert!(
@@ -2049,7 +2177,7 @@ mod tests {
             &Mutex::default(),
             None,
             None,
-            &Packed::default(),
+            &mut Packed::default(),
         )
         .expect("evict");
         assert!(pass.gone.is_empty() && pass.aged == 0, "{pass:?}");
@@ -2065,7 +2193,7 @@ mod tests {
             &Mutex::default(),
             None,
             None,
-            &Packed::default(),
+            &mut Packed::default(),
         )
         .expect("evict");
         assert_eq!(pass.gone, [(finished.clone(), true, Kind::Pipes)]);
@@ -2347,14 +2475,14 @@ mod tests {
             kind_caps: [150, 0, 0],
             ..Policy::default()
         };
-        let evict = |packed: &Packed| {
+        let evict = |packed: &mut Packed| {
             evict(root, &policy, 7, &Mutex::default(), None, None, packed).expect("evict")
         };
-        let pass = evict(&packed);
+        let pass = evict(&mut packed);
         assert!(pass.gone.is_empty() && pass.output == bytes, "{pass:?}");
         logged(root, &new, "only");
         fs::write(new.join(crate::runs::CLOSED), b"").expect("sealed");
-        let pass = evict(&packed);
+        let pass = evict(&mut packed);
         assert_eq!(pass.gone, [(new.clone(), true, Kind::Pipes)]);
         assert_eq!((pass.output, pass.held), (0, [100, 0, 0]));
         assert_eq!(piped::find(&new, 5, 0), piped::Found::Expired);
@@ -2384,7 +2512,7 @@ mod tests {
             &Mutex::default(),
             None,
             None,
-            &packed,
+            &mut packed,
         )
         .expect("evict");
         assert_eq!(piped::find(&aged, 5, 0), piped::Found::Expired);
@@ -2458,10 +2586,20 @@ mod tests {
         let mut owed = packs::Levelling::default();
         let mut packing = Packing::default();
         assert_eq!(
-            packing.pack_ended(data.path(), Duration::ZERO, &mut owed),
+            packing.pack_ended(
+                data.path(),
+                Duration::ZERO,
+                &mut owed,
+                &QuietRuns::default()
+            ),
             (0, None)
         );
-        let (moved, failed) = packing.pack_ended(data.path(), Duration::from_secs(60), &mut owed);
+        let (moved, failed) = packing.pack_ended(
+            data.path(),
+            Duration::from_secs(60),
+            &mut owed,
+            &QuietRuns::default(),
+        );
         assert_eq!(moved, 2);
         assert!(failed.is_some_and(|said| said.contains("pack ")));
         assert!(piped::path(&stuck, 5, 0).exists());
@@ -2521,5 +2659,134 @@ mod tests {
                 .expect("evict"),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn quiet_runs_still_age_and_need_a_current_watermark() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let run = root.join("runs/1000").join(Id::now().to_string());
+        segments(&run, &["only"], 100, 1);
+        fs::write(run.join(crate::runs::CLOSED), b"").unwrap();
+        fs::File::open(&run)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let mut policy = Policy {
+            raw_cap: 500,
+            ..Policy::default()
+        };
+        policy.kind_max_ages[Kind::Pipes as usize] = 60;
+        let mut packed = Packed::default();
+        let scan = |packed: &mut Packed, seconds: u128| {
+            evict(
+                root,
+                &policy,
+                seconds * 1_000_000_000,
+                &Mutex::default(),
+                None,
+                None,
+                packed,
+            )
+            .unwrap()
+        };
+        assert_eq!(scan(&mut packed, 10).raw(), 100);
+        assert!(packed.quiet.unchanged(&run).is_some());
+        assert_eq!(scan(&mut packed, 61).aged, 0);
+        logged(root, &run, "only");
+        assert_eq!(scan(&mut packed, 62).aged, 1);
+        assert!(packed.quiet.unchanged(&run).is_none());
+        assert_eq!(scan(&mut packed, 63).raw(), 0);
+    }
+
+    #[test]
+    fn late_or_growing_output_never_stays_hidden_by_a_closed_run() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let run = root.join("runs/1000").join(Id::now().to_string());
+        segments(&run, &["only"], 100, 1);
+        let settle = || {
+            fs::File::open(&run)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap()
+        };
+        let policy = Policy {
+            raw_cap: 500,
+            ..Policy::default()
+        };
+        let mut packed = Packed::default();
+        let scan = |packed: &mut Packed| {
+            evict(root, &policy, 7, &Mutex::default(), None, None, packed).unwrap()
+        };
+        settle();
+        assert_eq!(scan(&mut packed).raw(), 100);
+        assert!(packed.quiet.0.is_empty());
+        fs::write(run.join(crate::runs::CLOSED), b"").unwrap();
+        settle();
+        assert_eq!(scan(&mut packed).raw(), 100);
+        assert!(packed.quiet.unchanged(&run).is_some());
+
+        let path = ttx_log::piped::path(&run, 1, 0);
+        fs::write(&path, b"new").unwrap();
+        assert_eq!(
+            expire_kept_output(root, 100, 0, 7, &packed, &mut None)
+                .unwrap()
+                .2,
+            3
+        );
+        assert_eq!(scan(&mut packed).output, 3);
+        settle();
+        assert_eq!(scan(&mut packed).output, 3);
+        assert!(packed.quiet.0.is_empty());
+        fs::write(path, b"growing").unwrap();
+        assert_eq!(scan(&mut packed).output, 7);
+    }
+
+    #[test]
+    #[ignore = "measures a minute of quiet retention on 8,000 closed runs"]
+    fn quiet_retention_cost() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        for n in 0..8000 {
+            let run = root
+                .join("runs/1000")
+                .join(Id::from_parts(n, 1).to_string());
+            segments(&run, &["only"], 100, 1);
+            fs::write(run.join(crate::runs::CLOSED), b"").unwrap();
+            logged(root, &run, "only");
+            fs::File::open(&run)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        let policy = Policy {
+            raw_cap: u64::MAX,
+            ..Policy::default()
+        };
+        let mut packed = Packed::default();
+        let open = Mutex::default();
+        let mut packing = Packing::default();
+        let mut removed = ttx_log::packs::Levelling::default();
+        for _ in 0..4 {
+            let start = std::time::Instant::now();
+            assert_eq!(
+                packing.pack_ended(root, PACK_WITHIN, &mut removed, &packed.quiet),
+                (0, None)
+            );
+            let packed_at = start.elapsed();
+            let pass = evict(root, &policy, 7, &open, None, None, &mut packed).unwrap();
+            assert_eq!(pass.raw(), 800_000);
+            let counted_at = start.elapsed();
+            assert_eq!(
+                expire_kept_output(root, 100, 0, 7, &packed, &mut None).unwrap(),
+                (0, 0, 0)
+            );
+            eprintln!(
+                "packing {packed_at:?}, counting {:?}, total {:?}",
+                counted_at - packed_at,
+                start.elapsed()
+            );
+        }
     }
 }

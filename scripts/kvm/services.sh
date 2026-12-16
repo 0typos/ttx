@@ -10,6 +10,8 @@ if [[ $$ == 1 ]]; then
     mount -t bpf bpf /sys/fs/bpf
     ip link set lo up
     if [[ ${ttx_boot:?} == 2 ]]; then tar -xf /dev/vda -C /; fi
+    # Exercise the optional soft limit in the guest, leaving host policy alone.
+    printf '[Service]\nMemoryHigh=768M\n' >/etc/systemd/system/ttxd.service.d/memory.conf
     cat > /etc/systemd/system/check.service <<UNIT
 [Unit]
 Description=Verify startup without pulling in either service
@@ -43,13 +45,18 @@ await_guest() {
     echo "TTX-CONTROL-FAIL: $*"
     return 1
 }
+reporting() {
+    ttx store status --json | jq -e '.index_progress.completed_ms > 0 and .service.memory_bytes > 0 and .service.memory_high_bytes == 805306368' >/dev/null
+}
 await_guest ready
+await_guest reporting
 if [[ $2 == 1 ]]; then
     await_guest test -f /var/lib/ttx/recorder-alive
     # Kill both services. The dashboard must collect the crash notice even
     # if the recorder is already back when it subscribes.
     systemctl kill --signal=KILL --kill-whom=main ttxd.service "$dash"
     await_guest ready
+    await_guest reporting
     await_guest event unclean-start 'at most'
     for service in ttxd.service "$dash"; do
         [[ $(systemctl show -p NRestarts --value "$service") == 1 ]]

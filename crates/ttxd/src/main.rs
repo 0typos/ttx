@@ -562,8 +562,14 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         .context("start the owned-spool mirror")?;
     }
     match &opts.indexer {
-        Some(bin) => indexer::spawn(bin.clone(), data_dir.clone(), Arc::clone(&health), &STOP)
-            .context("start the indexer")?,
+        Some(bin) => indexer::spawn(
+            bin.clone(),
+            data_dir.clone(),
+            Arc::clone(&health),
+            Arc::clone(&storage),
+            &STOP,
+        )
+        .context("start the indexer")?,
         None => eprintln!("ttxd: no indexer (no `ttx` beside ttxd; --indexer names one)"),
     }
     retention::spawn(

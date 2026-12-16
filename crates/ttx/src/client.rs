@@ -558,7 +558,30 @@ pub(crate) fn storage_fields(s: Option<&ttx_api::v1::StorageStatus>) -> serde_js
         "filesystem_available_bytes": o(|s| s.filesystem_available_bytes),
         "filesystem_total_bytes": o(|s| s.filesystem_total_bytes),
         "capture": s.and_then(|s| s.capture.as_ref()).map(capture_json),
+        "index_progress": s.and_then(|s| s.index_progress.as_ref()).map(progress_json),
+        "service": s.and_then(|s| s.service.as_ref()).map(service_json),
         "sampled": s.map_or(serde_json::Value::Null, |s| crate::json::time(s.sampled_unix_ns)),
+    })
+}
+
+fn progress_json(p: &ttx_api::v1::IndexProgress) -> serde_json::Value {
+    serde_json::json!({
+        "started_ms": p.started_ms,
+        "completed_ms": p.completed_ms,
+        "duration_ms": p.duration_ms,
+        "retrying": p.retrying,
+    })
+}
+
+fn service_json(s: &ttx_api::v1::ServiceUsage) -> serde_json::Value {
+    serde_json::json!({
+        "cpu_millicores": s.cpu_millicores,
+        "memory_bytes": s.memory_bytes,
+        "anon_bytes": s.anon_bytes,
+        "file_bytes": s.file_bytes,
+        "reclaimable_slab_bytes": s.reclaimable_slab_bytes,
+        "memory_high_bytes": s.memory_high_bytes,
+        "high_events": s.high_events,
     })
 }
 
@@ -590,6 +613,8 @@ pub fn storage_json(storage: ttx_api::v1::StorageStatus) -> serde_json::Value {
     serde_json::json!({
         "data_dir": storage.data_dir,
         "capture": storage.capture.as_ref().map(capture_json),
+        "index_progress": storage.index_progress.as_ref().map(progress_json),
+        "service": storage.service.as_ref().map(service_json),
         "raw_cap_bytes": storage.raw_cap_bytes.to_string(),
         "text_cap_bytes": storage.text_cap_bytes.to_string(),
         "raw_bytes": storage.raw_bytes.map(|n| n.to_string()),
@@ -1837,10 +1862,24 @@ mod tests {
             raw_bytes: Some(3),
             raw_cap_bytes: u64::MAX,
             sampled_unix_ns: now,
+            index_progress: Some(ttx_api::v1::IndexProgress {
+                completed_ms: Some(1600),
+                ..Default::default()
+            }),
+            service: Some(ttx_api::v1::ServiceUsage {
+                cpu_millicores: Some(180),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let full = crate::json::object("ttx.store.status/1", storage_fields(Some(&sampled)));
         crate::contract::assert_documented(&full);
+        let dashboard = storage_json(sampled);
+        for key in ["index_progress", "service"] {
+            assert_eq!(dashboard[key], full[key]);
+        }
+        assert_eq!(full["index_progress"]["completed_ms"], 1600);
+        assert_eq!(full["service"]["cpu_millicores"], 180);
         assert_eq!(full["raw_cap_bytes"], u64::MAX);
         assert_eq!(full["raw_bytes"], 3);
         assert_eq!(full["shells_bytes"], Value::Null);

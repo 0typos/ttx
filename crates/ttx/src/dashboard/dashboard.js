@@ -839,9 +839,52 @@ function renderCapture(sample) {
   }));
 }
 
+function renderService(storage, now = Date.now()) {
+  const { index_progress: scan, service } = storage;
+  const elapsed = ms => span(Math.max(0, now - ms));
+  const completed = scan?.completed_ms;
+  const started = scan?.started_ms;
+  const late = now - (completed ?? started) > 120000;
+  const facts = [];
+  let summary = storage.indexer ? "Waiting for first scan" : "Indexer disabled";
+  if (completed != null) {
+    summary = `Full scan ${elapsed(completed)} ago`;
+    facts.push(["Last successful scan", clock(completed)]);
+    if (scan.duration_ms != null) facts.push(["Scan duration", span(scan.duration_ms)]);
+  }
+  if (started != null) {
+    summary = `Scanning for ${elapsed(started)}`;
+    facts.push(["Scan started", clock(started)]);
+  }
+  if (scan?.retrying) summary = "Retrying · results may be incomplete";
+  else if (late) summary += " · scan overdue";
+  label("scan-summary", "· " + summary);
+  byId("scan-summary").classList.toggle("warn", Boolean(scan?.retrying || late));
+
+  const cpu = service?.cpu_millicores == null ? null : (service.cpu_millicores / 10).toFixed(1) + "%";
+  label("service-summary", service ? `· ${cpu ? `CPU ${cpu} · ` : ""}${size(service.memory_bytes)} total` : "");
+  if (service) {
+    if (cpu) facts.push(["Average CPU", cpu + " of one core"]);
+    facts.push(["Service memory", size(service.memory_bytes)],
+      ["Anonymous memory", size(service.anon_bytes)],
+      ["File cache", size(service.file_bytes)],
+      ["Reclaimable kernel memory", size(service.reclaimable_slab_bytes)]);
+    if (service.memory_high_bytes != null) facts.push(["Memory soft limit", size(service.memory_high_bytes)]);
+    if (service.high_events != null) facts.push(["Memory throttles", service.high_events.toLocaleString()]);
+  }
+  label("service-note", service
+    ? "The service includes capture, indexing and search. Linux can reclaim cache and kernel memory. Memory throttles count times the kernel slowed service tasks to reclaim memory."
+    : "Resource usage requires a sample from the dedicated ttxd service.");
+  byId("service-facts").replaceChildren(...facts.flatMap(([name, value]) => [
+    Object.assign(document.createElement("dt"), { textContent: name }),
+    Object.assign(document.createElement("dd"), { textContent: value }),
+  ]));
+}
+
 function renderStorage(storage) {
   latest = storage;
   renderCapture(storage.capture);
+  renderService(storage);
   label("store-path", latest.data_dir);
   const stamp = latest.sampled_unix_ns;
   label("sample-time", stamp ? `Sampled ${new Date(Number(BigInt(stamp) / 1000000n)).toLocaleTimeString()}` : "First retention sweep pending");

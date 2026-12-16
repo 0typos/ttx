@@ -30,6 +30,15 @@ pub mod v1 {
     tonic::include_proto!("ttx.api.v1");
 }
 
+/// Optional one-byte notices on the supervised indexer's stdout. A search or
+/// a manually started indexer never writes them.
+pub mod index_notice {
+    pub const ENV: &str = "TTX_INDEX_NOTICES";
+    pub const BEGIN: u8 = b'B';
+    pub const COMPLETE: u8 = b'C';
+    pub const FAILED: u8 = b'F';
+}
+
 /// The private exit protocol between the sandboxed exporter and ttxd.
 /// Only these fixed reasons may cross the boundary. Worker stderr may
 /// contain private file names or recording contents.

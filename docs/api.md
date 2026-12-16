@@ -342,6 +342,8 @@ as that terminal's `managed_store`.
     "filesystem_available_bytes": null,
     "filesystem_total_bytes": null,
     "capture": null,
+    "index_progress": null,
+    "service": null,
     "sampled": null,
     "error": "root's: `ttx status --storage` asks sudo for it"
   }
@@ -390,6 +392,19 @@ output bytes. Acknowledgement is a decimal ring cursor on pinned captures.
 A sync timestamp records the last successful store sync at sampling time.
 Neither value establishes completeness for an individual recording.
 
+`index_progress` reports the start time of a full scan in progress and the
+completion time and duration of the last successful full scan, in milliseconds.
+The two timestamps use Unix time. Changes normally reach search between scans.
+A failed recording or indexer exit sets `retrying` until a full scan succeeds.
+Without a progress report this object is null.
+
+`service` covers the dedicated `ttxd.service` cgroup, including its workers,
+at the retention sample time. It is null outside that cgroup or without
+memory accounting. CPU is averaged over the preceding interval, with 1000
+millicores per core. The memory total includes file cache and reclaimable
+kernel objects. A null `memory_high_bytes` means no known soft limit.
+`high_events` counts throttling events over the cgroup's lifetime.
+
 ```json
 {
   "schema": "ttx.store.status/1",
@@ -418,6 +433,21 @@ Neither value establishes completeness for an individual recording.
   "pipes_max_age_secs": 90,
   "filesystem_available_bytes": 128849018880,
   "filesystem_total_bytes": 536870912000,
+  "index_progress": {
+    "started_ms": null,
+    "completed_ms": 1795645977000,
+    "duration_ms": 320,
+    "retrying": false
+  },
+  "service": {
+    "cpu_millicores": 100,
+    "memory_bytes": 734003200,
+    "anon_bytes": 209715200,
+    "file_bytes": 419430400,
+    "reclaimable_slab_bytes": 52428800,
+    "memory_high_bytes": null,
+    "high_events": 0
+  },
   "capture": {
     "boot": "boot-id",
     "byte_map": 45,

@@ -1236,9 +1236,12 @@ impl Ttxd for Service {
             let mut proposed = snapshot()?.clone();
             let result =
                 crate::retention_policy::update(deleter.data_dir(), &mut proposed, request);
-            *snapshot()? = proposed.clone();
+            // Capture and index samples can advance while the policy is
+            // syncing. Merge only the limits, including a post-rename error.
+            let mut current = snapshot()?;
+            crate::retention_policy::Policy::of(&proposed).apply(&mut current);
             result?;
-            Ok::<_, Status>(proposed)
+            Ok::<_, Status>(current.clone())
         })
         .await
         .map_err(|_| Status::internal("retention change worker failed"))??;

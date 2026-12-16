@@ -27,6 +27,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use ttx_api::index_notice;
 use ttx_id::Id;
 use ttx_index::{Derived, Index};
 use ttx_log::segment_id;
@@ -104,9 +105,17 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     // What the file says already, so a restart that changed nothing wakes nobody.
     let head_path = index.join("commands-head");
     let mut head = fs::read_to_string(&head_path).ok();
+    let supervised = std::env::var_os(index_notice::ENV).is_some();
+    let notify = |event| {
+        if supervised {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(&[event]).and_then(|()| out.flush());
+        }
+    };
     loop {
         let started = Instant::now();
         if dirty.is_none() {
+            notify(index_notice::BEGIN);
             full = started;
         }
         // Watched or measured first, so bytes that land during the pass bring the next one.
@@ -117,7 +126,10 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             None => watch.cover(&data),
         });
         if !covered {
-            dirty = None;
+            if dirty.take().is_some() {
+                notify(index_notice::BEGIN);
+                full = started;
+            }
             // No watch to say a file changed under an unchanged directory.
             settled.clear();
             if !std::mem::replace(&mut told, true) {
@@ -125,7 +137,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             }
         }
         let seen = (!covered).then(|| written(&data));
-        if let Err(e) = pass(
+        match pass(
             &data,
             &db,
             &mut idx,
@@ -134,7 +146,13 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             &mut host,
             dirty.as_ref(),
         ) {
-            eprintln!("ttx indexd: {e:#}");
+            Ok(true) if dirty.is_none() => notify(index_notice::COMPLETE),
+            Ok(true) => {}
+            Ok(false) => notify(index_notice::FAILED),
+            Err(e) => {
+                notify(index_notice::FAILED);
+                eprintln!("ttx indexd: {e:#}");
+            }
         }
         // The daemon asks the index about commands only when this file changes,
         // so output alone costs its watchers nothing.
@@ -247,9 +265,8 @@ impl Watch {
             .chain(&subdirs(&runs))
             .all(|dir| self.add(dir, Kind::Parent));
         covered &= subdirs(&host).iter().all(|dir| self.add(dir, Kind::Host));
-        covered &= recordings(data)
-            .iter()
-            .all(|dir| self.add(dir, Kind::Recording));
+        let (dirs, complete) = recordings(data);
+        covered &= complete && dirs.iter().all(|dir| self.add(dir, Kind::Recording));
         covered
     }
 
@@ -357,16 +374,20 @@ impl Watch {
 const RUN_CLOSED: &str = "closed";
 
 /// Every recording directory in the store: observed terminals, then each uid's owned ones.
-fn recordings(data: &Path) -> Vec<PathBuf> {
-    let mut dirs = subdirs(&data.join("terminals"));
-    for uid in subdirs(&data.join("owned")) {
-        dirs.extend(subdirs(&uid));
+fn recordings(data: &Path) -> (Vec<PathBuf>, bool) {
+    let mut complete = true;
+    let mut list = |dir: &Path| {
+        let (dirs, ok) = list_dirs(dir);
+        complete &= ok;
+        dirs
+    };
+    let mut dirs = list(&data.join("terminals"));
+    for root in ["owned", "runs"] {
+        for uid in list(&data.join(root)) {
+            dirs.extend(list(&uid));
+        }
     }
-    // And each login user's runs: the commands launchers started without a terminal.
-    for uid in subdirs(&data.join("runs")) {
-        dirs.extend(subdirs(&uid));
-    }
-    dirs
+    (dirs, complete)
 }
 
 /// The directories of runs and observed recordings affected by one or more removals.
@@ -389,7 +410,7 @@ fn removed(data: &Path, follower: &mut ttx_log::removals::Follower) -> HashSet<P
 
 /// The stored byte count used to notice growth between full sweeps.
 fn written(data: &Path) -> u64 {
-    let mut dirs = recordings(data);
+    let (mut dirs, _) = recordings(data);
     let host = data.join("host");
     dirs.extend(subdirs(&host));
     if !host.is_symlink() {
@@ -413,7 +434,7 @@ fn pass(
     settled: &mut HashMap<PathBuf, Settled>,
     host: &mut ingest::HostReader,
     only: Option<&HashSet<PathBuf>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let owned = host.owned.read(
         &subdirs(&data.join("owned"))
             .iter()
@@ -426,7 +447,7 @@ fn pass(
     removed.extend(reader.retry_withdrawals.drain());
     let mut retry = HashSet::new();
     let (host, spoken) = reader.read(&data.join("host"));
-    let mut dirs = match only {
+    let (mut dirs, mut complete) = match only {
         Some(only) => {
             let mut dirs: Vec<PathBuf> = only.iter().cloned().collect();
             // A process fact concerns its terminal even when no byte followed.
@@ -436,7 +457,7 @@ fn pass(
                     .map(|id| data.join("terminals").join(id))
                     .filter(|dir| !only.contains(dir) && dir.is_dir()),
             );
-            dirs
+            (dirs, true)
         }
         None => recordings(data),
     };
@@ -455,7 +476,7 @@ fn pass(
         settled.remove(dir);
     }
     if dirs.is_empty() {
-        return finish_pass(open, idx, &owed, Instant::now());
+        return finish_pass(open, idx, &owed, Instant::now()).map(|()| complete);
     }
     let assertions = ingest::read_assertions(&ingest::assertions_dir(db));
     for dir in dirs {
@@ -473,6 +494,7 @@ fn pass(
         ) {
             Ok(()) => {}
             Err(e) => {
+                complete = false;
                 open.remove(&dir);
                 // Failure can precede the renderer (e.g. a corrupt pack).
                 // No failed pass may authorize the deletion of the last raw copy.
@@ -497,7 +519,8 @@ fn pass(
         }
     }
     reader.retry_withdrawals = retry;
-    finish_pass(open, idx, &owed, Instant::now())
+    finish_pass(open, idx, &owed, Instant::now())?;
+    Ok(complete)
 }
 
 /// Release idle renderer state and finish any pending index scrub.
@@ -1076,18 +1099,30 @@ fn revoke_rendered(text: &Path) -> std::io::Result<()> {
 }
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
+    list_dirs(dir).0
+}
+
+/// A missing tree may simply have no recordings yet. Other errors leave
+/// the scan incomplete, but the readable siblings can still be indexed.
+fn list_dirs(dir: &Path) -> (Vec<PathBuf>, bool) {
     if dir.is_symlink() {
-        return Vec::new();
+        return (Vec::new(), true);
     }
-    let mut out: Vec<PathBuf> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|e| e.path())
-        .collect();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return (Vec::new(), e.kind() == std::io::ErrorKind::NotFound),
+    };
+    let mut complete = true;
+    let mut out = Vec::new();
+    for entry in entries {
+        match entry.and_then(|e| Ok((e.file_type()?, e))) {
+            Ok((kind, entry)) if kind.is_dir() => out.push(entry.path()),
+            Ok(_) => {}
+            Err(e) => complete &= e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
     out.sort();
-    out
+    (out, complete)
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1131,7 +1166,7 @@ mod tests {
         db: &Path,
         idx: &mut Index,
         open: &mut HashMap<PathBuf, Open>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         super::pass(
             data,
             db,
@@ -1157,6 +1192,25 @@ mod tests {
 
     fn hits(idx: &Index, word: &str) -> usize {
         idx.search(word, 100).expect("search").len()
+    }
+
+    #[test]
+    fn an_unreadable_tree_leaves_a_full_scan_incomplete_without_stopping_siblings() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let db = root.join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        let mut open = HashMap::new();
+        let bad = root.join("runs");
+        fs::write(&bad, b"not a directory").unwrap();
+        assert!(!pass(root, &db, &mut idx, &mut open).unwrap());
+        let dir = root.join("terminals").join(Id::now().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        segment(&dir, 1, "siblingword");
+        assert!(!pass(root, &db, &mut idx, &mut open).unwrap());
+        assert!(hits(&idx, "siblingword") > 0);
+        fs::remove_file(bad).unwrap();
+        assert!(pass(root, &db, &mut idx, &mut open).unwrap());
     }
 
     #[test]
@@ -2670,7 +2724,9 @@ mod tests {
         }
         fs::write(ttx_log::tombstone::expired_marker(&old), "retention").expect("mark");
         fs::remove_file(old).expect("evict raw");
-        pass(data.path(), &db, &mut idx, &mut open).expect("other recordings still index");
+        assert!(
+            !pass(data.path(), &db, &mut idx, &mut open).expect("other recordings still index")
+        );
         assert_eq!(hits(&idx, "oldword"), old_hits);
         assert_eq!(idx.ingested(&id).unwrap(), source);
         assert!(

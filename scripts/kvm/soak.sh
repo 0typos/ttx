@@ -62,6 +62,11 @@ for ((batch=1; batch<=80; batch++)); do
     if ((batch % 10 == 0 || batch == 1)); then
         search_for "$batch"
         sample "$batch"
+        if ((batch == 10 || batch == 70)); then
+            # Both the initial child and its replacement must report a completed full scan.
+            status=$(ttx store status --json)
+            grep -Eq '"completed_ms":[0-9]+' <<<"$status" || fail "no completed index scan at batch $batch"
+        fi
     fi
     sleep 1
 done
