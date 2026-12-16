@@ -74,14 +74,14 @@ struct Open {
 
 /// Time until we can take a change, and until another full scan is due.
 /// A cold start may take minutes. Its cost says nothing about a warm pass.
-/// Pace a scheduled sweep against the next sweep, leaving the watch free
-/// to deliver just the recordings that changed while we were scanning.
-fn pauses(elapsed: Duration, startup: bool, scheduled: bool) -> (Duration, Duration) {
+/// Charge a watched sweep to the next sweep, including one prompted by
+/// lost events. Its duration must never delay the next live change.
+fn pauses(elapsed: Duration, startup: bool, watched_sweep: bool) -> (Duration, Duration) {
     if startup {
         return (SOONEST, EVERY);
     }
     let cost = elapsed * 10;
-    if scheduled {
+    if watched_sweep {
         (SOONEST, EVERY.max(cost).saturating_sub(elapsed))
     } else {
         (cost.clamp(SOONEST, EVERY), EVERY.saturating_sub(elapsed))
@@ -111,8 +111,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let mut dirty: Option<HashSet<PathBuf>> = None;
     let mut next_sweep = Instant::now();
     let mut startup = true;
-    // The minute's own visit to everything, which no burst of terminals brought on.
-    let mut sweep = false;
+    let mut recovery = false;
     // What the file says already, so a restart that changed nothing wakes nobody.
     let head_path = index.join("commands-head");
     let mut head = fs::read_to_string(&head_path).ok();
@@ -180,12 +179,17 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             head = Some(now);
         }
         let waiting = Instant::now();
-        let (rest, delay) = pauses(waiting.duration_since(started), startup, sweep && covered);
+        let elapsed = waiting.duration_since(started);
+        let (rest, delay) = pauses(elapsed, startup, dirty.is_none() && covered);
         if dirty.is_none() {
             next_sweep = waiting + delay;
         }
+        if recovery && let Some(watch) = &mut watch {
+            // Apply the old backoff only to repeated recovery scans.
+            watch.recover_after = waiting + (elapsed * 10).clamp(SOONEST, EVERY);
+        }
         startup = false;
-        sweep = false;
+        recovery = false;
         std::thread::sleep(rest);
         dirty = None;
         match &mut watch {
@@ -201,13 +205,14 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                         }
                         if Instant::now() < next_sweep {
                             dirty = Some(dirs);
-                        } else {
-                            sweep = true;
                         }
                     }
                     // Events may have been lost.
-                    Some(Changed::All) => settled.clear(),
-                    None => sweep = true,
+                    Some(Changed::All) => {
+                        settled.clear();
+                        recovery = true;
+                    }
+                    None => {}
                 }
             }
             _ => {
@@ -250,6 +255,8 @@ struct Watch {
 
     /// An overflow or an unwatched tree during a sweep still needs a fresh sweep.
     rescan: bool,
+    /// Earliest next recovery. Named changes can still be handled meanwhile.
+    recover_after: Instant,
 }
 
 impl Watch {
@@ -264,6 +271,7 @@ impl Watch {
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             watched: HashMap::new(),
             rescan: false,
+            recover_after: Instant::now(),
         })
     }
 
@@ -317,17 +325,25 @@ impl Watch {
         std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
     }
 
-    /// A lost event during a pass has priority over the usual idle wait.
+    /// Coalesce repeated losses without blocking named changes or sleeping
+    /// past the time we owe a recovery, even when no more events arrive.
     fn wait(&mut self, limit: Duration) -> Option<Changed> {
-        if std::mem::take(&mut self.rescan) {
+        let mut wait = limit;
+        if self.rescan {
+            let remaining = self.recover_after.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.rescan = false;
+                return Some(Changed::All);
+            }
+            wait = wait.min(remaining);
+        }
+        let changes = self.drain(wait);
+        self.rescan |= changes.as_ref().is_some_and(|(_, all)| *all);
+        if self.rescan && (changes.is_none() || Instant::now() >= self.recover_after) {
+            self.rescan = false;
             return Some(Changed::All);
         }
-        let (dirs, all) = self.drain(limit)?;
-        Some(if all {
-            Changed::All
-        } else {
-            Changed::Some(dirs)
-        })
+        changes.map(|(dirs, _)| Changed::Some(dirs))
     }
 
     /// Keep the known recordings even when another event in this burst
@@ -1522,7 +1538,27 @@ mod tests {
     }
 
     #[test]
-    fn cold_and_periodic_scans_do_not_put_new_recordings_to_sleep() {
+    fn repeated_recovery_waits_but_named_recordings_are_delivered() {
+        let root = tempfile::tempdir().unwrap();
+        let terminals = root.path().join("terminals");
+        fs::create_dir(&terminals).unwrap();
+        let mut watch = Watch::new().unwrap();
+        assert!(watch.cover(root.path()));
+        watch.recover_after = Instant::now() + EVERY;
+        for tree in ["owned", "runs"] {
+            fs::create_dir(root.path().join(tree)).unwrap();
+            let dir = terminals.join(Id::now().to_string());
+            fs::create_dir(&dir).unwrap();
+            assert_eq!(watch.wait(EVERY), Some(Changed::Some(HashSet::from([dir]))));
+            assert!(watch.rescan);
+        }
+        watch.recover_after = Instant::now();
+        assert_eq!(watch.wait(EVERY), Some(Changed::All));
+        assert_eq!(watch.wait(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn cold_and_watched_scans_do_not_put_new_recordings_to_sleep() {
         let cold = Duration::from_secs(67);
         assert_eq!(pauses(cold, true, false), (SOONEST, EVERY));
         let (rest, next) = pauses(cold, false, true);

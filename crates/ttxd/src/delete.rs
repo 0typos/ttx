@@ -656,11 +656,12 @@ pub(crate) fn owners_from(
 ) -> Result<(Vec<OwnerRecord>, u64), ttx_log::ReadError> {
     let mut out = Vec::new();
     let mut reader = Reader::open_at(seg, offset)?;
-    for payload in reader.by_ref() {
-        let payload = match payload {
+    let mut payload = Vec::new();
+    while let Some(frame) = reader.next_into(&mut payload) {
+        match frame {
             Err(ttx_log::ReadError::Truncated { .. }) => break,
-            payload => payload?,
-        };
+            frame => frame?,
+        }
 
         // The length-delimited Frame.owner field (17) starts with 0x8a,
         // even in a non-minimal varint. Only rule out impossible frames:
@@ -1071,7 +1072,19 @@ mod tests {
             .append(&[marker.as_slice(), &key, &encoded[2..]].concat())
             .unwrap();
         writer.flush().unwrap();
-        assert_eq!(owners_from(&path, 0).unwrap().0, [(id.to_string(), owner)]);
+        let (records, at) = owners_from(&path, 0).unwrap();
+        assert_eq!(records, [(id.to_string(), owner.clone())]);
+
+        // A torn owner is retried from the previous boundary exactly once.
+        writer.append(&encoded).unwrap();
+        writer.flush().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert_eq!(owners_from(&path, at).unwrap(), (Vec::new(), at));
+        fs::write(&path, &bytes).unwrap();
+        let (records, end) = owners_from(&path, at).unwrap();
+        assert_eq!(records, [(id.to_string(), owner)]);
+        assert_eq!(owners_from(&path, end).unwrap(), (Vec::new(), end));
     }
 
     #[test]

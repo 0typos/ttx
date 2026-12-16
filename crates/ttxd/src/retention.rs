@@ -113,6 +113,11 @@ pub fn spawn(
             let mut usage = usage::Sampler::default();
             let first = usage.sample();
             storage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).service = first;
+
+            // The first PTY filter otherwise pays for the whole host log.
+            // Warm the shared cache off the capture path. Each caller still
+            // checks for new evidence and retries any failed reads.
+            let _ = crate::server::try_owners_cached(&data);
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(EVERY);
                 // Read before the lock, from what the last read left off: the host segments only
