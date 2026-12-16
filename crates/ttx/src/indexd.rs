@@ -158,7 +158,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             &mut host,
             match (dirty.as_ref(), watch.as_mut()) {
                 (Some(dirs), _) => Visit::Only(dirs),
-                (None, Some(watch)) if covered => Visit::Watched(watch),
+                (None, Some(watch)) if covered => Visit::Watched(watch, &mut head),
                 _ => Visit::All,
             },
         ) {
@@ -170,14 +170,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 eprintln!("ttx indexd: {e:#}");
             }
         }
-        // The daemon asks the index about commands only when this file changes,
-        // so output alone costs its watchers nothing.
-        if let Ok(now) = idx.command_head()
-            && head.as_deref() != Some(now.as_str())
-            && fs::write(&head_path, &now).is_ok()
-        {
-            head = Some(now);
-        }
+        publish_commands(&idx, &db, &mut head);
         let waiting = Instant::now();
         let elapsed = waiting.duration_since(started);
         let (rest, delay) = pauses(elapsed, startup, dirty.is_none() && covered);
@@ -223,6 +216,17 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 settled.clear();
             }
         }
+    }
+}
+
+/// Wake subscribers after each live batch and at the end of a pass.
+/// Output alone must not wake them. Retry a failed write on the next batch.
+fn publish_commands(idx: &Index, db: &Path, head: &mut Option<String>) {
+    if let Ok(now) = idx.command_head()
+        && head.as_deref() != Some(now.as_str())
+        && fs::write(db.with_file_name("commands-head"), &now).is_ok()
+    {
+        *head = Some(now);
     }
 }
 
@@ -549,10 +553,94 @@ fn preview(
     Ok(())
 }
 
+/// Keep separate admission limits and alternate across replay callbacks so
+/// a burst of new runs cannot displace terminals, or vice versa.
+#[derive(Default)]
+struct Previews {
+    terminals: VecDeque<PathBuf>,
+    runs: VecDeque<PathBuf>,
+    run_next: bool,
+}
+
+impl Previews {
+    /// Admission is best effort. The regular pass still visits every change.
+    fn push(&mut self, dir: &Path, runs: &Path) {
+        let queue = if dir.starts_with(runs) {
+            &mut self.runs
+        } else {
+            &mut self.terminals
+        };
+        if queue.len() < PREVIEW_QUEUE && !queue.iter().any(|path| path == dir) {
+            queue.push_back(dir.to_owned());
+        }
+    }
+
+    /// Prefer the other kind after each successful dequeue.
+    fn pop(&mut self) -> Option<PathBuf> {
+        if !self.runs.is_empty() && (self.run_next || self.terminals.is_empty()) {
+            self.run_next = false;
+            self.runs.pop_front()
+        } else {
+            let path = self.terminals.pop_front()?;
+            self.run_next = true;
+            Some(path)
+        }
+    }
+}
+
+/// Bound the number of filesystem entries inspected for one early run.
+const EARLY_RUN_FILES: usize = 256;
+
+/// Only small loose runs can jump ahead of host replay. Count the retained
+/// log too, since deriving an old command can require its archived text.
+fn small_run(data: &Path, dir: &Path) -> std::io::Result<bool> {
+    let Some(text) = text_dir(data, dir) else {
+        return Ok(false);
+    };
+    let mut bytes = 0_u64;
+    let mut files = 0;
+    for folder in [dir, &text] {
+        if !ttx_log::tombstone::no_links(data, folder) {
+            return Ok(false);
+        }
+        let entries = match fs::read_dir(folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            files += 1;
+            let entry = entry?;
+            if files > EARLY_RUN_FILES || !entry.file_type()?.is_file() {
+                return Ok(false);
+            }
+            let path = entry.path();
+            let len = if path.extension().is_some_and(|ext| ext == "seg") {
+                ttx_log::logical_len(&path)?
+            } else {
+                entry.metadata()?.len()
+            };
+            bytes = bytes.saturating_add(len);
+            if bytes > PREVIEW_BYTES {
+                return Ok(false);
+            }
+        }
+    }
+    // The normal pass invalidates old renderers against the removal ledger
+    // before it can rebuild the remaining outputs of a withdrawn run.
+    if !ttx_log::removals::removed_commands(dir).is_empty() {
+        return Ok(false);
+    }
+    match ttx_log::packs::Pack::open(dir)? {
+        Some(pack) => Ok(!pack.has_rows_now()?),
+        None => Ok(true),
+    }
+}
+
 /// Which recordings to visit and whether to accept live changes on the way.
 enum Visit<'a> {
     All,
-    Watched(&'a mut Watch),
+    Watched(&'a mut Watch, &'a mut Option<String>),
     Only(&'a HashSet<PathBuf>),
 }
 
@@ -577,9 +665,9 @@ fn proxies(data: &Path, cache: &mut ingest::OwnedProxies) -> HashSet<(String, u3
     )
 }
 
-/// One scan with a single writer. During host replay only text can be shown.
-/// Once process facts are available, drain live changes through the same
-/// recording path between historical visits, including removals and retries.
+/// During host replay a terminal can show provisional text. Runs have their
+/// own process evidence and can be indexed in full. Reconcile both between
+/// historical visits, including removals and retries.
 fn pass(
     data: &Path,
     db: &Path,
@@ -591,16 +679,19 @@ fn pass(
 ) -> anyhow::Result<bool> {
     let (only, mut watch) = match visit {
         Visit::All => (None, None),
-        Visit::Watched(watch) => (None, Some(watch)),
+        Visit::Watched(watch, head) => (None, Some((watch, head))),
         Visit::Only(dirs) => (Some(dirs), None),
     };
     let mut next = Instant::now();
     let mut pending = HashSet::new();
-    let mut previews = VecDeque::new();
+    let mut previews = Previews::default();
+    let mut retry = HashSet::new();
     let host_dir = data.join("host");
     let mut host_changed = false;
+    let owed = db.with_extension("scrub-owed");
+    let runs = data.join("runs");
     let spoken = reader.read_with_progress(&host_dir, |cache| {
-        let Some(watch) = watch.as_deref_mut() else {
+        let Some((watch, head)) = watch.as_mut() else {
             return;
         };
         if Instant::now() < next {
@@ -609,26 +700,51 @@ fn pass(
         if let Some(changed) = watch.changes(data) {
             host_changed = true;
             for dir in changed {
-                if previews.len() < PREVIEW_QUEUE
-                    && !dir.starts_with(data.join("runs"))
-                    && !previews.contains(&dir)
-                {
-                    previews.push_back(dir.clone());
-                }
+                previews.push(&dir, &runs);
                 pending.insert(dir);
             }
         }
-        if !previews.is_empty() {
+        if !previews.runs.is_empty() || !previews.terminals.is_empty() {
             let deadline = Instant::now() + SOONEST;
-            let owned = proxies(data, cache);
+            let mut owned = None;
+            let mut assertions = None;
             while Instant::now() < deadline {
-                let Some(dir) = previews.pop_front() else {
+                let Some(dir) = previews.pop() else {
                     break;
                 };
 
-                // Best effort. Every recording gets the normal error and
-                // withdrawal handling as soon as host facts are available.
-                let _ = preview(data, &dir, &owned, idx);
+                // A run never uses terminal bindings or proxy ownership. Keep
+                // the regular checks for hidden, removed and unfinished output.
+                if dir.starts_with(&runs) {
+                    if small_run(data, &dir).unwrap_or(false) {
+                        let assertions = assertions.get_or_insert_with(|| {
+                            ingest::read_assertions(&ingest::assertions_dir(db))
+                        });
+                        // A deletion may have unlinked the previous text log
+                        // between callbacks. Reopen from the checked evidence.
+                        open.remove(&dir);
+                        settled.remove(&dir);
+                        if let Err(error) = one(
+                            data,
+                            &dir,
+                            &ingest::Host::default(),
+                            &HashSet::new(),
+                            assertions,
+                            &owed,
+                            idx,
+                            open,
+                            settled,
+                        ) {
+                            failed_recording(data, &dir, open, idx, &owed, error, &mut retry);
+                        }
+                    }
+                } else {
+                    let owned = owned.get_or_insert_with(|| proxies(data, cache));
+                    let _ = preview(data, &dir, owned, idx);
+                }
+            }
+            if assertions.is_some() {
+                publish_commands(idx, db, head);
             }
         }
         next = Instant::now() + SOONEST;
@@ -643,8 +759,6 @@ fn pass(
     };
     let mut removed_dirs = removed(data, &mut reader.removals);
     removed_dirs.extend(reader.retry_withdrawals.drain());
-    let mut retry = HashSet::new();
-    let owed = db.with_extension("scrub-owed");
     let mut owned = proxies(data, &mut reader.owned);
     let mut assertions = ingest::read_assertions(&ingest::assertions_dir(db));
 
@@ -687,26 +801,13 @@ fn pass(
             open,
             settled,
         ) {
-            Ok(()) => {}
-            Err(e) => {
+            Ok(()) => {
+                retry.remove(&dir);
+            }
+            Err(error) => {
                 complete = false;
-                open.remove(&dir);
-                // Failure can precede the renderer (e.g. a corrupt pack).
-                // No failed pass may authorize the deletion of the last raw copy.
-                if let Some(text) = text_dir(data, &dir)
-                    && ttx_log::tombstone::no_links(data, &text)
-                    && let Err(error) = revoke_rendered(&text)
-                {
-                    eprintln!(
-                        "ttx indexd: cannot revoke watermark for {}: {error}",
-                        dir.display()
-                    );
-                }
-                eprintln!("ttx indexd: {}: {e:#}", dir.display());
-                if let Err(e) = forget_stale(data, &dir, idx, &owed) {
-                    eprintln!("ttx indexd: cannot withdraw {}: {e:#}", dir.display());
-                    retry.insert(dir);
-                } else if removed_dirs.contains(&dir) && dir.is_dir() {
+                failed_recording(data, &dir, open, idx, &owed, error, &mut retry);
+                if removed_dirs.contains(&dir) && dir.is_dir() {
                     // A withdrawal hides all hits until its remaining text can be read again.
                     retry.insert(dir);
                 }
@@ -715,9 +816,10 @@ fn pass(
 
         // Finish each live batch and advance history between bursts.
         if historical
-            && let Some(watch) = watch.as_deref_mut()
+            && let Some((watch, head)) = watch.as_mut()
             && Instant::now() >= next
         {
+            publish_commands(idx, db, head);
             if let Some(mut changed) = watch.changes(data) {
                 include_spoken(data, &mut changed, reader.read(&host_dir).1);
                 for dir in removed(data, &mut reader.removals) {
@@ -737,6 +839,34 @@ fn pass(
     reader.retry_withdrawals = retry;
     finish_pass(open, idx, &owed, Instant::now())?;
     Ok(complete)
+}
+
+/// A failed early visit has the same retention and withdrawal obligations
+/// as a normal one. Do not wait for the historical sweep to reach this path.
+fn failed_recording(
+    data: &Path,
+    dir: &Path,
+    open: &mut HashMap<PathBuf, Open>,
+    idx: &mut Index,
+    owed: &Path,
+    error: anyhow::Error,
+    retry: &mut HashSet<PathBuf>,
+) {
+    open.remove(dir);
+    if let Some(text) = text_dir(data, dir)
+        && ttx_log::tombstone::no_links(data, &text)
+        && let Err(error) = revoke_rendered(&text)
+    {
+        eprintln!(
+            "ttx indexd: cannot revoke watermark for {}: {error}",
+            dir.display()
+        );
+    }
+    eprintln!("ttx indexd: {}: {error:#}", dir.display());
+    if let Err(error) = forget_stale(data, dir, idx, owed) {
+        eprintln!("ttx indexd: cannot withdraw {}: {error:#}", dir.display());
+        retry.insert(dir.to_owned());
+    }
 }
 
 /// Release idle renderer state and finish any pending index scrub.
@@ -1237,12 +1367,10 @@ fn index_one(
             }
         })
     };
-    if let Some(seg) = done {
-        let name = seg.file_name().unwrap_or_default().to_string_lossy();
-        // With no derived records the text log has not created its directory.
-        fs::create_dir_all(text)?;
-        write_atomic(&text.join(RENDERED), name.as_bytes())?;
-    } else if pending.is_some() {
+
+    // An older marker would make a crash after commit look like successful
+    // publication. Absence tells the next pass to retry even with a current index.
+    if done.is_some() || pending.is_some() {
         revoke_rendered(text)?;
     }
     let mut chunks = if !expired.is_empty() {
@@ -1319,13 +1447,23 @@ fn index_one(
         idx.replace(key, source, &all)
             .with_context(|| format!("index terminal {key}"))?;
     }
+
+    // Retention trusts this marker as soon as it appears. Advance it only
+    // once both the derived log and the index transaction have succeeded.
+    if let Some(seg) = done {
+        let name = seg.file_name().unwrap_or_default().to_string_lossy();
+        // With no derived records the text log has not created its directory.
+        fs::create_dir_all(text)?;
+        write_atomic(&text.join(RENDERED), name.as_bytes())?;
+    }
     Ok(())
 }
 
 fn revoke_rendered(text: &Path) -> std::io::Result<()> {
     match fs::remove_file(text.join(RENDERED)) {
+        Ok(()) => fs::File::open(text)?.sync_all(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => result,
+        Err(error) => Err(error),
     }
 }
 
@@ -1423,6 +1561,94 @@ mod tests {
 
     fn hits(idx: &Index, word: &str) -> usize {
         idx.search(word, 100).expect("search").len()
+    }
+
+    #[test]
+    fn bursts_cannot_displace_the_other_kind_during_host_replay() {
+        let runs = Path::new("runs");
+        let terminal = Path::new("terminals/1");
+        let other = Path::new("terminals/2");
+        let mut queue = Previews::default();
+        for n in 0..=PREVIEW_QUEUE {
+            queue.push(&runs.join(n.to_string()), runs);
+        }
+        queue.push(terminal, runs);
+        queue.push(terminal, runs);
+        queue.push(other, runs);
+        for expected in [terminal, Path::new("runs/0"), other, Path::new("runs/1")] {
+            assert_eq!(queue.pop().as_deref(), Some(expected));
+        }
+        assert_eq!(
+            std::iter::from_fn(|| queue.pop()).count(),
+            PREVIEW_QUEUE - 2
+        );
+    }
+
+    #[test]
+    fn early_run_budget_counts_both_loose_output_and_derived_text() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let dir = data.join("runs/1000").join(Id::now().to_string());
+        let text = text_dir(data, &dir).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&text).unwrap();
+        fs::File::create(dir.join("1-0.out"))
+            .unwrap()
+            .set_len(PREVIEW_BYTES)
+            .unwrap();
+        assert!(small_run(data, &dir).unwrap());
+        fs::write(text.join("one"), b"x").unwrap();
+        assert!(!small_run(data, &dir).unwrap());
+    }
+
+    #[test]
+    fn a_crash_between_commit_and_publication_leaves_a_retryable_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let db = data.join("index.sqlite");
+        let dir = data.join("runs/1000").join(Id::now().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let first = segment(&dir, 1, "first");
+        let last = segment(&dir, 2, "last");
+        fs::write(dir.join(RUN_CLOSED), b"").unwrap();
+        let marker = text_dir(data, &dir).unwrap().join(RENDERED);
+        let mut idx = ingest::open(&db).unwrap();
+        let derive = |idx: &mut Index| {
+            one(
+                data,
+                &dir,
+                &ingest::Host::default(),
+                &HashSet::new(),
+                &ingest::Assertions::default(),
+                &db.with_extension("scrub-owed"),
+                idx,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+            )
+        };
+        assert!(derive(&mut Index::open_read(&db).unwrap()).is_err());
+        assert!(
+            !marker.exists(),
+            "a failed write exposed raw data to expiry"
+        );
+
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, first.file_name().unwrap().as_bytes()).unwrap();
+        assert!(derive(&mut Index::open_read(&db).unwrap()).is_err());
+        assert!(
+            !marker.exists(),
+            "the superseded marker must be gone before the commit"
+        );
+        derive(&mut idx).unwrap();
+
+        // The database committed, but publication of the new file was interrupted.
+        fs::remove_file(&marker).unwrap();
+        drop(idx);
+        derive(&mut ingest::open(&db).unwrap()).unwrap();
+        assert_eq!(
+            fs::read(&marker).unwrap(),
+            last.file_name().unwrap().as_bytes()
+        );
     }
 
     #[test]
@@ -2131,10 +2357,15 @@ mod tests {
             (hits(&idx, "output1word"), hits(&idx, "output2word")),
             (1, 1)
         );
+        assert!(small_run(data.path(), &dir).unwrap());
+
         // The ledger's line alone, as a crash after it would leave things: the file and
         // the logged text still there, and neither is indexed.
         let removal = Removal::output(&name, 1, (segment.to_bytes(), starts[&1]), 1000, 9);
         removals::append(dir.parent().expect("parent"), &[removal], true).expect("ledger");
+
+        // Replay must defer this run until the renderer is invalidated.
+        assert!(!small_run(data.path(), &dir).unwrap());
 
         // A failed rebuild must not keep a removed command's output searchable.
         let text = text_dir(data.path(), &dir).expect("text");
@@ -2201,6 +2432,22 @@ mod tests {
         let data = tempfile::tempdir().expect("tempdir");
         let dir = data.path().join("runs/1000").join(Id::now().to_string());
         fs::create_dir_all(&dir).expect("run");
+        let host = data.path().join("host");
+        fs::create_dir_all(&host).unwrap();
+        let mut watch = Watch::new().unwrap();
+        assert!(watch.cover(data.path()));
+
+        // Drive one replay callback while a real inotify change is queued.
+        let id = Id::now();
+        let mut events = ttx_log::Writer::create(&host.join(format!("{id}.seg")), id).unwrap();
+        let event = ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Exec(v1::Exec::default())),
+            ..Default::default()
+        });
+        for _ in 0..16_384 {
+            events.append(&event).unwrap();
+        }
+        events.sync().unwrap();
         let segment = Id::from_u128(7);
         let mut w =
             ttx_log::Writer::create(&dir.join(format!("{segment}.seg")), segment).expect("seg");
@@ -2265,7 +2512,26 @@ mod tests {
         let db = data.path().join("index").join("index.sqlite");
         fs::create_dir_all(data.path().join("index")).expect("mkdir");
         let mut idx = ingest::open(&db).expect("index");
-        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        let mut head = Some(idx.command_head().unwrap());
+        let previous = head.clone();
+        super::pass(
+            data.path(),
+            &db,
+            &mut idx,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut ingest::HostReader::default(),
+            Visit::Watched(&mut watch, &mut head),
+        )
+        .unwrap();
+        assert_ne!(
+            head, previous,
+            "live subscribers were left waiting for the end of the sweep"
+        );
+        assert_eq!(
+            fs::read_to_string(db.with_file_name("commands-head")).unwrap(),
+            idx.command_head().unwrap()
+        );
         let texts: Vec<_> = idx
             .commands(10)
             .expect("commands")
@@ -3320,6 +3586,7 @@ mod tests {
         let moved = ttx_log::packs::pack(&dir, soon, &mut Default::default()).expect("pack");
         assert_eq!(moved, (2, false));
         assert!(!loose.exists() && !marker.exists());
+        assert!(!small_run(data.path(), &dir).unwrap());
         let (pack, _) = ttx_log::packs::place(&dir).unwrap();
         let good = fs::read(&pack).unwrap();
         fs::write(&pack, b"not sqlite").unwrap();
@@ -3463,7 +3730,7 @@ mod tests {
             &mut HashMap::new(),
             &mut settled,
             &mut ingest::HostReader::default(),
-            Visit::Watched(&mut watch),
+            Visit::Watched(&mut watch, &mut None),
         )
         .expect("watched sweep");
         assert_eq!((hits(&idx, "firstword"), hits(&idx, "secondword")), (0, 1));

@@ -129,6 +129,23 @@ impl Pack {
         }
     }
 
+    /// Whether this run has any rows, including expired output. Check one
+    /// run without walking a shared pack or loading destination contents.
+    /// This optional probe must defer to a busy writer, so it consumes its
+    /// own connection and leaves the regular readers' timeout unchanged.
+    pub fn has_rows_now(self) -> io::Result<bool> {
+        self.db
+            .busy_timeout(std::time::Duration::ZERO)
+            .map_err(other)?;
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM output WHERE run = ?1)",
+                params![self.run],
+                |row| row.get(0),
+            )
+            .map_err(other)
+    }
+
     /// The run's packed destinations.
     pub fn list(&self) -> io::Result<Vec<Output>> {
         let mut rows = self
@@ -661,6 +678,8 @@ mod tests {
         // Another run of the same hour shares the pack and none of the rows.
         let other = run_at(data.path(), 3, 2);
         assert_ne!(other, run);
+        assert!(Pack::open(&run).unwrap().unwrap().has_rows_now().unwrap());
+        assert!(!Pack::open(&other).unwrap().unwrap().has_rows_now().unwrap());
         assert_eq!(piped::find(&other, 5, 0), Found::None);
         // Read while the writer still holds it open.
         let Found::Piped(found) = piped::find(&run, 5, 0) else {
@@ -683,6 +702,18 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name(), "5-0.out");
         assert_eq!(listed[0].bytes, records("packed").len() as u64);
+    }
+
+    #[test]
+    fn the_optional_pack_probe_defers_when_a_writer_holds_the_database() {
+        let data = tempfile::tempdir().unwrap();
+        let run = run_at(data.path(), 3, 1);
+        let (path, _) = place(&run).unwrap();
+        let db = writer(&path).unwrap();
+        db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(Pack::open(&run).unwrap().unwrap().has_rows_now().is_err());
+        db.execute_batch("ROLLBACK").unwrap();
+        assert!(!Pack::open(&run).unwrap().unwrap().has_rows_now().unwrap());
     }
 
     #[test]

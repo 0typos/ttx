@@ -1761,6 +1761,24 @@ pub(crate) struct HostReader {
     pub(crate) retry_withdrawals: HashSet<PathBuf>,
 }
 
+/// Recognize only the short host frames consisting of Time (field 1)
+/// followed by Exec (5) or Exit (6) containing just Process (1).
+/// The exact lengths exclude a controlling tty, another body or a
+/// continuation byte. Everything else goes through the full decoder.
+fn process_without_tty(payload: &[u8]) -> bool {
+    let [0x0a, time_len, rest @ ..] = payload else {
+        return false;
+    };
+    let Some([0x2a | 0x32, body_len, 0x0a, process_len, process @ ..]) =
+        rest.get(usize::from(*time_len)..)
+    else {
+        return false;
+    };
+    payload.len() < 128
+        && usize::from(*body_len) == process.len() + 2
+        && usize::from(*process_len) == process.len()
+}
+
 impl HostReader {
     /// Replay the daemon's host segments: terminal frames bind a tty object to
     /// a terminal id (release frames unbind), and exec, ctty, exit, and handoff
@@ -1840,6 +1858,12 @@ impl HostReader {
                 if frames == 16_384 {
                     progress(&mut self.owned);
                     frames = 0;
+                }
+
+                // Host replay uses process events only for terminal attribution.
+                // A legacy binding at zero still sees events with a missing tty.
+                if process_without_tty(&payload) && !bound.contains_key(&0) {
+                    continue;
                 }
                 let Ok(frame) = ttx_frame::decode(&payload) else {
                     continue;
@@ -2869,6 +2893,58 @@ mod tests {
             host.facts[&new.to_string()].as_slice(),
             [(5, Fact::Exec { .. })]
         ));
+    }
+
+    #[test]
+    fn host_replay_skips_only_standalone_process_events_without_a_tty() {
+        let encode = |body| {
+            ttx_frame::encode(&v1::Frame {
+                time: Some(v1::Time {
+                    mono_ns: 1,
+                    unix_ns: 2,
+                }),
+                body: Some(body),
+            })
+        };
+        let process = Some(v1::Process {
+            tgid: 3,
+            comm: "test".into(),
+            ..Default::default()
+        });
+        let exec = |ctty| {
+            encode(Body::Exec(v1::Exec {
+                process: process.clone(),
+                ctty,
+                ..Default::default()
+            }))
+        };
+        let exit = |ctty| {
+            encode(Body::Exit(v1::Exit {
+                process: process.clone(),
+                ctty,
+                ..Default::default()
+            }))
+        };
+        let tty = Some(v1::TtyRef {
+            tty_ptr: 42,
+            index: 1,
+        });
+        for payload in [exec(tty), exit(tty)] {
+            assert!(!process_without_tty(&payload));
+        }
+        let gap = encode(Body::Gap(v1::Gap::default()));
+        for mut payload in [exec(None), exit(None)] {
+            assert!(process_without_tty(&payload));
+            for end in 0..payload.len() {
+                assert!(!process_without_tty(&payload[..end]));
+            }
+            payload.extend_from_slice(&gap);
+            assert!(!process_without_tty(&payload));
+            assert!(matches!(
+                ttx_frame::decode(&payload).unwrap().body,
+                Some(Body::Gap(_))
+            ));
+        }
     }
 
     #[test]
