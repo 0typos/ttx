@@ -548,8 +548,11 @@ const SLOW_SHIFT: u64 = 16;
 const SLOW_AFTER_NS: u64 = 600_000_000_000;
 /// What one destination sends in all.
 const OUT_CEILING: u64 = 1 << 30;
-/// Chunks sent of one write.
-const OUT_CHUNKS: u32 = 4;
+/// Contiguous writes can fill 64 KiB. Vector and splice readers have
+/// separate buffer bounds and keep their existing 16 KiB allowance.
+const OUT_CHUNKS: u32 = 16;
+const SCALAR_CAP: u64 = OUT_CHUNKS as u64 * LARGE as u64;
+const SCATTERED_CAP: u64 = 4 * LARGE as u64;
 /// Buffers of one writev looked at.
 const OUT_IOVECS: u64 = 8;
 
@@ -645,7 +648,7 @@ fn syscall_fd(tty: *const u8, slot: *mut OutputWrite) -> u32 {
 pub fn on_ksys_write_ret(ctx: FExitContext) -> u32 {
     let ret: i64 = ctx.arg(3);
     if ret > 0
-        && let Some(out) = followed(ctx.arg(0), ret as u64)
+        && let Some(out) = followed(ctx.arg(0), ret as u64, SCALAR_CAP)
     {
         let buf: *const u8 = ctx.arg(1);
         send_out(&out, buf);
@@ -660,7 +663,7 @@ pub fn on_do_writev_ret(ctx: FExitContext) -> u32 {
     let ret: i64 = ctx.arg(4);
     let fd: u64 = ctx.arg(0);
     if ret > 0
-        && let Some(out) = followed(fd as u32, ret as u64)
+        && let Some(out) = followed(fd as u32, ret as u64, SCATTERED_CAP)
     {
         let vec: u64 = ctx.arg(1);
         let vlen: u64 = ctx.arg(2);
@@ -730,7 +733,7 @@ struct Out {
 /// the descriptor now, so a `2>&1` or a descriptor it was copied to is the same, and a file
 /// opened since is not. Charges the write to that destination's budget.
 #[inline(always)]
-fn followed(fd: u32, ret: u64) -> Option<Out> {
+fn followed(fd: u32, ret: u64, cap: u64) -> Option<Out> {
     // Below `ptys` nothing is followed (programs taken over cannot be detached); between it
     // and `pipes`, what was followed already is, to its end. With no budget live, nothing is.
     if none_followed() || level() < LEVEL_PTYS {
@@ -746,12 +749,12 @@ fn followed(fd: u32, ret: u64) -> Option<Out> {
     }
     let table: *const u8 = kptr(fdt, &OFF_FDT_FD);
     let file: u64 = kread(table, fd as usize * 8, 0u64);
-    followed_file(tgid, &cmd, file, ret)
+    followed_file(tgid, &cmd, file, ret, cap)
 }
 
 /// [`followed`], for the open file written.
 #[inline(always)]
-fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
+fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64, cap: u64) -> Option<Out> {
     if privacy_stopped() {
         return None;
     }
@@ -789,16 +792,30 @@ fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
             // destination written faster than a token comes would never earn one.
             let earned = now.saturating_sub((*budget).last_ns) >> shift;
             let tokens = ((*budget).tokens + earned).min(OUT_BURST);
-            let n = ret
-                .min(tokens)
-                .min(OUT_CHUNKS as u64 * LARGE as u64)
-                .min(OUT_CEILING.saturating_sub((*budget).sent));
+            let remaining = OUT_CEILING.saturating_sub((*budget).sent);
+            let (n, [ceiling, rate, write]) =
+                ttx_bpf_event::output_allowance(ret, remaining, tokens, cap);
             (*budget).last_ns += earned << shift;
             (*budget).tokens = tokens - n;
             (*budget).sent += n;
             unlock(busy);
+
+            // Keep counter lookups off the uncontended, fully funded path
+            // and out of the critical section shared by concurrent writers.
+            if n < ret {
+                if ceiling != 0 {
+                    add_stat(ttx_bpf_event::STAT_OUT_CEILING_BYTES, ceiling);
+                }
+                if rate != 0 {
+                    add_stat(ttx_bpf_event::STAT_OUT_RATE_BYTES, rate);
+                }
+                if write != 0 {
+                    add_stat(ttx_bpf_event::STAT_OUT_WRITE_BYTES, write);
+                }
+            }
             n
         } else {
+            add_stat(ttx_bpf_event::STAT_OUT_CONTENTION_BYTES, ret);
             0
         };
         (offset, n)
@@ -1103,7 +1120,7 @@ fn splice_read_exit(pipe: *const u8, ret: i64) -> u32 {
     // shortcut: bytes are charged as they are read into the task's pipe on the way to a file,
     // not as the file takes them; a short write there and a retry puts them in twice. Charge
     // at do_splice_direct's exit if that shows up.
-    if let Some(out) = followed_file(tgid, &cmd, file, ret as u64) {
+    if let Some(out) = followed_file(tgid, &cmd, file, ret as u64, SCATTERED_CAP) {
         send_spliced(&out, pipe, at[1]);
     }
     0

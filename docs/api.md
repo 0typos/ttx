@@ -392,6 +392,16 @@ output bytes. Acknowledgement is a decimal ring cursor on pinned captures.
 A sync timestamp records the last successful store sync at sampling time.
 Neither value establishes completeness for an individual recording.
 
+The four output limit counters sum to `limited_output_bytes`. They are
+all null for older daemons or when a write spans the individual counter
+reads and the totals disagree. `output_contention_bytes` counts whole
+writes skipped because a concurrent writer held the destination budget.
+Otherwise bytes are counted once, first against the destination's lifetime
+ceiling (`output_ceiling_bytes`), then the available rate budget
+(`output_rate_bytes`), then the per-write cap (`output_write_limit_bytes`).
+Bytes lost during copying or enqueueing contribute to `missing_output_bytes`
+separately.
+
 `index_progress` reports the start time of a full scan in progress and the
 completion time and duration of the last successful full scan, in milliseconds.
 The two timestamps use Unix time. Changes normally reach search between scans.
@@ -464,6 +474,10 @@ kernel objects. A null `memory_high_bytes` means no known soft limit.
     "lost_output_records": 0,
     "missing_output_bytes": 24,
     "limited_output_bytes": 24,
+    "output_ceiling_bytes": 0,
+    "output_rate_bytes": 8,
+    "output_write_limit_bytes": 16,
+    "output_contention_bytes": 0,
     "skipped_records": 0,
     "acknowledged_cursor": null,
     "synced_ms": 1795645980000

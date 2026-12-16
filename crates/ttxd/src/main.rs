@@ -1026,18 +1026,18 @@ struct Evidence {
     boot: String,
     object: String,
     sampled: Instant,
-    previous: Option<Sample>,
+    previous: Sample,
 }
 
 struct Sample {
     at: u64,
-    counters: [u64; ttx_bpf_event::STAT_COUNT as usize],
+    counters: [Option<u64>; ttx_bpf_event::STAT_COUNT as usize],
     skipped: u64,
 }
 
 impl Sample {
-    fn read(cap: &Capture, totals: &Written) -> Option<Self> {
-        let mut counters = [0; ttx_bpf_event::STAT_COUNT as usize];
+    fn read(cap: &Capture, totals: &Written) -> Self {
+        let mut counters = [None; ttx_bpf_event::STAT_COUNT as usize];
         for i in [
             ttx_bpf_event::STAT_PTY_CALLS,
             ttx_bpf_event::STAT_UNTRACKED,
@@ -1049,20 +1049,24 @@ impl Sample {
             ttx_bpf_event::STAT_OUT_DROP,
             ttx_bpf_event::STAT_OUT_LOST_BYTES,
             ttx_bpf_event::STAT_OUT_LIMIT_BYTES,
+            ttx_bpf_event::STAT_OUT_CEILING_BYTES,
+            ttx_bpf_event::STAT_OUT_RATE_BYTES,
+            ttx_bpf_event::STAT_OUT_WRITE_BYTES,
+            ttx_bpf_event::STAT_OUT_CONTENTION_BYTES,
         ] {
-            counters[i as usize] = cap.stat(i).ok()?;
+            counters[i as usize] = cap.stat(i).ok();
         }
-        Some(Self {
+        Self {
             at: health::unix_ns() / 1_000_000,
             counters,
             skipped: totals.skipped,
-        })
+        }
     }
 
     fn since(&self, before: &Self) -> Option<ttx_api::v1::CaptureWindow> {
         use ttx_bpf_event as k;
-        let delta = |i: u32| self.counters[i as usize].checked_sub(before.counters[i as usize]);
-        (self.at > before.at).then_some(ttx_api::v1::CaptureWindow {
+        let delta = |i: u32| self.counters[i as usize]?.checked_sub(before.counters[i as usize]?);
+        let mut window = ttx_api::v1::CaptureWindow {
             from_ms: before.at,
             to_ms: self.at,
             pty_calls: delta(k::STAT_PTY_CALLS)?,
@@ -1077,7 +1081,28 @@ impl Sample {
             limited_output_bytes: delta(k::STAT_OUT_LIMIT_BYTES)?,
             skipped_records: self.skipped.checked_sub(before.skipped)?,
             ..Default::default()
-        })
+        };
+
+        // Each per-CPU counter is read separately. A write straddling a
+        // sample boundary can skew the split. Keep the independent totals.
+        if let [Some(ceiling), Some(rate), Some(write), Some(contention)] = [
+            k::STAT_OUT_CEILING_BYTES,
+            k::STAT_OUT_RATE_BYTES,
+            k::STAT_OUT_WRITE_BYTES,
+            k::STAT_OUT_CONTENTION_BYTES,
+        ]
+        .map(delta)
+            && [ceiling, rate, write, contention]
+                .into_iter()
+                .try_fold(0u64, u64::checked_add)
+                == Some(window.limited_output_bytes)
+        {
+            window.output_ceiling_bytes = Some(ceiling);
+            window.output_rate_bytes = Some(rate);
+            window.output_write_limit_bytes = Some(write);
+            window.output_contention_bytes = Some(contention);
+        }
+        (self.at > before.at).then_some(window)
     }
 }
 
@@ -1098,18 +1123,14 @@ impl Evidence {
         let Ok(mut storage) = self.storage.try_lock() else {
             return;
         };
-        storage.capture = next
-            .as_ref()
-            .zip(self.previous.as_ref())
-            .and_then(|(now, old)| now.since(old))
-            .map(|mut sample| {
-                sample.boot.clone_from(&self.boot);
-                sample.object.clone_from(&self.object);
-                sample.byte_map = run.cap.byte_map_id();
-                sample.acknowledged_cursor = run.store.acknowledged();
-                sample.synced_ms = (!run.store.in_outage()).then_some(sample.to_ms);
-                sample
-            });
+        storage.capture = next.since(&self.previous).map(|mut sample| {
+            sample.boot.clone_from(&self.boot);
+            sample.object.clone_from(&self.object);
+            sample.byte_map = run.cap.byte_map_id();
+            sample.acknowledged_cursor = run.store.acknowledged();
+            sample.synced_ms = (!run.store.in_outage()).then_some(sample.to_ms);
+            sample
+        });
         self.previous = next;
     }
 }
@@ -3771,10 +3792,48 @@ fn install_signals() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn output_limit_details_require_a_complete_consistent_sample() {
+        use ttx_bpf_event as k;
+        let sample = |at| super::Sample {
+            at,
+            counters: [Some(100); k::STAT_COUNT as usize],
+            skipped: 0,
+        };
+        let old = sample(10);
+        let mut now = sample(20);
+        now.counters[k::STAT_OUT_LOST_BYTES as usize] = Some(150);
+        now.counters[k::STAT_OUT_LIMIT_BYTES as usize] = Some(140);
+        now.counters[k::STAT_OUT_CEILING_BYTES as usize] = Some(101);
+        now.counters[k::STAT_OUT_RATE_BYTES as usize] = Some(103);
+        now.counters[k::STAT_OUT_WRITE_BYTES as usize] = Some(132);
+        let split = |sample: &super::Sample| {
+            let window = sample.since(&old).expect("independent totals survive");
+            assert_eq!(
+                (window.missing_output_bytes, window.limited_output_bytes),
+                (50, 40)
+            );
+            [
+                window.output_ceiling_bytes,
+                window.output_rate_bytes,
+                window.output_write_limit_bytes,
+                window.output_contention_bytes,
+            ]
+        };
+        for partial in [None, Some(99), Some(105)] {
+            now.counters[k::STAT_OUT_CONTENTION_BYTES as usize] = partial;
+            assert_eq!(split(&now), [None; 4]);
+        }
+        now.counters[k::STAT_OUT_CONTENTION_BYTES as usize] = Some(104);
+        assert_eq!(split(&now), [Some(1), Some(3), Some(32), Some(4)]);
+        now.counters[k::STAT_OUT_LOST_BYTES as usize] = None;
+        assert!(now.since(&old).is_none());
+    }
+
+    #[test]
     fn capture_windows_measure_deltas_and_discard_clock_or_counter_resets() {
         let sample = |at, n| super::Sample {
             at,
-            counters: [n; ttx_bpf_event::STAT_COUNT as usize],
+            counters: [Some(n); ttx_bpf_event::STAT_COUNT as usize],
             skipped: n,
         };
         let old = sample(30, 11);

@@ -237,7 +237,7 @@ test("the dashboard keeps the transcript independent and binds confirmation to o
       boot: "fixture", byte_map: 11, object: "test", acknowledged_cursor: "12345678901234567890", synced_ms: null });
     return byId("capture-counters").textContent;
   });
-  for (const text of ["9 output bytes", "4 outside", "12345678901234567890", "sync unconfirmed"]) assert.ok(evidence.includes(text));
+  for (const text of ["9 B of output missed", "4 B outside", "12345678901234567890", "sync unconfirmed"]) assert.ok(evidence.includes(text));
 
   const scans = await page.evaluate(() => {
     const snapshot = storage => {
@@ -375,7 +375,8 @@ test("one selected terminal shows raw output, metadata and the smaller stored fi
   assert.match(await header.innerText(), /0 commands · 13 B output · 315.8 KiB metadata/);
   await page.locator("#about > summary").click();
   const about = await page.locator("#about-log").innerText();
-  for (const detail of ["323,393 B", "99.996%", "323,406 B", "26.6 KiB", "27,282 B", "323,172 B", "4,688 input events"]) assert.ok(about.includes(detail), detail);
+  for (const detail of ["315.8 KiB (323,393 B)", "99.996%", "315.8 KiB (323,406 B)",
+    "26.6 KiB (27,282 B)", "315.6 KiB (323,172 B)", "4,688 input events"]) assert.ok(about.includes(detail), detail);
   await page.evaluate(() => { renderMeta(); renderTape(); });
   assert.equal(await page.evaluate(() => window.sizeReads), 1);
 
@@ -444,6 +445,31 @@ test("a 12 KiB log with no visible text explains why in both the transcript and 
     }
     await page.locator("#replay-hide").click();
   }
+  assert.deepEqual(errors, []);
+});
+
+test("capture evidence explains only the limited part of command output", async t => {
+  const { page, errors } = await dashboard(t);
+  await page.goto("http://127.0.0.1/#storage");
+  await page.locator('#storage-tabs [data-pane="health"]').click();
+  const evidence = page.locator("#capture-evidence");
+  await evidence.locator("summary").click();
+  const render = fields => page.evaluate(fields => {
+    renderCapture({ from_ms: 1000, to_ms: 2000, missing_output_bytes: 1024 ** 3,
+      limited_output_bytes: 12 * 1024 ** 2 + 12 * 1024 + 1, ...fields });
+    return byId("capture-counters").innerText;
+  }, fields);
+  const reasons = { output_ceiling_bytes: 1, output_rate_bytes: 12 * 1024 ** 2,
+    output_write_limit_bytes: 8192, output_contention_bytes: 4096 };
+  const text = await render(reasons);
+  for (const part of ["1 GiB total", "12 MiB outside", "1 B past the lifetime cap",
+    "12 MiB over the rate limit", "8 KiB over the per-write cap", "4 KiB skipped when writers overlapped"]) {
+    assert.ok(text.includes(part), part);
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await evidence.evaluate(el => el.scrollWidth > el.clientWidth), false);
+  assert.match(await render({}), /Breakdown unavailable/);
+  assert.doesNotMatch(await render({ limited_output_bytes: 0 }), /Why limited|writers overlapped/);
   assert.deepEqual(errors, []);
 });
 

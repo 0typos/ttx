@@ -539,6 +539,12 @@ message CaptureWindow {
   uint64 skipped_records = 16;
   optional uint64 acknowledged_cursor = 17;
   optional uint64 synced_ms = 18;
+  // Disjoint parts of limited_output_bytes. All absent for older producers
+  // and when independent kernel reads cross a counter update.
+  optional uint64 output_ceiling_bytes = 19;
+  optional uint64 output_rate_bytes = 20;
+  optional uint64 output_write_limit_bytes = 21;
+  optional uint64 output_contention_bytes = 22;
 }
 
 message FinishPrivateRecordingRequest {

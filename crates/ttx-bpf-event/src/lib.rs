@@ -117,10 +117,15 @@ pub const STAT_OUT_DROP: u32 = 16;
 pub const STAT_OUT_LOST_BYTES: u32 = 17;
 /// Commands whose output could not be followed: the table of them was full.
 pub const STAT_OUT_UNFOLLOWED: u32 = 18;
-/// Bytes refused before enqueue by the follow budget, ceiling or contention.
+/// Bytes refused before enqueue by the follow budget, write cap or contention.
 /// Included in STAT_OUT_LOST_BYTES. Appended to preserve older counter slots.
 pub const STAT_OUT_LIMIT_BYTES: u32 = 19;
-pub const STAT_COUNT: u32 = 20;
+/// Disjoint parts of STAT_OUT_LIMIT_BYTES. Contention refuses the entire write.
+pub const STAT_OUT_CEILING_BYTES: u32 = 20;
+pub const STAT_OUT_RATE_BYTES: u32 = 21;
+pub const STAT_OUT_WRITE_BYTES: u32 = 22;
+pub const STAT_OUT_CONTENTION_BYTES: u32 = 23;
+pub const STAT_COUNT: u32 = 24;
 
 pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "pty_write calls",
@@ -143,7 +148,36 @@ pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "command output bytes not sent",
     "commands whose output was not followed",
     "command output bytes outside budget",
+    "command output bytes past lifetime ceiling",
+    "command output bytes past rate budget",
+    "command output bytes past write cap",
+    "command output bytes skipped on budget contention",
 ];
+
+/// Bytes to send and bytes refused by lifetime, rate and per-write limits.
+/// Count only bytes the destination could still afford against the write cap.
+#[inline(always)]
+pub fn output_allowance(written: u64, remaining: u64, tokens: u64, cap: u64) -> (u64, [u64; 3]) {
+    let within_lifetime = written.min(remaining);
+    let funded = within_lifetime.min(tokens);
+    let send = funded.min(cap);
+    (
+        send,
+        [
+            written - within_lifetime,
+            within_lifetime - funded,
+            funded - send,
+        ],
+    )
+}
+
+#[test]
+fn overlapping_output_limits_charge_each_byte_once() {
+    assert_eq!(output_allowance(100, 80, 50, 32), (32, [20, 30, 18]));
+    assert_eq!(output_allowance(100, 0, 0, 32), (0, [100, 0, 0]));
+    assert_eq!(output_allowance(100, 120, 10, 32), (10, [0, 90, 0]));
+    assert_eq!(output_allowance(32, 32, 32, 32), (32, [0; 3]));
+}
 
 /// Header on every byte event; the payload follows in [`ByteEvent::data`].
 #[repr(C)]

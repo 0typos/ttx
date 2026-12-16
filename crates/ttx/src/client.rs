@@ -602,6 +602,10 @@ fn capture_json(c: &ttx_api::v1::CaptureWindow) -> serde_json::Value {
         "lost_output_records": c.lost_output_records,
         "missing_output_bytes": c.missing_output_bytes,
         "limited_output_bytes": c.limited_output_bytes,
+        "output_ceiling_bytes": c.output_ceiling_bytes,
+        "output_rate_bytes": c.output_rate_bytes,
+        "output_write_limit_bytes": c.output_write_limit_bytes,
+        "output_contention_bytes": c.output_contention_bytes,
         "skipped_records": c.skipped_records,
         "acknowledged_cursor": c.acknowledged_cursor.map(|v| v.to_string()),
         "synced_ms": c.synced_ms,
@@ -1862,6 +1866,15 @@ mod tests {
             raw_bytes: Some(3),
             raw_cap_bytes: u64::MAX,
             sampled_unix_ns: now,
+            capture: Some(ttx_api::v1::CaptureWindow {
+                missing_output_bytes: 24,
+                limited_output_bytes: 20,
+                output_ceiling_bytes: Some(0),
+                output_rate_bytes: Some(6),
+                output_write_limit_bytes: Some(12),
+                output_contention_bytes: Some(2),
+                ..Default::default()
+            }),
             index_progress: Some(ttx_api::v1::IndexProgress {
                 completed_ms: Some(1600),
                 ..Default::default()
@@ -1875,9 +1888,17 @@ mod tests {
         let full = crate::json::object("ttx.store.status/1", storage_fields(Some(&sampled)));
         crate::contract::assert_documented(&full);
         let dashboard = storage_json(sampled);
-        for key in ["index_progress", "service"] {
+        for key in ["index_progress", "service", "capture"] {
             assert_eq!(dashboard[key], full[key]);
         }
+        assert_eq!(full["capture"]["output_rate_bytes"], 6);
+        assert_eq!(full["capture"]["output_write_limit_bytes"], 12);
+        assert_eq!(full["capture"]["output_ceiling_bytes"], 0);
+        assert_eq!(full["capture"]["output_contention_bytes"], 2);
+        assert_eq!(
+            capture_json(&Default::default())["output_rate_bytes"],
+            Value::Null
+        );
         assert_eq!(full["index_progress"]["completed_ms"], 1600);
         assert_eq!(full["service"]["cpu_millicores"], 180);
         assert_eq!(full["raw_cap_bytes"], u64::MAX);

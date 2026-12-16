@@ -17,7 +17,8 @@ static const char *stat_names[] = {
     "pty_calls", "byte_drop", "byte_read_err", "fd_hit", "fd_miss", "fd_insert_err",
     "meta_drop", "exec", "exit", "handoff", "release", "ctty", "untracked",
     "lost_output_bytes", "args_drop", "private_full", "out_drop", "out_lost_bytes",
-    "out_unfollowed",
+    "out_unfollowed", "out_limit_bytes", "out_ceiling_bytes", "out_rate_bytes",
+    "out_write_bytes", "out_contention_bytes",
 };
 
 struct entry { char key[80]; uint64_t a, b, c; };

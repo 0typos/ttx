@@ -124,6 +124,11 @@ function size(value) {
   return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: unit ? 1 : 0 }).format(n / 1024 ** unit)} ${["B", "KiB", "MiB", "GiB", "TiB"][unit]}`;
 }
 
+// Keep exact counts alongside rounded sizes for reconciliation and hex offsets.
+function exactSize(value) {
+  return value >= 1024 ? `${size(value)} (${value.toLocaleString()} B)` : size(value);
+}
+
 function span(ms) {
   if (ms < 1000) return `${ms} ms`;
   const s = Math.floor(ms / 1000);
@@ -809,25 +814,40 @@ function renderCapture(sample) {
   }
   const c = sample;
   label("capture-interval", `· ${timestamp(c.from_ms)} – ${clock(c.to_ms)}`);
-  const metric = (value, description, tone = "loss") => {
+  const metric = (value, description, tone = "loss", format = n => n.toLocaleString()) => {
     const part = document.createElement("span");
     const number = document.createElement("b");
-    number.textContent = value ?? "—";
+    number.textContent = value == null ? "—" : format(value);
     number.className = value == null || Number(value) === 0 ? "quiet" : tone;
-    const unit = Number(value) === 1 ? description.replace(/\b(calls|writes|bytes|events|lists|commands|records)\b/, word => word.slice(0, -1)) : description;
+    const unit = Number(value) === 1 ? description.replace(/\b(calls|writes|events|lists|commands|records)\b/, word => word.slice(0, -1)) : description;
     part.append(number, ` ${unit}`);
     return part;
   };
+  const volume = (bytes, description, tone) => metric(bytes, description, tone, size);
   const sync = Object.assign(document.createElement("span"), {
     className: c.synced_ms == null ? "loss" : "synced",
     textContent: c.synced_ms == null ? "sync unconfirmed" : "Synced " + timestamp(c.synced_ms),
   });
+  const limits = [];
+  if (c.limited_output_bytes > 0) {
+    const reasons = [
+      [c.output_write_limit_bytes, "over the per-write cap"],
+      [c.output_rate_bytes, "over the rate limit"],
+      [c.output_ceiling_bytes, "past the lifetime cap"],
+      [c.output_contention_bytes, "skipped when writers overlapped"],
+    ];
+    const details = reasons.every(([value]) => value != null)
+      ? reasons.filter(([value]) => value > 0).map(([value, why]) => volume(value, why))
+      : ["Breakdown unavailable for this interval"];
+    limits.push(["Why limited", ...details]);
+  }
   const entries = [
     ["PTY calls", metric(c.pty_calls, "calls", "total"), metric(c.untracked_calls, "skipped by policy", "total")],
-    ["Terminal loss", metric(c.incomplete_calls, "incomplete writes"), metric(c.missing_pty_bytes, "output bytes missed")],
+    ["Terminal loss", metric(c.incomplete_calls, "incomplete writes"), volume(c.missing_pty_bytes, "of output missed")],
     ["Process tracking", metric(c.lost_metadata, "metadata events lost"), metric(c.lost_arguments, "argument lists missed")],
     ["Command output", metric(c.unfollowed_commands, "commands unfollowed"), metric(c.lost_output_records, "records lost")],
-    ["Unsent bytes", metric(c.missing_output_bytes, "total"), metric(c.limited_output_bytes, "outside the capture budget", "total")],
+    ["Unsent output", volume(c.missing_output_bytes, "total"), volume(c.limited_output_bytes, "outside the capture budget", "total")],
+    ...limits,
     ["Daemon", metric(c.skipped_records, "records skipped"), sync],
     ["Ring cursor", c.acknowledged_cursor == null ? "Unavailable without pinned receipts" : metric(c.acknowledged_cursor, "acknowledged", "total")],
     ["Boot ID", c.boot], ["Ring map", c.byte_map], ["eBPF object", c.object],
@@ -1653,23 +1673,22 @@ function renderMeta() {
   ]);
   byId("about-log").hidden = !sizes;
   if (sizes) {
-    const bytes = n => `${n.toLocaleString()} B`;
     const portion = n => {
-      if (!sizes.log) return bytes(n);
+      if (!sizes.log) return exactSize(n);
       const fraction = n / sizes.log;
       const percent = fraction > 0 && fraction < .00001 ? "<0.001%" : fraction < 1 && fraction > .99999 ? ">99.999%"
         : fraction.toLocaleString(undefined, { style: "percent", maximumFractionDigits: 3 });
-      return `${bytes(n)} · ${percent}`;
+      return `${exactSize(n)} · ${percent}`;
     };
     facts("about-bytes", [
       ["Output", portion(sizes.output)],
       ["Saved input", sizes.input ? portion(sizes.input) : null],
       ["Metadata", portion(sizes.metadata)],
-      ["Log total", `${bytes(sizes.log)} before compression`],
-      ["Stored", `${size(sizes.stored)}${sizes.stored < 1024 ? "" : ` (${bytes(sizes.stored)})`} in segment files when measured`],
+      ["Log total", `${exactSize(sizes.log)} before compression`],
+      ["Stored", `${exactSize(sizes.stored)} in segment files when measured`],
     ]);
     label("about-input", sizes.input_events
-      ? `${bytes(sizes.input_metadata)} of metadata came from ${sizes.input_events.toLocaleString()} input event${sizes.input_events === 1 ? "" : "s"}.` : "");
+      ? `${exactSize(sizes.input_metadata)} of metadata came from ${sizes.input_events.toLocaleString()} input event${sizes.input_events === 1 ? "" : "s"}.` : "");
   }
   // Process. The server reads pids and command lines while a session runs; ended, there is the name alone.
   const procs = live?.procs?.length ? live.procs : run?.procs?.length ? run.procs
@@ -3780,7 +3799,7 @@ async function showHex(inspection) {
     }
     const { bytes, text, cut } = inspection.dump;
     note.textContent = (command && exact ? "Command output" : "Terminal output") + " · "
-      + (cut ? "First " : "") + bytes.toLocaleString() + " retained bytes · hexadecimal offsets."
+      + (cut ? "First " : "") + exactSize(bytes) + " retained · hexadecimal offsets."
       + (!exact || tail ? " Hex starts at the beginning." : "");
     find("byte-dump").textContent = text || "No retained output bytes.";
     find("inspect-copy").hidden = !text;
