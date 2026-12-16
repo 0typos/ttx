@@ -188,6 +188,119 @@ to fill its result, so total lookup time can be longer. The first worker
 still has its own five-second timeout. Neither budget limits time spent
 enumerating directories or waiting for filesystem reads.
 
+### Indexing during startup
+
+The test host found new command output 19.271 s earlier while rebuilding
+its index. The indexer can now handle a small pipe recording using its
+own command and exit records while it replays terminal process history.
+It publishes command notifications during a sweep as well as at the end.
+
+| Test host, one cold start per build | Recorder offline | Active commands resumed | First successful output search | Full sweep |
+| --- | ---: | ---: | ---: | ---: |
+| Restart of `9e69908c1708` | 1.213 s | 1 of 1 | 20.733 s | 39.938 s |
+| Deployment of `84bfe71a5310` | 1.199 s | 1 of 1 | 1.462 s | 26.185 s |
+
+In both runs a new process wrote a unique line 1.5 s after the probe
+observed a sweep in progress. Timing started when the writer exited.
+A privileged search for the output with `--kind pipes --exit 0` had to
+return both the identifier and message in a pipe match. The probe slept
+600 ms between attempts. Times include CLI, status and query overhead.
+The full sweep is timed independently by the indexer. The store was
+live, and the two builds saw different workloads. These are observations
+of first successful reads, not a percentile estimate.
+
+The three pinned maps kept their inodes. The capture counters after
+deployment reported 0 B of missing output or terminal data, no lost
+output records and no lost metadata. The earlier 198 B restart command
+still returned all four markers. The same history lookup took 157 ms
+as root without a kind, 113 ms as root with the pipe filter and 360 ms
+as the owner with that filter, one invocation each including JSON selection.
+
+Two 48 s profiles sampled the indexer at 191 Hz using `perf record`
+with the CPU clock. Neither lost samples. Self time in protobuf
+`Process::merge_field` fell from 3.13% to 0.22% and a fast memory copy
+routine fell from 8.26% to 3.00%. A Zstandard decompression routine
+accounted for 8.41% then 9.19%, and SQLite's virtual machine accounted
+for 3.09% then 4.00%. These shares include work after the first sweep.
+They cannot establish absolute increases in decompression or SQL cost.
+
+### Controlled replay measurements
+
+An isolated benchmark on CPUs 12–15 replayed four million exec/exit
+pairs. Every 8,192 pairs a release cleared pending terminal facts.
+The historical records were synthetic, with uncompressed segments and
+a warm filesystem cache. In each fresh store, a completed pipe run with
+18 B of output appeared by atomic directory rename 200 ms after the
+indexer signalled the beginning of its sweep. A separate SQLite reader
+checked every 10 ms for the output and successful exit. Each trial
+required exactly one indexed command and one pipe chunk after the sweep.
+
+Times below are milliseconds in trial order. Lookup and journal times
+start at the rename. Sweep time starts at the beginning of the pass.
+Each pair of builds ran in alternating order, original first in trials
+one and three. The journal measurement observes the command notification
+file, excluding any further subscriber polling or browser latency.
+
+| Pairs with a terminal | Build | Searchable after | Journal visible after | Full sweep |
+| --- | --- | --- | --- | --- |
+| 0% | Original | 1093.0, 1044.7, 1109.3 | 1092.9, 1054.8, 1119.4 | 1293.2, 1245.0, 1309.6 |
+| 0% | Revised | 30.8, 30.7, 30.7 | 40.9, 40.8, 40.8 | 332.2, 301.2, 312.8 |
+| 50% | Original | 1262.6, 1263.9, 1193.0 | 1272.7, 1273.9, 1192.9 | 1462.9, 1464.1, 1393.2 |
+| 50% | Revised | 30.7, 30.7, 30.7 | 40.8, 40.8, 40.8 | 975.4, 938.3, 912.6 |
+| 100% | Original | 1260.1, 1320.5, 1286.0 | 1260.0, 1330.6, 1285.9 | 1460.4, 1520.8, 1486.2 |
+| 100% | Revised | 30.8, 30.7, 30.8 | 40.9, 40.8, 40.9 | 1519.5, 1498.3, 1484.8 |
+
+The 200 ms arrival is unusually favorable. Five additional trials of
+the revised build on the 50% mix varied the delay across the 100 ms
+polling interval. Each delay was tested once. These observations are
+sensitive to scheduling and do not establish a latency bound.
+
+| Arrival after sweep start (ms) | Searchable after (ms) | Journal visible after (ms) | Full sweep (ms) |
+| ---: | ---: | ---: | ---: |
+| 35 | 101.5 | 111.6 | 990.3 |
+| 75 | 51.0 | 61.1 | 931.4 |
+| 125 | 101.4 | 111.5 | 912.8 |
+| 245 | 91.6 | 101.7 | 909.4 |
+| 280 | 51.1 | 61.2 | 955.7 |
+
+The common short exec and exit frames with only a process and no
+controlling terminal cannot contribute terminal facts unless the
+host has a binding at address zero. The indexer can skip decoding
+those payloads after the normal length and checksum checks. Other
+shapes still go through the full decoder. A 61-second differential
+fuzz run checked 19,001,300 inputs against the protobuf decoder with
+no case skipping a valid terminal event. With every event carrying
+a terminal reference, the median full sweep moved from 1,486 ms to
+1,498 ms. The ranges overlap. The benefit there is earlier availability
+of new results, with no demonstrated improvement to total sweep time.
+
+### Limits and failure handling
+
+- Inotify must be available. Two queues each hold up to 256 different
+  recording paths. The indexer alternates between terminals and runs.
+  Every changed path also goes through ordinary reconciliation, including
+  paths that do not fit in the queues.
+- Only loose runs with at most 256 directory entries and 4 MiB of raw
+  and derived data combined qualify. The archive presence check defers
+  on lock contention. Runs with ledger removals wait for the usual pass,
+  which invalidates stale renderers before reading remaining output.
+- The indexer checks for changes every 100 ms during replay, at intervals
+  of 16,384 frames. Each batch may start work for up to 100 ms. A single
+  filesystem or database operation can exceed that budget. Rechecking
+  small runs uses extra I/O, and heavier live traffic can extend the sweep.
+- The indexer removes and syncs an old expiry marker before committing
+  a replacement and publishes the new marker after both the log and
+  index writes succeed. A failed write leaves the raw data protected.
+  An interruption after commit leaves the marker absent, so the next
+  pass retries publication. This adds a directory sync when replacing
+  an existing marker. Retention can be delayed until the repair succeeds.
+
+Keep the normal sweep as the correctness check. It remains the main
+startup cost on terminal-heavy hosts. A persistent replay checkpoint
+would trade that cost for disk writes and validation of terminal
+bindings, retention and log replacement across restarts. Measure the
+fraction of starts that delay user queries before adding that state.
+
 ## Reproduction
 
 The disposable guests used Linux 7.3.8-300.fc45.x86_64, four virtual CPUs,
