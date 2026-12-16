@@ -432,8 +432,8 @@ writes. **Unsent output** covers followed command output across the host in
 the displayed interval. **Why limited** explains the portion excluded by
 capture limits when the counters agree.
 
-- **Per-write cap** applies to each write. A 128 KiB scalar write with a
-  full budget keeps its first 64 KiB. Vector writes and splice transfers
+- **Per-write cap** applies to each write. A 512 KiB scalar write with a
+  full budget keeps its first 256 KiB. Vector writes and splice transfers
   retain a 16 KiB cap and have additional buffer limits.
 - **Rate limit** applies to bursts above 1 MiB per destination. The budget
   refills at about 1 MiB/s for ten minutes, then about 15 KiB/s.
@@ -442,7 +442,9 @@ capture limits when the counters agree.
   the same budget. The hook never waits for that writer.
 
 Use smaller writes for a per-write cap or pace sustained output for a
-rate limit. Increasing disk retention cannot restore skipped bytes.
+rate limit. Followed commands share a 32 MiB output ring, separate from
+terminal capture. If the recorder falls behind, even a write within budget
+can lose bytes. Increasing disk retention cannot restore skipped bytes.
 
 ### Choose a storage budget
 

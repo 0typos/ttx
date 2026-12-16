@@ -502,7 +502,7 @@ static RULE_TASKS: HashMap<u32, u32> = HashMap::with_max_entries(65536, BPF_F_NO
 
 /// What a recorded command writes, as it writes it, apart from the terminals' ring.
 #[map]
-static OUT: RingBuf = RingBuf::with_byte_size(16 << 20, 0);
+static OUT: RingBuf = RingBuf::with_byte_size(32 << 20, 0);
 
 /// Processes whose writes may be a recorded command's output, by tgid: the command, and each
 /// process it starts, which inherits the entry as it is made. Full, a command's output is
@@ -548,9 +548,9 @@ const SLOW_SHIFT: u64 = 16;
 const SLOW_AFTER_NS: u64 = 600_000_000_000;
 /// What one destination sends in all.
 const OUT_CEILING: u64 = 1 << 30;
-/// Contiguous writes can fill 64 KiB. Vector and splice readers have
+/// Contiguous writes can fill 256 KiB. Vector and splice readers have
 /// separate buffer bounds and keep their existing 16 KiB allowance.
-const OUT_CHUNKS: u32 = 16;
+const OUT_CHUNKS: u32 = 64;
 const SCALAR_CAP: u64 = OUT_CHUNKS as u64 * LARGE as u64;
 const SCATTERED_CAP: u64 = 4 * LARGE as u64;
 /// Buffers of one writev looked at.

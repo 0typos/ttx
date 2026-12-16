@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
         return stream(strtoull(argv[2], 0, 10), block, sizeof(block) / len * len);
     }
     if ((argc == 3 || argc == 4) && strcmp(argv[1], "blocks") == 0) {
-        static char block[131072];
+        static char block[524288];
         size_t size = argc == 4 ? strtoul(argv[3], 0, 10) : 65536;
         if (!size || size > sizeof(block)) return 1;
         for (size_t i = 0; i < size; i++) block[i] = 'a' + i % 26;
