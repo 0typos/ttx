@@ -542,6 +542,15 @@ and the caps count what files take: a store that filled to a cap while sealed lo
 oldest recordings at the first pass after it is unsealed, unless the cap is raised first.
 The text log is sealed with the rest; anything under `owned/` is not.
 
+The daemon also [compacts sparse output packs](storage-design.md#expired-output-packs)
+after every output in the pack has expired and the file has been idle for
+an hour. This runs independently of segment compression. It keeps each
+command's expiry record and original byte count. The retention limits and
+listed recording sizes stay the same. At most one pack is considered per
+minute. Busy packs and volumes with less than 256 MiB available are retried
+later. On a volume with snapshots, old blocks may stay allocated until the
+snapshots expire.
+
 Raw recordings come in three kinds. Shells are `ttx shell` recordings,
 with the daemon's observed copy of one once its terminal has closed (the
 daemon's own owner record names the shell's proxy only then; until then

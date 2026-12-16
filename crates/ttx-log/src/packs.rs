@@ -13,9 +13,11 @@
 //! row (P74), so "expired" still reads apart from "never kept".
 
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use ttx_id::Id;
 
 use crate::piped::{self, Found};
@@ -196,13 +198,22 @@ pub fn writer(path: &Path) -> io::Result<Connection> {
         std::fs::create_dir_all(dir)?;
     }
     let db = Connection::open(path).map_err(other)?;
+
+    // FULL returns whole free pages after expiry. Setting it again commits
+    // a header write even when no row changes.
+    // That also invalidates retention's count of a previously quiet pack.
+    let mode: i64 = db
+        .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+        .map_err(other)?;
+    if mode != 1 {
+        db.execute_batch("PRAGMA auto_vacuum=FULL").map_err(other)?;
+    }
+
     // `extra` syncs the directory when the journal goes, so a row that was committed is
     // not rolled back after a power loss: its loose file is taken away on that word. The
     // bytes of a removed row leave the file with it.
-    // `auto_vacuum`, which only a pack not yet made takes: the pages of what expires or is
-    // removed go back to the disk, not to a list no later row of that hour will use.
     db.execute_batch(
-        "pragma auto_vacuum = full; pragma journal_mode = delete; pragma synchronous = extra; \
+        "pragma journal_mode = delete; pragma synchronous = extra; \
          pragma secure_delete = on;",
     )
     .map_err(other)?;
@@ -279,6 +290,62 @@ pub fn live(pack: &Path) -> io::Result<Vec<(Id, u64, u64)>> {
     .map_err(other)?
     .collect::<Result<_, _>>()
     .map_err(other)
+}
+
+/// Avoid rewriting tiny packs and bound the work of one VACUUM under the writer lock.
+pub const COMPACT_BYTES: std::ops::RangeInclusive<u64> = 1_048_576..=16_777_216;
+
+/// Reclaim space inside pages of a fully expired pack under the daemon's writer lock.
+/// Returns true only for a rewrite. A competing reader can defer it with WouldBlock.
+pub fn compact_expired(path: &Path) -> io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.nlink() != 1 || !COMPACT_BYTES.contains(&meta.len()) {
+        return Ok(false);
+    }
+    compact(path, meta.len()).map_err(|e| match e.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+            io::Error::new(io::ErrorKind::WouldBlock, e)
+        }
+        _ => other(e),
+    })
+}
+
+/// FULL auto-vacuum returns free pages. Expiry leaves a short row on each
+/// partially occupied page, so those pages can only be reclaimed by repacking.
+fn compact(path: &Path, bytes: u64) -> rusqlite::Result<bool> {
+    // Unlike writer(), never create or initialize a file for maintenance.
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE.union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
+    let db = Connection::open_with_flags(path, flags)?;
+    db.busy_timeout(Duration::ZERO)?;
+    db.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;
+         PRAGMA synchronous=EXTRA; PRAGMA secure_delete=ON;",
+    )?;
+    let pack: bool = db.query_row(
+        "SELECT (SELECT user_version FROM pragma_user_version) = ?1
+            AND (SELECT journal_mode FROM pragma_journal_mode) = 'delete'
+            AND (SELECT count(*) FROM sqlite_schema) = 1
+            AND EXISTS (SELECT 1 FROM pragma_table_list
+                        WHERE schema='main' AND name='output' AND type='table' AND wr=1)",
+        [VERSION],
+        |row| row.get(0),
+    )?;
+    if !pack {
+        return Ok(false);
+    }
+
+    // Recheck the cached count before rewriting. Dense expiry rows measured
+    // about 55 B each, well below the 128 B threshold even with page overhead.
+    let sparse: bool = db.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM output WHERE records IS NOT NULL)
+            AND (SELECT count(*) FROM output) * 128 < ?1",
+        [bytes as i64],
+        |row| row.get(0),
+    )?;
+    if sparse {
+        db.execute_batch("VACUUM")?;
+    }
+    Ok(sparse)
 }
 
 /// Expire what the run at `run` has in its pack (P74): the records go, the rows stay to say
@@ -973,6 +1040,108 @@ mod tests {
         assert!(rows.len() == 50 && rows.iter().all(|row| row.expired && row.bytes == bytes));
         assert_eq!(super::live(&path).expect("live").len(), 1);
         assert!(std::fs::metadata(&path).expect("pack").len() < before / 4);
+    }
+
+    #[test]
+    fn reopening_a_pack_for_an_absent_removal_does_not_rewrite_its_header() {
+        let data = tempfile::tempdir().unwrap();
+        let run = run_at(data.path(), 3, 1);
+        let (path, id) = place(&run).unwrap();
+        let db = writer(&path).unwrap();
+        insert(&db, &id, 1, 0, 2, &records("kept")).unwrap();
+        let mode: i64 = db
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 1, "new packs must return whole free pages");
+        let before = std::fs::read(&path).unwrap();
+        remove(&run, Some(99)).unwrap();
+        assert!(
+            std::fs::read(&path).unwrap() == before,
+            "a no-op must leave the pack unchanged"
+        );
+    }
+
+    #[test]
+    fn compaction_refuses_links_unrecognized_databases_and_dense_packs() {
+        let data = tempfile::tempdir().unwrap();
+        let run = run_at(data.path(), 3, 1);
+        let (path, id) = place(&run).unwrap();
+        let db = writer(&path).unwrap();
+        db.execute(
+            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<40000)
+             INSERT INTO output(run,cid,slot,bytes,ended_ns,crc)
+             SELECT ?1,i,0,42,i,0 FROM ids",
+            [id],
+        )
+        .unwrap();
+        let len = || std::fs::metadata(&path).unwrap().len();
+        assert!(COMPACT_BYTES.contains(&len()));
+        assert!(!compact_expired(&path).unwrap(), "dense expiry rows");
+
+        // Growing and then expiring records leaves holes inside pages.
+        db.execute_batch("UPDATE output SET records=zeroblob(600) WHERE cid <= 12000")
+            .unwrap();
+        expire(&run).unwrap();
+        assert!(
+            COMPACT_BYTES.contains(&len()),
+            "unexpected fixture size {}",
+            len()
+        );
+        db.execute_batch("PRAGMA user_version=2").unwrap();
+        assert!(!compact_expired(&path).unwrap());
+        db.execute_batch("PRAGMA user_version=1; CREATE TABLE unrelated(x)")
+            .unwrap();
+        assert!(!compact_expired(&path).unwrap());
+        db.execute_batch("DROP TABLE unrelated").unwrap();
+        let alias = data.path().join("alias.sqlite");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        assert!(!compact_expired(&alias).unwrap());
+        let linked = data.path().join("linked.sqlite");
+        std::fs::hard_link(&path, &linked).unwrap();
+        assert!(!compact_expired(&path).unwrap());
+        std::fs::remove_file(linked).unwrap();
+        assert!(compact_expired(&path).unwrap());
+    }
+
+    #[test]
+    fn compaction_keeps_expiry_evidence_and_never_rewrites_a_mixed_pack() {
+        let data = tempfile::tempdir().unwrap();
+        let old = run_at(data.path(), 3, 1);
+        let recent = run_at(data.path(), 3, 2);
+        let (path, id) = place(&old).unwrap();
+        let db = writer(&path).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        let output = records(&"x".repeat(384));
+        for cid in 0..4096 {
+            insert(&tx, &id, cid, 0, 10 + cid, &output).unwrap();
+        }
+        let late = place(&recent).unwrap().1;
+        insert(&tx, &late, 1, 1, 21, &records("late")).unwrap();
+        tx.commit().unwrap();
+        expire(&old).unwrap();
+        assert!(!compact_expired(&path).unwrap());
+        assert!(matches!(piped::find(&recent, 1, 1), Found::Piped(_)));
+
+        expire(&recent).unwrap();
+        let before = packed(&old).unwrap();
+        let size = || std::fs::metadata(&path).unwrap().len();
+        let sparse = size();
+        assert!(
+            compact_expired(&path).unwrap(),
+            "sparse pages should be reclaimed"
+        );
+        assert!(size() < sparse / 2);
+        assert_eq!(packed(&old).unwrap(), before);
+        assert_eq!(piped::find(&recent, 1, 1), Found::Expired);
+        assert!(
+            !compact_expired(&path).unwrap(),
+            "a dense pack must stay untouched"
+        );
+
+        // An hour can still gain output if a long-running command ends late.
+        insert(&db, &late, 2, 0, 42, &records("later")).unwrap();
+        assert_eq!(live(&path).unwrap().len(), 1);
+        assert!(matches!(piped::find(&recent, 2, 0), Found::Piped(_)));
     }
 
     #[test]

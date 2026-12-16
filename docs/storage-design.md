@@ -2,7 +2,8 @@
 
 Status: the owner approved the staged roadmap on 2026-11-25; the refinements
 below (hints, star baselines, the owner boundary) were proposed after the
-measurements and are not separately confirmed. Nothing is built yet. The
+measurements and are not separately confirmed. For current segment sealing
+and pack retention, see the [operator guide](operator.md). The original
 roadmap steps are ordered so each is useful alone, and each names the end
 state it leads to (decision 44 in [Discovery](../DISCOVERY.md)).
 
@@ -132,6 +133,78 @@ delta = zstd 19 `--patch-from` the baseline:
 - **Recovery:** block checksums with a scrub that reports damage the way
   gaps are reported today, and an extra copy of baselines with many
   dependents (damage to a baseline reaches every dependent).
+
+## Expired output packs
+
+An hourly pack keeps one row per output destination. Expiry clears the
+records and preserves the command identity, original length, end time
+and end metadata. SQLite's full auto-vacuum returns whole free pages.
+It can leave substantial unused space on pages that still hold short
+expiry rows. A regular SQLite `VACUUM` packs those rows together without
+changing the file format or the retention policy.
+
+The daemon considers the oldest eligible pack after retention, under
+the same lock as other pack writers. It tries at most one per pass.
+Packs qualify after an idle hour, at 1–16 MiB, with no live records
+and more than 128 B of file length per row. Dense rows averaged 55 B
+including page overhead in the measurements below. The size limit
+bounds the input, not lock duration. A concurrent reader can delay the
+rewrite until another pass. The writer uses a zero busy timeout and
+backs off for an hour on contention, unknown free space, or less than
+256 MiB available. Late output can still join the same hour.
+
+### Measurements on 2026-12-16
+
+The test host used Btrfs with Zstandard level 1. The largest component
+was the search index at about 6.1 GiB on disk. Btrfs reported 7.8 GiB
+of the main database's logical extents shared. A bulk rewrite could
+increase allocation while snapshots hold the old extents. The index
+was left in place.
+
+Of 410 hourly packs, 238 had no live output. The size and density
+limits selected 201 for an isolated trial on the store filesystem.
+Each trial used a private reflink copy of one expired pack. The test
+checked SQLite integrity and compared a digest of every column in
+primary key order across all 8,017,037 rows. All copies shrank.
+
+| Across 201 packs | Before | After |
+| --- | ---: | ---: |
+| Disk usage measured by `compsize -b` | 881.31 MiB | 411.27 MiB |
+| File lengths | 1,727.98 MiB | 418.56 MiB |
+| Median time to scan for live runs | 3.31 ms | 1.29 ms |
+
+The difference in compressed footprint was 470.04 MiB (53.3%). This
+measures the files in isolation. Old extents shared with snapshots can
+remain allocated, and the rollback journal temporarily needs space.
+The scan used the retention query three times per file and averaged
+those times. With the host SQLite library, the median rewrite took
+33.7 ms, the 95th percentile 40.5 ms and the maximum 182.2 ms. Storage
+latency and contention can push the daemon's lock time higher.
+
+### Avoiding a header write on every open
+
+Setting `auto_vacuum=FULL` on an already configured pack committed a
+header change even on an otherwise empty operation. That invalidated
+the cached count and required a rollback journal. The writer now checks
+the mode first. It keeps full auto-vacuum, secure deletion and the
+extra directory sync on commit.
+
+The following are medians of five alternating release-build trials.
+Each trial used a fresh pack with 150 runs and eight 180 B records per
+run. Each timed operation opened the pack once per run. Writes are the
+process's `syscw` delta from Linux I/O accounting, including journals.
+
+| Operation repeated 150 times | Before | After | Write calls before | Write calls after |
+| --- | ---: | ---: | ---: | ---: |
+| Open and close | 1,719 ms | 10.9 ms | 900 | 0 |
+| Remove an absent command | 1,657 ms | 14.4 ms | 900 | 0 |
+| Insert one destination per run | 3,526 ms | 1,990 ms | 3,027 | 2,127 |
+| Expire each run | 3,600 ms | 2,228 ms | 2,892 | 1,992 |
+
+An interruption test stopped the release-built pack helper at three
+rollback journal sizes and once after the main file began changing.
+Normal startup recovery preserved all 48,000 synthetic expiry rows in
+each trial. A retry compacted the pack, and a second pass skipped it.
 
 ## Roadmap
 

@@ -276,6 +276,11 @@ pub fn spawn(
                         }
                     })
                     .flatten();
+
+                // One attempt per minute, after both counts and all expiry.
+                if let Err(e) = packed.compact_one(&data, SystemTime::now(), filesystem_bytes) {
+                    pack_failed.get_or_insert(format!("compact expired output: {e}"));
+                }
                 if let Some(failed) = pack_failed {
                     health.emit(
                         "retention-pack",
@@ -823,6 +828,9 @@ fn expire_packed(run: &Path, failed: &mut Option<String>) -> bool {
 /// write in the same tick of the clock as the count would otherwise never be seen.
 const STILL: Duration = Duration::from_secs(2);
 
+/// Let late writes settle before considering an expired pack or retrying a busy one.
+const PACK_IDLE: Duration = Duration::from_secs(3600);
+
 /// A pack as it was counted.
 struct Counted {
     /// The pack's stamp then, and when that was.
@@ -830,6 +838,9 @@ struct Counted {
     read: SystemTime,
     /// Each run's directory, the bytes of its records, and when the last of them ended.
     runs: Vec<(PathBuf, u64, u64)>,
+
+    /// Check density at most once per unchanged pack, deferring on contention.
+    compact_after: Option<SystemTime>,
 }
 
 /// A directory change invalidates the list, including a rename over an old path.
@@ -912,6 +923,54 @@ struct Packed {
 }
 
 impl Packed {
+    /// Try the oldest idle pack first. A busy pack goes behind the other
+    /// candidates. Capture, deletion and packing share the caller's mirror lock.
+    fn compact_one(
+        &mut self,
+        data: &Path,
+        now: SystemTime,
+        space: fn(&Path) -> Option<(u64, u64)>,
+    ) -> std::io::Result<()> {
+        let Some((path, count)) = self
+            .packs
+            .iter_mut()
+            .filter(|(_, c)| c.compact_after.is_some_and(|due| due <= now))
+            .min_by_key(|(_, c)| c.compact_after)
+        else {
+            return Ok(());
+        };
+        count.compact_after = None;
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let uid = parent.file_name().and_then(|name| name.to_str());
+        let hour = path.file_stem().and_then(|name| name.to_str());
+        if !uid.is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n.to_string() == s))
+            || !hour.is_some_and(|s| s.parse::<u64>().is_ok_and(|n| format!("{n:08}") == s))
+            || !tombstone::no_links(data, path)
+        {
+            return Ok(());
+        }
+
+        // Budget the rollback journal and rewritten pages on the pack's own
+        // filesystem, leaving room for ongoing capture even at the size limit.
+        count.compact_after = now.checked_add(PACK_IDLE);
+        if space(parent).is_none_or(|(free, _)| free < 256 * 1024 * 1024) {
+            return Ok(());
+        }
+        if fs::symlink_metadata(path)?.modified()? != count.stamp {
+            return Ok(());
+        }
+        match ttx_log::packs::compact_expired(path) {
+            Ok(_) => {
+                count.compact_after = None;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Count what has changed. A pack that cannot be read is left out, so nothing of it is
     /// counted or expired, and the first such error is returned once the rest is counted.
     fn refresh(&mut self, data: &Path) -> std::io::Result<()> {
@@ -933,25 +992,32 @@ impl Packed {
                 if pack.extension().is_none_or(|x| x != "sqlite") {
                     continue;
                 }
-                let count = |stamp: SystemTime| {
+                let count = |stamp: SystemTime, bytes: u64| {
+                    let read = SystemTime::now();
+                    let live = ttx_log::packs::live(&pack)?;
+                    let compact_after =
+                        if live.is_empty() && ttx_log::packs::COMPACT_BYTES.contains(&bytes) {
+                            stamp.checked_add(PACK_IDLE)
+                        } else {
+                            None
+                        };
                     Ok::<_, std::io::Error>(Counted {
                         stamp,
-                        read: SystemTime::now(),
-                        runs: ttx_log::packs::live(&pack)?
+                        read,
+                        compact_after,
+                        runs: live
                             .into_iter()
                             .map(|(id, bytes, ended)| (runs.join(id.to_string()), bytes, ended))
                             .collect(),
                     })
                 };
-                let counted = fs::metadata(&pack)
-                    .and_then(|m| m.modified())
-                    .and_then(|stamp| {
-                        let held = self.packs.remove(&pack).filter(|c| {
-                            c.stamp == stamp
-                                && c.read.duration_since(stamp).is_ok_and(|d| d > STILL)
-                        });
-                        held.map_or_else(|| count(stamp), Ok)
+                let counted = fs::metadata(&pack).and_then(|m| {
+                    let stamp = m.modified()?;
+                    let held = self.packs.remove(&pack).filter(|c| {
+                        c.stamp == stamp && c.read.duration_since(stamp).is_ok_and(|d| d > STILL)
                     });
+                    held.map_or_else(|| count(stamp, m.len()), Ok)
+                });
                 match counted {
                     Ok(counted) => {
                         packs.insert(pack, counted);
@@ -2615,6 +2681,76 @@ mod tests {
         let mut packed = Packed::default();
         assert!(packed.refresh(data.path()).is_err());
         assert_eq!(packed.runs.len(), 2);
+    }
+
+    #[test]
+    fn compaction_waits_for_space_and_skips_a_busy_pack_without_stalling_the_next() {
+        use ttx_log::packs;
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let make_pack = |hour: u64| {
+            let run = root
+                .join("runs/1000")
+                .join(Id::from_parts(hour * 3_600_000, 1).to_string());
+            let (path, id) = packs::place(&run).unwrap();
+            let db = packs::writer(&path).unwrap();
+            db.execute(
+                "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<4096)
+                 INSERT INTO output(run,cid,slot,bytes,ended_ns,crc,records)
+                 SELECT ?1,i,0,400,i,0,zeroblob(400) FROM ids",
+                [id],
+            )
+            .unwrap();
+            packs::expire(&run).unwrap();
+            let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(hour);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            path
+        };
+        let first = make_pack(1);
+        let second = make_pack(2);
+        let sizes = || [&first, &second].map(|p| fs::metadata(p).unwrap().len());
+        let original = sizes();
+        let mut packed = Packed::default();
+        packed.refresh(root).unwrap();
+        let room = |_: &Path| Some((1 << 30, 1 << 30));
+        let start = SystemTime::UNIX_EPOCH + PACK_IDLE;
+        packed.compact_one(root, start, room).unwrap();
+        assert_eq!(sizes(), original, "the packs are still recent");
+        let now = start + EVERY;
+        packed.compact_one(root, now, |_| None).unwrap();
+        packed
+            .compact_one(root, now + EVERY, |_| Some((1, 1 << 30)))
+            .unwrap();
+        assert_eq!(sizes(), original, "unknown or insufficient free space");
+
+        let reader = packs::writer(&first).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT cid FROM output LIMIT 1;")
+            .unwrap();
+        let later = now + PACK_IDLE + EVERY;
+        packed.compact_one(root, later, room).unwrap();
+        assert_eq!(sizes(), original, "only the oldest pack gets an attempt");
+        reader.execute_batch("COMMIT").unwrap();
+        packed.compact_one(root, later + EVERY, room).unwrap();
+        assert_eq!(sizes()[0], original[0], "the busy pack waits");
+        assert!(sizes()[1] < original[1]);
+
+        // A failed stat must not disarm the retry on an unchanged cached pack.
+        drop(reader);
+        let missing = first.with_extension("away");
+        fs::rename(&first, &missing).unwrap();
+        assert!(packed.compact_one(root, later + PACK_IDLE, room).is_err());
+        fs::rename(&missing, &first).unwrap();
+        packed.refresh(root).unwrap();
+        packed
+            .compact_one(root, later + PACK_IDLE * 2, room)
+            .unwrap();
+        assert!(sizes()[0] < original[0], "the deferred pack is retried");
     }
 
     #[test]
