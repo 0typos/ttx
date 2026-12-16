@@ -15,3 +15,7 @@ rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 # compressor reaches the levels a sealed segment is written at.
 zstd = { version = "0.13", default-features = false }
 tempfile = "3"
+
+[dev-dependencies]
+# Price complete in-memory SQLite images in the offline window experiment.
+rusqlite = { version = "0.41", features = ["serialize"] }

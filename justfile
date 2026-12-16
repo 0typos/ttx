@@ -54,6 +54,10 @@ check-slow:
     cargo test --release -p ttxd --bin ttxd -- --ignored --nocapture quiet_retention_cost
     cargo test --release -p ttx-index -- --ignored --nocapture six_months concurrent_history_streams
 
+# Offline only. Pass the absolute directory of one owner's copied hourly packs.
+preview-six-hour $TTX_PACK_DIR:
+    cargo test --release --locked -p ttx-log --lib -- --ignored --nocapture --exact packs::rewrite::window::six_hour_preview
+
 # The privileged paths unit tests cannot reach, in a disposable KVM guest on this host's
 # kernel (no root needed): the control plane end to end, kernel ring loss across restarts,
 # and mixed pipe and terminal load. Prints PASS/FAIL per scenario; name some to run fewer.

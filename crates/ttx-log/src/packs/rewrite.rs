@@ -2,6 +2,8 @@
 //! publishes it in place, so already-open readers follow subsequent deletions.
 
 mod cost;
+#[cfg(test)]
+mod window;
 
 use std::fs;
 use std::io;

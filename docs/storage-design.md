@@ -433,6 +433,83 @@ released each chunk. The multi-hour files freed 82 chunks each on that
 first expiry and returned no whole pages. A production design must also
 handle late arrivals, atomic routing changes and independent recovery.
 
+### Offline six-hour preview and store measurements, 2026-12-16
+
+**Keep hourly compaction.** The largest measured saving attributable to
+cross-hour sharing was 3.48% in any window on the test host. None met
+the 10% threshold. The repeated listings above remain a useful positive
+control, but they overstate the opportunity on this store.
+
+Run `just preview-six-hour /absolute/path/to/copied/packs/1000` on a
+private, consistent snapshot of **one** owner's numbered pack files.
+Keep owners separate. A pack identifies its runs and carries no owner
+ID of its own. Preserve modification times when copying a snapshot
+(`cp -p`). New timestamps make files ineligible for one hour. The recipe
+runs a release-mode test, opens its inputs read-only and builds the
+alternatives in memory. It reports aggregate estimates and has no apply
+operation. The daemon and `ttx store compact` keep their hourly routing.
+
+The preview walks consecutive hours in order, stopping at a gap or six
+hours. It skips files over 128 MiB and hours without eligible payload.
+A window can contain up to 64 MiB of decoded records and 262,144 rows.
+Only linked records count toward the smaller 16 MiB and 65,536-row
+restore limits. When linking all eligible rows would exceed those limits,
+the preview keeps records over 4 KiB inline. If the smaller records
+would also overflow, it starts a new window. Skipped and single hours
+contribute no estimated savings.
+
+For the control the encoder flushes its dictionary between hours.
+The candidate carries the dictionary across hours with the same inline
+policy. Both use the same SQLite layout after vacuuming. The preview
+prices complete SQLite images in 128 KiB blocks using Zstandard level 1.
+It requires at least 10% lower estimated cost than the grouped control,
+a lower estimate than both the original and independently compacted
+hourly files, and at least 5% and 16 KiB less file length than hourly
+compaction. It compares all fields and decoded records before and after
+an in-memory downgrade, even for candidates it rejects.
+
+#### Results on private copies
+
+Of 426 pack files across two owners, 253 had no live output and five
+were recent or busy. The 168 idle files with live output held 7,898,346
+live destinations. Ordinary compaction rewrote 158 of those files on
+isolated copies. Including ten unchanged files, compressed allocation
+fell from 1,086.91 MiB to 526.00 MiB, saving 560.91 MiB (51.6%).
+
+An instrumented run wrote both layouts to private scratch files and
+measured them with `compsize -b` on the store filesystem, Btrfs with
+Zstandard level 1. Each row compares the same input hours. The second
+experiment closed a window earlier to keep large outputs eligible.
+The sets of hours overlap and the savings cannot be added.
+
+| Grouping policy | Windows | Hours | Hourly | Grouped control | Grouped with sharing | Saving from sharing alone |
+|---|---:|---:|---:|---:|---:|---:|
+| Allow large records inline | 57 | 143 | 372.88 MiB | 389.10 MiB | 386.50 MiB | 0.67% |
+| Shorten windows instead | 20 | 49 | 100.73 MiB | 96.71 MiB | 95.23 MiB | 1.53% |
+
+The first approach grew 46 of 57 groups relative to hourly compaction.
+The second saved 5.50 MiB in total, of which sharing accounted for
+1.48 MiB. File layout and the choice of which outputs to leave inline
+can matter more than sharing. All 6,706,621 comparisons in the first
+run and 2,172,997 in the second matched the original rows after an
+on-disk downgrade.
+
+A separate shuffled run timed one restore per scratch file. Median
+commit time was 124 ms for the 158 compacted hourly files, 283 ms for
+the 57 grouped files and 181 ms for the 20 shorter groups. The 95th
+percentiles were 355, 444 and 278 ms respectively. The small restore
+path bounds decoding work under the writer lock. It cannot guarantee
+a commit under 100 ms.
+
+The release preview of the 57 windows took 104.8 s elapsed and 104.2 s
+of CPU, peaking at 346 MiB resident. SHA-256 digests and modification
+times of all input copies were unchanged. Concurrent read-only CLI
+searches on the live index alternated newest and oldest first in a
+fixed 17-minute interval. Time to the first matching line was 55.2 ms
+at p95 over 692 searches during the preview and 55.8 ms over 100 idle
+searches. No search in this trial took 100 ms to return its first line.
+This measures contention during preview and excludes any live cutover.
+
 ## Expired output packs
 
 An hourly pack keeps one row per output destination. Expiry clears the
