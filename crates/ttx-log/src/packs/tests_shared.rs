@@ -202,6 +202,66 @@ fn damaged_count_rolls_back_collection_instead_of_losing_a_survivor() {
 }
 
 #[test]
+fn staged_restore_preserves_late_rows_and_obeys_reader_and_writer_locks() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b, path, raw) = fixture(root.path());
+    rewrite(&path, false).commit().unwrap();
+    let old = Pack::open(&a).unwrap().unwrap();
+    let db = writer(&path).unwrap();
+    let id = place(&a).unwrap().1;
+    let stale = rewrite(&path, true);
+    let late = records("arrived after compaction");
+    insert(&db, &id, 4, 0, 12, &late).unwrap();
+    expire(&b).unwrap();
+    assert_eq!(
+        stale.commit().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    let original = fs::read(&path).unwrap();
+    let preview = Rewrite::prepare(&path, false, true)
+        .unwrap()
+        .unwrap()
+        .sizes();
+    let ready = rewrite(&path, true);
+    assert_eq!(ready.sizes(), preview);
+    db.execute_batch("BEGIN; SELECT run FROM output").unwrap();
+    assert_eq!(
+        ready.commit().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(shared::enabled(&db).unwrap());
+
+    assert_eq!(rewrite(&path, true).commit().unwrap(), preview.1);
+    assert_eq!(fs::metadata(&path).unwrap().len(), preview.1);
+    assert!(!shared::enabled(&db).unwrap());
+    assert_eq!(old.find(1, 0), Found::Piped(piped::decode(&raw)));
+    assert_eq!(old.find(4, 0), Found::Piped(piped::decode(&late)));
+    assert_eq!(piped::find(&b, 2, 1), Found::Expired);
+    remove(&a, Some(1)).unwrap();
+    assert_eq!(old.find(1, 0), Found::None);
+}
+
+#[test]
+fn restore_with_mostly_raw_output_only_updates_links() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, _, path, raw) = fixture(root.path());
+    rewrite(&path, false).commit().unwrap();
+    let db = writer(&path).unwrap();
+    let late = records(&"late".repeat(65536));
+    insert(&db, &place(&a).unwrap().1, 4, 0, 12, &late).unwrap();
+    let ready = rewrite(&path, true);
+    let (before, after) = ready.sizes();
+    assert_eq!(after - before, 2 * raw.len() as u64);
+    ready.commit().unwrap();
+    assert!(!shared::enabled(&db).unwrap());
+    assert_eq!(piped::find(&a, 1, 0), Found::Piped(piped::decode(&raw)));
+    assert_eq!(piped::find(&a, 4, 0), Found::Piped(piped::decode(&late)));
+}
+
+#[test]
 fn restore_accepts_late_growth_and_skips_large_v1() {
     let root = tempfile::tempdir().unwrap();
     let (a, _, path, raw) = fixture(root.path());

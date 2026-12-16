@@ -639,7 +639,11 @@ its existing format.
 for each affected UID on the newer daemon. Resolve failures and deferred
 packs, then verify another restore preview reports zero eligible packs.
 Use this version or newer to restore packs with over 64 MiB of linked
-output. Large restores can delay other store maintenance during commit.
+output. Restore prepares densely shared packs in memory to shorten the
+writer lock. Large packs and packs with mostly raw output can still delay
+other store maintenance while the worker expands links in place. In that
+case the preview can underestimate space for SQLite overflow pages. Leave
+extra headroom for [packs with many 1 KiB outputs](storage-design.md#restore-writer-time-on-2026-12-16).
 Older clients cannot reconstruct shared records and older daemons refuse
 version 2 packs. Installing the new binaries alone never converts a pack.
 

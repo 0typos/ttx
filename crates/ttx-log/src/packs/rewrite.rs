@@ -32,11 +32,11 @@ pub struct Rewrite {
     after: u64,
 }
 
-/// Small downgrades keep the verified rows. Large ones read them again
-/// inside the transaction so late raw writes never affect the memory bound.
+/// Compaction and dense restores publish a complete database. Other restores
+/// update only linked rows, streaming them again if too large to retain.
 enum Candidate {
-    Compact(Connection),
-    Restore(Option<Vec<Output>>),
+    Image(Connection),
+    Links(Option<Vec<Output>>),
 }
 
 /// One live or expired destination, with the original signed SQLite keys.
@@ -117,8 +117,21 @@ impl Rewrite {
             if !shared::enabled(&source)? {
                 return Ok(None);
             }
-            let (rows, expanded) = originals(&source, version)?;
-            (Candidate::Restore(rows), stamp.len() + expanded)
+
+            let staged = stage_restore(&source, version, stamp.len())?;
+
+            // Give publication a 32 MiB cache to reduce dirty page spills.
+            if apply {
+                source
+                    .pragma_update(None, "cache_size", -32768)
+                    .map_err(sql_error)?;
+            }
+            if let Some((db, after)) = staged {
+                (Candidate::Image(db), after)
+            } else {
+                let (rows, expanded) = originals(&source, version)?;
+                (Candidate::Links(rows), stamp.len() + expanded)
+            }
         } else {
             if stamp.len() > Self::MAX_BYTES {
                 return Err(defer("pack exceeds 256 MiB"));
@@ -126,7 +139,7 @@ impl Rewrite {
             let Some((db, after)) = compact(&source, version, &stamp)? else {
                 return Ok(None);
             };
-            (Candidate::Compact(db), after)
+            (Candidate::Image(db), after)
         };
         Ok(Some(Self {
             path: path.to_owned(),
@@ -138,7 +151,7 @@ impl Rewrite {
         }))
     }
 
-    /// Pack lengths, estimated for an in-place restore. The filesystem can charge different amounts.
+    /// Pack lengths, estimated for a links-only restore. The filesystem can charge different amounts.
     pub fn sizes(&self) -> (u64, u64) {
         (self.stamp.len(), self.after)
     }
@@ -157,11 +170,11 @@ impl Rewrite {
             return Err(defer("output pack changed"));
         }
         match self.candidate {
-            Candidate::Compact(db) => {
+            Candidate::Image(db) => {
                 copy(&db, &mut self.source)?;
                 Ok(self.after)
             }
-            Candidate::Restore(rows) => restore(&mut self.source, self.version, rows),
+            Candidate::Links(rows) => restore(&mut self.source, self.version, rows),
         }
     }
 }
@@ -238,6 +251,64 @@ fn batches(
             return Err(defer("live output exceeds 256 MiB"));
         }
         consume(batch, total)?;
+    }
+}
+
+/// Move decoding and row updates off the writer lock. Copy pages in steps
+/// so a concurrent writer can invalidate the attempt between read locks.
+fn stage_restore(
+    source: &Connection,
+    version: i64,
+    len: u64,
+) -> io::Result<Option<(Connection, u64)>> {
+    if len > 64 << 20
+        || source
+            .pragma_query_value(None, "page_size", |r| r.get::<_, u32>(0))
+            .map_err(sql_error)?
+            != 4096
+    {
+        return Ok(None);
+    }
+    let mut db = memory()?;
+    db.pragma_update(None, "secure_delete", true)
+        .map_err(sql_error)?;
+    {
+        let backup = Backup::new(source, &mut db).map_err(sql_error)?;
+        loop {
+            let step = backup.step(512).map_err(sql_error)?;
+
+            // The pack could have grown between stat and the first data_version.
+            if backup.progress().pagecount as u64 > len / 4096 || generation(source)? != version {
+                return Err(defer("output pack changed"));
+            }
+            match step {
+                StepResult::Done => break,
+                StepResult::More => continue,
+                _ => return Err(defer("output pack busy")),
+            }
+        }
+    }
+
+    // Scan the private copy. Rewriting a mostly raw or expired pack costs
+    // more than touching just the links. Page overhead can still hit the cap.
+    let dense: bool = db
+        .query_row(
+            "SELECT total(bytes) FILTER (WHERE length(records)<>bytes)
+             BETWEEN max(?1/2, total(bytes) FILTER (WHERE length(records)=bytes))
+                 AND ?2-?1 FROM output",
+            [len as i64, 128 << 20],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if !dense {
+        return Ok(None);
+    }
+    let staged_version = generation(&db)?;
+    match restore(&mut db, staged_version, None) {
+        Ok(_) if generation(source)? != version => Err(defer("output pack changed")),
+        Ok(after) => Ok(Some((db, after))),
+        Err(e) if page_limit(&e) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -359,6 +430,13 @@ fn compact(
     Ok(None)
 }
 
+fn page_limit(e: &io::Error) -> bool {
+    e.get_ref()
+        .and_then(|e| e.downcast_ref::<rusqlite::Error>())
+        .and_then(rusqlite::Error::sqlite_error_code)
+        == Some(ErrorCode::DiskFull)
+}
+
 /// Avoid filling memory with an incompressible candidate. The page limit
 /// applies even while flushing a full window of distinct chunks.
 fn rebuild(source: &Connection, version: i64, limit: usize) -> io::Result<Option<Connection>> {
@@ -367,16 +445,8 @@ fn rebuild(source: &Connection, version: i64, limit: usize) -> io::Result<Option
     match populate(source, version, &mut db, limit) {
         Ok(0) => Ok(None),
         Ok(_) => Ok(Some(db)),
-        Err(e) => {
-            if e.get_ref()
-                .and_then(|e| e.downcast_ref::<rusqlite::Error>())
-                .and_then(rusqlite::Error::sqlite_error_code)
-                == Some(ErrorCode::DiskFull)
-            {
-                return Err(defer("rebuilt pack exceeds 128 MiB"));
-            }
-            Err(e)
-        }
+        Err(e) if page_limit(&e) => Err(defer("rebuilt pack exceeds 128 MiB")),
+        Err(e) => Err(e),
     }
 }
 
@@ -492,6 +562,19 @@ mod tests {
     use super::*;
     use crate::packs::{insert, tests::records, writer};
     use crate::piped::{Kind, encode_into};
+
+    #[test]
+    fn restore_rejects_growth_before_the_first_generation_sample() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("test.sqlite");
+        let db = writer(&path).unwrap();
+        db.execute_batch(shared::SCHEMA).unwrap();
+        let len = fs::metadata(&path).unwrap().len();
+        insert(&db, &[1; 16], 1, 0, 1, &records(&"a".repeat(BATCH_BYTES))).unwrap();
+        let result = stage_restore(&db, generation(&db).unwrap(), len);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(shared::enabled(&db).unwrap());
+    }
 
     #[test]
     fn source_can_change_between_batches_but_mixed_snapshots_are_rejected() {

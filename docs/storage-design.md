@@ -214,11 +214,23 @@ place through the rollback journal. An open reader follows later deletions.
 A busy reader can defer the commit. A slow disk can prolong the lock even
 with a zero busy timeout.
 
-A downgrade verifies only linked rows, so later raw arrivals can grow
-the pack beyond the source budget without blocking restore. Above 16 MiB
-or 65,536 linked rows the worker decodes them again in batches inside
-the transaction. This costs additional writer time, especially on restore.
-All rows revert to raw and the content table disappears in the same commit.
+A downgrade verifies only linked rows. For packs up to 64 MiB with 4 KiB
+pages, the worker takes an in-memory copy in 2 MiB steps. It releases the
+read lock between steps and checks for concurrent writes. On the copy it
+measures how much output needs expansion. The expanded links must cover
+at least half the file length and at least as many bytes as the raw rows.
+If the file plus expanded links fits in 128 MiB, the worker tries to
+restore the copy before taking the writer lock. It checks the source
+generation again before reporting the exact restored length.
+
+If the pack misses these thresholds or SQLite page overhead exhausts the
+128 MiB limit, the worker updates just the links in the original pack.
+This keeps restore available after large late writes. The preview then
+estimates the length as the file plus the expanded links. The worker
+retains up to 16 MiB and 65,536 linked rows. Above either limit it
+decodes them again in batches inside the transaction. Both paths use a
+32 MiB SQLite cache target on the restore writer only. Expansion and
+removal of the content table still commit together.
 
 ### Release measurements on 2026-12-16
 
@@ -509,6 +521,55 @@ fixed 17-minute interval. Time to the first matching line was 55.2 ms
 at p95 over 692 searches during the preview and 55.8 ms over 100 idle
 searches. No search in this trial took 100 ms to return its first line.
 This measures contention during preview and excludes any live cutover.
+
+### Restore writer time on 2026-12-16
+
+On a fresh snapshot, 158 of 168 idle hourly packs with live output
+qualified for compaction. Each release build restored a private copy of
+each compacted file on the store filesystem. The order of packs and the
+order within each pair were shuffled. Commit time measures
+`Rewrite::commit`, the work done under the daemon writer lock. It excludes
+lock acquisition, free space checks and verification by the test harness.
+Each test used a fresh process. Of the 158 packs, 149 fit the staging
+thresholds and nine used the links-only path.
+
+| Measure | Before (`8620154`) | Staged when dense |
+| --- | ---: | ---: |
+| Median preparation | 73.0 ms | 120.5 ms |
+| Median commit | 132.4 ms | 74.8 ms |
+| 95th percentile commit | 385.7 ms | 128.1 ms |
+| Longest commit | 1.82 s | 1.15 s |
+| Commits taking at least 100 ms | 126 | 18 |
+| Total time inside commit | 26.96 s | 13.49 s |
+| Total preparation and commit | 37.70 s | 31.59 s |
+| Median peak resident memory | 19.2 MiB | 51.6 MiB |
+| Highest peak resident memory | 38.8 MiB | 153.8 MiB |
+| Compressed allocation after restore | 655.33 MiB | 654.87 MiB |
+
+Allocation used `compsize -b` after sync on Btrfs with Zstandard level 1.
+The disk footprint barely changed. The gain comes from doing more work
+before taking the lock. The largest pack contained 131.8 MiB of linked
+output and still needed a second decode during commit.
+
+In a separate 24-pack trial, increasing the SQLite cache target alone
+cut median commit time from 128 to 109 ms. Staging alone reached 89 ms
+and both changes together reached 72 ms. Always staging penalized sparse
+packs. With 32 MiB of synthetic raw output added to a pack containing
+2.5 MiB of links, staging averaged 247 ms in commit and 102 MiB written
+over two trials. Updating links with the same cache took 72 ms and wrote
+10 MiB. Write counts use Linux `wchar` including the journal.
+
+Both builds preserved all nine fields in all 7,608,258 destination rows,
+including expired rows. Every restored pack passed SQLite `quick_check`.
+Four forced process exits during rollback journal creation and main file
+writes recovered the exact original SHA-256 and passed `integrity_check`.
+Every retry matched all 60,093 rows in the interrupted pack.
+
+In a separate page-limit test, 34,500 repeated 1 KiB payloads grew a
+3.02 MiB pack past the staging limit. The fallback preserved every row.
+Its 37.50 MiB length estimate missed the cost of SQLite overflow pages.
+The restored file occupied 152.89 MiB by length. Leave extra free space
+when restoring packs with that distribution.
 
 ## Expired output packs
 
