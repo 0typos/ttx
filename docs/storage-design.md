@@ -181,6 +181,10 @@ those times. With the host SQLite library, the median rewrite took
 33.7 ms, the 95th percentile 40.5 ms and the maximum 182.2 ms. Storage
 latency and contention can push the daemon's lock time higher.
 
+After deployment, the first three live packs went from 13.06 MiB to
+6.18 MiB on disk. All 121,381 rows matched their pre-deployment digests.
+The inodes were unchanged and each file passed SQLite's quick check.
+
 ### Avoiding a header write on every open
 
 Setting `auto_vacuum=FULL` on an already configured pack committed a
@@ -189,7 +193,8 @@ the cached count and required a rollback journal. The writer now checks
 the mode first. It keeps full auto-vacuum, secure deletion and the
 extra directory sync on commit.
 
-The following are medians of five alternating release-build trials.
+The following are medians of five alternating release-build trials
+comparing the original writer with the header fix in `b839f3c2cb94`.
 Each trial used a fresh pack with 150 runs and eight 180 B records per
 run. Each timed operation opened the pack once per run. Writes are the
 process's `syscw` delta from Linux I/O accounting, including journals.
@@ -205,6 +210,22 @@ An interruption test stopped the release-built pack helper at three
 rollback journal sizes and once after the main file began changing.
 Normal startup recovery preserved all 48,000 synthetic expiry rows in
 each trial. A retry compacted the pack, and a second pass skipped it.
+
+### Publishing the first pack of an hour
+
+Opening a new database directly at its final path let the indexer find
+the file before the output table existed. In a test that opened the pack
+as soon as its name appeared, 49 of 50 reads failed with a missing table.
+All 50 succeeded with staged publication. In 30 alternating pairs, median
+time to create the first pack, including helper startup and exit, went
+from 37.52 ms to 14.64 ms on the test filesystem.
+
+The writer initializes only an empty schema in a temporary file in the
+same directory. It uses an in-memory journal for that step, closes SQLite,
+syncs the file and publishes it without replacing any concurrent winner.
+It syncs the directory before accepting output. A crash during setup may
+leave an unused empty file. Only the published pack receives records,
+using the original on-disk rollback journal and durability settings.
 
 ## Roadmap
 

@@ -12,12 +12,14 @@
 //! ([`crate::piped`]), checked by `crc` when read. Expiry empties `records` and keeps the
 //! row (P74), so "expired" still reads apart from "never kept".
 
+use std::fs::{self, File, Permissions};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use tempfile::{Builder, TempPath};
 use ttx_id::Id;
 
 use crate::piped::{self, Found};
@@ -191,13 +193,67 @@ impl Output {
     }
 }
 
+/// A bare filename has the current directory as its parent.
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Build an empty pack outside the namespace readers walk. A crash here can
+/// leave only an unpublished skeleton, never output or a recovery journal.
+fn stage_pack(dir: &Path) -> io::Result<TempPath> {
+    fs::create_dir_all(dir)?;
+
+    // First use can create both packs/ and packs/<uid>/. Persist both names
+    // before publication, including directories left by an interrupted try.
+    let packs = parent_dir(dir);
+    if packs.ends_with(DIR) {
+        File::open(packs)?.sync_all()?;
+        File::open(parent_dir(packs))?.sync_all()?;
+    }
+    let temp = Builder::new()
+        .prefix(".pack-init-")
+        .permissions(Permissions::from_mode(0o644))
+        .tempfile_in(dir)?
+        .into_temp_path();
+    let db =
+        Connection::open_with_flags(&temp, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(other)?;
+    db.execute_batch("PRAGMA journal_mode=MEMORY; PRAGMA auto_vacuum=FULL;")
+        .map_err(other)?;
+    initialize(&db)?;
+    db.close().map_err(|(_, e)| other(e))?;
+    File::open(&temp)?.sync_all()?;
+    Ok(temp)
+}
+
+/// Also finish a version-zero pack left by an older writer.
+fn initialize(db: &Connection) -> io::Result<()> {
+    db.execute_batch(&format!(
+        "BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;"
+    ))
+    .map_err(other)
+}
+
+/// A concurrent creator may already have committed rows. Never replace its file.
+fn publish_pack(temp: TempPath, path: &Path) -> io::Result<()> {
+    match temp.persist_noclobber(path) {
+        Ok(()) => {}
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.error),
+    }
+    File::open(parent_dir(path))?.sync_all()
+}
+
 /// Open the pack at `path` for writing, making it and its directory if need be. The
 /// daemon's alone to call. Opening rolls back what a writer cut short left.
 pub fn writer(path: &Path) -> io::Result<Connection> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    if !path.try_exists()? {
+        publish_pack(stage_pack(parent_dir(path))?, path)?;
     }
-    let db = Connection::open(path).map_err(other)?;
+
+    // Even if the published file disappears, never expose a schema-less pack.
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(other)?;
 
     // FULL returns whole free pages after expiry. Setting it again commits
     // a header write even when no row changes.
@@ -221,9 +277,7 @@ pub fn writer(path: &Path) -> io::Result<Connection> {
         .query_row("pragma user_version", [], |row| row.get(0))
         .map_err(other)?;
     match version {
-        0 => db
-            .execute_batch(&format!("{SCHEMA} pragma user_version = {VERSION};"))
-            .map_err(other)?,
+        0 => initialize(&db)?,
         VERSION => {}
         _ => {
             return Err(io::Error::other(format!(
@@ -769,6 +823,48 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name(), "5-0.out");
         assert_eq!(listed[0].bytes, records("packed").len() as u64);
+    }
+
+    #[test]
+    fn a_pack_is_readable_on_publication_and_a_losing_creator_cannot_replace_it() {
+        let data = tempfile::tempdir().unwrap();
+        let run = run_at(data.path(), 3, 1);
+        let (path, id) = place(&run).unwrap();
+        let dir = path.parent().unwrap();
+        let first = stage_pack(dir).unwrap();
+        let second = stage_pack(dir).unwrap();
+        assert!(Pack::open(&run).unwrap().is_none());
+        publish_pack(first, &path).unwrap();
+        assert!(
+            Pack::open(&run)
+                .unwrap()
+                .unwrap()
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+        let kept = records("already committed");
+        insert(&writer(&path).unwrap(), &id, 5, 0, 2, &kept).unwrap();
+        publish_pack(second, &path).unwrap();
+        assert_eq!(piped::find(&run, 5, 0), Found::Piped(piped::decode(&kept)));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_pack_publish_leaves_no_empty_database_and_an_older_empty_file_recovers() {
+        let data = tempfile::tempdir().unwrap();
+        let run = run_at(data.path(), 3, 1);
+        let (path, _) = place(&run).unwrap();
+        let dir = path.parent().unwrap();
+        let stage = stage_pack(dir).unwrap();
+        fs::remove_file(&stage).unwrap();
+        assert!(publish_pack(stage, &path).is_err());
+        assert!(!path.exists());
+
+        File::create(&path).unwrap();
+        assert!(Pack::open(&run).unwrap().unwrap().list().is_err());
+        drop(writer(&path).unwrap());
+        assert!(live(&path).unwrap().is_empty());
     }
 
     #[test]
