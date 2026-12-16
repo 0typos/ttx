@@ -330,6 +330,109 @@ after restore. Publishing a real pack copy took up to 756 ms in the
 second trial. Requests waiting for the writer lock can still take longer
 than indexed search.
 
+### Sharing pipe output across hours, 2026-12-16
+
+Keep hourly packs in production. If a representative store justifies a
+trial, start with an explicit request covering at most six adjacent hours
+of one owner. Require at least 10% extra space savings from sharing after
+accounting for the file layout, and a net reduction against the existing
+hourly files. Use a byte and row limit too. The proposed starting limits
+of 16 MiB of linked records and 65,536 linked destinations keep restore
+on its smaller, single-decode path. These are experimental criteria.
+
+The test used isolated synthetic recordings and the release codec from
+`e3b0acbf01fa`. Each run listed 4,096 files in 264 KiB, with random
+file-size replacements between runs. Eight runs an hour for seven days
+gave 1,344 outputs and 346.56 MiB of records per workload. Fixed windows
+started at midnight UTC on Monday. The daily workload maintained 24
+independent listings, revisiting each at the same hour every day. The
+fresh workload reset every file size each hour. Both used ten edits per
+run within each listing.
+
+The prototype regrouped hourly compaction results into a single SQLite
+file per owner and window. It kept inline records inline and remapped
+chunk IDs and manifest checksums. Sharing required equal stored bytes
+and equal uncompressed lengths in different hours. A control wrote the
+same groups with separate IDs for each hour. The percentages compare
+against that control, isolating the effect of sharing. The one-hour
+column uses the same rewrite layout. All reconstructed records and
+metadata matched the originals, with exact reference counts.
+
+| Workload | 1 hour | 6 hours | 1 day | 1 week |
+|---|---:|---:|---:|---:|
+| 10 edits per run | 13.17 MiB | 5.11 MiB (56.5%) | 4.38 MiB (63.5%) | 4.11 MiB (65.9%) |
+| 128 edits per run | 37.11 MiB | 33.63 MiB (9.9%) | 33.18 MiB (11.5%) | 33.11 MiB (11.9%) |
+| Daily repeats | 11.89 MiB | 12.34 MiB (0%) | 11.95 MiB (0%) | 5.24 MiB (56.5%) |
+| Fresh each hour | 11.65 MiB | 12.04 MiB (0%) | 12.05 MiB (0%) | 12.07 MiB (0%) |
+
+These are estimates of physical data allocation. The test wrote five
+independent sets of copies to a Btrfs scratch volume with Zstandard
+level 1, alternating order and syncing each file. It took the median
+change in used plus reserved data bytes from the filesystem counters.
+Other writes and delayed frees can affect a sample. Zero-gain cases
+also matched their controls byte for byte. Nine trials on the store
+filesystem reproduced the first row within 4 KiB. With uncompressed
+tmpfs, the same row used 17.01, 8.22, 6.91 and 6.53 MiB in allocated
+blocks. The results exclude routing information and migration overhead.
+
+The current hourly files for the first row took 13.87 MiB. Combining
+six hours without sharing took 11.75 MiB. Sharing brought that to
+5.11 MiB. A separate test grouped the raw inputs first, then used the
+current compactor unchanged. It produced 5.14 MiB for six-hour windows
+and 4.39 MiB for daily windows.
+
+**The order matters for infrequent commands.** With just one listing
+per hour and ten edits per run, all 168 hourly rewrites were skipped.
+There were no chunks to share afterwards. Grouping the raw inputs
+before the savings check let the compactor accept every group.
+
+| One run per hour | 1 hour | 6 hours | 1 day | 1 week |
+|---|---:|---:|---:|---:|
+| Btrfs with compression | 5.91 MiB | 1.43 MiB | 0.84 MiB | 0.54 MiB |
+| Uncompressed tmpfs | 45.28 MiB | 2.95 MiB | 1.65 MiB | 1.27 MiB |
+
+#### Cost and failure isolation
+
+For the eight-run, ten-edit workload, five alternating trials measured
+the additional work of building new files from the same compacted
+inputs. Fewer files required fewer durable commits. The prototype kept
+the entire group's chunk lookup in memory. Peak RSS includes SQLite
+and the lookup, and can grow with distinct content. These times exclude
+the initial hourly compaction, verification and any live cutover.
+
+| Window | Median CPU | Median elapsed | Median peak RSS | Warm replay p95 | Search p95 (queries) | Restore commit p95 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 hour | 458 ms | 6.41 s | 5.46 MiB | 0.53 ms | 25.8 ms (1,399) | 29.6 ms |
+| 6 hours | 124 ms | 1.25 s | 5.80 MiB | 0.48 ms | 25.5 ms (250) | 45.6 ms |
+| 1 day | 78 ms | 348 ms | 7.48 MiB | 0.37 ms | 25.3 ms (71) | 187.7 ms |
+| 1 week | 70 ms | 118 ms | 14.70 MiB | 0.39 ms | 22.2 ms (28) | Deferred |
+
+Replay timed 4,032 warm lookups and CRC-checked reconstructions per
+window. Search ran concurrently with the rebuild against a separate
+2,304-line local index. The CLI alternated newest and oldest first,
+checked the first line and all 50 result headings, and timed startup
+through the first matching line. Idle p95 was 14.5 ms over 100 queries.
+An earlier run with competing writes saw a 172 ms outlier. This tests
+resource contention only. Daemon authorization, cold reads, live writer
+locks and broad filtered searches have separate costs.
+
+All 168 hourly, 28 six-hour and seven daily restores matched every row.
+One hourly and all seven daily commits exceeded 100 ms. Additional
+restore trials put the p95 commit at 45.5 ms for seven hours (14.44 MiB
+linked), 67.8 ms for eight (16.50 MiB), 94.5 ms for twelve and 130.8 ms
+for sixteen. The current restore refused the weekly file because its
+linked records exceeded 256 MiB, despite using only 4.11 MiB on disk.
+
+In a copy of each layout, the test flipped one bit in the chunk shared
+across the most hours. The reader rejected exactly 8, 48, 192 and 431
+outputs, respectively. The weekly failure spanned 55 hours. Replacing
+the damaged chunk from a good copy restored every affected output.
+Checks also covered rollback, deleting one command and expiring the
+rest of its hour. Every surviving output decoded and the last reference
+released each chunk. The multi-hour files freed 82 chunks each on that
+first expiry and returned no whole pages. A production design must also
+handle late arrivals, atomic routing changes and independent recovery.
+
 ## Expired output packs
 
 An hourly pack keeps one row per output destination. Expiry clears the
