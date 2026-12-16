@@ -226,7 +226,7 @@ generation again before reporting the exact restored length.
 If the pack misses these thresholds or SQLite page overhead exhausts the
 128 MiB limit, the worker updates just the links in the original pack.
 This keeps restore available after large late writes. The preview then
-estimates the length as the file plus the expanded links. The worker
+[estimates growth in SQLite pages](#restore-space-estimates). The worker
 retains up to 16 MiB and 65,536 linked rows. Above either limit it
 decodes them again in batches inside the transaction. Both paths use a
 32 MiB SQLite cache target on the restore writer only. Expansion and
@@ -565,11 +565,50 @@ Four forced process exits during rollback journal creation and main file
 writes recovered the exact original SHA-256 and passed `integrity_check`.
 Every retry matched all 60,093 rows in the interrupted pack.
 
-In a separate page-limit test, 34,500 repeated 1 KiB payloads grew a
-3.02 MiB pack past the staging limit. The fallback preserved every row.
-Its 37.50 MiB length estimate missed the cost of SQLite overflow pages.
-The restored file occupied 152.89 MiB by length. Leave extra free space
-when restoring packs with that distribution.
+### Restore space estimates
+
+For a links-only restore the worker estimates growth during the existing
+verification pass. SQLite stores the output table in an index b-tree
+because it uses `WITHOUT ROWID`. On a 4 KiB pack page, a row larger
+than 1,002 bytes needs an overflow page. Metadata counts toward this
+threshold. The worker includes each key, encoded integer, header and
+record in the calculation, using the pack's actual page size. It estimates
+how many similar cells fit on a leaf and counts whole overflow pages.
+Inline rows get credit for their existing metadata. Late raw rows and
+expired destinations already contribute to the starting file length.
+
+Page splits, reuse and mixed row sizes can change the result. On apply
+the daemon rechecks free space, allowing the original pack length for
+the rollback journal and 256 MiB for capture. It limits the restored
+database to the remaining whole pages with `max_page_count` on the
+writer connection. Exhaustion rolls back the transaction and defers the
+pack. This limits database length only. Journal overhead, copy-on-write
+allocation and concurrent writes can still affect available space.
+
+In release tests on 2026-12-16, 34,500 repeated 1 KiB outputs grew a
+3.02 MiB pack past the 128 MiB staging limit. The old preview in
+`621057e` predicted 37.50 MiB by adding expanded bytes to the file.
+The page estimate was 154.63 MiB and the restored length was 152.89 MiB.
+A forced 128 MiB database limit rolled back to the byte-identical version
+2 pack. Retrying at the estimated size recovered every row and passed
+SQLite `integrity_check`.
+
+Six alternating pairs on that fixture put median preview time at
+269 ms before and 274 ms after. Median preparation plus commit took
+709 ms and 714 ms respectively. Both differences were smaller than
+the variation between runs.
+
+| Synthetic packs | Mean absolute percentage error before | After | Low estimates before | After |
+| --- | ---: | ---: | ---: | ---: |
+| 66 fixed-size packs | 22.2% | 2.6% | 52 | 0 |
+| 24 mixed-size packs | 21.5% | 3.8% | 20 | 0 |
+
+Each pack counts once. Fixed payloads ranged from 64 B to 64 KiB across
+1, 4 and 8 KiB pages. Mixed packs varied the keys, timestamps, record
+sizes and end markers on 4 KiB pages. The tests compared logical file
+lengths, independent of filesystem compression. The largest overestimate
+was 16.9% on 64 B outputs. These measurements give no upper bound for
+other workloads.
 
 ## Expired output packs
 

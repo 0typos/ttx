@@ -163,20 +163,22 @@ fn one(
         return Ok(());
     };
     let (before, mut after) = candidate.sizes();
-    let required = before + after + (256 << 20);
+    let reserve = before + (256 << 20);
+    let required = reserve + after;
     // A downgrade consumes space as it goes. Include previous expansion
     // in the preview, while checking actual available space at every commit.
     let growth = report.after_bytes.saturating_sub(report.before_bytes);
     report.workspace_bytes = report.workspace_bytes.max(required.saturating_add(growth));
     if request.apply {
-        if filesystem_bytes(path.parent().expect("pack directory"))
-            .is_none_or(|(free, _)| free < required)
-        {
+        let Some((free, _)) = filesystem_bytes(path.parent().expect("pack directory"))
+            .filter(|(free, _)| *free >= required)
+        else {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "insufficient free space for journal and capture reserve",
             ));
-        }
+        };
+        candidate.limit_restore(free - reserve)?;
         let _guard = deleter
             .mirror
             .try_lock()

@@ -2,6 +2,7 @@
 //! publishes it in place, so already-open readers follow subsequent deletions.
 
 mod cost;
+mod space;
 #[cfg(test)]
 mod window;
 
@@ -129,8 +130,8 @@ impl Rewrite {
             if let Some((db, after)) = staged {
                 (Candidate::Image(db), after)
             } else {
-                let (rows, expanded) = originals(&source, version)?;
-                (Candidate::Links(rows), stamp.len() + expanded)
+                let (rows, growth) = originals(&source, version)?;
+                (Candidate::Links(rows), stamp.len() + growth)
             }
         } else {
             if stamp.len() > Self::MAX_BYTES {
@@ -156,6 +157,32 @@ impl Rewrite {
         (self.stamp.len(), self.after)
     }
 
+    /// Cap a links-only restore at the space available for the database
+    /// after reserving journal and capture space. Images already have an
+    /// exact length. This limit lasts only for the writer connection.
+    pub fn limit_restore(&self, bytes: u64) -> io::Result<()> {
+        if !matches!(self.candidate, Candidate::Links(_)) {
+            return Ok(());
+        }
+        let pages = bytes / page_size(&self.source)?;
+
+        // SQLite treats zero as a query and cannot set a limit below
+        // the current page count. Check the limit it actually accepted.
+        if pages == 0 || bytes < self.stamp.len() {
+            return Err(defer("insufficient space for restore"));
+        }
+        let limit = self
+            .source
+            .pragma_update_and_check(None, "max_page_count", pages as i64, |row| {
+                row.get::<_, u32>(0)
+            })
+            .map_err(sql_error)?;
+        if u64::from(limit) > pages {
+            return Err(defer("restore exceeds available space"));
+        }
+        Ok(())
+    }
+
     /// Under the daemon writer lock, reject even an in-place, same-size
     /// transaction since preparation. Never wait for a competing reader.
     pub fn commit(mut self) -> io::Result<u64> {
@@ -174,7 +201,10 @@ impl Rewrite {
                 copy(&db, &mut self.source)?;
                 Ok(self.after)
             }
-            Candidate::Links(rows) => restore(&mut self.source, self.version, rows),
+            Candidate::Links(rows) => match restore(&mut self.source, self.version, rows) {
+                Err(e) if page_limit(&e) => Err(defer("restore exceeded available space")),
+                result => result,
+            },
         }
     }
 }
@@ -261,12 +291,7 @@ fn stage_restore(
     version: i64,
     len: u64,
 ) -> io::Result<Option<(Connection, u64)>> {
-    if len > 64 << 20
-        || source
-            .pragma_query_value(None, "page_size", |r| r.get::<_, u32>(0))
-            .map_err(sql_error)?
-            != 4096
-    {
+    if len > 64 << 20 || page_size(source)? != 4096 {
         return Ok(None);
     }
     let mut db = memory()?;
@@ -312,10 +337,16 @@ fn stage_restore(
     }
 }
 
-/// Preview every link, retaining only a small downgrade in memory.
+/// Estimate page growth while verifying links. The retention and decode
+/// limits still count the actual records, independent of SQLite overhead.
 fn originals(db: &Connection, version: i64) -> io::Result<(Option<Vec<Output>>, u64)> {
+    let page = page_size(db)?;
+    let mut growth = 0;
     let mut originals = Some(Vec::new());
-    let expanded = batches(db, version, Scan::Linked, |batch, total| {
+    batches(db, version, Scan::Linked, |batch, total| {
+        for row in &batch {
+            growth += row.restored_space(page);
+        }
         if let Some(rows) = &mut originals {
             if total > 16 << 20 || rows.len() + batch.len() > 65_536 {
                 originals = None;
@@ -325,7 +356,7 @@ fn originals(db: &Connection, version: i64) -> io::Result<(Option<Vec<Output>>, 
         }
         Ok(())
     })?;
-    Ok((originals, expanded))
+    Ok((originals, growth.div_ceil(page) * page))
 }
 
 /// Revert the format and all references together. When streaming, each
@@ -360,6 +391,13 @@ fn restore(db: &mut Connection, version: i64, rows: Option<Vec<Output>>) -> io::
         .map_err(sql_error)?;
     tx.commit().map_err(sql_error)?;
     file_size(db)
+}
+
+/// Read the pack's page size even when it differs from the staging database.
+fn page_size(db: &Connection) -> io::Result<u64> {
+    db.pragma_query_value(None, "page_size", |r| r.get::<_, u32>(0))
+        .map(u64::from)
+        .map_err(sql_error)
 }
 
 fn file_size(db: &Connection) -> io::Result<u64> {

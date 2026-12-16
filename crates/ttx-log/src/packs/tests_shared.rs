@@ -244,18 +244,128 @@ fn staged_restore_preserves_late_rows_and_obeys_reader_and_writer_locks() {
     assert_eq!(old.find(1, 0), Found::None);
 }
 
+/// Create a compact pack whose links expand to rows of the same size.
+fn repeated_pack(path: &Path, count: u64, payload: usize) -> Vec<u8> {
+    let mut db = writer(path).unwrap();
+    let mut raw = Vec::new();
+    piped::encode_into(&mut raw, 1, 0, piped::Kind::Data, &vec![b'a'; payload]);
+    let tx = db.transaction().unwrap();
+    for cid in 0..count {
+        insert(&tx, &[3; 16], cid, 0, 2, &raw).unwrap();
+    }
+    tx.commit().unwrap();
+    rewrite(path, false).commit().unwrap();
+    raw
+}
+
 #[test]
-fn restore_with_mostly_raw_output_only_updates_links() {
+fn restore_preview_tracks_overflow_page_boundaries() {
+    for (page, payload) in [
+        (1024, 192),
+        (4096, 940),
+        (4096, 945),
+        (4096, 1024),
+        (4096, 5040),
+        (8192, 2048),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("pack.sqlite");
+        let raw = repeated_pack(&path, 128, payload);
+        let db = writer(&path).unwrap();
+        if page != 4096 {
+            db.pragma_update(None, "page_size", page as i64).unwrap();
+            db.execute_batch("VACUUM").unwrap();
+        }
+        assert_eq!(
+            db.pragma_query_value(None, "page_size", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            page as i64
+        );
+
+        // A larger late raw row forces the links-only path even on small fixtures.
+        let late = records(&"b".repeat(128 * raw.len()));
+        insert(&db, &[1; 16], 0, 0, 2, &late).unwrap();
+        let preview = Rewrite::prepare(&path, false, true)
+            .unwrap()
+            .unwrap()
+            .sizes();
+        let ready = rewrite(&path, true);
+        assert_eq!(preview, ready.sizes());
+        let actual = ready.commit().unwrap();
+        assert_eq!(actual, fs::metadata(&path).unwrap().len());
+        assert!(
+            preview.1 >= actual,
+            "underestimated {payload} B on {page} B pages"
+        );
+        assert!(
+            preview.1 - actual < 128 * page / 2,
+            "charged an extra overflow page per {payload} B row"
+        );
+    }
+}
+
+#[test]
+#[ignore = "restores over 128 MiB with overflow pages, run in release mode"]
+fn restore_after_staging_fills_counts_every_link_and_rolls_back_at_the_disk_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("pack.sqlite");
+    let raw = repeated_pack(&path, 34_500, 1024);
+    let original = fs::read(&path).unwrap();
+    let ready = rewrite(&path, true);
+    let estimate = ready.sizes().1;
+    ready.limit_restore(128 << 20).unwrap();
+    assert_eq!(
+        ready.commit().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    let retry = rewrite(&path, true);
+    retry.limit_restore(estimate).unwrap();
+    let actual = retry.commit().unwrap();
+    assert!(actual > 128 << 20 && actual <= estimate);
+    let db = writer(&path).unwrap();
+    let matched: i64 = db
+        .query_row("SELECT count(*) FROM output WHERE records=?", [raw], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(matched, 34_500);
+}
+
+#[test]
+fn restore_that_exhausts_its_page_budget_rolls_back_and_can_retry() {
     let root = tempfile::tempdir().unwrap();
     let (a, _, path, raw) = fixture(root.path());
     rewrite(&path, false).commit().unwrap();
     let db = writer(&path).unwrap();
     let late = records(&"late".repeat(65536));
     insert(&db, &place(&a).unwrap().1, 4, 0, 12, &late).unwrap();
+    let original = fs::read(&path).unwrap();
     let ready = rewrite(&path, true);
     let (before, after) = ready.sizes();
-    assert_eq!(after - before, 2 * raw.len() as u64);
-    ready.commit().unwrap();
+    assert!(
+        after - before < late.len() as u64,
+        "late raw row charged again"
+    );
+    for budget in [0, before - 1] {
+        assert_eq!(
+            ready.limit_restore(budget).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    ready.limit_restore(before + 4095).unwrap();
+    assert_eq!(
+        ready.commit().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(shared::enabled(&db).unwrap());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(piped::find(&a, 1, 0), Found::Piped(piped::decode(&raw)));
+
+    let retry = rewrite(&path, true);
+    retry.limit_restore(after).unwrap();
+    assert!(retry.commit().unwrap() <= after);
     assert!(!shared::enabled(&db).unwrap());
     assert_eq!(piped::find(&a, 1, 0), Found::Piped(piped::decode(&raw)));
     assert_eq!(piped::find(&a, 4, 0), Found::Piped(piped::decode(&late)));
