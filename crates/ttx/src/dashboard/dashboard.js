@@ -6086,7 +6086,7 @@ async function compactOutput(apply) {
         byId("compact-result").replaceChildren(...details.map(textContent =>
           Object.assign(document.createElement("span"), { textContent })));
         if (!p.done) continue;
-        label("compact-state", p.changed ? `${saved} ${apply ? "smaller" : "potential savings"}` : "No changes");
+        label("compact-state", p.changed ? `Pack files ${apply ? "shrank" : "could shrink"} by ${saved}` : "No changes");
         if (!apply && p.changed) {
           previewOwner = uid;
           byId("compact-apply").hidden = false;

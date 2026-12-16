@@ -185,8 +185,29 @@ caps the in-memory replacement at 128 MiB. No plaintext scratch copy
 is written. The candidate, dictionary, batch and decoding buffers can
 coexist, so these limits are independent of peak process memory.
 
-Only candidates saving at least 16 KiB and 5% of the original file
-qualify. The worker compares every field and reconstructed record, checks
+The replacement must save at least 16 KiB and 5% against the smaller
+of the file length and its reported allocation (512-byte blocks). On
+some filesystems that allocation includes bytes saved by transparent
+compression. File length alone can also overstate the value of removing
+a sparse tail.
+
+During verification the worker estimates how well both representations
+compress. It groups the stored records in key order into 128 KiB blocks,
+compresses each at Zstandard level 1 and charges the shorter of raw and
+compressed lengths. It measures the content table separately in ID order
+so each stored chunk counts once. It omits unchanged metadata, SQLite
+page layout and filesystem-specific details. The comparison uses bounded
+buffers and the existing SQLite connections. Raw source blocks are
+compressed after releasing each batch's read lock.
+
+An estimated increase over 4 KiB rules out that candidate. The one-page
+allowance covers rounding noise. If it linked both large and small
+destinations, the worker tries once more, keeping destinations over 4 KiB
+(including headers) raw. Both checks still apply. Otherwise it leaves the
+pack alone. The same policy runs on all filesystems without a mount check
+or external utility. Restore bypasses these savings checks.
+
+The worker compares every field and reconstructed record, checks
 space and tries the writer lock. It rejects a changed inode, timestamp,
 length or SQLite data version. SQLite backup commits the whole pack in
 place through the rollback journal. An open reader follows later deletions.
@@ -261,6 +282,53 @@ searches. Only the isolated daemon applied compaction. Warm indexed
 search stayed under 100 ms in these trials. Cold reads, rare queries,
 replay of the pack being committed and other maintenance waiting for
 the writer lock can take longer.
+
+### Testing the savings check on 2026-12-16
+
+Each release trial used private, temporary copies of idle packs on the
+store filesystem, one at a time. Each copy passed SQLite integrity checks.
+For every rewrite the worker compared records before publication, then
+the test restored version 1 and compared SHA-256 digests of all nine
+columns in primary-key order, including nulls and expired destinations.
+No live pack was compacted.
+
+Both trials had 166 packs. One changed during normal use and a different
+one became idle. The 165 common packs had matching source lengths, row
+counts and allocations. Together they occupied 1,074.35 MiB, measured
+with `compsize -b` on Btrfs with Zstandard level 1. The table includes
+the original bytes of packs left unchanged. Preparation times include
+both attempts when the first representation failed the compression
+check. After moving compression of raw records outside the read lock,
+a final preview reproduced all 166 decisions and candidate lengths.
+
+| Decision on common packs | Rewritten | Grew on disk | After | Saved | Median preparation | p95 preparation |
+|---|---:|---:|---:|---:|---:|---:|
+| File length only | 165 | 1 | 511.84 MiB | 562.51 MiB | 185 ms | 394 ms |
+| With compression check and retry | 157 | 0 | 514.86 MiB | 559.50 MiB | 201 ms | 627 ms |
+
+The new rule kept 99.5% of the measured savings. On the pack that had
+grown by 240 KiB, the retry saved 932 KiB. The eight successful retries
+saved 45.17 MiB together. Eight packs stayed unchanged. Across the full
+second trial the worker rewrote 158 packs and all 7,479,924 rows matched.
+Their file lengths fell from 3,562.09 MiB to 1,283.35 MiB. Their measured
+allocation fell from 1,016.36 MiB to 454.17 MiB. Snapshots may retain old
+extents, so actual free space can change by a different amount.
+
+In a separate stress test, repeated data changed every 192 bytes.
+Thirteen of 20 packs passed the old length test. Those 13 grew from
+3.37 MiB to 21.71 MiB on the compressed filesystem. The new rule skipped
+all 13. On uncompressed tmpfs the same conservative choice gave up
+33.65 MiB of possible savings. This estimate can miss profitable rewrites
+and cannot guarantee a physical reduction on every deployment.
+
+On the same host, an isolated daemon applied the new policy to the five
+synthetic 142.8 MiB packs above. Alternating the search direction, 243
+warm CLI searches during apply reached their first matching line in
+25.2 ms at p95 and 55.7 ms at worst. During restore, 204 searches reached
+25.5 ms at p95 and 28.3 ms at worst. All 2,760 outputs and metadata matched
+after restore. Publishing a real pack copy took up to 756 ms in the
+second trial. Requests waiting for the writer lock can still take longer
+than indexed search.
 
 ## Expired output packs
 

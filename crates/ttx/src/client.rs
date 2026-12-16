@@ -1142,6 +1142,11 @@ pub fn compact(apply: bool, owner_uid: Option<u32>, restore: bool) -> anyhow::Re
                         "larger"
                     }
                 );
+                if !restore {
+                    println!(
+                        "These are file sizes. Filesystem compression and snapshots affect free space."
+                    );
+                }
                 if !apply {
                     println!(
                         "Preview only. Allow {} free including the capture reserve. Repeat with --yes to apply.",

@@ -612,6 +612,11 @@ history and retention charges stay the same. The savings shown are
 reductions in pack file lengths. Filesystem compression, block allocation
 and snapshots can change how much free space actually returns.
 
+The preview screens out rewrites likely to grow on compressed storage.
+When large outputs compress better together, the worker can keep those
+raw and share only smaller outputs. This check can skip a useful rewrite
+on an uncompressed filesystem. See the [measured tradeoffs](storage-design.md#testing-the-savings-check-on-2026-12-16).
+
 Only one job runs at a time. A pack must have been idle for an hour.
 The worker reads large packs in batches. The [rewrite limits](storage-design.md#manual-output-compaction)
 are 256 MiB each for the pack file and live output, 64 MiB per destination

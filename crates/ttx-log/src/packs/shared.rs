@@ -15,7 +15,7 @@ pub(super) const SCHEMA: &str = "CREATE TABLE content(
     id INTEGER PRIMARY KEY, refs INTEGER NOT NULL CHECK(refs>0),
     bytes INTEGER NOT NULL, data BLOB NOT NULL, inverse INTEGER NOT NULL CHECK(inverse=-refs)); PRAGMA user_version=2;";
 const MAGIC: &[u8; 4] = b"TTX2";
-const MAX_CHUNK: usize = 4096;
+pub(super) const MAX_CHUNK: usize = 4096;
 const MIN_CHUNK: usize = 256;
 const PREFIX: usize = 12;
 pub(super) const MAX_RECORDS: usize = 64 << 20;
@@ -24,7 +24,7 @@ pub(super) const MAX_RECORDS: usize = 64 << 20;
 pub(super) fn enabled(db: &Connection) -> io::Result<bool> {
     db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
         .map(|v| v == VERSION)
-        .map_err(other)
+        .map_err(super::maintenance_error)
 }
 
 fn damaged() -> io::Error {

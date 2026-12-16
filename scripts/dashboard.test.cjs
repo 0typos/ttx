@@ -700,12 +700,12 @@ test("compaction previews a single owner and streams pack savings before apply",
   await input.fill("1000");
   await page.locator("#compact-preview").click();
   await apply.waitFor();
-  assert.match(await page.locator("#compact-state").innerText(), /3 MiB potential savings/);
+  assert.match(await page.locator("#compact-state").innerText(), /Pack files could shrink by 3 MiB/);
   await input.fill("1001");
   assert.equal(await apply.isVisible(), false);
   await page.locator("#compact-preview").click();
   await apply.click();
-  await page.getByText("3 MiB smaller", { exact: true }).waitFor();
+  await page.getByText("Pack files shrank by 3 MiB", { exact: true }).waitFor();
   assert.deepEqual(await page.evaluate(() => window.compactRequests), [
     { uid: 1000, apply: false }, { uid: 1001, apply: false }, { uid: 1001, apply: true }
   ]);

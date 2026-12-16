@@ -1,6 +1,8 @@
 //! Prepare and verify a new pack off the writer lock. SQLite's backup API
 //! publishes it in place, so already-open readers follow subsequent deletions.
 
+mod cost;
+
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -12,7 +14,9 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Row, params};
 
 use super::{VERSION, initialize, maintenance_error as sql_error, recognized, shared};
+use cost::Cost;
 
+const SMALL: usize = 4096;
 const BATCH_BYTES: usize = 2 << 20;
 const BATCH_ROWS: usize = 512;
 
@@ -117,16 +121,9 @@ impl Rewrite {
             if stamp.len() > Self::MAX_BYTES {
                 return Err(defer("pack exceeds 256 MiB"));
             }
-            let Some(db) = rebuild(&source, version)? else {
+            let Some((db, after)) = compact(&source, version, &stamp)? else {
                 return Ok(None);
             };
-            let after = file_size(&db)?;
-
-            // Leave dense or incompressible packs alone, including on a retry.
-            if stamp.len().saturating_sub(after) < (stamp.len() / 20).max(16384) {
-                return Ok(None);
-            }
-            verify(&source, version, &db)?;
             (Candidate::Compact(db), after)
         };
         Ok(Some(Self {
@@ -179,16 +176,23 @@ fn ordered(filter: &str) -> String {
     )
 }
 
+/// Only verification measures stored bytes. Restore scans just the links.
+enum Scan<'a> {
+    All,
+    Linked,
+    Measure(&'a mut Cost),
+}
+
 /// Release the source cursor between batches, before encoding or comparing.
 /// Resume by the full primary key, including negative SQLite command IDs.
 /// A concurrent commit invalidates the entire attempt, even during preview.
 fn batches(
     db: &Connection,
     version: i64,
-    linked_only: bool,
+    mut scan: Scan<'_>,
     mut consume: impl FnMut(Vec<Output>, u64) -> io::Result<()>,
 ) -> io::Result<u64> {
-    let filter = if linked_only {
+    let filter = if matches!(scan, Scan::Linked) {
         "length(records)<>bytes"
     } else {
         "1"
@@ -212,6 +216,9 @@ fn batches(
                 let Some(row) = rows.next().map_err(sql_error)? else {
                     break;
                 };
+                if let Scan::Measure(cost) = &mut scan {
+                    cost.record(row)?;
+                }
                 let output = Output::read(db, row)?;
                 size += output.records.as_ref().map_or(0, Vec::len);
                 batch.push(output);
@@ -235,7 +242,7 @@ fn batches(
 /// Preview every link, retaining only a small downgrade in memory.
 fn originals(db: &Connection, version: i64) -> io::Result<(Option<Vec<Output>>, u64)> {
     let mut originals = Some(Vec::new());
-    let expanded = batches(db, version, true, |batch, total| {
+    let expanded = batches(db, version, Scan::Linked, |batch, total| {
         if let Some(rows) = &mut originals {
             if total > 16 << 20 || rows.len() + batch.len() > 65_536 {
                 originals = None;
@@ -271,7 +278,7 @@ fn restore(db: &mut Connection, version: i64, rows: Option<Vec<Output>>) -> io::
         match rows {
             Some(rows) => update(rows)?,
             None => {
-                batches(&tx, version, true, |batch, _| update(batch))?;
+                batches(&tx, version, Scan::Linked, |batch, _| update(batch))?;
             }
         }
     }
@@ -322,12 +329,40 @@ fn copy(from: &Connection, to: &mut Connection) -> io::Result<()> {
     }
 }
 
+/// Keep the file-length threshold even on sparse or transparently compressed
+/// files. Allocated blocks can lower the acceptable size, never raise it.
+fn compact(
+    source: &Connection,
+    version: i64,
+    stamp: &fs::Metadata,
+) -> io::Result<Option<(Connection, u64)>> {
+    let before = stamp.len().min(stamp.blocks().saturating_mul(512));
+    for limit in [shared::MAX_RECORDS, SMALL] {
+        let Some(db) = rebuild(source, version, limit)? else {
+            break;
+        };
+        let after = file_size(&db)?;
+        if before.saturating_sub(after) < (before / 20).max(16384) {
+            break;
+        }
+
+        // Some large outputs compress better together than in distinct chunks.
+        // Only retry when keeping those raw can change the decision.
+        match verify(source, version, &db)? {
+            Decision::Use => return Ok(Some((db, after))),
+            Decision::Keep => break,
+            Decision::RetrySmall => continue,
+        }
+    }
+    Ok(None)
+}
+
 /// Avoid filling memory with an incompressible candidate. The page limit
 /// applies even while flushing a full window of distinct chunks.
-fn rebuild(source: &Connection, version: i64) -> io::Result<Option<Connection>> {
+fn rebuild(source: &Connection, version: i64, limit: usize) -> io::Result<Option<Connection>> {
     let mut db = memory()?;
     initialize(&db)?;
-    match populate(source, version, &mut db) {
+    match populate(source, version, &mut db, limit) {
         Ok(0) => Ok(None),
         Ok(_) => Ok(Some(db)),
         Err(e) => {
@@ -344,7 +379,12 @@ fn rebuild(source: &Connection, version: i64) -> io::Result<Option<Connection>> 
 }
 
 /// Include expired destinations and raw arrivals in previously compacted hours.
-fn populate(source: &Connection, version: i64, db: &mut Connection) -> io::Result<u64> {
+fn populate(
+    source: &Connection,
+    version: i64,
+    db: &mut Connection,
+    limit: usize,
+) -> io::Result<u64> {
     let tx = db.transaction().map_err(sql_error)?;
     let mut chunks = shared::Dictionary::default();
     tx.execute_batch(shared::SCHEMA).map_err(sql_error)?;
@@ -352,11 +392,11 @@ fn populate(source: &Connection, version: i64, db: &mut Connection) -> io::Resul
         let mut put = tx
             .prepare("INSERT INTO output VALUES (?,?,?,?,?,?,?,?,?)")
             .map_err(sql_error)?;
-        batches(source, version, false, |batch, _| {
+        batches(source, version, Scan::All, |batch, _| {
             for row in batch {
                 let encoded = match &row.records {
-                    Some(bytes) => chunks.encode(&tx, bytes)?,
-                    None => None,
+                    Some(bytes) if bytes.len() <= limit => chunks.encode(&tx, bytes)?,
+                    _ => None,
                 };
                 put.execute(params![
                     row.run,
@@ -379,8 +419,15 @@ fn populate(source: &Connection, version: i64, db: &mut Connection) -> io::Resul
     Ok(live)
 }
 
+/// The normal candidate can get one more attempt with large rows inline.
+enum Decision {
+    Use,
+    Keep,
+    RetrySmall,
+}
+
 /// Compare the complete recording and metadata, independently of its CRC.
-fn verify(source: &Connection, version: i64, candidate: &Connection) -> io::Result<()> {
+fn verify(source: &Connection, version: i64, candidate: &Connection) -> io::Result<Decision> {
     let mismatch = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -389,9 +436,35 @@ fn verify(source: &Connection, version: i64, candidate: &Connection) -> io::Resu
     };
     let mut stmt = candidate.prepare(&ordered("1")).map_err(sql_error)?;
     let mut rows = stmt.query([]).map_err(sql_error)?;
-    batches(source, version, false, |batch, _| {
+    let mut before = Cost::new()?;
+    let mut after = Cost::new()?;
+    after.content(candidate)?;
+
+    // Only a v2 source needs the original links under the SQLite cursor.
+    // For raw packs do all compression after releasing each batch's lock.
+    let (scan, mut raw) = if shared::enabled(source)? {
+        before.content(source)?;
+        (Scan::Measure(&mut before), None)
+    } else {
+        (Scan::All, Some(&mut before))
+    };
+    let (mut small, mut large) = (false, false);
+    batches(source, version, scan, |batch, _| {
         for left in batch {
+            if let (Some(cost), Some(bytes)) = (&mut raw, &left.records) {
+                cost.push(bytes)?;
+            }
             let right = rows.next().map_err(sql_error)?.ok_or_else(mismatch)?;
+            after.record(right)?;
+            if let ValueRef::Blob(blob) = right.get_ref(8).map_err(sql_error)?
+                && blob.len() < left.bytes as usize
+            {
+                if left.bytes as usize > SMALL {
+                    large = true;
+                } else {
+                    small = true;
+                }
+            }
             if left != Output::read(candidate, right)? {
                 return Err(mismatch());
             }
@@ -401,13 +474,22 @@ fn verify(source: &Connection, version: i64, candidate: &Connection) -> io::Resu
     if rows.next().map_err(sql_error)?.is_some() {
         return Err(mismatch());
     }
-    Ok(())
+
+    // Allow one page of uncertainty for frame boundaries and page rounding.
+    if after.finish()? <= before.finish()? + 4096 {
+        Ok(Decision::Use)
+    } else if small && large {
+        Ok(Decision::RetrySmall)
+    } else {
+        Ok(Decision::Keep)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::packs::{insert, tests::records, writer};
+    use crate::piped::{Kind, encode_into};
 
     #[test]
     fn source_can_change_between_batches_but_mixed_snapshots_are_rejected() {
@@ -422,14 +504,102 @@ mod tests {
         writer.busy_timeout(Duration::ZERO).unwrap();
         let source = Connection::open(&path).unwrap();
         let mut visited = 0;
-        let result = batches(&source, generation(&source).unwrap(), false, |batch, _| {
-            visited += batch.len();
-            writer
-                .execute("DELETE FROM output WHERE cid=0", [])
-                .unwrap();
-            Ok(())
-        });
+        let result = batches(
+            &source,
+            generation(&source).unwrap(),
+            Scan::All,
+            |batch, _| {
+                visited += batch.len();
+                writer
+                    .execute("DELETE FROM output WHERE cid=0", [])
+                    .unwrap();
+                Ok(())
+            },
+        );
         assert_eq!(visited, BATCH_ROWS);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn an_unallocated_tail_is_not_a_saving() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sparse.sqlite");
+        let db = writer(&path).unwrap();
+        insert(&db, &[1; 16], 1, 0, 1, &records("tiny")).unwrap();
+        drop(db);
+
+        // Appending a hole cannot turn a one-page payload into a useful rewrite.
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(1024 * 1024).unwrap();
+        assert!(Rewrite::prepare(&path, false, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn shorter_files_can_compress_worse_and_small_rows_can_still_share() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("test.sqlite");
+        let mut db = writer(&path).unwrap();
+        let mut state = 42_u64;
+        let mut random = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state.to_be_bytes()[0]
+        };
+
+        // Neighbouring rows compress together. Small edits throughout each
+        // one defeat exact matching and turn separate frames into a loss.
+        let base: Vec<_> = (0..16384).map(|_| b'0' + random() % 10).collect();
+        let tx = db.transaction().unwrap();
+        for cid in 0..32 {
+            let mut data = base.clone();
+            for part in data.chunks_mut(192) {
+                part[0] = random();
+                part[1] = random();
+            }
+            let mut raw = Vec::new();
+            encode_into(&mut raw, cid, 0, Kind::Data, &data);
+            insert(&tx, &[1; 16], cid, 0, 1, &raw).unwrap();
+        }
+        tx.commit().unwrap();
+        let original = fs::read(&path).unwrap();
+        let full = rebuild(&db, generation(&db).unwrap(), shared::MAX_RECORDS)
+            .unwrap()
+            .unwrap();
+        assert!(file_size(&full).unwrap() < original.len() as u64 * 3 / 4);
+        for apply in [false, true] {
+            assert!(Rewrite::prepare(&path, apply, false).unwrap().is_none());
+        }
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        // Adding a second population of small duplicates should allow a
+        // mixed pack, preserving the original large records in place.
+        let tx = db.transaction().unwrap();
+        let small = records(&"short".repeat(200));
+        for cid in 32..288 {
+            insert(&tx, &[1; 16], cid, 0, 1, &small).unwrap();
+        }
+        tx.commit().unwrap();
+        let preview = Rewrite::prepare(&path, false, false)
+            .unwrap()
+            .unwrap()
+            .sizes();
+        let apply = Rewrite::prepare(&path, true, false).unwrap().unwrap();
+        assert_eq!(apply.sizes(), preview);
+        assert_eq!(apply.commit().unwrap(), preview.1);
+        let counts: (i64, i64) = db
+            .query_row(
+                "SELECT sum(cid<32 AND length(records)=bytes),
+                        sum(cid>=32 AND length(records)<bytes) FROM output",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (32, 256));
+        assert!(Rewrite::prepare(&path, true, false).unwrap().is_none());
+        Rewrite::prepare(&path, true, true)
+            .unwrap()
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert!(!shared::enabled(&db).unwrap());
     }
 }

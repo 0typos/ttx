@@ -393,6 +393,7 @@ mark { color: var(--base); background: var(--yellow); }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .confirm { display: flex; align-items: start; gap: .45rem; }
 #retention .toolbar, #level-form .toolbar { margin-top: .8rem; }
+#compact-state { display: inline-block; font-variant-numeric: tabular-nums; }
 #compact-form { margin-block: .75rem; }
 #compact-uid { width: 10rem; }
 #compact-result { font-variant-numeric: tabular-nums; color: var(--ink); overflow-wrap: anywhere; }
