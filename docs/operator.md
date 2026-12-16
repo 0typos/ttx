@@ -335,6 +335,12 @@ Start new managed shells with the installed `ttx`. The indexer refreshes
 existing history in place. Allow one index pass before checking new search
 features.
 
+Large lists of output names and sizes in the search index can now be
+compressed when a run closes. Existing entries stay readable, and no
+migration is required. After a downgrade, the older indexer treats
+compressed entries as stale and reads those runs again. Command-based
+pruning skips them until that pass finishes.
+
 The indexer reads a run or owned recording again only when the kernel reports
 a change to it. If text you know was recorded is missing from search, have it
 list that recording's files again, by its key as `ttx search --store` prints

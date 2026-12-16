@@ -965,7 +965,7 @@ fn forget_stale(data: &Path, dir: &Path, idx: &mut Index, owed: &Path) -> anyhow
     let Some((_, key)) = recording_key(data, dir) else {
         return Ok(());
     };
-    let Some(source) = idx.ingested(&key)? else {
+    let Some(source) = idx.ingested(&key)?.map(ingest::stamp::expand) else {
         return Ok(());
     };
     if source == ttx_index::DELETED {
@@ -1135,7 +1135,7 @@ fn one(
             .collect::<Vec<_>>()
             .join(",")
     );
-    let ingested = idx.ingested(&key)?;
+    let ingested = idx.ingested(&key)?.map(ingest::stamp::expand);
     // A torn terminal tail only changes when its source changes. Run
     // destinations, in contrast, have their own time-based deadline.
     if !run
@@ -1437,6 +1437,20 @@ fn index_one(
             .with_context(|| format!("index tail for terminal {key}"))?;
         open.get_mut(dir).context("open terminal")?.indexed_prefix = Some(next);
     } else {
+        // Only a settled run with its original evidence can safely be
+        // re-derived by a reader that predates compressed stamps.
+        let packed = if key.starts_with("runs/")
+            && ended
+            && pending.is_none()
+            && expired.is_empty()
+            && text_expired == 0
+            && removed.is_empty()
+        {
+            ingest::stamp::pack(source)
+        } else {
+            None
+        };
+
         // Removed from while this pass read it: what it logged may hold what went. The
         // text is made again by the pass that reads the ledger's new word.
         if ttx_log::removals::removed_commands(dir) != removed {
@@ -1444,7 +1458,7 @@ fn index_one(
             let _ = fs::remove_dir_all(text);
             anyhow::bail!("output was removed from {key} during the pass: derived again next");
         }
-        idx.replace(key, source, &all)
+        idx.replace(key, packed.as_deref().unwrap_or(source), &all)
             .with_context(|| format!("index terminal {key}"))?;
     }
 
@@ -3504,6 +3518,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_long_closed_run_stamp_survives_restart_output_changes_and_deletion() {
+        let data = tempfile::tempdir().unwrap();
+        let key = format!("runs/1000/{}", Id::now());
+        let dir = data.path().join(&key);
+        fs::create_dir_all(&dir).unwrap();
+        segment(&dir, 1, "hello");
+        let end = ttx_log::piped::Record {
+            ts_unix_ns: 2,
+            offset: 0,
+            kind: ttx_log::piped::Kind::End,
+            data: Vec::new(),
+        }
+        .encode();
+        for cid in 1..=120 {
+            fs::write(ttx_log::piped::path(&dir, cid, 0), &end).unwrap();
+        }
+        fs::write(dir.join(RUN_CLOSED), b"").unwrap();
+        let db = data.path().join("index/index.sqlite");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let mut idx = ingest::open(&db).unwrap();
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        let stored = idx.ingested(&key).unwrap().unwrap();
+        let source = ingest::stamp::expand(stored.clone());
+        assert!(source.len() > stored.len());
+        assert!(source.contains("120-0.out:"));
+        drop(idx);
+
+        // Re-deriving the same run would replace its retention watermark.
+        let marker = text_dir(data.path(), &dir).unwrap().join(RENDERED);
+        let then = std::time::UNIX_EPOCH + Duration::from_secs(1);
+        fs::File::open(&marker).unwrap().set_modified(then).unwrap();
+        let mut idx = ingest::open(&db).unwrap();
+        assert!(pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap());
+        assert_eq!(marker.metadata().unwrap().modified().unwrap(), then);
+        assert_eq!(idx.ingested(&key).unwrap().unwrap(), stored);
+        fs::write(ttx_log::piped::path(&dir, 121, 0), end).unwrap();
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        assert!(ingest::stamp::expand(idx.ingested(&key).unwrap().unwrap()).contains("121-0.out:"));
+        assert!(idx.forget(&key).unwrap());
+        assert_eq!(
+            idx.ingested(&key).unwrap().as_deref(),
+            Some(ttx_index::DELETED)
+        );
     }
 
     #[test]

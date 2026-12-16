@@ -423,6 +423,127 @@ It syncs the directory before accepting output. A crash during setup may
 leave an unused empty file. Only the published pack receives records,
 using the original on-disk rollback journal and durability settings.
 
+## Search index measurements on 2026-12-16
+
+The main SQLite file occupied 6.25 GiB on the test filesystem, excluding
+the write-ahead log. Use the figures below to compare alternatives within
+each experiment. They come from fresh tables and cannot be added together
+as a forecast of free disk space. No live table was rebuilt.
+
+### Keeping the execution keys
+
+One read-only snapshot supplied 24,274,417 execution rows. We inserted
+the same rows in ID order and built the indexes afterwards for each trial.
+All three layouts kept the public 16-byte ID unique and retained the
+(start time, ID) order used for command cursors. Each passed SQLite
+`quick_check` and returned the same rows for all timed queries.
+
+| Execution tables and indexes | File length | On disk | By place | By line and day | By line |
+|---|---:|---:|---:|---:|---:|
+| Current, WITHOUT ROWID | 5,066.69 MiB | 4,866.87 MiB | 2.47 ms | 0.074 ms | 0.072 ms |
+| Integer rowid and unique public ID | 5,094.41 MiB | 4,709.36 MiB | 6.50 ms | 6.63 ms | 80.72 ms |
+| Current keys, line only where present | 4,853.00 MiB | 4,653.17 MiB | 2.37 ms | 189.93 ms | 188.14 ms |
+
+Disk measurements used `compsize -b` on Btrfs with Zstandard level 1.
+Each query time is the median of five warm trials after one warmup. The
+place test found the latest command at or before each of 2,500 starts.
+The line tests requested the newest 50 executions among 50 lines with
+100 to 3,000 executions each, with and without a one-day window.
+
+An integer key shrank two secondary indexes, but required another tree
+for the public ID. The place lookup needed an extra sort for ties. Removing
+start time from the line index made time windows expensive. Only 26,919
+executions lacked a command line, compared with every execution in the
+synthetic six-month workload. Keep the existing schema and indexes.
+
+### Compressing long output lists
+
+A run's source stamp records the inputs used to build its index, including
+every output name and size. The indexer now tries Zstandard level 1 with
+a frame checksum and Base64 for stamps of 1–64 KiB. It keeps only shorter
+encodings. This applies on normal writes to closed runs with no pending
+work, expired inputs or recorded removals. No background conversion runs.
+
+The indexer expands a stamp before comparing it with the next listing.
+The command worker expands one stamp at a time for prune checks. A bad
+frame stays stale. The daemon rejects incomplete replies, retries oversized
+batches with fewer keys and fails the entire selection if a single key
+cannot fit in 4 MiB. It keeps one batch of stamps at a time. Deletion
+markers stay plain.
+
+A second private snapshot held 55,271 source stamps. Applying the eligibility
+rules and the Rust codec to these stamps shortened 10,949. Six fresh
+builds of the source table in alternating order gave identical allocations.
+
+| Source table including the terminal index | Plain | With eligible stamps encoded | Saved |
+|---|---:|---:|---:|
+| Uncompressed tmpfs, allocated blocks | 521.91 MiB | 376.38 MiB | 145.53 MiB |
+| Btrfs with compression, `compsize -b` | 136.59 MiB | 133.36 MiB | 3.23 MiB |
+
+Packing the eligible stamps took 418 ms in total. Expanding and checking
+them took another 194 ms. The release command worker returned all 10,949
+stamps byte for byte. Starting with 1,024 keys, the harness retried three
+oversized replies and checked 86 successful batches of up to 128 keys.
+
+Level 14 saved more on this host, but building the table in a separate
+codec trial took 10.2 s versus 1.2 s at level 1. Keeping the extra cost
+off the index writer matters more than those additional savings.
+
+### Filtered prefix search
+
+A prefix such as `result*` used to find a first hit in a bounded sample,
+then expand the prefix over the whole history again on each continuation.
+The time walk now tests the command as it goes. It starts with 4,096
+references and allows another 4,096 per requested hit on continuation,
+up to 65,536. A narrow scope sorts its references before looking up
+commands. A sample still holds at most 1,000 eligible references and
+2 MiB of text. If every eligible reference in a sparse sample matches,
+the worker can return a short page. A miss still falls back to the full
+inverted index. The cursor resumes after the last hit.
+
+The release test built 1,036,800 commands with a failure every 4,096
+starts, held a write open, and checked both directions. With `result*`
+filtered to exit 1, 21 hits took 443 ms newest first and 418 ms oldest
+first before the change. The same test took 73 ms and 66 ms afterwards.
+The separate 20-million-reference test checked four streams under a writer.
+
+For the worker test each page started a fresh release `ttx __search`
+process and opened the same SQLite file. These times include launching
+the worker and decoding replies, excluding daemon authorization and
+replay checks. The harness alternated the binaries and compared every
+returned hit in order. The table gives median milliseconds over five synthetic trials.
+
+| Filtered prefix | First hit before | First hit after | Total before | Total after | Pages before / after |
+|---|---:|---:|---:|---:|---:|
+| 21 hits, newest first | 8.49 | 7.77 | 504.99 | 103.25 | 3 / 3 |
+| 21 hits, oldest first | 8.22 | 7.11 | 469.38 | 92.17 | 3 / 3 |
+| 50 hits, newest first | 8.57 | 8.20 | 440.80 | 232.39 | 2 / 5 |
+| 50 hits, oldest first | 8.44 | 7.16 | 410.94 | 211.99 | 2 / 5 |
+
+With command filters, 86,016 consecutive references without a candidate
+trigger one more check. When the full set of matching texts is known
+and they have fewer than 131,072 references in total, the worker can sort
+the remaining matching references instead of scanning a long stretch of
+ineligible history. This trades bounded temporary memory for time. A
+truncated set of matching texts cannot drive this sort.
+
+The private snapshot had 13,214,079 output references. Its oldest
+2,606,846 predated the first reference eligible for exact command
+attribution. With both binaries returning identical ordered hits, the
+table gives median times for 50 `ttx*` results over three worker trials.
+
+| Command exit and direction | First hit before | First hit after | Total before | Total after |
+|---|---:|---:|---:|---:|
+| 0 newest first | 11 ms | 10 ms | 29 ms | 30 ms |
+| 0 oldest first | 502 ms | 247 ms | 502 ms | 247 ms |
+| 1 newest first | 180 ms | 177 ms | 180 ms | 177 ms |
+| 1 oldest first | 1,008 ms | 429 ms | 1,625 ms | 429 ms |
+
+Queries that discard most hits can still take hundreds of milliseconds.
+These tests used a local snapshot with warm filesystem caches. Cold
+storage, concurrent writes and scope checks can add latency. The time
+budget is checked between stretches. It does not bound a single sort.
+
 ## Roadmap
 
 | Step | What | Gate |

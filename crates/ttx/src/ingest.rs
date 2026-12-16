@@ -29,6 +29,7 @@ use ttx_model::{Assert, Coord, Deriver, Fact};
 use crate::client::clean;
 
 mod session;
+pub(crate) mod stamp;
 
 pub(crate) use session::{Session, stdio_words};
 
@@ -1306,18 +1307,27 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
     use ttx_frame::Message;
     let (idx, req) = history_request(args)?;
     if req.matches {
-        let matches = idx
-            .command_matches(&req.keys, &match_filters(&req)?)?
-            .into_iter()
-            .map(|(key, source, any, all_match)| ttx_api::v1::CommandMatch {
-                key,
-                source,
-                any,
-                all_match,
-            })
-            .collect();
-        let reply = ttx_api::v1::CommandMatchesReply { matches };
-        std::io::stdout().write_all(&reply.encode_to_vec())?;
+        // A repeated protobuf field can be sent one entry at a time. Keep
+        // only one expanded stamp here. The parent checks the wire size and
+        // requires a successful exit before using any of the reply.
+        let mut out = std::io::stdout().lock();
+        let mut buf = Vec::new();
+        for (key, source, any, all_match) in
+            idx.command_matches(&req.keys, &match_filters(&req)?)?
+        {
+            let reply = ttx_api::v1::CommandMatchesReply {
+                matches: vec![ttx_api::v1::CommandMatch {
+                    key,
+                    source: stamp::expand(source),
+                    any,
+                    all_match,
+                }],
+            };
+            buf.clear();
+            reply.encode(&mut buf)?;
+            out.write_all(&buf)?;
+        }
+        out.flush()?;
         return Ok(());
     }
     if req.counts {

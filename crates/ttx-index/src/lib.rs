@@ -354,7 +354,8 @@ pub struct SearchPage {
     pub oldest_first: bool,
     /// Time for setup and walking history. Checked between stretches so even
     /// a short budget advances to a new cursor. A budgeted first page can
-    /// return as soon as a stretch produces hits. Resumed pages aim to fill.
+    /// return as soon as a stretch produces hits. A resumed prefix search
+    /// can also return a short page when the command filter is sparse.
     pub budget: Option<Duration>,
 }
 
@@ -1843,12 +1844,17 @@ impl Index {
 
     /// Stop counting as soon as sorting would cost more than walking by time.
     fn fewer_refs(&self, from: &str) -> Result<bool, Error> {
+        self.below_limit(from, self.sorted)
+    }
+
+    /// Count only to the largest set the caller can afford to sort.
+    fn below_limit(&self, from: &str, limit: i64) -> Result<bool, Error> {
         let n: i64 = self.conn.query_row(
             &format!("SELECT count(*) FROM (SELECT 1 FROM {from} LIMIT ?1)"),
-            [self.sorted],
+            [limit],
             |r| r.get(0),
         )?;
-        Ok(n < self.sorted)
+        Ok(n < limit)
     }
 
     /// Return a bounded set of recordings to search by place, always
@@ -1946,6 +1952,7 @@ impl Index {
             )
         };
         const FIRST_STRETCH: i64 = 4096;
+        const FILTERED_STRETCH: i64 = 1 << 16;
         const PROBE_ROWS: i64 = 1000;
         let deadline = page.budget.map(|budget| Instant::now() + budget);
         let _snapshot = self.conn.unchecked_transaction()?;
@@ -1971,59 +1978,106 @@ impl Index {
         let prefix = query.contains('*');
         let probe = timed && prefix && (1..=250).contains(&limit);
         let first_stream = page.budget.is_some() && page.after.is_none();
+
+        // Find the end of a stretch using only the time index. Both the
+        // prefix sample and the full walk use the same inclusive edge.
+        let edge_sql = || {
+            format!(
+                "SELECT last_unix_ns, id FROM chunk_refs INDEXED BY chunk_refs_time
+                 WHERE (last_unix_ns, id) {past} (:t, :id)
+                 ORDER BY last_unix_ns {order}, id {order} LIMIT 1 OFFSET :skip"
+            )
+        };
         let mut probe_scope = None;
         let mut local = false;
         let mut exhausted = false;
         self.set_patterns(metadata.commands)?;
         if probe {
-            // A narrow scope can sit anywhere in history. Sample its own
-            // leading rows, avoiding a global prefix expansion on a miss.
+            // A narrow scope can sit anywhere in history. Otherwise stop at
+            // a time edge even if every command in the stretch is rejected.
             probe_scope = self.small_scope(filter, metadata)?;
-            let candidates = if let Some(scope) = &probe_scope {
-                format!(
-                    "SELECT r.id,r.last_unix_ns FROM chunk_refs r INDEXED BY chunk_refs_place
-                     WHERE (r.last_unix_ns,r.id) {past} (?1,?2) {scope}
-                     ORDER BY r.last_unix_ns {order},r.id {order} LIMIT ?3"
+            let mut args = named_params! { ":t": at.0, ":id": at.1 }.to_vec();
+            let to;
+            let (source, selection, ordering, complete) = if let Some(scope) = &probe_scope {
+                // A scope fits the sort budget. Order its references before
+                // looking up commands so the text cap stops the joins too.
+                self.conn.execute(
+                    &format!(
+                        "INSERT INTO temp.hits(ref)
+                         SELECT r.id FROM chunk_refs r INDEXED BY chunk_refs_place
+                         WHERE (r.last_unix_ns,r.id) {past} (:t,:id) {scope}
+                         ORDER BY r.last_unix_ns {order},r.id {order}"
+                    ),
+                    args.as_slice(),
+                )?;
+                args.clear();
+                (
+                    "temp.hits h CROSS JOIN chunk_refs r ON r.id=h.ref",
+                    String::new(),
+                    "h.n".to_owned(),
+                    true,
                 )
             } else {
-                format!(
-                    "SELECT r.id,r.last_unix_ns FROM (
-                       SELECT id,place,last_unix_ns FROM chunk_refs INDEXED BY chunk_refs_time
-                       WHERE (last_unix_ns,id) {past} (?1,?2)
-                       ORDER BY last_unix_ns {order},id {order} LIMIT ?3
-                     ) r WHERE TRUE {filter} ORDER BY r.last_unix_ns {order},r.id {order}"
+                // Stream the first hits from a single stretch. On a
+                // continuation allow one stretch per requested hit, up to
+                // the normal filtered walk's bound between budget checks.
+                let stretch = if exact && page.budget.is_some() {
+                    if first_stream {
+                        FIRST_STRETCH
+                    } else {
+                        (FIRST_STRETCH * limit).min(FILTERED_STRETCH)
+                    }
+                } else if exact {
+                    PROBE_ROWS
+                } else {
+                    limit * 4
+                };
+                let edge: Option<SearchCursor> = self
+                    .conn
+                    .query_row(
+                        &edge_sql(),
+                        named_params! { ":t": at.0, ":id": at.1, ":skip": stretch - 1 },
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                to = edge.unwrap_or(end);
+                args.extend_from_slice(named_params! { ":edge_t": to.0, ":edge_id": to.1 });
+                (
+                    "chunk_refs r INDEXED BY chunk_refs_time",
+                    format!(
+                        "AND (r.last_unix_ns,r.id) {past} (:t,:id)
+                           AND (r.last_unix_ns,r.id) {within} (:edge_t,:edge_id) {filter}"
+                    ),
+                    format!("r.last_unix_ns {order},r.id {order}"),
+                    edge.is_none(),
                 )
             };
-            // A command predicate can leave just a handful of hits in the
-            // first stretch. Try them before expanding a prefix across history.
-            let sample_limit = if first_stream && exact {
-                FIRST_STRETCH
-            } else if exact || probe_scope.is_some() {
-                PROBE_ROWS
+
+            // Apply the predicate as we walk. Only matching references
+            // enter the page, and never more than the text sample can use.
+            let (joins, predicate) = if exact {
+                args.extend_from_slice(&metadata.params());
+                (
+                    format!("LEFT JOIN executions cmd ON cmd.id = {command_of} {COMMAND_PARTS}"),
+                    COMMAND_FILTERS,
+                )
             } else {
-                limit * 4
+                (String::new(), "")
             };
             let sampled = self.conn.execute(
-                &format!("INSERT INTO temp.picks(ref,last_unix_ns) {candidates}"),
-                params![at.0, at.1, sample_limit],
+                &format!(
+                    "INSERT INTO temp.picks(ref,last_unix_ns)
+                     SELECT r.id,r.last_unix_ns FROM {source} {joins}
+                     WHERE TRUE {selection} {kinds} {predicate}
+                     ORDER BY {ordering} LIMIT {PROBE_ROWS}"
+                ),
+                args.as_slice(),
             )?;
-            let mut complete = (probe_scope.is_some() || !only_allowed)
-                && i64::try_from(sampled).unwrap_or(i64::MAX) < sample_limit;
-            if exact {
-                // Bound the text sample even when almost every command passes.
-                // A truncated sample cannot prove the search is exhausted.
-                let removed = self.conn.execute(
-                    &format!(
-                        "DELETE FROM temp.picks WHERE n NOT IN (
-                       SELECT p.n FROM temp.picks p CROSS JOIN chunk_refs r ON r.id=p.ref
-                       LEFT JOIN executions cmd ON cmd.id = {command_of} {COMMAND_PARTS}
-                       WHERE TRUE {kinds} {COMMAND_FILTERS}
-                       ORDER BY p.n LIMIT {PROBE_ROWS})"
-                    ),
-                    metadata.params().as_slice(),
-                )?;
-                complete &= i64::try_from(sampled - removed).unwrap_or(i64::MAX) < PROBE_ROWS;
+            let truncated = sampled == PROBE_ROWS as usize;
+            if probe_scope.is_some() {
+                self.conn.execute_batch("DELETE FROM temp.hits")?;
             }
+            let complete = complete && !truncated;
             if self.page_fts()? {
                 self.conn.execute(
                     "DELETE FROM temp.picks WHERE n NOT IN (
@@ -2038,7 +2092,16 @@ impl Index {
 
                 // A filtered time sample may be short even with later hits.
                 exhausted = picked < limit && complete;
-                local = exhausted || picked == limit || (first_stream && picked > 0);
+
+                // A broad prefix over sparse commands can produce a short
+                // page on every stretch. Avoid expanding it over all history
+                // again when the whole filtered sample matched. A miss
+                // still uses the full inverted index.
+                let sparse = exact
+                    && page.budget.is_some()
+                    && !truncated
+                    && usize::try_from(picked) == Ok(sampled);
+                local = exhausted || picked == limit || (picked > 0 && (first_stream || sparse));
             }
             if !local {
                 self.conn.execute("DELETE FROM temp.picks", [])?;
@@ -2116,13 +2179,7 @@ impl Index {
             };
             let mut fill = prepare_fill(if leading { BY_TIME } else { source })?;
             let mut edge_of = (leading || sorted.is_none())
-                .then(|| {
-                    self.conn.prepare(&format!(
-                        "SELECT last_unix_ns, id FROM chunk_refs INDEXED BY chunk_refs_time
-                      WHERE (last_unix_ns, id) {past} (:t, :id)
-                      ORDER BY last_unix_ns {order}, id {order} LIMIT 1 OFFSET :skip"
-                    ))
-                })
+                .then(|| self.conn.prepare(&edge_sql()))
                 .transpose()?;
             let mut pick = self.conn.prepare(&if exact {
                 let predicate = if broad {
@@ -2146,10 +2203,11 @@ impl Index {
             // A stretch grows while it finds too little, and stays small enough under a
             // command predicate that the deadline is looked at between its lookups.
             let mut stretch = FIRST_STRETCH;
+            let mut empty_walk = exact && !broad && sorted.is_none();
             let longest = if broad {
                 stretch
             } else if exact {
-                1 << 16
+                FILTERED_STRETCH
             } else {
                 1 << 20
             };
@@ -2175,7 +2233,8 @@ impl Index {
                 if broad && !exact {
                     bounds.push((":query", &query));
                 }
-                fill.execute(bounds.as_slice())?;
+                let candidates = fill.execute(bounds.as_slice())?;
+                empty_walk &= candidates == 0;
                 let mut params = if exact {
                     metadata.params().to_vec()
                 } else {
@@ -2212,6 +2271,16 @@ impl Index {
                     // next edge and starts strictly beyond the stretch.
                     edge_of = None;
                     fill = prepare_fill(source)?;
+                } else if empty_walk && stretch == FILTERED_STRETCH {
+                    // Legacy output can span millions of references without
+                    // one eligible candidate. After three empty stretches,
+                    // try a larger bounded sort once, strictly past the edge.
+                    // A capped text match set cannot drive this fallback.
+                    empty_walk = false;
+                    if self.below_limit(BY_MATCH, 128 * 1024)? {
+                        edge_of = None;
+                        fill = prepare_fill(BY_MATCH)?;
+                    }
                 }
                 stretch = (stretch * 4).min(longest);
             };
@@ -2612,6 +2681,95 @@ mod tests {
                 }
                 assert!(page.after.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn a_filtered_prefix_keeps_streaming_sparse_matches_after_the_first_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = Index::open(&dir.path().join("index.sqlite")).unwrap();
+        // Every text matches. Only one command per 6144 references passes.
+        // A two-hit continuation can see the next command in its bounded
+        // sample, but filling the page would expand the prefix over history.
+        idx.conn.execute_batch(
+            "INSERT INTO places VALUES(1,'a');
+             INSERT INTO text_chunks VALUES(1,randomblob(32),'result');
+             INSERT INTO text_fts(rowid,text) SELECT id,text FROM text_chunks;
+             WITH RECURSIVE times(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM times WHERE t<24577)
+             INSERT INTO chunk_refs(chunk,place,kind,first_unix_ns,last_unix_ns,from_segment,from_offset)
+             SELECT 1,1,'piped',t,t,zeroblob(16),t FROM times;
+             INSERT INTO executions(id,place,start_segment,start_offset,start_byte,start_ns,exit,method,rule_version)
+             SELECT CAST(printf('%016d',id) AS BLOB),place,from_segment,from_offset,0,first_unix_ns,
+                    (from_offset-1)%6144=0,'kernel-argv',1 FROM chunk_refs;",
+        ).unwrap();
+        let filters = CommandFilters {
+            exit: Some(1),
+            ..Default::default()
+        };
+        for oldest_first in [false, true] {
+            let mut page = SearchPage {
+                oldest_first,
+                budget: Some(Duration::from_secs(60)),
+                after: None,
+            };
+            for i in 0..5 {
+                let result = idx.search_page("res*", None, 2, &filters, &page).unwrap();
+                assert_eq!(result.hits.len(), 1);
+                let expected = if oldest_first { i } else { 4 - i };
+                assert_eq!(result.hits[0].seen.last_unix_ns, 1 + 6144 * expected);
+                page.after = result.next;
+                assert_eq!(page.after.is_none(), i == 4);
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_hits_beyond_legacy_output_keep_scope_order_and_ties() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = Index::open(&dir.path().join("index.sqlite")).unwrap();
+
+        // Enough legacy references at either end to switch from the time
+        // walk to sorting matching references. Four candidates tie in the
+        // middle. One belongs to a different owner and one has the wrong exit.
+        idx.conn.execute_batch(
+            "BEGIN;
+             INSERT INTO places VALUES(1,'allowed'),(2,'outside');
+             INSERT INTO text_chunks VALUES(1,randomblob(32),'needle'),(2,randomblob(32),'other');
+             INSERT INTO text_fts(rowid,text) SELECT id,text FROM text_chunks;
+             WITH RECURSIVE times(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM times WHERE t<180000)
+             INSERT INTO chunk_refs(chunk,place,kind,first_unix_ns,last_unix_ns)
+             SELECT 1+t%2,1,'piped-legacy',t,t FROM times;
+             INSERT INTO chunk_refs(chunk,place,kind,first_unix_ns,last_unix_ns,from_segment,from_offset)
+             SELECT 1,1+(value=2),'piped',value,90000,zeroblob(16),value FROM
+               (SELECT 1 AS value UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4);
+             INSERT INTO executions(id,place,start_segment,start_offset,start_byte,start_ns,exit,method,rule_version)
+             SELECT CAST(printf('%016d',id) AS BLOB),place,from_segment,from_offset,0,first_unix_ns,
+                    from_offset!=3,'kernel-argv',1 FROM chunk_refs WHERE kind='piped';
+             COMMIT;",
+        ).unwrap();
+        let filters = CommandFilters {
+            exit: Some(1),
+            ..Default::default()
+        };
+        let keys = ["allowed".to_owned()];
+        for (oldest_first, expected) in [(true, [1, 4]), (false, [4, 1])] {
+            let mut page = SearchPage {
+                oldest_first,
+                ..Default::default()
+            };
+            for offset in expected {
+                let hits = idx
+                    .search_page("nee*", Some(&keys), 1, &filters, &page)
+                    .unwrap();
+                assert_eq!(hits.hits.len(), 1);
+                assert_eq!(hits.hits[0].seen.from.unwrap().1, offset);
+                page.after = hits.next;
+                assert!(page.after.is_some());
+            }
+            let end = idx
+                .search_page("nee*", Some(&keys), 1, &filters, &page)
+                .unwrap();
+            assert!(end.hits.is_empty() && end.next.is_none());
         }
     }
 

@@ -4333,9 +4333,8 @@ fn prune_one(
     }
 }
 
-/// Of `old`, those the command `filters` (with `no_commands`) take, asking the index in its
-/// sandbox a thousand at a time; and how many it has not taken in as they are now, which
-/// are left.
+/// Require every command of a recording to pass, and its source to
+/// still describe the files on disk. A failed batch aborts the selection.
 fn by_commands(
     binary: &Path,
     data: &Path,
@@ -4343,22 +4342,50 @@ fn by_commands(
     filters: &ttx_api::v1::CommandFilters,
     no_commands: bool,
 ) -> Result<(Vec<PrunedRecording>, u64), Status> {
-    let mut found = std::collections::HashMap::new();
-    for keys in old.chunks(1024) {
+    select_indexed(data, old, filters, no_commands, |ask| {
+        history_child(binary, data, "__commands", ask, None)
+    })
+}
+
+/// Large runs can exceed the history reply limit in aggregate. Retry the
+/// same keys in smaller groups, keeping only one batch of stamps in memory.
+fn select_indexed(
+    data: &Path,
+    old: Vec<PrunedRecording>,
+    filters: &ttx_api::v1::CommandFilters,
+    no_commands: bool,
+    mut query: impl FnMut(
+        &ttx_api::v1::SearchChildRequest,
+    ) -> Result<ttx_api::v1::CommandMatchesReply, Status>,
+) -> Result<(Vec<PrunedRecording>, u64), Status> {
+    let mut old = old.into_iter();
+    const MAX_BATCH: usize = 1024;
+    let mut batch = MAX_BATCH;
+    let mut not_indexed = 0;
+    let mut taken = Vec::new();
+    while old.len() > 0 {
+        let n = old.len().min(batch);
         let ask = ttx_api::v1::SearchChildRequest {
-            keys: keys.iter().map(|r| r.key.clone()).collect(),
+            keys: old.as_slice()[..n].iter().map(|r| r.key.clone()).collect(),
             matches: true,
             filters: Some(filters.clone()),
             ..Default::default()
         };
-        let reply: ttx_api::v1::CommandMatchesReply =
-            history_child(binary, data, "__commands", &ask, None)?;
-        found.extend(reply.matches.into_iter().map(|m| (m.key.clone(), m)));
-    }
-    let mut not_indexed = 0;
-    let taken = old
-        .into_iter()
-        .filter(|r| {
+        let reply = match query(&ask) {
+            Err(error) if n > 1 && error.code() == tonic::Code::ResourceExhausted => {
+                batch = n.div_ceil(2);
+                continue;
+            }
+            result => result?,
+        };
+
+        // A single large run should not force one worker per key for the
+        // rest of a prune. Leave room for the next batch to be less uniform.
+        if batch < MAX_BATCH && reply.encoded_len() <= HISTORY_OUTPUT / 4 {
+            batch = (batch * 2).min(MAX_BATCH);
+        }
+        let found: HashMap<_, _> = reply.matches.iter().map(|m| (m.key.as_str(), m)).collect();
+        taken.extend(old.by_ref().take(n).filter(|r| {
             let Some(dir) = RecordingKey::parse(&r.key).map(|key| key.dir(data)) else {
                 return false;
             };
@@ -4372,7 +4399,7 @@ fn by_commands(
             }) {
                 return false;
             }
-            match found.get(&r.key) {
+            match found.get(r.key.as_str()) {
                 Some(m) if indexed_as_is(&dir, &m.source) => {
                     takes(no_commands, filters.on_commands(), m.any, m.all_match)
                 }
@@ -4381,8 +4408,8 @@ fn by_commands(
                     false
                 }
             }
-        })
-        .collect();
+        }));
+    }
     Ok((taken, not_indexed))
 }
 
@@ -5764,6 +5791,53 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(prune_filters(&day).expect("by start").1, 0);
+    }
+
+    #[test]
+    fn oversized_prune_checks_retry_without_skipping_or_returning_partial_selections() {
+        let data = tempfile::tempdir().unwrap();
+        let old: Vec<_> = (1..=5)
+            .map(|n| {
+                let key = format!("runs/1000/{}", Id::from_u128(n));
+                std::fs::create_dir_all(data.path().join(&key)).unwrap();
+                PrunedRecording {
+                    key,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let ask = |request: &ttx_api::v1::SearchChildRequest| {
+            if request.keys.len() > 2 {
+                return Err(Status::resource_exhausted("history reply is too large"));
+            }
+            Ok(ttx_api::v1::CommandMatchesReply {
+                matches: request
+                    .keys
+                    .iter()
+                    .map(|key| ttx_api::v1::CommandMatch {
+                        key: key.clone(),
+                        source: format!("rules {}, output []", ttx_model::RULE_VERSION),
+                        ..Default::default()
+                    })
+                    .collect(),
+            })
+        };
+        let all = ttx_api::v1::CommandFilters::default();
+        let result = select_indexed(data.path(), old.clone(), &all, true, ask).unwrap();
+        assert_eq!(result, (old.clone(), 0));
+
+        // A single stamp that cannot fit, or an unrelated worker failure,
+        // must fail the whole request, including earlier successful batches.
+        for code in [tonic::Code::ResourceExhausted, tonic::Code::Unavailable] {
+            let error = select_indexed(data.path(), old.clone(), &all, true, |request| {
+                if request.keys.len() == 1 {
+                    return Err(Status::new(code, "last recording failed"));
+                }
+                ask(request)
+            })
+            .unwrap_err();
+            assert_eq!(error.code(), code);
+        }
     }
 
     #[test]

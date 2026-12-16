@@ -1913,6 +1913,7 @@ dependencies = [
  "ttx-proxy",
  "ttx-render",
  "unicode-width",
+ "zstd",
 ]
 
 [[package]]
