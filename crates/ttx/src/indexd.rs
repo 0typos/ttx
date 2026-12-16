@@ -16,7 +16,7 @@
 //! on visits only the recordings it named. A burst is one larger pass, and
 //! repeated work is paced separately from the one-time startup scan.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
@@ -102,9 +102,6 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let db = index.join("index.sqlite");
     fs::create_dir_all(&index)?;
     let mut idx = ingest::open(&db)?;
-    // An older indexer may have left unreferenced chunks. New replacements
-    // reclaim displaced chunks transactionally.
-    idx.vacuum()?;
     let mut open: HashMap<PathBuf, Open> = HashMap::new();
     let mut settled: HashMap<PathBuf, Settled> = HashMap::new();
     let mut host = ingest::HostReader::default();
@@ -149,6 +146,10 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             }
         }
         let seen = (!covered).then(|| written(&data));
+        if startup {
+            // Watch first, so arrivals during legacy cleanup are queued.
+            idx.reclaim_legacy_text()?;
+        }
         match pass(
             &data,
             &db,
@@ -156,7 +157,11 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             &mut open,
             &mut settled,
             &mut host,
-            dirty.as_ref(),
+            match (dirty.as_ref(), watch.as_mut()) {
+                (Some(dirs), _) => Visit::Only(dirs),
+                (None, Some(watch)) if covered => Visit::Watched(watch),
+                _ => Visit::All,
+            },
         ) {
             Ok(true) if dirty.is_none() => notify(index_notice::COMPLETE),
             Ok(true) => {}
@@ -242,6 +247,9 @@ enum Changed {
 struct Watch {
     fd: OwnedFd,
     watched: HashMap<i32, (PathBuf, Kind)>,
+
+    /// An overflow or an unwatched tree during a sweep still needs a fresh sweep.
+    rescan: bool,
 }
 
 impl Watch {
@@ -255,6 +263,7 @@ impl Watch {
             // SAFETY: the descriptor was just created and nothing else owns it.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             watched: HashMap::new(),
+            rescan: false,
         })
     }
 
@@ -308,8 +317,34 @@ impl Watch {
         std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
     }
 
-    /// Wait for a change and say what it touched. `None` if nothing did.
+    /// A lost event during a pass has priority over the usual idle wait.
     fn wait(&mut self, limit: Duration) -> Option<Changed> {
+        if std::mem::take(&mut self.rescan) {
+            return Some(Changed::All);
+        }
+        let (dirs, all) = self.drain(limit)?;
+        Some(if all {
+            Changed::All
+        } else {
+            Changed::Some(dirs)
+        })
+    }
+
+    /// Keep the known recordings even when another event in this burst
+    /// requires a follow-up sweep. Watch new directories before reading.
+    fn changes(&mut self, data: &Path) -> Option<HashSet<PathBuf>> {
+        let (dirs, all) = self.drain(Duration::ZERO)?;
+        self.rescan |= all;
+        for dir in &dirs {
+            if ttx_log::tombstone::no_links(data, dir) && !self.add(dir, Kind::Recording) {
+                self.rescan = true;
+            }
+        }
+        Some(dirs)
+    }
+
+    /// Named recordings and whether any event also demands a full scan.
+    fn drain(&mut self, limit: Duration) -> Option<(HashSet<PathBuf>, bool)> {
         let fd = self.fd.as_raw_fd();
         let mut poll = libc::pollfd {
             fd,
@@ -371,11 +406,7 @@ impl Watch {
                 }
             }
         }
-        match (any, all) {
-            (false, _) => None,
-            (true, true) => Some(Changed::All),
-            (true, false) => Some(Changed::Some(dirs)),
-        }
+        any.then_some((dirs, all))
     }
 }
 
@@ -434,66 +465,205 @@ fn written(data: &Path) -> u64 {
         .sum()
 }
 
-/// One pass over every terminal in the store.
+/// Bound speculative rendering during replay. Larger recordings get their
+/// normal incremental renderer as soon as the host facts are available.
+const PREVIEW_BYTES: u64 = 4 << 20;
+/// Only work ahead of the normal pass. Every changed path is still reconciled.
+const PREVIEW_QUEUE: usize = 256;
+
+/// Show fresh PTY text before process replay can establish command boundaries.
+/// Use a disposable renderer and never advance a retention watermark. A
+/// partial archive or a possible copy of an owned shell needs the full pass.
+fn preview(
+    data: &Path,
+    dir: &Path,
+    owned: &HashSet<(String, u32)>,
+    idx: &mut Index,
+) -> anyhow::Result<()> {
+    let Some((id, key)) = recording_key(data, dir) else {
+        return Ok(());
+    };
+    let text = text_dir(data, dir).context("a recording outside the store")?;
+    if dir.starts_with(data.join("runs"))
+        || !ttx_log::tombstone::no_links(data, dir)
+        || !ttx_log::tombstone::no_links(data, &text)
+        || ttx_log::tombstone::is_tombstoned(dir)
+        || text.join(COPY).exists()
+        || expired_text(&text)? != 0
+    {
+        return Ok(());
+    }
+    let mut segments = Vec::new();
+    let mut bytes = 0_u64;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "seg") {
+            // Do not turn a burst of appends into repeated large replays.
+            bytes = bytes.saturating_add(ttx_log::logical_len(&path)?);
+            if bytes > PREVIEW_BYTES {
+                return Ok(());
+            }
+            segments.push(path);
+        }
+    }
+    segments.sort();
+    let Some(first) = segments.first().and_then(|p| segment_id(p)) else {
+        return Ok(());
+    };
+    if !ingest::expired_raw(dir)?.is_empty()
+        || (dir.starts_with(data.join("terminals"))
+            && ingest::first_master_writer(&segments[..1])
+                .is_some_and(|writer| owned.iter().any(|(_, pid)| *pid == writer)))
+    {
+        return Ok(());
+    }
+    let mut session = Session::keyed(&key, &id)?;
+    session.seed(dir, first);
+    session.feed(&segments, &[], &[])?;
+    if session
+        .unresolved(segments.last().and_then(|p| segment_id(p)))
+        .is_some()
+    {
+        return Ok(());
+    }
+    let text = session.snapshot(&[], 0)?;
+    if !ttx_log::tombstone::is_tombstoned(dir) && ingest::expired_raw(dir)?.is_empty() {
+        idx.preview_text(&key, &text.chunks)?;
+    }
+    Ok(())
+}
+
+/// Which recordings to visit and whether to accept live changes on the way.
+enum Visit<'a> {
+    All,
+    Watched(&'a mut Watch),
+    Only(&'a HashSet<PathBuf>),
+}
+
+/// Include terminals named by process events even when no byte followed.
+fn include_spoken(data: &Path, dirs: &mut HashSet<PathBuf>, spoken: HashSet<String>) {
+    let terminals = data.join("terminals");
+    dirs.extend(
+        spoken
+            .into_iter()
+            .map(|id| terminals.join(id))
+            .filter(|dir| dir.is_dir()),
+    );
+}
+
+/// Refresh the proxy list before checking observed terminals for owned copies.
+fn proxies(data: &Path, cache: &mut ingest::OwnedProxies) -> HashSet<(String, u32)> {
+    cache.read(
+        &subdirs(&data.join("owned"))
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// One scan with a single writer. During host replay only text can be shown.
+/// Once process facts are available, drain live changes through the same
+/// recording path between historical visits, including removals and retries.
 fn pass(
     data: &Path,
     db: &Path,
     idx: &mut Index,
     open: &mut HashMap<PathBuf, Open>,
     settled: &mut HashMap<PathBuf, Settled>,
-    host: &mut ingest::HostReader,
-    only: Option<&HashSet<PathBuf>>,
+    reader: &mut ingest::HostReader,
+    visit: Visit<'_>,
 ) -> anyhow::Result<bool> {
-    let owned = host.owned.read(
-        &subdirs(&data.join("owned"))
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>(),
-    );
-    // Deleted since the last pass, whatever this one covers: nothing else names them.
-    let reader = host;
-    let mut removed = removed(data, &mut reader.removals);
-    removed.extend(reader.retry_withdrawals.drain());
-    let mut retry = HashSet::new();
-    let (host, spoken) = reader.read(&data.join("host"));
-    let (mut dirs, mut complete) = match only {
+    let (only, mut watch) = match visit {
+        Visit::All => (None, None),
+        Visit::Watched(watch) => (None, Some(watch)),
+        Visit::Only(dirs) => (Some(dirs), None),
+    };
+    let mut next = Instant::now();
+    let mut pending = HashSet::new();
+    let mut previews = VecDeque::new();
+    let host_dir = data.join("host");
+    let mut host_changed = false;
+    let spoken = reader.read_with_progress(&host_dir, |cache| {
+        let Some(watch) = watch.as_deref_mut() else {
+            return;
+        };
+        if Instant::now() < next {
+            return;
+        }
+        if let Some(changed) = watch.changes(data) {
+            host_changed = true;
+            for dir in changed {
+                if previews.len() < PREVIEW_QUEUE
+                    && !dir.starts_with(data.join("runs"))
+                    && !previews.contains(&dir)
+                {
+                    previews.push_back(dir.clone());
+                }
+                pending.insert(dir);
+            }
+        }
+        if !previews.is_empty() {
+            let deadline = Instant::now() + SOONEST;
+            let owned = proxies(data, cache);
+            while Instant::now() < deadline {
+                let Some(dir) = previews.pop_front() else {
+                    break;
+                };
+
+                // Best effort. Every recording gets the normal error and
+                // withdrawal handling as soon as host facts are available.
+                let _ = preview(data, &dir, &owned, idx);
+            }
+        }
+        next = Instant::now() + SOONEST;
+    });
+    let (dirs, mut complete) = match only {
         Some(only) => {
-            let mut dirs: Vec<PathBuf> = only.iter().cloned().collect();
-            // A process fact concerns its terminal even when no byte followed.
-            dirs.extend(
-                spoken
-                    .iter()
-                    .map(|id| data.join("terminals").join(id))
-                    .filter(|dir| !only.contains(dir) && dir.is_dir()),
-            );
-            (dirs, true)
+            pending.extend(only.iter().cloned());
+            include_spoken(data, &mut pending, spoken);
+            (Vec::new(), true)
         }
         None => recordings(data),
     };
-    if !removed.is_empty() {
-        dirs.retain(|dir| !removed.contains(dir));
-        dirs.extend(removed.iter().cloned());
-    }
+    let mut removed_dirs = removed(data, &mut reader.removals);
+    removed_dirs.extend(reader.retry_withdrawals.drain());
+    let mut retry = HashSet::new();
     let owed = db.with_extension("scrub-owed");
-    // What is held of each from an earlier pass was read before the removal: a run still
-    // open keeps its logged text in memory, and would index it again.
-    for dir in &removed {
+    let mut owned = proxies(data, &mut reader.owned);
+    let mut assertions = ingest::read_assertions(&ingest::assertions_dir(db));
+
+    // A withdrawal invalidates even an open renderer: its memory can still
+    // contain text the ledger removed, and some directories are already gone.
+    for dir in &removed_dirs {
         open.remove(dir);
-        settled.remove(dir);
     }
-    for dir in only.into_iter().flatten() {
-        settled.remove(dir);
+    pending.extend(removed_dirs.iter().cloned());
+    if host_changed {
+        // A watch event can be only a release or a rotation of the host log.
+        include_spoken(data, &mut pending, reader.read(&host_dir).1);
     }
-    if dirs.is_empty() {
-        return finish_pass(open, idx, &owed, Instant::now()).map(|()| complete);
-    }
-    let assertions = ingest::read_assertions(&ingest::assertions_dir(db));
-    for dir in dirs {
+    let mut live = HashSet::new();
+    let mut remaining = dirs.into_iter();
+    let mut urgent = pending.into_iter();
+    loop {
+        let historical = urgent.len() == 0;
+        let dir = if let Some(dir) = urgent.next() {
+            settled.remove(&dir);
+            if watch.is_some() {
+                live.insert(dir.clone());
+            }
+            dir
+        } else if let Some(dir) = remaining.find(|dir| !live.contains(dir)) {
+            dir
+        } else {
+            break;
+        };
+
         // One terminal must not stop the rest; it is retried next pass.
         match one(
             data,
             &dir,
-            host,
+            &reader.host,
             &owned,
             &assertions,
             &owed,
@@ -520,11 +690,32 @@ fn pass(
                 if let Err(e) = forget_stale(data, &dir, idx, &owed) {
                     eprintln!("ttx indexd: cannot withdraw {}: {e:#}", dir.display());
                     retry.insert(dir);
-                } else if removed.contains(&dir) && dir.is_dir() {
+                } else if removed_dirs.contains(&dir) && dir.is_dir() {
                     // A withdrawal hides all hits until its remaining text can be read again.
                     retry.insert(dir);
                 }
             }
+        }
+
+        // Finish each live batch and advance history between bursts.
+        if historical
+            && let Some(watch) = watch.as_deref_mut()
+            && Instant::now() >= next
+        {
+            if let Some(mut changed) = watch.changes(data) {
+                include_spoken(data, &mut changed, reader.read(&host_dir).1);
+                for dir in removed(data, &mut reader.removals) {
+                    open.remove(&dir);
+                    removed_dirs.insert(dir.clone());
+                    changed.insert(dir);
+                }
+                if !changed.is_empty() {
+                    owned = proxies(data, &mut reader.owned);
+                    assertions = ingest::read_assertions(&ingest::assertions_dir(db));
+                    urgent = changed.into_iter();
+                }
+            }
+            next = Instant::now() + SOONEST;
         }
     }
     reader.retry_withdrawals = retry;
@@ -844,8 +1035,11 @@ fn one(
     {
         open.remove(dir);
         fs::create_dir_all(&text)?;
-        fs::write(text.join(COPY), b"")?;
+
+        // A restart skips a marked copy. Clear any provisional hits before
+        // publishing the marker, so a failed transaction can be retried.
         idx.replace(&key, &source, &Derived::default())?;
+        fs::write(text.join(COPY), b"")?;
         return Ok(());
     }
     index_one(
@@ -1195,7 +1389,7 @@ mod tests {
             open,
             &mut HashMap::new(),
             &mut ingest::HostReader::default(),
-            None,
+            Visit::All,
         )
     }
 
@@ -1213,6 +1407,118 @@ mod tests {
 
     fn hits(idx: &Index, word: &str) -> usize {
         idx.search(word, 100).expect("search").len()
+    }
+
+    #[test]
+    fn provisional_output_never_marks_raw_safe_to_expire_and_is_reconciled() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let db = data.join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        let key = Id::now().to_string();
+        let dir = data.join("terminals").join(&key);
+        let text = text_dir(data, &dir).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        segment(&dir, 1, "earlierword");
+        segment(&dir, 2, "newword");
+        preview(data, &dir, &HashSet::new(), &mut idx).unwrap();
+        assert!(hits(&idx, "newword") > 0);
+        assert!(
+            !text.exists(),
+            "preview must not write durable derived records"
+        );
+        drop(idx);
+
+        let mut idx = ingest::open(&db).unwrap();
+        pass(data, &db, &mut idx, &mut HashMap::new()).unwrap();
+        assert!(!idx.ingested(&key).unwrap().unwrap().ends_with(", pending"));
+        assert!(text.join(RENDERED).exists());
+        assert!(hits(&idx, "newword") > 0);
+        assert!(hits(&idx, "earlierword") > 0);
+
+        // A partial replay may not displace the archived text.
+        fs::write(dir.join(format!("{}.expired", Id::from_u128(1))), b"").unwrap();
+        segment(&dir, 3, "deferredword");
+        preview(data, &dir, &HashSet::new(), &mut idx).unwrap();
+        assert_eq!(hits(&idx, "deferredword"), 0);
+        assert!(hits(&idx, "earlierword") > 0);
+    }
+
+    #[test]
+    fn no_early_text_for_a_possible_owned_copy_before_its_boot_is_known() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let dir = data.join("terminals").join(Id::now().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let id = Id::now();
+        let mut w = ttx_log::Writer::create(&dir.join(format!("{id}.seg")), id).unwrap();
+        w.append(&ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Input(v1::Input {
+                writer: Some(v1::Writer {
+                    tgid: 91,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .unwrap();
+        w.append(&output(1, b"copiedword\r\n")).unwrap();
+        w.sync().unwrap();
+        let mut idx = ingest::open(&data.join("index.sqlite")).unwrap();
+        let owned = HashSet::from([("boot".to_owned(), 91)]);
+        preview(data, &dir, &owned, &mut idx).unwrap();
+        assert_eq!(hits(&idx, "copiedword"), 0);
+        preview(data, &dir, &HashSet::new(), &mut idx).unwrap();
+        assert!(hits(&idx, "copiedword") > 0);
+
+        // If replay then proves it was a copy, a failed index transaction
+        // must not leave a marker that makes the next run skip the repair.
+        let mut host = ingest::Host::default();
+        host.boots
+            .insert(recording_key(data, &dir).unwrap().0, "boot".into());
+        let db = data.join("index.sqlite");
+        let reconcile = |idx: &mut Index| {
+            one(
+                data,
+                &dir,
+                &host,
+                &owned,
+                &ingest::Assertions::default(),
+                &db.with_extension("scrub-owed"),
+                idx,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+            )
+        };
+        let marker = text_dir(data, &dir).unwrap().join(COPY);
+        assert!(reconcile(&mut Index::open_read(&db).unwrap()).is_err());
+        assert!(!marker.exists());
+        reconcile(&mut idx).unwrap();
+        assert!(marker.exists());
+        assert_eq!(hits(&idx, "copiedword"), 0);
+    }
+
+    #[test]
+    fn a_tree_change_does_not_hide_a_live_pty_or_cancel_the_follow_up_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let terminals = root.path().join("terminals");
+        fs::create_dir(&terminals).unwrap();
+        let mut watch = Watch::new().unwrap();
+        assert!(watch.cover(root.path()));
+        fs::create_dir(root.path().join("runs")).unwrap();
+        let dir = terminals.join(Id::now().to_string());
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(
+            watch.changes(root.path()),
+            Some(HashSet::from([dir.clone()]))
+        );
+        assert_eq!(watch.wait(Duration::ZERO), Some(Changed::All));
+        segment(&dir, 7, "anotherword");
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Changed::Some(HashSet::from([dir])))
+        );
     }
 
     #[test]
@@ -1397,7 +1703,7 @@ mod tests {
             &mut open,
             &mut HashMap::new(),
             &mut host,
-            Some(&only),
+            Visit::Only(&only),
         )
         .expect("pass");
         // Output alone moves no command, so the daemon's watchers are not woken.
@@ -1598,7 +1904,7 @@ mod tests {
             &mut open,
             &mut HashMap::new(),
             &mut ingest::HostReader::default(),
-            Some(&HashSet::new()),
+            Visit::Only(&HashSet::new()),
         )
         .expect("host-directed pass");
         assert!(hits(&idx, "hostnamedword") > 0);
@@ -1675,7 +1981,7 @@ mod tests {
                 open,
                 &mut HashMap::new(),
                 &mut host,
-                Some(&HashSet::new()),
+                Visit::Only(&HashSet::new()),
             )
         };
         pass(data.path(), &db, &mut idx, &mut open).expect("initial pass");
@@ -1808,7 +2114,7 @@ mod tests {
             &mut open,
             &mut HashMap::new(),
             &mut reader,
-            Some(&HashSet::new()),
+            Visit::Only(&HashSet::new()),
         )
         .expect("failed traversal isolated");
         assert!(
@@ -1827,7 +2133,7 @@ mod tests {
                 open,
                 &mut HashMap::new(),
                 &mut reader,
-                Some(&HashSet::new()),
+                Visit::Only(&HashSet::new()),
             )
         };
         retry(&mut idx, &mut open).expect("failed run isolated");
@@ -2023,6 +2329,10 @@ mod tests {
         w.sync().expect("sync");
         let db = data.path().join("index.sqlite");
         let mut idx = ingest::open(&db).expect("index");
+        preview(data.path(), &dir, &HashSet::new(), &mut idx).unwrap();
+        assert!(hits(&idx, "afterword") > 0);
+        assert_eq!(hits(&idx, "secretword"), 0);
+        assert_eq!(hits(&idx, "lastsecretword"), 0);
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
         assert!(hits(&idx, "beforeword") > 0);
         assert!(hits(&idx, "visiblebeforehold") > 0);
@@ -2847,7 +3157,7 @@ mod tests {
             &mut HashMap::new(),
             &mut HashMap::new(),
             &mut ingest::HostReader::default(),
-            Some(&HashSet::from([alias])),
+            Visit::Only(&HashSet::from([alias])),
         )
         .unwrap();
         let good = idx.search("visibleword", 10).unwrap();
@@ -3084,7 +3394,16 @@ mod tests {
         let (mut open, mut settled) = (HashMap::new(), HashMap::new());
         let mut sweep = |idx: &mut Index, settled: &mut HashMap<PathBuf, Settled>| {
             let mut host = ingest::HostReader::default();
-            super::pass(data.path(), &db, idx, &mut open, settled, &mut host, None).expect("pass");
+            super::pass(
+                data.path(),
+                &db,
+                idx,
+                &mut open,
+                settled,
+                &mut host,
+                Visit::All,
+            )
+            .expect("pass");
         };
         sweep(&mut idx, &mut settled);
         assert!(settled.is_empty(), "indexed in this pass, not yet found so");
@@ -3093,13 +3412,24 @@ mod tests {
         still();
         sweep(&mut idx, &mut settled);
         assert!(settled.contains_key(&dir));
-        // A file rewritten in place moves no stamp: the sweep does not look, and the
-        // watch's event is what brings it.
+
+        // A file rewritten in place moves no stamp. Only the event collected
+        // during a watched sweep invalidates this otherwise settled directory.
+        let mut watch = Watch::new().unwrap();
+        assert!(watch.cover(data.path()));
         wrote(1, "secondword!");
         sweep(&mut idx, &mut settled);
         assert_eq!((hits(&idx, "firstword"), hits(&idx, "secondword")), (1, 0));
-        settled.remove(&dir);
-        sweep(&mut idx, &mut settled);
+        super::pass(
+            data.path(),
+            &db,
+            &mut idx,
+            &mut HashMap::new(),
+            &mut settled,
+            &mut ingest::HostReader::default(),
+            Visit::Watched(&mut watch),
+        )
+        .expect("watched sweep");
         assert_eq!((hits(&idx, "firstword"), hits(&idx, "secondword")), (0, 1));
         // A file made or taken moves the directory's stamp, and is seen with no event.
         still();

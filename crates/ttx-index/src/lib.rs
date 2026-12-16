@@ -916,14 +916,7 @@ impl Index {
             (0, 0)
         };
         journal::before_replace(&tx, terminal, source == DELETED, prefix.is_some())?;
-        tx.execute(
-            "INSERT INTO places(key) VALUES (?1) ON CONFLICT DO NOTHING",
-            [terminal],
-        )?;
-        let place: i64 =
-            tx.query_row("SELECT id FROM places WHERE key = ?1", [terminal], |row| {
-                row.get(0)
-            })?;
+        let place = Self::place(&tx, terminal)?;
 
         if let Some(old) = prefix {
             tx.execute("DELETE FROM executions WHERE id IN (SELECT id FROM temp.derived_commands) AND +place=?1",[place])?;
@@ -1021,6 +1014,69 @@ impl Index {
             ])?;
         }
 
+        let last_ref = Self::replace_chunks(&tx, place, &d.chunks, last_ref, new_committed)?;
+        tx.execute(
+            "INSERT INTO ingested(terminal, source) VALUES (?1, ?2)
+             ON CONFLICT(terminal) DO UPDATE SET source = excluded.source
+             WHERE source IS NOT excluded.source",
+            [terminal, source],
+        )?;
+        journal::after_replace(&tx, terminal, source == DELETED, prefix.is_some())?;
+        tx.execute("DELETE FROM temp.derived_commands", [])?;
+        reclaim_displaced(&tx)?;
+        reclaim_lines(&tx)?;
+        tx.commit()?;
+        Ok((last_ref, data_version))
+    }
+
+    /// Refresh only searchable terminal text while host facts are still replaying.
+    /// The provisional source forces a full derivation even after an interrupted
+    /// startup. Commands, submissions and their change cursor stay authoritative.
+    pub fn preview_text(&mut self, terminal: &str, chunks: &[(Seen, String)]) -> Result<(), Error> {
+        if chunks.iter().any(|(seen, _)| seen.terminal != terminal) {
+            return Err(Error::LivePrefixChanged);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "INSERT INTO ingested(terminal, source) VALUES (?1, 'live text, pending')
+             ON CONFLICT(terminal) DO UPDATE SET source = excluded.source
+             WHERE source != ?2",
+            params![terminal, DELETED],
+        )?;
+        if changed == 0 {
+            return Ok(());
+        }
+        let place = Self::place(&tx, terminal)?;
+        Self::replace_chunks(&tx, place, chunks, 0, 0)?;
+        reclaim_displaced(&tx)?;
+        tx.commit()?;
+        self.live_prefixes.remove(terminal);
+        Ok(())
+    }
+
+    /// Resolve the recording once for all rows in this transaction.
+    fn place(tx: &Transaction<'_>, terminal: &str) -> Result<i64, Error> {
+        tx.execute(
+            "INSERT INTO places(key) VALUES (?1) ON CONFLICT DO NOTHING",
+            [terminal],
+        )?;
+        let place: i64 =
+            tx.query_row("SELECT id FROM places WHERE key = ?1", [terminal], |row| {
+                row.get(0)
+            })?;
+        Ok(place)
+    }
+
+    /// Replace the text tail and return the last reference confirmed by this pass.
+    fn replace_chunks(
+        tx: &Transaction<'_>,
+        place: i64,
+        chunks: &[(Seen, String)],
+        last_ref: i64,
+        new_committed: usize,
+    ) -> Result<i64, Error> {
         // References after the prefix, oldest first: those the derived ones
         // repeat in order from the front are left as they are, so a recording
         // that only grew writes only its new rows.
@@ -1049,7 +1105,7 @@ impl Index {
         };
         let mut matching = true;
         let mut last_ref = last_ref;
-        for (position, (seen, text)) in d.chunks.iter().enumerate() {
+        for (position, (seen, text)) in chunks.iter().enumerate() {
             let hash = blake3::hash(text.as_bytes());
             let hash = hash.as_bytes().as_slice();
             let existing: Option<i64> = tx
@@ -1090,7 +1146,7 @@ impl Index {
                 None => {
                     if matching {
                         matching = false;
-                        drop_refs_from(&tx, place, kept.peek().map(|(rowid, _)| *rowid))?;
+                        drop_refs_from(tx, place, kept.peek().map(|(rowid, _)| *rowid))?;
                     }
                     tx.prepare_cached(
                         "INSERT INTO chunk_refs(chunk, place, kind, first_unix_ns, last_unix_ns,
@@ -1108,20 +1164,9 @@ impl Index {
             }
         }
         if matching {
-            drop_refs_from(&tx, place, kept.peek().map(|(rowid, _)| *rowid))?;
+            drop_refs_from(tx, place, kept.peek().map(|(rowid, _)| *rowid))?;
         }
-        tx.execute(
-            "INSERT INTO ingested(terminal, source) VALUES (?1, ?2)
-             ON CONFLICT(terminal) DO UPDATE SET source = excluded.source
-             WHERE source IS NOT excluded.source",
-            [terminal, source],
-        )?;
-        journal::after_replace(&tx, terminal, source == DELETED, prefix.is_some())?;
-        tx.execute("DELETE FROM temp.derived_commands", [])?;
-        reclaim_displaced(&tx)?;
-        reclaim_lines(&tx)?;
-        tx.commit()?;
-        Ok((last_ref, data_version))
+        Ok(last_ref)
     }
 
     /// A run's command's kernel id (decision 33), by which what it wrote is found.
@@ -1246,9 +1291,16 @@ impl Index {
         Ok(())
     }
 
-    /// Drop chunks nothing refers to.
-    pub fn vacuum(&mut self) -> Result<(), Error> {
+    /// Recover chunks left by older writers without scanning all executions
+    /// before the indexer can service new recordings.
+    pub fn reclaim_legacy_text(&mut self) -> Result<(), Error> {
         let tx = self.conn.transaction()?;
+        Self::drop_orphan_text(&tx)?;
+        Ok(tx.commit()?)
+    }
+
+    /// Erase both the full-text entry and the now unreferenced text.
+    fn drop_orphan_text(tx: &Transaction<'_>) -> Result<(), Error> {
         tx.execute(
             "INSERT INTO text_fts(text_fts, rowid, text)
              SELECT 'delete', id, text FROM text_chunks
@@ -1259,6 +1311,14 @@ impl Index {
             "DELETE FROM text_chunks WHERE id NOT IN (SELECT chunk FROM chunk_refs)",
             [],
         )?;
+
+        Ok(())
+    }
+
+    /// Drop orphaned text and command metadata during full cleanup and deletion scrubs.
+    pub fn vacuum(&mut self) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
+        Self::drop_orphan_text(&tx)?;
 
         // No index finds a directory's or a destination's executions, so these two
         // wait for a scrub, which a deletion owes at once.
@@ -2931,7 +2991,7 @@ mod tests {
     }
 
     #[test]
-    fn vacuum_reclaims_legacy_orphans_from_storage_and_full_text_search() {
+    fn startup_reclaims_legacy_text_and_the_full_scrub_reclaims_metadata() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut index = Index::open(&dir.path().join("i.sqlite")).expect("index");
         index
@@ -2941,7 +3001,24 @@ mod tests {
             .conn
             .execute("DELETE FROM chunk_refs", [])
             .expect("legacy cleanup");
-        index.vacuum().expect("reclaim orphan");
+        index
+            .conn
+            .execute_batch(
+                "INSERT INTO dirs(path) VALUES ('unused');
+             INSERT INTO stdios(stdio) VALUES ('unused');",
+            )
+            .unwrap();
+        let metadata = |idx: &Index| {
+            idx.conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM dirs) + (SELECT count(*) FROM stdios)",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        index.reclaim_legacy_text().expect("reclaim orphan");
+        assert_eq!(metadata(&index), 2, "startup leaves metadata to the scrub");
         let total: i64 = index
             .conn
             .query_row(
@@ -2952,6 +3029,8 @@ mod tests {
             )
             .expect("stored and indexed text count");
         assert_eq!(total, 0);
+        index.scrub().expect("scrub");
+        assert_eq!(metadata(&index), 0);
     }
 
     #[test]

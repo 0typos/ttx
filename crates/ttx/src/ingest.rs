@@ -1709,7 +1709,7 @@ fn host_segments(host: &Path) -> Vec<PathBuf> {
 /// what the daemon has written since.
 #[derive(Default)]
 pub(crate) struct HostReader {
-    host: Host,
+    pub(crate) host: Host,
     /// The owned recordings' proxies, read once each.
     pub(crate) owned: OwnedProxies,
     /// Each segment replayed, the offset its next frame starts at, and its length then.
@@ -1735,6 +1735,17 @@ impl HostReader {
     /// segments give fewer facts, so weaker derivation, never an error.
     /// Also names the terminals this read said something new about.
     pub(crate) fn read(&mut self, host: &Path) -> (&Host, std::collections::HashSet<String>) {
+        let touched = self.read_with_progress(host, |_| {});
+        (&self.host, touched)
+    }
+
+    /// Let the indexer service new terminal output during a long replay.
+    /// No partial process history escapes to a command derivation.
+    pub(crate) fn read_with_progress(
+        &mut self,
+        host: &Path,
+        mut progress: impl FnMut(&mut OwnedProxies),
+    ) -> HashSet<String> {
         let segments = host_segments(host);
         let size = |seg: &Path| ttx_log::logical_len(seg).unwrap_or(0);
         // The daemon only appends, and only to its newest segment. Anything
@@ -1774,6 +1785,7 @@ impl HostReader {
         let (bound, orphans) = (&mut self.bound, &mut self.orphans);
         let mut touched = std::collections::HashSet::new();
         let mut payload = Vec::new();
+        let mut frames = 0;
         for (seg, from, len) in &mut self.read[resume..] {
             *len = size(seg);
             // A tty object's address means nothing across a reboot.
@@ -1789,6 +1801,13 @@ impl HostReader {
             // A frame caught half written is read whole on a later pass.
             while let Some(Ok(())) = reader.next_into(&mut payload) {
                 *from = reader.offset();
+
+                // Keep the clock off the per-frame path.
+                frames += 1;
+                if frames == 16_384 {
+                    progress(&mut self.owned);
+                    frames = 0;
+                }
                 let Ok(frame) = ttx_frame::decode(&payload) else {
                     continue;
                 };
@@ -1887,7 +1906,7 @@ impl HostReader {
                 facts.sort_by_key(|(t, _)| *t);
             }
         }
-        (&self.host, touched)
+        touched
     }
 }
 

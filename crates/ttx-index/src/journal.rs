@@ -818,6 +818,49 @@ mod tests {
     }
 
     #[test]
+    fn startup_text_survives_a_restart_without_displacing_commands_or_submissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("i.sqlite");
+        let mut idx = Index::open(&path).unwrap();
+        let cmd = command(1, 10, "old command");
+        let mut derived = Derived {
+            chunks: vec![text("a", 10, "oldword")],
+            submissions: vec![ttx_model::Submission {
+                id: Id::from_u128(2),
+                at: cmd.start,
+                unix_ns: 9,
+                text: Some("old command".into()),
+                principal: None,
+            }],
+            commands: vec![cmd],
+        };
+        let prefix = idx.replace_live("a", "before", &derived, None, 1).unwrap();
+        let head = idx.command_head().unwrap();
+        let commands = idx.commands(10).unwrap();
+        let submissions = idx.submissions(10).unwrap();
+        derived.chunks.push(text("a", 20, "freshword"));
+        idx.preview_text("a", &derived.chunks).unwrap();
+        assert!(!idx.prefix_is_current(&prefix, Some("before")).unwrap());
+        drop(idx);
+
+        let mut idx = Index::open(&path).unwrap();
+        assert_eq!(idx.search("freshword", 10).unwrap().len(), 1);
+        assert_eq!(idx.search("oldword", 10).unwrap().len(), 1);
+        assert_eq!(idx.commands(10).unwrap(), commands);
+        assert_eq!(idx.submissions(10).unwrap(), submissions);
+        assert_eq!(idx.command_head().unwrap(), head);
+        assert!(idx.ingested("a").unwrap().unwrap().ends_with(", pending"));
+        idx.replace("a", "after", &derived).unwrap();
+        assert_eq!(idx.search("freshword", 10).unwrap().len(), 1);
+        assert_eq!(idx.command_head().unwrap(), head);
+
+        idx.forget("a").unwrap();
+        idx.preview_text("a", &derived.chunks).unwrap();
+        assert_eq!(idx.ingested("a").unwrap().as_deref(), Some(crate::DELETED));
+        assert!(idx.search("freshword", 10).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_pass_that_derives_what_is_held_writes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("i.sqlite");
