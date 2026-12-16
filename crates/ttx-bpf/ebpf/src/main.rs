@@ -21,7 +21,10 @@ use core::arch::asm;
 use core::ptr::read_volatile;
 
 use aya_ebpf::{
-    bindings::{BPF_F_NO_PREALLOC, BPF_LOCAL_STORAGE_GET_F_CREATE, BPF_NOEXIST, BPF_RB_NO_WAKEUP},
+    bindings::{
+        BPF_F_NO_PREALLOC, BPF_LOCAL_STORAGE_GET_F_CREATE, BPF_NOEXIST, BPF_RB_AVAIL_DATA,
+        BPF_RB_NO_WAKEUP,
+    },
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel,
         bpf_probe_read_kernel_buf, bpf_probe_read_user, generated,
@@ -500,9 +503,15 @@ static RULE_FILES: HashMap<[u64; 2], [u32; 3]> = HashMap::with_max_entries(1024,
 #[map]
 static RULE_TASKS: HashMap<u32, u32> = HashMap::with_max_entries(65536, BPF_F_NO_PREALLOC);
 
+const OUT_SIZE: u32 = 32 << 20;
+/// Leave room for end offsets and privacy notices under backpressure.
+/// A snapshot, not a reservation: concurrent producers can still race.
+/// 64 KiB fits over 1,300 headers including ring framing, for 0.2% of the ring.
+const OUT_HEADROOM: u32 = 64 << 10;
+
 /// What a recorded command writes, as it writes it, apart from the terminals' ring.
 #[map]
-static OUT: RingBuf = RingBuf::with_byte_size(32 << 20, 0);
+static OUT: RingBuf = RingBuf::with_byte_size(OUT_SIZE, 0);
 
 /// Processes whose writes may be a recorded command's output, by tgid: the command, and each
 /// process it starts, which inherits the entry as it is made. Full, a command's output is
@@ -970,6 +979,11 @@ fn send_one(out: &Out, src: *const u8, offset: u64, len: u32, user: bool) -> boo
 fn emit_out<const N: usize>(out: &Out, src: *const u8, offset: u64, len: u32, user: bool) -> bool {
     let len = unsafe { read_volatile(&len) };
     if len == 0 || len > N as u32 {
+        return false;
+    }
+    // Only payloads yield. The caller counts the unsent range exactly as
+    // for a failed reservation. End and held notices can use the whole ring.
+    if OUT.query(BPF_RB_AVAIL_DATA as u64) >= u64::from(OUT_SIZE - OUT_HEADROOM) {
         return false;
     }
     let Some(mut entry) = OUT.reserve::<OutEvent<N>>(0) else {

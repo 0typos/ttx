@@ -378,7 +378,7 @@ impl Store {
         let host_dir = root.join("host").join(&boot_id);
         let known = bindings(&host_dir, &boot_id);
         let host = Segment::open(&host_dir)?;
-        let runs = crate::runs::Runs::open(root, boot_id.clone())?;
+        let runs = crate::runs::Runs::new(root, boot_id.clone());
         Ok(Store {
             runs,
             record_commands: false,
@@ -439,6 +439,10 @@ impl Store {
             piped.not_read_back(None);
         }
         self.out_lost = Some(lost);
+    }
+
+    pub fn args_dropped(&self) -> Option<u64> {
+        self.args_lost.map(|counters| counters[0])
     }
 
     pub fn args_lost(&mut self, lost: [u64; 3]) {
@@ -1198,8 +1202,47 @@ impl Store {
         std::mem::take(&mut self.fresh)
     }
 
+    /// Arguments drain before terminal metadata. A PID may have been
+    /// recycled while stopped, even twice. Split at a queued exit, never at
+    /// a changed command id alone (a stricter exec can also change it).
+    pub fn before_args(
+        &mut self,
+        h: &ttx_bpf_event::ArgsHeader,
+        held: &std::collections::VecDeque<MetaEvent>,
+        w: &mut Written,
+    ) -> io::Result<()> {
+        let Some(first) = self.runs.first_command(h.tgid) else {
+            return Ok(());
+        };
+        if first != h.cid
+            && let Some(exit) = held.iter().find(|ev| {
+                ev.kind == ttx_bpf_event::KIND_EXIT
+                    && ev.tgid == h.tgid
+                    && (first..h.ts_ns).contains(&ev.ts_ns)
+            })
+        {
+            if exit.ret == 1 || self.private.contains(&exit.tty_ptr) {
+                self.runs.gone(exit.tgid)?;
+            } else {
+                w.frames += self.runs.exit(
+                    self.clock.time(exit.ts_ns),
+                    &event_process(exit),
+                    exit.exit_code,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Record one process event from the meta ring.
     pub fn meta(&mut self, ev: &MetaEvent, w: &mut Written) -> io::Result<()> {
+        // The old exit still belongs in the host timeline, never to a newer command.
+        let old_exit = ev.kind == ttx_bpf_event::KIND_EXIT
+            && self
+                .runs
+                .first_command(ev.tgid)
+                .is_some_and(|cid| cid > ev.ts_ns);
+
         // A release still ends the terminal; everything else about a
         // private terminal's processes is not recorded.
         if ev.kind == ttx_bpf_event::KIND_RELEASE {
@@ -1210,7 +1253,7 @@ impl Store {
             || self.private.contains(&ev.tty_ptr)
         {
             // Its exit is not recorded, and its number is no command's or launcher's now.
-            if ev.kind == ttx_bpf_event::KIND_EXIT {
+            if ev.kind == ttx_bpf_event::KIND_EXIT && !old_exit {
                 self.runs.gone(ev.tgid)?;
             }
             w.skipped += 1;
@@ -1263,14 +1306,7 @@ impl Store {
                 _ => {}
             }
         }
-        let process = Some(v1::Process {
-            pid: ev.pid,
-            tgid: ev.tgid,
-            ppid: ev.ppid,
-            pgid: ev.pgid,
-            sid: ev.sid,
-            comm: comm(&ev.comm),
-        });
+        let process = Some(event_process(ev));
         let tty = (ev.tty_ptr != 0).then_some(v1::TtyRef {
             tty_ptr: ev.tty_ptr,
             index: ev.tty_index,
@@ -1284,7 +1320,7 @@ impl Store {
             ttx_bpf_event::KIND_EXIT => {
                 // Beside its arguments, where it was a recorded command, and the end of its
                 // run, where it was a launcher.
-                if let Some(process) = &process {
+                if !old_exit && let Some(process) = &process {
                     w.frames += self
                         .runs
                         .exit(self.clock.time(ev.ts_ns), process, ev.exit_code)?;
@@ -2297,6 +2333,17 @@ fn recovery_gap(now: v1::Time, last: Option<v1::Time>, dropped: u64, reason: &st
             reason: reason.into(),
             ..Default::default()
         })),
+    }
+}
+
+fn event_process(ev: &MetaEvent) -> v1::Process {
+    v1::Process {
+        pid: ev.pid,
+        tgid: ev.tgid,
+        ppid: ev.ppid,
+        pgid: ev.pgid,
+        sid: ev.sid,
+        comm: comm(&ev.comm),
     }
 }
 
@@ -4137,6 +4184,7 @@ mod tests {
 
     fn exit(tgid: u32) -> MetaEvent {
         MetaEvent {
+            ts_ns: 100,
             kind: ttx_bpf_event::KIND_EXIT,
             pid: tgid,
             tgid,
@@ -4157,6 +4205,35 @@ mod tests {
         let before = w.frames;
         call(store, w);
         w.frames - before
+    }
+
+    #[test]
+    fn an_exit_queued_before_pid_reuse_cannot_retire_the_new_command() {
+        for private in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut store = opened(root.path());
+            store.record_commands = true;
+            let mut w = Written::default();
+            let first = command(7, 0);
+            store.args(&first, b"last", false, &mut w).unwrap();
+            let old = MetaEvent {
+                ts_ns: 19,
+                ret: i64::from(private),
+                ..exit(7)
+            };
+            let next = ttx_bpf_event::ArgsHeader {
+                ts_ns: 20,
+                cid: 20,
+                ..first
+            };
+            store.before_args(&next, &[old].into(), &mut w).unwrap();
+            assert!(store.runs.first_command(7).is_none());
+            store.args(&next, b"next", false, &mut w).unwrap();
+            store.meta(&old, &mut w).unwrap();
+            assert_eq!(store.runs.first_command(7), Some(20));
+            store.meta(&exit(7), &mut w).unwrap();
+            assert!(store.runs.first_command(7).is_none());
+        }
     }
 
     #[test]

@@ -443,8 +443,26 @@ capture limits when the counters agree.
 
 Use smaller writes for a per-write cap or pace sustained output for a
 rate limit. Followed commands share a 32 MiB output ring, separate from
-terminal capture. If the recorder falls behind, even a write within budget
-can lose bytes. Increasing disk retention cannot restore skipped bytes.
+terminal capture. When roughly 64 KiB remains, payloads yield space to
+final offsets and privacy notices. A confirmed end can still have gaps.
+If the recorder falls behind, even a write within budget can lose bytes.
+Increasing disk retention cannot restore skipped bytes.
+
+### Restart with active commands
+
+With pinned capture, the kernel keeps buffering even when the service
+is deliberately stopped. A clean restart on the same boot can resume
+command output when the same kernel programs and maps remain attached,
+the output limit is unchanged and process and argument events were not
+lost. The restart event reports how many active commands resumed when
+a handoff was available. The recorder preserves the same output offsets
+and retention budget. It cannot read back missed writes through a file
+descriptor held by the previous process.
+
+A crash, replaced hooks, a reboot or `--no-pin` can leave partial output.
+Use `--no-pin` when stopping the daemon must also detach its hooks.
+See the [restart and saturation measurements](restart-reliability.md) for
+the measured costs and limits.
 
 ### Choose a storage budget
 
@@ -943,9 +961,10 @@ that terminal's recording before anything the terminal says in answer.
 That is blunt next to a `ttx shell`: the keys can land in the middle of
 what someone is typing, the kernel does not say whether a full line
 buffer dropped any, and a shell is known by its name. Typing is off, with
-a line in the daemon's log, when the daemon lacks `CAP_SYS_ADMIN`, when it
-took over kernel programs pinned by an earlier start, and from the moment
-it loses track of process events until it is restarted.
+a line in the daemon's log, when the daemon lacks `CAP_SYS_ADMIN` or the
+kernel identity probe. After a pinned restart a terminal may need a fresh
+shell exec to confirm its identity before typing is possible. Losing track
+of process events disables typing until the daemon restarts.
 
 To hand a terminal to an agent or another user, make it a `ttx shell`
 issue a token for it: `sudo ttx send --wrap pts7` starts one in the terminal's

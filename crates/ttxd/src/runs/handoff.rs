@@ -1,0 +1,250 @@
+//! Single-use routing information for a clean restart on the same pinned
+//! programs. A closed run is never reopened. New commands get new runs.
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    CLOSED, HashMap, Id, Instant, Key, Path, Run, Runs, close, directories, fs, io, tombstone,
+};
+use crate::piped::Pending;
+
+const HANDOFF: &str = "command-handoff-v1";
+// At most 4096 commands with two recent-offset windows of 256 entries
+// apiece, plus one offset for each range in the shared 64 MiB tail budget.
+const MAX_BYTES: u64 = 64 << 20;
+
+#[derive(Serialize, Deserialize)]
+struct Handoff {
+    boot: String,
+    map: u32,
+    args_dropped: u64,
+    limit: u64,
+    runs: Vec<SavedRun>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedRun {
+    id: u128,
+    key: Key,
+    opened_ns: u64,
+    bytes: u64,
+    commands: usize,
+    members: Vec<Member>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Member {
+    tgid: u32,
+    start_ticks: Option<u64>,
+    // The first exec in the chain, for stricter rules on a later exec.
+    first: (u64, u128, u64),
+    output: Pending,
+}
+
+impl Handoff {
+    // The clean-stop marker is published last. A torn or stale checkpoint
+    // alone cannot authorize restoration.
+    fn save(&self, path: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() as u64 + 32 > MAX_BYTES {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let mut file = fs::File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(blake3::hash(&bytes).as_bytes())?;
+        file.write_all(&bytes)?;
+        file.sync_all()
+    }
+
+    fn take(path: &Path) -> io::Result<Option<Self>> {
+        let file = match fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        fs::remove_file(path)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BYTES
+            || bytes.len() < 32
+            || blake3::hash(&bytes[32..]).as_bytes() != &bytes[..32]
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some(serde_json::from_slice(&bytes[32..])?))
+    }
+}
+
+impl Runs {
+    /// Save only the current command of each live process. Anything else
+    /// (including exited commands awaiting a missing end) is cut as usual.
+    pub(crate) fn pause(&mut self, map: u32, args_dropped: u64) {
+        let Some(piped) = &mut self.piped else { return };
+        let now = crate::monotonic_ns();
+        let mut runs = HashMap::new();
+        for (&tgid, &(key, id)) in &self.commands.of {
+            let Some(&(first, (segment, offset), ref dir)) = self.commands.starts.get(&tgid) else {
+                continue;
+            };
+            let Some(run) = self
+                .draining
+                .get(&id)
+                .map(|(_, run)| run)
+                .or_else(|| self.open.get(&key).filter(|r| r.id == id))
+            else {
+                continue;
+            };
+            let output = match piped.pause(tgid, dir, now) {
+                Ok(Some(output)) => output,
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("ttxd: cannot pause command output: {e}");
+                    continue;
+                }
+            };
+            let saved = runs.entry(id).or_insert_with(|| SavedRun {
+                id: id.as_u128(),
+                key,
+                opened_ns: now.saturating_sub(run.opened.elapsed().as_nanos() as u64),
+                bytes: run.bytes,
+                commands: run.commands,
+                members: Vec::new(),
+            });
+            saved.members.push(Member {
+                tgid,
+                start_ticks: crate::live::start_ticks(tgid),
+                first: (first, segment.as_u128(), offset),
+                output,
+            });
+        }
+        if runs.is_empty() {
+            return;
+        }
+        let saved = Handoff {
+            boot: self.boot_id.clone(),
+            map,
+            args_dropped,
+            limit: piped.limit(),
+            runs: runs.into_values().collect(),
+        };
+        if let Err(e) = saved.save(&self.root.with_file_name(HANDOFF)) {
+            eprintln!("ttxd: cannot save command handoff: {e}");
+            for run in saved.runs {
+                let dir = self.dir(run.key.0, Id::from_u128(run.id));
+                self.restore_run(run, &dir, false);
+            }
+        }
+    }
+
+    /// Decide which unclosed runs can drain before publishing any closure
+    /// to retention, search or the server. Only visit real child directories.
+    /// Returns command counts (resumed, offered), without any private names.
+    pub(crate) fn recover(&mut self, generation: Option<(u32, u64)>) -> io::Result<(usize, usize)> {
+        let mut offered = 0;
+        let mut pending = HashMap::new();
+        let mut resume = false;
+        match Handoff::take(&self.root.with_file_name(HANDOFF)) {
+            Ok(Some(saved)) => {
+                resume = generation == Some((saved.map, saved.args_dropped))
+                    && self.boot_id == saved.boot
+                    && !saved.boot.is_empty()
+                    && self
+                        .piped
+                        .as_ref()
+                        .is_some_and(|p| p.limit() == saved.limit);
+                for run in saved.runs {
+                    offered += run.members.len();
+                    pending.insert(self.dir(run.key.0, Id::from_u128(run.id)), run);
+                }
+            }
+            Err(e) => eprintln!("ttxd: ignoring unreadable command handoff: {e}"),
+            Ok(None) => {}
+        }
+        let mut resumed = 0;
+        for uid in directories(&self.root) {
+            for dir in directories(&uid) {
+                if let Err(e) = fs::remove_file(dir.join(crate::piped::READBACK))
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(e);
+                }
+                if tombstone::is_tombstoned(&dir) || dir.join(CLOSED).try_exists()? {
+                    continue;
+                }
+                if let Some(saved) = pending.remove(&dir) {
+                    let count = self.restore_run(saved, &dir, resume);
+                    if count > 0 {
+                        resumed += count;
+                        continue;
+                    }
+                }
+                close(&dir)?;
+            }
+        }
+        Ok((resumed, offered))
+    }
+
+    fn restore_run(&mut self, saved: SavedRun, dir: &Path, resume: bool) -> usize {
+        let Some(piped) = &mut self.piped else {
+            return 0;
+        };
+        let key = saved.key;
+        let id = Id::from_u128(saved.id);
+        let pack = match ttx_log::packs::Pack::open(dir) {
+            Ok(pack) => pack,
+            Err(e) => {
+                eprintln!("ttxd: cannot check packed output of {id}: {e}");
+                return 0;
+            }
+        };
+        let mut count = 0;
+        for member in saved.members {
+            let tgid = member.tgid;
+            // An exit may itself be waiting in the pinned rings. A different
+            // process already occupying this pid cannot inherit the command.
+            let same = resume
+                && match fs::read_to_string(format!("/proc/{tgid}/stat")) {
+                    Ok(stat) => crate::live::start_ticks_in(&stat)
+                        .is_some_and(|start| Some(start) == member.start_ticks),
+                    Err(error) => error.kind() == io::ErrorKind::NotFound,
+                };
+            if piped.restore(member.output, dir, key.0, tgid, pack.as_ref(), same) {
+                let (first, segment, offset) = member.first;
+                self.commands.insert(
+                    tgid,
+                    key,
+                    id,
+                    (first, (Id::from_u128(segment), offset), dir.to_owned()),
+                );
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let age = std::time::Duration::from_nanos(
+                crate::monotonic_ns().saturating_sub(saved.opened_ns),
+            );
+            let run = Run {
+                id,
+                dir: dir.to_owned(),
+                segment: None,
+                opened: Instant::now() - age.min(super::RUN_AGE),
+                bytes: saved.bytes,
+                commands: saved.commands,
+            };
+            self.draining.insert(id, (key, run));
+            self.listed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((key.0, id));
+        }
+        count
+    }
+}

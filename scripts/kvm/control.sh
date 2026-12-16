@@ -160,6 +160,11 @@ said 'taking over pinned programs'; said 'recording level ptys'; said '1 termina
 a 'echo DARK-FOUR'; dark 'DARK-FOUR'; dark 'DOWN-DARK'
 ask 0 'pts0 tracked again' ttx capture track pts0
 a 'echo LIT-FIVE'; kept 'LIT-FIVE'
+# The census has only a pts index. A fresh exec proves the exact terminal.
+ask 1 'no process on that terminal' ttx send --keys pts0 'echo NOT-YET\r'
+a 'exec bash --norc --noprofile -i'
+ask 0 'handed 15 bytes' ttx send --keys pts0 'echo TYPED-TWO\r'
+settle; kept 'TYPED-TWO'
 [[ $(ls $data/terminals | wc -l) == "$recordings" ]] || fail "the resumed terminal began another recording"
 host; grep -qF 'unclean' /tmp/host.txt && fail "a clean stop was recorded as unclean"
 count 'recorder-restarted: Stopped at' 1

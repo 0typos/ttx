@@ -458,8 +458,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let (type_tx, typings) = std::sync::mpsc::channel::<server::TypeRequest>();
     if settings.input && probe.is_none() {
         eprintln!(
-            "ttxd: typing into terminals needs CAP_SYS_ADMIN and kernel programs this daemon \
-             loaded itself (not ones taken over from an earlier start): it is off"
+            "ttxd: typing into terminals needs CAP_SYS_ADMIN and the kernel tty identity probe: it is off"
         );
     }
     // Programs taken over from an earlier start were loaded at another level, perhaps.
@@ -476,6 +475,23 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             store.record_commands = settings.level == Level::Pipes;
         }
     }
+    // Rebind only to the same kernel queues after a complete drain. Seed
+    // argument loss here so the first pass also detects loss during recovery.
+    let generation = if took_over
+        && store.record_commands
+        && let Some((_, meta, _)) = clean
+        && cap.stat(STAT_META_DROP)? == meta
+    {
+        let lost = command_counters(&cap)?;
+        store.args_lost(lost);
+        Some((cap.byte_map_id(), lost[0]))
+    } else {
+        None
+    };
+    let commands = store
+        .runs
+        .recover(generation)
+        .context("recover command runs")?;
     let settings = Arc::new(Mutex::new(settings));
     let (level_tx, levels) = std::sync::mpsc::channel::<server::LevelRequest>();
     let typing = probe.is_some().then(|| Rung::new(type_tx, &bell));
@@ -667,6 +683,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             health::unix_ns(),
             clock_ns(libc::CLOCK_BOOTTIME),
             took_over,
+            commands,
         );
     }
     let heartbeat = File::options()
@@ -1731,7 +1748,7 @@ impl Daemon {
         // Pinned programs keep producing: a stop does not wait out a flood.
         let stop_by = Instant::now() + STOP_DRAIN;
         let mut cut_short = false;
-        while pipe_tail.is_none_or(|(_, deadline)| Instant::now() < deadline) {
+        loop {
             if self.run.drain()? {
                 if Instant::now() < stop_by {
                     continue;
@@ -1746,9 +1763,9 @@ impl Daemon {
             };
             // Give queued pipe ends a bounded chance to clear busy argument
             // reservations. Pinned hooks may keep producing after this snapshot.
-            let (target, _) = *pipe_tail
+            let (target, deadline) = *pipe_tail
                 .get_or_insert_with(|| (positions.producer.read(), Instant::now() + FLUSH_EVERY));
-            if positions.consumer.read() >= target {
+            if positions.consumer.read() >= target || Instant::now() >= deadline {
                 break;
             }
             std::thread::yield_now();
@@ -1760,6 +1777,17 @@ impl Daemon {
             &mut self.byte_drops,
             &mut self.output_drops,
         )?;
+        if self.pinned
+            && !cut_short
+            && !self.run.store.in_outage()
+            && self.run.store.record_commands
+            && let Some(dropped) = self.run.store.args_dropped()
+        {
+            self.run
+                .store
+                .runs
+                .pause(self.run.cap.byte_map_id(), dropped);
+        }
         if let Some(piped) = self.run.store.runs.piped.as_mut() {
             piped.stop(health::unix_ns());
         }
@@ -1837,13 +1865,7 @@ fn drain(
     if let Some(marker) = clock_change {
         stored(store, |s| s.marker(&marker, totals))?;
     }
-    store.args_lost([
-        cap.stat(STAT_ARGS_DROP).context("read args drop counter")?,
-        cap.stat(STAT_PRIVATE_FULL)
-            .context("read private mark counter")?,
-        cap.stat(STAT_OUT_UNFOLLOWED)
-            .context("read unfollowed output counter")?,
-    ]);
+    store.args_lost(command_counters(cap)?);
     if !hold_meta(cap, store, &mut live, totals, bad_version)? {
         store.publish_open();
         return Ok(true);
@@ -1891,6 +1913,16 @@ fn drain(
         }
     }
     Ok(terminal_work_pending)
+}
+
+fn command_counters(cap: &Capture) -> anyhow::Result<[u64; 3]> {
+    Ok([
+        cap.stat(STAT_ARGS_DROP).context("read args drop counter")?,
+        cap.stat(STAT_PRIVATE_FULL)
+            .context("read private mark counter")?,
+        cap.stat(STAT_OUT_UNFOLLOWED)
+            .context("read unfollowed output counter")?,
+    ])
 }
 
 /// Turn a rise in the kernel's metadata loss counter into a gap, after which the live model
@@ -2005,7 +2037,10 @@ fn read_args(
             drop(item);
             // Read on a takeover, an event is minutes old.
             let fresh = monotonic_ns().saturating_sub(h.ts_ns) < 1_000_000_000;
-            stored(store, |s| s.args(&h, &area, fresh, totals))?;
+            stored(store, |s| {
+                s.before_args(&h, &live.held, totals)?;
+                s.args(&h, &area, fresh, totals)
+            })?;
         }
     }
     // A busy reservation can stop iteration before its producer frontier.

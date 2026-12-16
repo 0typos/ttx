@@ -9,12 +9,15 @@
 //! A run is one launcher's commands: the launcher is the parent at each command's exec,
 //! told from another process of its number by when it was started. The daemon is the only
 //! writer. A run is sealed when its launcher exits, after a day, at its size, when process
-//! events were lost, and when the daemon starts; the launcher's next command then opens
+//! events were lost, and when the daemon starts. Runs with resumed output drain until their
+//! commands end. The launcher's next command opens
 //! another, which names the last where the same daemon sealed it. Every
 //! argument frame carries its launcher, so which directory a frame is in decides only what
 //! is expired and deleted together, never how commands are grouped. A command started by a
 //! command already on record joins that command's run: an agent's shell and what the shell
 //! starts are one run, the agent's.
+
+mod handoff;
 
 use std::collections::HashMap;
 use std::fs;
@@ -55,13 +58,23 @@ type Key = (u32, u32, u64);
 
 struct Run {
     id: Id,
-    segment: Rotating,
+    // A resumed command can keep writing without creating a new segment
+    // (and making its arguments eligible for retention) on every restart.
+    dir: PathBuf,
+    segment: Option<Rotating>,
     opened: Instant,
     bytes: u64,
     commands: usize,
 }
 
 impl Run {
+    fn sync(&mut self) -> io::Result<()> {
+        if let Some(segment) = &mut self.segment {
+            segment.sync()?;
+        }
+        Ok(())
+    }
+
     fn full(&self) -> bool {
         self.bytes >= RUN_BYTES || self.commands >= RUN_COMMANDS || self.opened.elapsed() >= RUN_AGE
     }
@@ -174,26 +187,18 @@ impl Runs {
         std::sync::Arc::clone(&self.listed)
     }
 
-    /// Open the runs under `root`, sealing every one a previous daemon left open: its
-    /// launchers' next commands start others.
-    pub(crate) fn open(root: &Path, boot_id: String) -> io::Result<Runs> {
-        let root = root.join("runs");
-        for uid in directories(&root) {
-            for run in directories(&uid) {
-                // A crash during readback leaves the original output in place.
-                if let Err(e) = fs::remove_file(run.join(crate::piped::READBACK))
-                    && e.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(e);
-                }
-                if !tombstone::is_tombstoned(&run) && !run.join(CLOSED).exists() {
-                    close(&run)?;
-                }
-            }
-        }
-        Ok(Runs {
+    #[cfg(test)]
+    fn open(root: &Path, boot_id: String) -> io::Result<Runs> {
+        let mut runs = Runs::new(root, boot_id);
+        runs.recover(None)?;
+        Ok(runs)
+    }
+
+    /// The caller recovers or seals previous runs once kernel takeover is known.
+    pub(crate) fn new(root: &Path, boot_id: String) -> Runs {
+        Runs {
             skipped: 0,
-            root,
+            root: root.join("runs"),
             boot_id,
             open: HashMap::new(),
             draining: HashMap::new(),
@@ -210,7 +215,7 @@ impl Runs {
             users: HashMap::new(),
             mutes: None,
             noted: std::collections::HashSet::new(),
-        })
+        }
     }
 
     /// The login user a session cgroup belongs to (`user-<uid>.slice`, by its directory's
@@ -234,6 +239,10 @@ impl Runs {
             self.slices.insert(slice, uid);
         }
         found.unwrap_or(fallback)
+    }
+
+    pub(crate) fn first_command(&self, tgid: u32) -> Option<u64> {
+        self.commands.starts.get(&tgid).map(|s| s.0)
     }
 
     /// Record what a command was started with, in its launcher's run, opening one if need be.
@@ -420,7 +429,8 @@ impl Runs {
         self.owed.push(dir.clone());
         let mut run = Run {
             id,
-            segment: Rotating::open(&dir)?,
+            dir: dir.clone(),
+            segment: None,
             opened: Instant::now(),
             bytes: 0,
             commands: 0,
@@ -638,7 +648,7 @@ impl Runs {
             return Ok(());
         }
         // Forgotten here whatever the disk says: a seal that fails is owed its marker.
-        let sealed = run.segment.sync().and_then(|()| close(&dir));
+        let sealed = run.sync().and_then(|()| close(&dir));
         if sealed.is_err() {
             self.owed.push(dir);
         }
@@ -705,7 +715,7 @@ impl Runs {
             .values_mut()
             .chain(self.draining.values_mut().map(|(_, run)| run))
         {
-            run.segment.sync()?;
+            run.sync()?;
         }
         Ok(())
     }
@@ -822,7 +832,11 @@ fn forget_packed(
 fn append(run: &mut Run, frame: &v1::Frame) -> io::Result<ttx_log::unsearchable::At> {
     let payload = ttx_frame::encode(frame);
     let mut at = None;
-    run.segment.append_with(
+    let segment = match &mut run.segment {
+        Some(segment) => segment,
+        None => run.segment.insert(Rotating::open(&run.dir)?),
+    };
+    segment.append_with(
         frame.time.map(|t| t.unix_ns / 1_000_000),
         &payload,
         |segment, offset| {
@@ -1222,6 +1236,130 @@ mod tests {
             ..StdioFact::default()
         };
         command
+    }
+
+    // Keep a real process lifetime so sync cannot classify the fixture as exited.
+    fn paused_command(root: &Path) -> PathBuf {
+        let mut runs = Runs::new(root, "boot".into());
+        runs.piped = Some(crate::piped::Piped::new(8));
+        let h = piped_command(std::process::id(), 89, 0);
+        runs.args(time(89), &h, b"sh\0", false, None).unwrap();
+        runs.piped.as_mut().unwrap().data(90, 89, 0, 0, b"abcdefgh");
+        runs.pause(11, 7);
+        runs.sync().unwrap();
+        run_dirs(root, 1000).pop().unwrap()
+    }
+
+    #[test]
+    fn a_handoff_keeps_its_tail_until_a_replacement_and_ends_exactly_once() {
+        use ttx_log::piped::{self, Kind};
+        let root = tempfile::tempdir().unwrap();
+        let dir = paused_command(root.path());
+        let file = piped::path(&dir, 89, 0);
+        let saved = fs::read(&file).unwrap();
+        let checkpoint = fs::read(root.path().join("command-handoff-v1")).unwrap();
+        assert!(!checkpoint.windows(8).any(|s| s == b"abcdefgh"));
+        for repeat in [true, false] {
+            let mut runs = Runs::new(root.path(), "boot".into());
+            runs.piped = Some(crate::piped::Piped::new(8));
+            assert_eq!(runs.recover(Some((11, 7))).unwrap(), (1, 1));
+            assert!(!root.path().join("command-handoff-v1").exists());
+            assert_eq!(
+                fs::read(&file).unwrap(),
+                saved,
+                "a failed startup must keep the suffix"
+            );
+            assert!(!dir.join(CLOSED).exists());
+            assert_eq!(
+                fs::read_dir(&dir)
+                    .unwrap()
+                    .flatten()
+                    .filter(|f| f.path().extension().is_some_and(|e| e == "seg"))
+                    .count(),
+                1
+            );
+            if repeat {
+                runs.pause(11, 7);
+                runs.sync().unwrap();
+                continue;
+            }
+            let output = runs.piped.as_mut().unwrap();
+            output.data(91, 89, 0, 8, b"ij");
+            output.end(92, 89, 0, 10);
+            runs.exit(time(92), &process(std::process::id()), 0)
+                .unwrap();
+            runs.sync().unwrap();
+            let p = piped::read(&file).unwrap();
+            assert_eq!(p.text(|n| format!("[{n}]").into_bytes()), b"abcd[2]ghij");
+            assert_eq!(p.end.unwrap().kind, Kind::End);
+            assert!(dir.join(CLOSED).exists());
+            assert_eq!(
+                frames(&dir)
+                    .iter()
+                    .filter(|b| matches!(b, Body::Exit(_)))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn a_different_generation_or_budget_leaves_an_unconfirmed_end() {
+        use ttx_log::piped::{self, Kind};
+        for (boot, generation, limit) in [
+            ("boot", None, 8),
+            ("other", Some((11, 7)), 8),
+            ("boot", Some((12, 7)), 8),
+            ("boot", Some((11, 8)), 8),
+            ("boot", Some((11, 7)), 16),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = paused_command(root.path());
+            let mut runs = Runs::new(root.path(), boot.into());
+            runs.piped = Some(crate::piped::Piped::new(limit));
+            assert_eq!(runs.recover(generation).unwrap(), (0, 1));
+            let p = piped::read(&piped::path(&dir, 89, 0)).unwrap();
+            assert_eq!(p.text(|_| panic!("unexpected gap")), b"abcdefgh");
+            assert_eq!(p.end.unwrap().kind, Kind::Cut);
+            assert!(dir.join(CLOSED).exists());
+        }
+    }
+
+    #[test]
+    fn a_handoff_cannot_resurrect_deleted_expired_sealed_or_changed_files() {
+        use ttx_log::piped;
+        for reason in ["deleted", "expired", "closed", "changed", "corrupt"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = paused_command(root.path());
+            let file = piped::path(&dir, 89, 0);
+            match reason {
+                "deleted" => tombstone::bury(&dir, "gone").unwrap(),
+                "expired" => fs::rename(&file, tombstone::expired_marker(&file)).unwrap(),
+                "closed" => close(&dir).unwrap(),
+                "changed" => fs::write(&file, b"torn").unwrap(),
+                _ => fs::write(root.path().join("command-handoff-v1"), b"broken").unwrap(),
+            }
+            let before = fs::read(&file).ok();
+            let mut runs = Runs::new(root.path(), "boot".into());
+            runs.piped = Some(crate::piped::Piped::new(8));
+            assert_eq!(runs.recover(Some((11, 7))).unwrap().0, 0, "{reason}");
+            runs.piped.as_mut().unwrap().data(91, 89, 0, 8, b"ij");
+            assert_eq!(fs::read(&file).ok(), before, "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_stricter_exec_after_handoff_still_hides_the_original_command() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = paused_command(root.path());
+        let mut runs = Runs::new(root.path(), "boot".into());
+        runs.piped = Some(crate::piped::Piped::new(8));
+        assert_eq!(runs.recover(Some((11, 7))).unwrap(), (1, 1));
+        let first = runs.commands.starts[&std::process::id()].1;
+        let h = piped_command(std::process::id(), 90, RULE_NO_OUTPUT | RULE_NOT_SEARCHABLE);
+        runs.args(time(90), &h, b"held\0", false, None).unwrap();
+        assert!(!ttx_log::piped::path(&dir, 89, 0).exists());
+        assert!(ttx_log::unsearchable::Unsearchable::read(&dir).hides(first));
     }
 
     #[test]
@@ -1690,7 +1828,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("run");
         let mut run = Run {
             id: Id::from_u128(1),
-            segment: Rotating::open(dir.path()).expect("segments"),
+            dir: dir.path().to_owned(),
+            segment: None,
             opened: Instant::now(),
             bytes: 0,
             commands: 0,
@@ -1711,7 +1850,7 @@ mod tests {
             append(&mut run, &frame).expect("append");
         }
         assert_eq!(run.bytes, bytes);
-        run.segment.sync().expect("sync");
+        run.sync().expect("sync");
         let index = fs::read_dir(dir.path())
             .expect("run directory")
             .flatten()

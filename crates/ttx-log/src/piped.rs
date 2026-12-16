@@ -77,14 +77,26 @@ pub struct Record {
 impl Record {
     /// The record as it is written.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER + self.data.len());
-        out.extend_from_slice(&self.ts_unix_ns.to_le_bytes());
-        out.extend_from_slice(&self.offset.to_le_bytes());
-        out.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
-        out.extend_from_slice(&[self.kind as u8, 0, 0, 0]);
-        out.extend_from_slice(&self.data);
+        let mut out = Vec::new();
+        encode_into(
+            &mut out,
+            self.ts_unix_ns,
+            self.offset,
+            self.kind,
+            &self.data,
+        );
         out
     }
+}
+
+/// Append a record directly to a reusable buffer, borrowing its payload.
+pub fn encode_into(out: &mut Vec<u8>, ts_unix_ns: u64, offset: u64, kind: Kind, data: &[u8]) {
+    out.reserve(HEADER + data.len());
+    out.extend_from_slice(&ts_unix_ns.to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&[kind as u8, 0, 0, 0]);
+    out.extend_from_slice(data);
 }
 
 /// A kept record in stream order: it, its bytes not already given, and the bytes not kept

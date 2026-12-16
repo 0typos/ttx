@@ -177,7 +177,7 @@ done
 [[ $object =~ ^[0-9a-f]{16}$ ]]
 printf 'commit=%s\nschema=%s\nebpf=%s\n' "$commit" "$target" "$object" >"$dir/versions"
 sha256sum "$cli" "$dest" >"$dir/installed.sha256"
-printf 'ttxd %s replaced by %s; capture was down %.1f s\n' "$old" "$new" \
+printf 'ttxd %s replaced by %s, recorder ready after %.1f s\n' "$old" "$new" \
     "$(echo "$started - $stopped" | bc)"
 
 # The same port and origin, from this build.

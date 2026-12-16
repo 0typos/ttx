@@ -190,6 +190,7 @@ const RETIRED: [&str; 3] = ["link-on_ksys_write", "link-on_do_writev", "FDS"];
 /// from before untracking existed is still drained and replaced properly.
 const UNTRACKED_MAP: &str = "UNTRACKED";
 const OWNERS_MAP: &str = "PTY_OWNERS";
+const PROBE_MAP: &str = "PROBE";
 /// What programs were started with. Added after the core set.
 const ARGS_MAP: &str = "ARGS";
 /// The cgroup every login user's processes are under.
@@ -394,9 +395,7 @@ pub struct Capture {
     detached: bool,
 }
 
-/// Asks the kernel which tty object a descriptor is. Only the process that
-/// loaded the programs has it: a daemon that took over pinned programs
-/// cannot ask.
+/// Asks the kernel which tty object a descriptor is.
 pub struct Probe(HashMap<MapData, u64, u64>);
 
 impl Probe {
@@ -579,6 +578,7 @@ impl Capture {
             for name in MAPS.into_iter().chain([
                 UNTRACKED_MAP,
                 OWNERS_MAP,
+                PROBE_MAP,
                 PRIVATE_TASKS_MAP,
                 DARK_TASKS_MAP,
                 RULE_FILES_MAP,
@@ -672,7 +672,7 @@ impl Capture {
             .map_err(|e| LoadError::Map("UNTRACKED", e))?;
         let owners = HashMap::try_from(take_map(&mut ebpf, OWNERS_MAP)?)
             .map_err(|e| LoadError::Map(OWNERS_MAP, e))?;
-        let probe = take_map(&mut ebpf, "PROBE")
+        let probe = take_map(&mut ebpf, PROBE_MAP)
             .ok()
             .and_then(|map| HashMap::try_from(map).ok());
 
@@ -946,7 +946,16 @@ impl Capture {
                 .flatten()
                 .and_then(|m| HashMap::try_from(m).ok())
                 .map(PtyOwners),
-            probe: None,
+            // Only this daemon holds the pin lock. Discard requests left by a
+            // killed daemon before serving any probe under a reused thread id.
+            probe: pinned_map(pins, PROBE_MAP).ok().and_then(|map| {
+                let mut probe = Probe(HashMap::try_from(map).ok()?);
+                let stale = probe.0.keys().collect::<Result<Vec<_>, _>>().ok()?;
+                for key in stale {
+                    probe.0.remove(&key).ok()?;
+                }
+                Some(probe)
+            }),
         })
     }
 
@@ -969,6 +978,7 @@ impl Capture {
     /// Pins added after the core set, with optional splice hooks installed in pairs.
     pub fn current_pins(pins: &Path) -> bool {
         pins.join(OWNERS_MAP).exists()
+            && pins.join(PROBE_MAP).exists()
             && pins.join(ARGS_MAP).exists()
             && pins.join(OUT_MAP).exists()
             && pins.join(SETTINGS_MAP).exists()
@@ -1014,6 +1024,7 @@ impl Capture {
             .iter()
             .chain([
                 &OWNERS_MAP,
+                &PROBE_MAP,
                 &ARGS_MAP,
                 &OUT_MAP,
                 &LIVE_MAP,
@@ -1053,7 +1064,7 @@ impl Capture {
         self.untracked.take()
     }
 
-    /// The tty identity probe, once, if this process loaded the programs.
+    /// The tty identity probe, once, if these programs provide it.
     pub fn take_probe(&mut self) -> Option<Probe> {
         self.probe.take()
     }
@@ -1707,6 +1718,8 @@ mod tests {
         assert!(Capture::pins_complete(dir.path()));
         assert!(!Capture::current_pins(dir.path()));
         fs::write(dir.path().join(RULE_TASKS_MAP), b"").unwrap();
+        assert!(!Capture::current_pins(dir.path()));
+        fs::write(dir.path().join(PROBE_MAP), b"").unwrap();
         assert!(Capture::current_pins(dir.path()));
         for (entry, exit, _) in SPLICE_HOOKS {
             let entry = link_pin(dir.path(), entry);
@@ -1722,6 +1735,7 @@ mod tests {
         }
         for path in [
             OWNERS_MAP,
+            PROBE_MAP,
             ARGS_MAP,
             OUT_MAP,
             SETTINGS_MAP,

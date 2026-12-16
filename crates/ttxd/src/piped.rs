@@ -45,6 +45,8 @@ pub(crate) struct Piped {
     cmds: HashMap<u64, Cmd>,
     tgids: HashMap<u32, u64>,
     tail_held: u64,
+    /// One kernel chunk at a time, shared across all destinations.
+    head_buf: Vec<u8>,
     /// Chunks that belonged to no command being followed.
     pub(crate) strays: u64,
     /// Destinations not kept for a failure of the disk.
@@ -66,6 +68,9 @@ struct Dest {
     /// A local regular file the command wrote to, held by name, and where its writes began.
     held: Option<(File, u64)>,
     out: Option<File>,
+    // On takeover leave the saved tail intact until its replacement is ready.
+    saved_head: Option<u64>,
+    tail_changed: bool,
     /// Past the highest byte received, even if two chunks overlap.
     next: u64,
     /// Bytes were not sent, or not held.
@@ -115,6 +120,7 @@ impl Dest {
         mut bytes: &[u8],
         limit: u64,
     ) {
+        self.tail_changed = true;
         let mut i = self.tail.len();
         if let Some((_, last)) = self.tail.back()
             && last.offset + last.data.len() as u64 > at
@@ -209,6 +215,7 @@ impl Piped {
             cmds: HashMap::new(),
             tgids: HashMap::new(),
             tail_held: 0,
+            head_buf: Vec::new(),
             strays: 0,
             failed: 0,
         }
@@ -335,13 +342,9 @@ impl Piped {
         let (mut at, mut rest) = (offset, bytes);
         if at < half {
             let n = (half - at).min(len) as usize;
-            let record = Record {
-                ts_unix_ns,
-                offset: at,
-                kind: Kind::Data,
-                data: rest[..n].to_vec(),
-            };
-            if write(dest, &cmd.dir, cid, slot, &[record]).is_err() {
+            self.head_buf.clear();
+            piped::encode_into(&mut self.head_buf, ts_unix_ns, at, Kind::Data, &rest[..n]);
+            if write(dest, &cmd.dir, cid, slot, &self.head_buf).is_err() {
                 self.failed += 1;
                 self.tail_held -= dest.charge();
                 cmd.slots[usize::from(slot)] = None;
@@ -570,19 +573,263 @@ impl Piped {
                 failed = true;
             }
         }
-        let records: Vec<_> = std::mem::take(&mut dest.tail)
-            .into_iter()
-            .map(|(_, record)| record)
-            .chain([end(confirmed)])
-            .collect();
-        // Nothing kept: its end is a line among its run's ends, not a file of its own.
-        let wrote = match &records[..] {
-            [end] if dest.out.is_none() => end_alone(dir, cid, slot, end),
-            _ => write(&mut dest, dir, cid, slot, &records),
+        let end = end(confirmed);
+        let wrote = if dest.tail.is_empty() && dest.out.is_none() {
+            end_alone(dir, cid, slot, &end)
+        } else {
+            let mut bytes = dest.take_tail();
+            piped::encode_into(&mut bytes, end.ts_unix_ns, end.offset, end.kind, &[]);
+            write(&mut dest, dir, cid, slot, &bytes)
         };
         if failed || wrote.is_err() {
             self.failed += 1;
         }
+    }
+}
+
+/// Only offsets cross the restart in the checkpoint. Bytes, including the
+/// queued tail, stay in the destination's own file and under its deletion rules.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Pending {
+    pub(crate) cid: u64,
+    since_ns: u64,
+    slots: [Option<PendingDest>; 2],
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingDest {
+    next: u64,
+    recent: VecDeque<u64>,
+    head: u64,
+    file: Option<(u64, u64)>,
+    starts: Vec<u64>,
+}
+
+impl Dest {
+    /// A second stop without intervening writes can leave the saved suffix
+    /// alone. An end in that state is just one more header at EOF.
+    fn take_tail(&mut self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if self.saved_head.is_some() && !self.tail_changed {
+            self.saved_head = None;
+        } else {
+            bytes.reserve(self.tail.len() * piped::HEADER + self.tail_len as usize);
+            for (_, record) in &self.tail {
+                piped::encode_into(
+                    &mut bytes,
+                    record.ts_unix_ns,
+                    record.offset,
+                    record.kind,
+                    &record.data,
+                );
+            }
+        }
+        self.tail.clear();
+        self.tail_len = 0;
+        self.tail_capacity = 0;
+        bytes
+    }
+
+    fn pause(&mut self, dir: &std::path::Path, cid: u64, slot: u8) -> io::Result<PendingDest> {
+        use std::os::unix::fs::MetadataExt;
+        let head = match self.saved_head {
+            Some(head) => head,
+            None => self
+                .out
+                .as_ref()
+                .map(File::metadata)
+                .transpose()?
+                .map_or(0, |m| m.len()),
+        };
+        let starts = self.tail.iter().map(|(start, _)| *start).collect();
+        let bytes = self.take_tail();
+        if !bytes.is_empty() || self.saved_head.is_some() {
+            write(self, dir, cid, slot, &bytes)?;
+        }
+        let file = self
+            .out
+            .as_ref()
+            .map(File::metadata)
+            .transpose()?
+            .map(|m| (m.ino(), m.len()));
+        Ok(PendingDest {
+            next: self.next,
+            recent: std::mem::take(&mut self.recent),
+            head,
+            file,
+            starts,
+        })
+    }
+}
+
+impl PendingDest {
+    /// Keep the head in place. Only the bounded suffix can change as later
+    /// writes displace earlier bytes. Never reacquire a user's file by pid.
+    fn reopen(
+        self,
+        path: &std::path::Path,
+        resume: bool,
+        half: u64,
+        budget: u64,
+    ) -> io::Result<Dest> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut dest = Dest {
+            next: self.next,
+            recent: self.recent,
+            ..Dest::default()
+        };
+        let Some((ino, len)) = self.file else {
+            if path.try_exists()? {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            return Ok(dest);
+        };
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.ino() != ino || meta.len() != len || self.head > len {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if resume && !self.starts.is_empty() {
+            let size = len - self.head;
+            if size > budget {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            file.seek(SeekFrom::Start(self.head))?;
+            let mut suffix = vec![0; size as usize];
+            file.read_exact(&mut suffix)?;
+            let tail = piped::decode(&suffix);
+            if tail.end.is_some()
+                || tail.records.len() != self.starts.len()
+                || tail.kept() + tail.records.len() as u64 * piped::HEADER as u64 != size
+                || tail.kept() > half
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            for (start, record) in self.starts.into_iter().zip(tail.records) {
+                if record.kind != Kind::Data
+                    || record.offset < half
+                    || start > record.offset
+                    || record
+                        .offset
+                        .checked_add(record.data.len() as u64)
+                        .is_none_or(|end| end > self.next)
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                dest.tail_len += record.data.len() as u64;
+                dest.tail_capacity += record.data.capacity() as u64;
+                dest.tail.push_back((start, record));
+            }
+            if dest.charge() > budget {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            dest.saved_head = Some(self.head);
+        } else {
+            file.seek(SeekFrom::End(0))?;
+        }
+        dest.out = Some(file);
+        Ok(dest)
+    }
+}
+
+impl Piped {
+    pub(crate) fn limit(&self) -> u64 {
+        self.max
+    }
+
+    /// Leave the command pending, with no premature end for the packer or indexer.
+    pub(crate) fn pause(
+        &mut self,
+        tgid: u32,
+        dir: &std::path::Path,
+        now_ns: u64,
+    ) -> io::Result<Option<Pending>> {
+        let Some(&cid) = self.tgids.get(&tgid) else {
+            return Ok(None);
+        };
+        let Some(cmd) = self
+            .cmds
+            .get_mut(&cid)
+            .filter(|cmd| cmd.exited.is_none() && cmd.dir == dir)
+        else {
+            return Ok(None);
+        };
+        let since_ns = now_ns.saturating_sub(cmd.since.elapsed().as_nanos() as u64);
+        let mut slots = [None, None];
+        for (i, dest) in cmd.slots.iter_mut().enumerate() {
+            if let Some(dest) = dest {
+                self.tail_held -= dest.charge();
+                let paused = dest.pause(dir, cid, i as u8);
+                self.tail_held += dest.charge();
+                slots[i] = Some(paused?);
+            }
+        }
+        self.take_command(cid);
+        Ok(Some(Pending {
+            cid,
+            since_ns,
+            slots,
+        }))
+    }
+
+    /// A stale generation keeps its bytes and gets the usual unconfirmed end.
+    pub(crate) fn restore(
+        &mut self,
+        pending: Pending,
+        dir: &std::path::Path,
+        uid: u32,
+        tgid: u32,
+        pack: Option<&ttx_log::packs::Pack>,
+        resume: bool,
+    ) -> bool {
+        let cid = pending.cid;
+        if gone(dir, cid) || self.cmds.contains_key(&cid) || self.tgids.contains_key(&tgid) {
+            return false;
+        }
+        let age = Duration::from_nanos(crate::monotonic_ns().saturating_sub(pending.since_ns));
+        let resume = resume && age < LONGEST && self.cmds.len() < FOLLOWED;
+        let mut slots = [None, None];
+        for (i, saved) in pending.slots.into_iter().enumerate() {
+            let Some(saved) = saved else { continue };
+            let slot = i as u8;
+            let path = piped::path(dir, cid, slot);
+            if tombstone::expired_marker(&path).exists()
+                || pack.is_some_and(|p| p.find(cid, slot) != piped::Found::None)
+            {
+                continue;
+            }
+            match saved.reopen(&path, resume, self.max / 2, TAIL_HELD - self.tail_held) {
+                Ok(dest) => {
+                    self.tail_held += dest.charge();
+                    slots[i] = Some(dest);
+                }
+                Err(e) => eprintln!("ttxd: cannot resume {}: {e}", path.display()),
+            }
+        }
+        if slots.iter().all(Option::is_none) {
+            return false;
+        }
+        self.cmds.insert(
+            cid,
+            Cmd {
+                dir: dir.to_owned(),
+                uid,
+                tgid,
+                slots,
+                since: Instant::now() - age.min(LONGEST),
+                exited: None,
+            },
+        );
+        if !resume {
+            self.cut(cid, crate::health::unix_ns());
+            return false;
+        }
+        self.tgids.insert(tgid, cid);
+        true
     }
 }
 
@@ -607,14 +854,14 @@ fn end_alone(dir: &std::path::Path, cid: u64, slot: u8, end: &Record) -> io::Res
     Ok(())
 }
 
-/// Append `records` to a destination's file, made on the first write. Nothing is written
+/// Append encoded records to a destination's file, made on the first write. Nothing is written
 /// into a run that was deleted: a file made as it was is removed again.
 fn write(
     dest: &mut Dest,
     dir: &std::path::Path,
     cid: u64,
     slot: u8,
-    records: &[Record],
+    bytes: &[u8],
 ) -> io::Result<()> {
     if dest.out.is_none() {
         if gone(dir, cid) {
@@ -630,8 +877,16 @@ fn write(
         }
         dest.out = Some(file);
     }
-    let bytes: Vec<u8> = records.iter().flat_map(Record::encode).collect();
-    dest.out.as_mut().expect("made above").write_all(&bytes)
+    let file = dest.out.as_mut().expect("made above");
+    if let Some(head) = dest.saved_head {
+        file.seek(SeekFrom::Start(head))?;
+        file.write_all(bytes)?;
+        file.set_len(head + bytes.len() as u64)?;
+        dest.saved_head = None;
+        Ok(())
+    } else {
+        file.write_all(bytes)
+    }
 }
 
 /// Only the capture loop stages readback, one destination at a time.

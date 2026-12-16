@@ -35,7 +35,7 @@ start() {
     for ((attempt=0; attempt<200; attempt++)); do
         kill -0 "$daemon" 2>/dev/null || { cat /tmp/daemon.err; fail "daemon died at start: $*"; }
         if ttx list >/dev/null 2>&1; then return; fi
-        sleep 0.05
+        sleep "${ready_interval:-0.05}"
     done
     fail "daemon did not answer"
 }

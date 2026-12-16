@@ -98,6 +98,7 @@ impl Health {
         ready: u64,
         uptime: u64,
         took_over: bool,
+        (resumed, offered): (usize, usize),
     ) {
         let kind = if clean {
             "recorder-restarted"
@@ -132,6 +133,11 @@ impl Health {
         }
         if took_over {
             text.push_str(" Pinned hooks stayed attached and may have buffered events.");
+        }
+        if offered > 0 {
+            text.push_str(&format!(
+                " Resumed output for {resumed} of {offered} active commands."
+            ));
         }
         self.emit(kind, 1, &text);
     }
@@ -342,6 +348,7 @@ mod tests {
             301_000_000_000,
             7_000_000_000,
             false,
+            (0, 0),
         );
         let notices = h.after(0).0;
         assert_eq!(notices[0].kind, "recorder-restarted");
@@ -360,6 +367,7 @@ mod tests {
             4_000_000_001,
             5_000_000_000,
             true,
+            (0, 0),
         );
         let notices = h.after(0).0;
         assert_eq!(notices[0].kind, "unclean-start");
@@ -368,10 +376,17 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_handoff_reports_both_counts() {
+        let h = Health::new("new".into());
+        h.restarted(true, Some(1), 400, 1000, true, (2, 3));
+        assert!(texts(&h)[0].contains("Resumed output for 2 of 3 active commands."));
+    }
+
+    #[test]
     fn a_missing_or_future_check_in_cannot_establish_duration() {
         for previous in [None, Some(500)] {
             let h = Health::new("new".into());
-            h.restarted(false, previous, 400, 100, false);
+            h.restarted(false, previous, 400, 100, false, (0, 0));
             assert!(texts(&h)[0].contains("duration unknown"));
         }
     }

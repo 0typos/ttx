@@ -2853,7 +2853,7 @@ impl Ttxd for Service {
             .transpose()?;
         if req.input == Some(true) && tracking.typing.is_none() {
             return Err(Status::failed_precondition(
-                "typing into terminals needs ttxd to hold CAP_SYS_ADMIN and kernel programs it loaded itself",
+                "typing into terminals needs ttxd to hold CAP_SYS_ADMIN and the kernel tty identity probe",
             ));
         }
         let (done, answer) = tokio::sync::oneshot::channel();
@@ -3448,7 +3448,7 @@ fn type_unproxied(
     }
     let Some(typing) = typing else {
         return Err(Status::failed_precondition(
-            "typing into terminals that are not a ttx shell is off: root turns it on with `ttx capture level --input on`, and ttxd needs CAP_SYS_ADMIN and kernel programs it loaded itself",
+            "typing into terminals that are not a ttx shell is off: root turns it on with `ttx capture level --input on`, and ttxd needs CAP_SYS_ADMIN and the kernel tty identity probe",
         ));
     };
     let refuse = |why: &str| {
