@@ -108,7 +108,8 @@ dashboard_up() {
     return 1
 }
 sha256sum "$dir"/*.before >"$dir/before.sha256"
-# Allow for recovery of an existing store before the socket answers.
+# The socket can answer before the recorder drains events. The restart
+# notice in storage health measures the recorder's own interval.
 up() {
     for ((i = 0; i < 480; i++)); do
         status 1 >/dev/null 2>&1 && return 0
@@ -150,7 +151,7 @@ place "$bin/ttxd" "$dest"
 stopped=$(date +%s.%N)
 start_daemon "${args[@]}"
 up
-started=$(date +%s.%N)
+answered=$(date +%s.%N)
 test "$prior" = "$(status 4 | jq -c "$shape")"
 new=$(systemctl show ttxd -p MainPID --value)
 test "$(readlink "/proc/$new/exe")" = "$dest"
@@ -177,8 +178,8 @@ done
 [[ $object =~ ^[0-9a-f]{16}$ ]]
 printf 'commit=%s\nschema=%s\nebpf=%s\n' "$commit" "$target" "$object" >"$dir/versions"
 sha256sum "$cli" "$dest" >"$dir/installed.sha256"
-printf 'ttxd %s replaced by %s, recorder ready after %.1f s\n' "$old" "$new" \
-    "$(echo "$started - $stopped" | bc)"
+printf 'ttxd %s replaced by %s, status API responded after %.1f s\n' "$old" "$new" \
+    "$(echo "$answered - $stopped" | bc)"
 
 # The same port and origin, from this build.
 if [[ -z $prior_unit ]]; then

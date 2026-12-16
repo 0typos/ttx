@@ -126,6 +126,68 @@ counters across all 74 destinations.
   The next useful measurement is a distribution of stop-to-ready times
   and resumed counts over routine deployments under real load.
 
+## Test host verification
+
+The clean stop test kept the same pinned byte, output and input-probe
+maps. The recorder reported 1.211 s offline and resumed 5 of 5 active
+commands. A synthetic writer produced stdout before, during and after
+the stop, then stderr after takeover. Output search found all four
+markers under one command in one run with exit code zero. The command
+listing reported 198 B.
+
+Deploying `9e69908c1708` over `97ca5d56e62c` preserved the same pins and
+resumed 7 of 7 active commands. A second synthetic writer's stdout on
+both sides of the deployment and its final stderr again resolved to one
+successful command. The capture sample after takeover showed zero
+missing output and terminal bytes, lost output records and metadata drops.
+
+Three timings answer different questions.
+
+- The status API answered 0.6 s after the deployment requested a restart.
+  Its socket can serve requests before the recorder drains events.
+- The recorder's health notice measured 1.276 s between its clean stop
+  and readiness to drain. Pinned hooks continued buffering.
+- The first full index sweep took 38.243 s. Searches could already
+  return the new test command during that sweep. A hit can lag capture
+  while indexing catches up. Check index progress and the run itself
+  before treating an empty search result as capture loss.
+
+### Filtered command history
+
+The test selected the same synthetic writer by command text, working
+directory and a fixed ten-minute window with 15,129 indexed executions.
+The owner had 37,127 run directories. Each successful lookup returned
+the same command ID, exit code and byte count. Separate queries with
+`--kind ptys`, `--kind shells` and `--smaller-than 1` each excluded it.
+
+| Caller and recording filter | Before, one call | After, five calls in ms | Median |
+| --- | ---: | --- | ---: |
+| Root, no kind | 112 ms | 112.2, 116.4, 114.3, 111.3, 117.8 | 114.3 ms |
+| Root, pipes | Timeout at 41.403 s | 108.9, 117.9, 113.7, 109.3, 119.8 | 113.7 ms |
+| Owner, pipes | Timeout at 41.188 s | 353.4, 346.9, 362.0, 357.7, 344.9 | 353.4 ms |
+
+Times include CLI startup and authorization. The baseline timed a shell
+pipeline including JSON selection. The follow-up timed each subprocess
+through receipt of JSON, then checked its contents. Small differences
+between successful calls are within the observed variation. A timeout
+is a failed lookup, so it cannot establish a precise speedup ratio.
+
+Previously a kind filter could open every matching recording to measure
+its files before searching the index. The scoped SQL plan then walked
+executions by recording. For sparse text matches the revised plan seeks
+by command line and time, then checks membership in the caller's allowed
+keys. The daemon verifies visibility and measures eligible candidates,
+caching the measurement across worker pages for that request.
+
+The owner still pays to enumerate authorized keys. A scope close to the
+8 MiB worker input limit can require eager measurement to fit. An
+oversized remaining scope is refused. A rare filter can span many pages.
+Follow-up workers share a 1.5 s budget, with an exclusive timestamp and
+command ID cursor for the next request. The CLI follows continuations
+to fill its result, so total lookup time can be longer. The first worker
+still has its own five-second timeout. Neither budget limits time spent
+enumerating directories or waiting for filesystem reads.
+
 ## Reproduction
 
 The disposable guests used Linux 7.3.8-300.fc45.x86_64, four virtual CPUs,
