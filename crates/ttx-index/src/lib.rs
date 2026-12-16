@@ -497,6 +497,7 @@ const COMMAND_FILTERS: &str = concat!(
 /// them by line; over it, by time. Measured on 11 million rows: by line costs what it
 /// reads and sorts (1.2 million: 1.5 s; 5,000: 3 ms), by time nothing where most match.
 const TEXT_BY_LINE: i64 = 100_000;
+const MATCH_BY_LINE: &str = "AND cmd.line IN (SELECT id FROM temp.lines_hit)";
 
 /// A stored submission, as `ttx index submissions` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1517,11 +1518,16 @@ impl Index {
         metadata: &CommandFilters<'_>,
         page_before: Option<(i64, &[u8])>,
     ) -> Result<Vec<CommandRow>, Error> {
-        let filter = if only_allowed {
-            "AND cmd.place IN (SELECT id FROM places WHERE key IN (SELECT key FROM temp.allowed))"
-        } else {
-            ""
-        };
+        // Optional predicates in COMMAND_FILTERS alone cannot seek to a time
+        // bound. Apply it inside the probe too, before counting its candidates.
+        let mut bounds = String::new();
+        if metadata.since.is_some() {
+            bounds.push_str(" AND cmd.start_ns >= :since");
+        }
+        if metadata.before.is_some() {
+            bounds.push_str(" AND cmd.start_ns < :before");
+        }
+
         // Stated plainly, so one command is found by its key and not by reading them all.
         let by_id = if id.is_some() {
             "AND cmd.id = :id"
@@ -1556,6 +1562,16 @@ impl Index {
         // A dense page need only touch the executions beside the cursor. The
         // outer query still applies every predicate, including recording scope.
         let read = |from: &str, by_text: &str, probe: bool| -> Result<Vec<CommandRow>, Error> {
+            // For a bounded set of candidates, check membership by key. Driving a
+            // sparse text search from the allowed places can scan every execution
+            // in the scope even when just one line matches.
+            let filter = if !only_allowed {
+                ""
+            } else if probe || id.is_some() || by_text == MATCH_BY_LINE {
+                "AND EXISTS (SELECT 1 FROM temp.allowed a WHERE a.key = p.key)"
+            } else {
+                "AND cmd.place IN (SELECT id FROM places WHERE key IN (SELECT key FROM temp.allowed))"
+            };
             let sql = format!(
                 "SELECT p.key, cmd.start_ns, cmd.end_ns, cl.text, cmd.exit, cd.path, cmd.method,
                     cmd.id, cmd.principal, cmd.pid, cmd.ppid, cs.stdio, cmd.cid, cmd.output_bytes
@@ -1564,7 +1580,7 @@ impl Index {
              LEFT JOIN stdios cs ON cs.id = cmd.stdio
              WHERE TRUE {by_text}
                {by_id}
-               {cursor}
+               {cursor} {bounds}
                {COMMAND_FILTERS}
                {filter}
                {without_runs}
@@ -1611,7 +1627,7 @@ impl Index {
         {
             let source = format!(
                 "(SELECT * FROM executions cmd INDEXED BY executions_start
-              WHERE TRUE {cursor} ORDER BY cmd.start_ns {order}, cmd.id {order} LIMIT {}) cmd",
+              WHERE TRUE {cursor} {bounds} ORDER BY cmd.start_ns {order}, cmd.id {order} LIMIT {}) cmd",
                 limit * 8
             );
             let rows = read(
@@ -1664,7 +1680,7 @@ impl Index {
             // The unary plus keeps the line index out of it: newest first, by time.
             "AND +cmd.line IN (SELECT id FROM temp.lines_hit)"
         } else {
-            "AND cmd.line IN (SELECT id FROM temp.lines_hit)"
+            MATCH_BY_LINE
         }))
     }
 
@@ -3537,6 +3553,37 @@ mod tests {
             .filter_commands_in(&["mine".into()], 20, "", None, &filters)
             .expect("all scoped matches");
         assert_eq!(all_matches.len(), 1);
+
+        // Force the sparse text fallback. Both places have a matching command.
+        let keys = ["mine".into(), "missing".into()];
+        for oldest_first in [true, false] {
+            let rows = idx
+                .ordered_commands(
+                    Some(&keys),
+                    false,
+                    20,
+                    "make",
+                    None,
+                    &filters,
+                    None,
+                    oldest_first,
+                )
+                .unwrap();
+            assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [wanted_id]);
+            let denied = idx
+                .ordered_commands(
+                    Some(&keys),
+                    false,
+                    1,
+                    "make",
+                    Some(&Id::from_u128(100).to_bytes()),
+                    &filters,
+                    None,
+                    oldest_first,
+                )
+                .unwrap();
+            assert!(denied.is_empty());
+        }
     }
 
     #[test]

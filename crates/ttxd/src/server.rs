@@ -484,7 +484,7 @@ impl CommandWatchAccess {
             ..Default::default()
         };
         let page: CommandChangesChildReply =
-            history_child(&self.binary, &self.data, "__watch-commands", request)?;
+            history_child(&self.binary, &self.data, "__watch-commands", &request, None)?;
         if page.resync {
             return Err(Status::failed_precondition(
                 "command cursor expired; resync and start without a cursor",
@@ -616,12 +616,18 @@ impl CommandWatch {
 }
 
 /// Query the sandbox with bounded pipes and keep its spawning thread alive.
+/// Follow-up pages share the original request's deadline.
 fn history_child<T: Message + Default>(
     binary: &Path,
     data: &Path,
     operation: &str,
-    request: ttx_api::v1::SearchChildRequest,
+    request: &ttx_api::v1::SearchChildRequest,
+    deadline: Option<Instant>,
 ) -> Result<T, Status> {
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+    if Instant::now() >= deadline {
+        return Err(Status::deadline_exceeded("the history query took too long"));
+    }
     let encoded = request.encode_to_vec();
     if encoded.len() > HISTORY_INPUT {
         return Err(Status::resource_exhausted(
@@ -678,7 +684,7 @@ fn history_child<T: Message + Default>(
             T::decode(out.as_slice())
                 .map_err(|_| Status::internal("the history reply did not decode"))
         };
-        let result = tokio::time::timeout(Duration::from_secs(5), transfer)
+        let result = tokio::time::timeout_at(deadline.into(), transfer)
             .await
             .unwrap_or_else(|_| Err(Status::deadline_exceeded("the history query took too long")));
         if result.is_err() {
@@ -4330,7 +4336,7 @@ fn by_commands(
             ..Default::default()
         };
         let reply: ttx_api::v1::CommandMatchesReply =
-            history_child(binary, data, "__commands", ask)?;
+            history_child(binary, data, "__commands", &ask, None)?;
         found.extend(reply.matches.into_iter().map(|m| (m.key.clone(), m)));
     }
     let mut not_indexed = 0;

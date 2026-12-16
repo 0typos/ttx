@@ -7,9 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tonic::Status;
 use ttx_api::v1::{
-    CommandFilters, ListStoreCommandsReply, ListStoreCommandsRequest, SearchStoreReply,
-    StoreRecordings,
+    CommandFilters, CommandPageBefore, ListStoreCommandsReply, ListStoreCommandsRequest,
+    SearchChildRequest, SearchStoreReply, StoreCommand, StoreRecordings,
 };
+use ttx_frame::Message;
 use ttx_id::Id;
 use ttx_log::tombstone::{is_tombstoned, no_links};
 use ttx_log::unsearchable::Unsearchable;
@@ -158,6 +159,9 @@ fn retain_kinds(data: &Path, keys: &mut Vec<String>, kinds: &[String]) {
     });
 }
 
+/// Time available to fill a sparse page before returning a continuation.
+const REFILL_BUDGET: Duration = Duration::from_millis(1500);
+
 /// Run one search in the sandboxed child and keep only hits it may show.
 pub(super) fn search_child(
     binary: &Path,
@@ -232,18 +236,23 @@ pub(super) fn search_child(
         .map(|filters| recording_filter(data, filters));
     let mut checked = HashMap::new();
     let mut unsearchable = Unsearchables::default();
-    let started = Instant::now();
+    let refill_until = Instant::now() + REFILL_BUDGET;
     // The page before, where it held nothing to show: what the caller gets if the
     // search cannot go on from it.
     let mut reached = None;
     loop {
         let paging = !request.search_cursor.is_empty() || oldest_first;
         let before = checked.len();
-        let mut reply: SearchStoreReply =
-            match history_child(binary, data, "__search", request.clone()) {
-                Ok(reply) => reply,
-                Err(error) => return reached.ok_or(error),
-            };
+        let mut reply: SearchStoreReply = match history_child(
+            binary,
+            data,
+            "__search",
+            &request,
+            reached.is_some().then_some(refill_until),
+        ) {
+            Ok(reply) => reply,
+            Err(error) => return reached.ok_or(error),
+        };
         if filtered && !reply.filters_applied {
             return Err(Status::failed_precondition(
                 "update ttx to apply output search metadata filters",
@@ -269,10 +278,8 @@ pub(super) fn search_child(
 
         // A page none of whose hits may be shown is not handed back empty while there is
         // time to look further: a caller would ask again for each such page. The time
-        // is short of what a caller waits, with a last child still to run.
-        if !reply.hits.is_empty()
-            || reply.next_cursor.is_empty()
-            || started.elapsed() > Duration::from_millis(1500)
+        // is shared by all follow-up workers.
+        if !reply.hits.is_empty() || reply.next_cursor.is_empty() || Instant::now() >= refill_until
         {
             return Ok(reply);
         }
@@ -330,14 +337,16 @@ pub(super) fn commands_child(
         }
         filters.validate().map_err(Status::invalid_argument)?;
     }
+    let refill_until = Instant::now() + REFILL_BUDGET;
     let window = (req.started_since_unix_ns, req.started_before_unix_ns);
     let windowed = window != (None, None);
     let keys = scope.query_keys(data, req.recording.clone(), req.filters.as_ref())?;
     let limit = req.limit.clamp(1, 250);
-    let child_request = |keys: Vec<String>, all: bool| ttx_api::v1::SearchChildRequest {
-        keys,
-        all,
-        terminals_only: all && req.terminals_only,
+    let excludes_runs = req
+        .filters
+        .as_ref()
+        .is_some_and(|f| !f.kinds.is_empty() && !f.kinds.iter().any(|kind| kind == "pipes"));
+    let mut request = SearchChildRequest {
         limit,
         query: req.query.clone(),
         command_id: req.command_id.clone(),
@@ -346,6 +355,7 @@ pub(super) fn commands_child(
         oldest_first: req.oldest_first,
         ..Default::default()
     };
+
     // A caller that may read every recording, asking of them all: the worker reads the
     // index without a list, which would name the whole store and take a walk of it to
     // make. What it returns is still checked against the store below. An older worker
@@ -354,34 +364,29 @@ pub(super) fn commands_child(
     let everything = keys.is_none()
         && !windowed
         && !req.recordings_only
-        && req.filters.as_ref().is_none_or(|f| !f.on_recordings())
         && data.join("index/index.sqlite").is_file();
+    request.all = everything;
+    request.terminals_only = everything && (req.terminals_only || excludes_runs);
     let unlisted = everything
         .then(|| {
-            history_child::<ListStoreCommandsReply>(
-                binary,
-                data,
-                "__commands",
-                child_request(Vec::new(), true),
-            )
+            history_child::<ListStoreCommandsReply>(binary, data, "__commands", &request, None)
         })
         .transpose()?
         .filter(|reply| reply.all_applied);
-    // A listing of recordings checks the few it keeps, not every one it could have kept.
+    if let Some(reply) = unlisted {
+        return command_pages(binary, data, req, request, Some(reply), refill_until);
+    }
+
+    // Restrict the worker to the authorized scope before inspecting candidates.
+    request.all = false;
+    request.terminals_only = false;
     let every = keys.is_none();
-    let mut keys = match &unlisted {
-        Some(_) => Vec::new(),
-        None => keys.unwrap_or_else(|| recording_keys(data, !req.recordings_only && !windowed)),
-    };
+    let mut keys = keys.unwrap_or_else(|| recording_keys(data, !req.recordings_only && !windowed));
     if req.terminals_only && req.recording.is_none() {
         keys.retain(|key| !key.starts_with("runs/"));
     }
     if windowed {
         retain_window(data, &mut keys, window, !req.recordings_only);
-    }
-    if let Some(filters) = req.filters.as_ref().filter(|f| f.on_recordings()) {
-        let matches = recording_filter(data, filters);
-        keys.retain(|key| matches(key));
     }
     if req.recordings_only {
         let recordings = list_recordings(
@@ -398,8 +403,9 @@ pub(super) fn commands_child(
             ..Default::default()
         });
     }
-    let listed = unlisted.is_none();
-    if listed && keys.is_empty() {
+    request.keys = keys;
+    narrow_command_keys(data, &mut request, super::HISTORY_INPUT);
+    if request.keys.is_empty() {
         return Ok(ListStoreCommandsReply {
             filters_applied: req.filters.is_some() || windowed,
             page_applied: req.page_before.is_some(),
@@ -407,71 +413,148 @@ pub(super) fn commands_child(
             ..Default::default()
         });
     }
-    let mut reply = match unlisted {
-        Some(reply) => reply,
-        None => history_child(
-            binary,
-            data,
-            "__commands",
-            child_request(keys.clone(), false),
-        )?,
-    };
-    if req.filters.is_some() && !reply.filters_applied {
-        return Err(Status::failed_precondition(
-            "update ttx to apply command metadata filters",
-        ));
+    command_pages(binary, data, req, request, None, refill_until)
+}
+
+/// Narrow an authorized list before sending it to the worker. A single
+/// recording can be ruled out here without starting the worker at all.
+fn narrow_command_keys(data: &Path, request: &mut SearchChildRequest, max_input: usize) {
+    if let Some(filters) = request.filters.as_ref().filter(|f| f.on_recordings()) {
+        retain_kinds(data, &mut request.keys, &filters.kinds);
+
+        // An age or size filter may be what makes a very large scope fit.
+        // Leave space for a continuation cursor and the larger page limit.
+        if request.keys.len() == 1 || request.encoded_len() + 32 > max_input {
+            let matches = recording_filter(data, filters);
+            request.keys.retain(|key| matches(key));
+        }
     }
-    if req.oldest_first != reply.oldest_first {
-        return Err(Status::failed_precondition(
-            "update ttx to list oldest commands first",
-        ));
-    }
-    if req.page_before.is_some() && !reply.page_applied {
-        return Err(Status::failed_precondition(
-            "update ttx to page command listings",
-        ));
-    }
-    let keys: std::collections::HashSet<_> = keys.into_iter().collect();
-    reply.commands.retain(|row| {
-        row.id.len() == 16
-            && i64::try_from(row.start_ns).is_ok()
-            && req.command_id.as_ref().is_none_or(|id| *id == row.id)
-            && (!listed || keys.contains(&row.recording))
-            && !(req.terminals_only
-                && req.recording.is_none()
-                && row.recording.starts_with("runs/"))
-            && req.page_before.as_ref().is_none_or(|page| {
-                if req.oldest_first {
-                    (row.start_ns, &row.id) > (page.start_ns, &page.id)
-                } else {
-                    (row.start_ns, &row.id) < (page.start_ns, &page.id)
-                }
-            })
-    });
-    // Advance over a recording that expired after the worker took its scoped snapshot.
-    let next_page_before = reply
-        .commands
-        .last()
-        .filter(|_| req.command_id.is_none() && reply.commands.len() == limit as usize)
-        .map(|row| ttx_api::v1::CommandPageBefore {
+}
+
+/// Read through rejected candidates in index order. A recording may have thousands
+/// of commands and require opening a pack to measure, so cache the result across pages.
+fn command_pages(
+    binary: &Path,
+    data: &Path,
+    req: &ListStoreCommandsRequest,
+    mut request: SearchChildRequest,
+    mut first: Option<ListStoreCommandsReply>,
+    refill_until: Instant,
+) -> Result<ListStoreCommandsReply, Status> {
+    let limit = request.limit as usize;
+    let keys: HashSet<_> = request.keys.iter().collect();
+    let matches = req
+        .filters
+        .as_ref()
+        .filter(|f| f.on_recordings() && request.keys.len() != 1)
+        .map(|filters| recording_filter(data, filters));
+    let mut checked = HashMap::new();
+    let mut unsearchable = Unsearchables::default();
+    let mut commands = Vec::with_capacity(limit);
+    let next_page_before = loop {
+        let continuing = request.page_before != req.page_before;
+        let mut reply = match first.take() {
+            Some(reply) => reply,
+            None => match history_child(
+                binary,
+                data,
+                "__commands",
+                &request,
+                continuing.then_some(refill_until),
+            ) {
+                Ok(reply) => reply,
+                // Keep the last completed page. Retrying begins at the failed page.
+                Err(_) if continuing => break request.page_before,
+                Err(error) => return Err(error),
+            },
+        };
+        if request.all && !reply.all_applied {
+            return Err(Status::failed_precondition(
+                "update ttx to list all commands",
+            ));
+        }
+        if req.filters.is_some() && !reply.filters_applied {
+            return Err(Status::failed_precondition(
+                "update ttx to apply command metadata filters",
+            ));
+        }
+        if req.oldest_first != reply.oldest_first {
+            return Err(Status::failed_precondition(
+                "update ttx to list oldest commands first",
+            ));
+        }
+        if request.page_before.is_some() && !reply.page_applied {
+            return Err(Status::failed_precondition(
+                "update ttx to page command listings",
+            ));
+        }
+        reply.commands.retain(|row| {
+            row.id.len() == 16
+                && i64::try_from(row.start_ns).is_ok()
+                && req.command_id.as_ref().is_none_or(|id| *id == row.id)
+                && (request.all || keys.contains(&row.recording))
+                && !(req.terminals_only
+                    && req.recording.is_none()
+                    && row.recording.starts_with("runs/"))
+                && request.page_before.as_ref().is_none_or(|page| {
+                    if req.oldest_first {
+                        (row.start_ns, &row.id) > (page.start_ns, &page.id)
+                    } else {
+                        (row.start_ns, &row.id) < (page.start_ns, &page.id)
+                    }
+                })
+        });
+
+        // Advance past expired and rejected rows, but never past an unconsumed
+        // match when the response fills in the middle of a worker page.
+        let position = |row: &StoreCommand| CommandPageBefore {
             start_ns: row.start_ns,
             id: row.id.clone(),
-        });
-    let mut unsearchable = Unsearchables::default();
-    reply.commands.retain(|row| {
-        RecordingKey::parse(&row.recording)
-            .is_some_and(|key| recording_available(data, &key.dir(data)))
-            && !unsearchable.hides_command(data, row)
-    });
+        };
+        let next = reply
+            .commands
+            .last()
+            .filter(|_| req.command_id.is_none() && reply.commands.len() >= request.limit as usize)
+            .map(position);
+        let take = limit - commands.len();
+        let mut rows = reply.commands.into_iter();
+        commands.extend(
+            rows.by_ref()
+                .filter(|row| {
+                    RecordingKey::parse(&row.recording)
+                        .is_some_and(|key| recording_available(data, &key.dir(data)))
+                        && !unsearchable.hides_command(data, row)
+                        && matches.as_ref().is_none_or(|matches| {
+                            *checked
+                                .entry(row.recording.clone())
+                                .or_insert_with(|| matches(&row.recording))
+                        })
+                })
+                .take(take),
+        );
+        if req.command_id.is_none() && !rows.as_slice().is_empty() {
+            break commands.last().map(position);
+        }
+        if commands.len() == limit || next.is_none() {
+            break next;
+        }
+        if matches.is_none() || Instant::now() >= refill_until {
+            break next;
+        }
+        request.page_before = next;
+        request.limit = 250;
+    };
     if req.command_id.is_none() {
-        for row in &mut reply.commands {
+        for row in &mut commands {
             row.output = None;
         }
     }
     Ok(ListStoreCommandsReply {
-        commands: reply.commands,
+        commands,
         recordings: None,
-        filters_applied: req.filters.is_some() || windowed,
+        filters_applied: req.filters.is_some()
+            || req.started_since_unix_ns.is_some()
+            || req.started_before_unix_ns.is_some(),
         page_applied: req.page_before.is_some(),
         next_page_before,
         oldest_first: req.oldest_first,
@@ -524,7 +607,7 @@ fn list_recordings(
             limit: u32::from(presence),
             ..Default::default()
         };
-        history_child::<ListStoreCommandsReply>(binary, data, "__commands", request)
+        history_child::<ListStoreCommandsReply>(binary, data, "__commands", &request, None)
             .inspect_err(|status| {
                 if let Some(message) = count_failure_message(status) {
                     eprintln!("ttxd: counting commands: {message}");
@@ -970,10 +1053,8 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    use ttx_api::v1::{
-        CommandPageBefore, RecordingFacts, SearchChildRequest, StoreCommand, StoreHit,
-    };
-    use ttx_frame::{Message, v1, v1::frame::Body};
+    use ttx_api::v1::{RecordingFacts, StoreHit};
+    use ttx_frame::{v1, v1::frame::Body};
 
     fn write_segment(dir: &Path, id: Id, body: Body) {
         let path = dir.join(format!("{id}.seg"));
@@ -1307,6 +1388,32 @@ exec /bin/cat "$index/reply-next"
             search("query".into(), invalid).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
+    }
+
+    #[test]
+    fn oversized_scopes_can_still_fit_after_recording_filters() {
+        let store = tempfile::tempdir().unwrap();
+        let data = store.path();
+        let small = format!("runs/1000/{}", Id::from_u128(1));
+        let large = format!("runs/1000/{}", Id::from_u128(2));
+        for (key, bytes) in [(&small, 9), (&large, 10)] {
+            std::fs::create_dir_all(data.join(key)).unwrap();
+            std::fs::write(data.join(key).join("one.out"), vec![0; bytes]).unwrap();
+        }
+        let mut request = SearchChildRequest {
+            keys: vec![small.clone(), large],
+            filters: Some(CommandFilters {
+                smaller_than_bytes: Some(10),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        narrow_command_keys(data, &mut request, super::super::HISTORY_INPUT);
+        assert_eq!(request.keys.len(), 2);
+        let budget = request.encoded_len() - 1;
+        narrow_command_keys(data, &mut request, budget);
+        assert_eq!(request.keys, [small]);
+        assert!(request.encoded_len() <= budget && !request.all);
     }
 
     #[test]
@@ -1890,6 +1997,95 @@ exec /bin/cat "$index/reply-next"
                     id: vec![1; 16],
                 })
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "runs the production history sandbox inside a disposable user namespace"]
+    fn sandboxed_command_filters_resume_inside_a_page_in_both_directions() {
+        with_history_runtime(|| {
+            let store = tempfile::tempdir().unwrap();
+            let data = store.path();
+            let labels = Mutex::new(Labels::load(data));
+            let run = format!("runs/1000/{}", Id::from_u128(1));
+            let large = format!("runs/1000/{}", Id::from_u128(2));
+            let shell = format!("owned/1000/{}", Id::from_u128(3));
+            for (key, size) in [(&run, 9), (&large, 10), (&shell, 9)] {
+                let dir = data.join(key);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("one.out"), vec![0; size]).unwrap();
+            }
+            let filters = CommandFilters {
+                kinds: vec!["pipes".into()],
+                smaller_than_bytes: Some(10),
+                ..Default::default()
+            };
+            for oldest_first in [false, true] {
+                // All rows share a timestamp. The id is the only way to advance.
+                let row = |key: &str, n: u8| StoreCommand {
+                    recording: key.into(),
+                    id: vec![if oldest_first { n } else { 10 - n }; 16],
+                    start_ns: 42,
+                    ..Default::default()
+                };
+                let cursor = |n| CommandPageBefore {
+                    start_ns: 42,
+                    id: row(&run, n).id,
+                };
+                let mut request = SearchChildRequest {
+                    all: true,
+                    query: "match".into(),
+                    limit: 2,
+                    filters: Some(filters.clone()),
+                    oldest_first,
+                    ..Default::default()
+                };
+                let mut reply = ListStoreCommandsReply {
+                    commands: vec![row(&shell, 1), row(&large, 2)],
+                    filters_applied: true,
+                    all_applied: true,
+                    oldest_first,
+                    ..Default::default()
+                };
+                let worker = history_worker(data, "__commands", &request, &reply);
+                std::fs::write(data.join("index/index.sqlite"), []).unwrap();
+                let query = || {
+                    commands_child(
+                        &worker,
+                        data,
+                        HistoryScope::All,
+                        &ListStoreCommandsRequest {
+                            query: "match".into(),
+                            limit: 2,
+                            filters: Some(filters.clone()),
+                            oldest_first,
+                            ..Default::default()
+                        },
+                        &labels,
+                    )
+                    .unwrap()
+                };
+                if !oldest_first {
+                    // With no second reply available, preserve a partial page.
+                    let mut partial = reply.clone();
+                    partial.commands[0] = row(&run, 1);
+                    history_worker(data, "__commands", &request, &partial);
+                    let listed = query();
+                    assert_eq!(listed.commands, [row(&run, 1)]);
+                    assert_eq!(listed.next_page_before, Some(cursor(2)));
+                    history_worker(data, "__commands", &request, &reply);
+                }
+                request.limit = 250;
+                request.page_before = Some(cursor(2));
+                reply.page_applied = true;
+                reply.commands = vec![row(&run, 2), row(&run, 3), row(&run, 4), row(&run, 5)];
+                std::fs::write(data.join("index/expected-next"), request.encode_to_vec()).unwrap();
+                std::fs::write(data.join("index/reply-next"), reply.encode_to_vec()).unwrap();
+                let listed = query();
+                assert_eq!(listed.commands, [row(&run, 3), row(&run, 4)]);
+                assert_eq!(listed.next_page_before, Some(cursor(4)));
+                assert!(listed.filters_applied && !listed.page_applied);
+            }
         });
     }
 

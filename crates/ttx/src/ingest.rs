@@ -594,7 +594,7 @@ fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
     if detail || request.recording.is_some() || !request.query.is_empty() {
         require_store_selectors(request.recording.clone())?;
     }
-    let mut reply = list_store(request)?;
+    let mut reply = newest_commands(request, list_store)?;
     if json {
         let records = reply
             .commands
@@ -666,6 +666,39 @@ fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Recording filters may leave a page short or empty. The CLI promises the
+/// newest matches, so follow the daemon's exclusive cursor until we have them.
+fn newest_commands(
+    mut request: ListStoreCommandsRequest,
+    mut list: impl FnMut(ListStoreCommandsRequest) -> anyhow::Result<ListStoreCommandsReply>,
+) -> anyhow::Result<ListStoreCommandsReply> {
+    let mut reply = list(request.clone())?;
+    if request.command_id.is_some() || !request.filters.as_ref().is_some_and(|f| f.on_recordings())
+    {
+        return Ok(reply);
+    }
+    let limit = request.limit as usize;
+    while reply.commands.len() < limit {
+        let Some(next) = reply.next_page_before.take() else {
+            break;
+        };
+        anyhow::ensure!(
+            request
+                .page_before
+                .as_ref()
+                .is_none_or(|prev| (next.start_ns, &next.id) < (prev.start_ns, &prev.id)),
+            "command history cursor did not advance"
+        );
+        request.page_before = Some(next);
+        request.limit = (limit - reply.commands.len()) as u32;
+        let page = list(request.clone())?;
+        anyhow::ensure!(page.page_applied, "update ttxd to page command listings");
+        reply.commands.extend(page.commands);
+        reply.next_page_before = page.next_page_before;
+    }
+    Ok(reply)
 }
 
 /// Old daemons can silently ignore selectors. The recording-list reply
@@ -2045,6 +2078,50 @@ mod tests {
                 "{option:?}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn newest_commands_continues_across_empty_pages_and_rejects_a_stuck_cursor() {
+        use ttx_api::v1::{CommandPageBefore, StoreCommand};
+        let request = ListStoreCommandsRequest {
+            limit: 2,
+            filters: Some(ttx_api::v1::CommandFilters {
+                kinds: vec!["pipes".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let page = |n| ListStoreCommandsReply {
+            commands: if n == 2 {
+                vec![]
+            } else {
+                vec![StoreCommand {
+                    id: vec![n; 16],
+                    ..Default::default()
+                }]
+            },
+            next_page_before: Some(CommandPageBefore {
+                start_ns: 4,
+                id: vec![n; 16],
+            }),
+            page_applied: true,
+            ..Default::default()
+        };
+        let mut n = 3;
+        let rows = newest_commands(request.clone(), |req| {
+            assert_eq!(req.limit, if n == 3 { 2 } else { 1 });
+            assert_eq!(
+                req.page_before.map(|p| p.id),
+                (n != 3).then(|| vec![n + 1; 16])
+            );
+            let result = page(n);
+            n -= 1;
+            Ok(result)
+        })
+        .unwrap();
+        assert_eq!(rows.commands[0].id, vec![3; 16]);
+        assert_eq!(rows.commands[1].id, vec![1; 16]);
+        assert!(newest_commands(request, |_| Ok(page(2))).is_err());
     }
 
     #[test]
