@@ -149,10 +149,18 @@ shorter blob contains `TTX2`, CRC-32C of its ID list, the number of IDs,
 the IDs and all the original 24-byte record headers. Integers in the
 manifest are little-endian u32. Concatenating payloads before splitting
 allows reuse across different write boundaries. Payloads below 32 B stay
-inline. From 256 B onward a line whose CRC-32C is divisible by 16 closes
-a chunk. The maximum is 4 KiB. A transient map compares actual bytes.
-Each distinct chunk gets a pack-local ID and is stored raw or as a
-level-3 Zstandard frame, whichever is shorter.
+inline. From 256 B onward a complete line whose CRC-32C is divisible
+by 16 closes a chunk. If none qualifies within 4 KiB, a rolling Gear
+fingerprint chooses the first cut at or beyond 256 B whose low ten bits
+are zero, with a hard stop at 4 KiB. Inserting bytes into a long line or
+binary stream can then affect just the nearby chunks. The fingerprint
+only chooses boundaries. Sharing always requires identical bytes.
+
+A temporary dictionary assigns pack-local IDs. It flushes after 64 MiB
+of distinct payload or 262,144 entries, before admitting another distinct
+chunk. A chunk can recur in a later window with a new ID. Each chunk is
+stored raw or as a level-3 Zstandard frame, whichever is shorter. Readers
+need only the stored IDs, so existing version 2 files remain compatible.
 
 A reader resolves only the destination requested in one SQLite snapshot,
 reassembles the original bytes and checks the original CRC. The index
@@ -165,18 +173,31 @@ prototype, removing a baseline while forbidding database growth failed
 every time. Independent chunks removed that dependency. A rollback journal
 can still require free space.
 
-A single lower-priority worker copies a snapshot into memory and prepares
-a candidate outside the daemon writer lock. File size and live record bytes
-are each bounded at 64 MiB. The snapshot, dictionary, rebuilt database and
-decoding buffers coexist during parts of a rewrite, so the bound on input
-is smaller than peak memory use. Only candidates saving at least 16 KiB
-and 5% of the original file qualify. The worker compares every field and
-reconstructed record, checks space and tries the writer lock. It rejects a
-changed inode, timestamp, length or SQLite data version. SQLite backup
-commits in place through the rollback journal. An open reader follows later
-deletions. A busy reader can defer the commit. A slow disk can prolong the
-lock even with a zero busy timeout. Raw late arrivals never increase the
-amount of linked data a downgrade must reconstruct.
+A single lower-priority worker reads in primary-key order. It closes
+the cursor after 512 destinations or reaching 2 MiB, finishing the last
+row. It encodes and compares batches outside the daemon writer lock.
+Each pass checks SQLite's data version on the same open connection
+between batches. Any intervening write invalidates the attempt.
+
+The source file and total live records are each limited to 256 MiB.
+Individual live records for one destination must fit in 64 MiB. SQLite
+caps the in-memory replacement at 128 MiB. No plaintext scratch copy
+is written. The candidate, dictionary, batch and decoding buffers can
+coexist, so these limits are independent of peak process memory.
+
+Only candidates saving at least 16 KiB and 5% of the original file
+qualify. The worker compares every field and reconstructed record, checks
+space and tries the writer lock. It rejects a changed inode, timestamp,
+length or SQLite data version. SQLite backup commits the whole pack in
+place through the rollback journal. An open reader follows later deletions.
+A busy reader can defer the commit. A slow disk can prolong the lock even
+with a zero busy timeout.
+
+A downgrade verifies only linked rows, so later raw arrivals can grow
+the pack beyond the source budget without blocking restore. Above 16 MiB
+or 65,536 linked rows the worker decodes them again in batches inside
+the transaction. This costs additional writer time, especially on restore.
+All rows revert to raw and the content table disappears in the same commit.
 
 ### Release measurements on 2026-12-16
 
@@ -195,6 +216,51 @@ both, measured over 500 lookups per trial. These timings exclude network,
 search and browser rendering. The tmpfs test measures uncompressed
 allocation and does not model persistent disk latency. A separate daemon
 round trip checked all 500 outputs and metadata after downgrade.
+
+### Rolling boundaries and larger packs, 2026-12-16
+
+The release comparison used 100 seeds and a single 66 B insertion after
+row 512 of a 4,096-row, 264 KiB listing. Median payload reuse stayed at
+99.3% with line endings. Replacing line endings with spaces raised the
+cost of fixed cuts. The new fallback reused 98.2% of the second flattened
+output versus 12.1% before, at a median of 116.5 references versus 67.
+These percentages count the bytes shared between outputs before compression.
+
+Five larger synthetic packs each held 552 flattened listings, with ten
+size edits and an insertion at a varying position per listing. Medians
+from the same release binary on the test host follow.
+
+| Allocation measurement | Before | After | Prepare | Publish | Restore commit |
+|---|---:|---:|---:|---:|---:|
+| tmpfs, allocated blocks | 142.80 MiB | 2.80 MiB | 550 ms | 16.5 ms | 355 ms |
+| Btrfs with compression, compsize | 17.85 MiB | 2.52 MiB | 524 ms | 41.3 ms | 459 ms |
+
+On Btrfs the median per-pack 95th percentile for 500 warm reads fell
+from 0.57 ms to 0.33 ms. A separate read-only preview of the four
+previously oversized packs on this host estimated 402.4 MiB to 204.9 MiB
+in SQLite file lengths. The preview process peaked at 128 MiB resident.
+Actual reclaimed blocks on those four packs are unknown.
+
+An isolated daemon on the same host compacted 714 MiB of synthetic packs
+and restored them. All 2,760 outputs and their metadata matched the
+original digest. The CLI alternated newest and oldest first against an
+indexed 2,304-line shell recording, checking direction and all 50 hits
+each time. Timing included process startup through the first matching
+line of streamed output. The last overlapping query was excluded.
+
+| Warm search | Samples | Median | p95 | Slowest |
+|---|---:|---:|---:|---:|
+| Isolated daemon, idle | 100 | 20.4 ms | 22.4 ms | 24.2 ms |
+| Same daemon, applying | 209 | 22.1 ms | 24.8 ms | 29.1 ms |
+| Same daemon, restoring | 204 | 23.1 ms | 25.2 ms | 31.0 ms |
+| Live index, idle | 100 | 46.3 ms | 57.9 ms | 68.3 ms |
+| Live index, another daemon applying on the same disk | 60 | 47.0 ms | 54.1 ms | 65.7 ms |
+
+The live-index comparison used a fixed 17-minute window and read-only
+searches. Only the isolated daemon applied compaction. Warm indexed
+search stayed under 100 ms in these trials. Cold reads, rare queries,
+replay of the pack being committed and other maintenance waiting for
+the writer lock can take longer.
 
 ## Expired output packs
 

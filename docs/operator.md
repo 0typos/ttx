@@ -593,7 +593,7 @@ Larger text limits retain more searchable history after raw data expires.
 The SQLite search index stores each identical rendered text chunk once,
 with a reference for every occurrence. The raw recording segments and
 derived-text archive are uncompressed unless `retention.compress` is set.
-There is no raw-output deduplication yet.
+Finished pipe output can also share identical chunks on request.
 
 ### Compact saved command output
 
@@ -612,19 +612,23 @@ history and retention charges stay the same. The savings shown are
 reductions in pack file lengths. Filesystem compression, block allocation
 and snapshots can change how much free space actually returns.
 
-Only one job runs at a time. A pack must have been idle for an hour and
-fit the [rewrite budget](storage-design.md#manual-output-compaction).
-Apply checks eligibility again, so the final totals can differ. The free
-space estimate includes a 256 MiB capture reserve. Stop the command or use
-the dashboard stop button to finish after the current pack. Completed packs
-stay committed. Retry busy or changed packs later. A pack over the size
-budget remains readable in its existing format.
+Only one job runs at a time. A pack must have been idle for an hour.
+The worker reads large packs in batches. The [rewrite limits](storage-design.md#manual-output-compaction)
+are 256 MiB each for the pack file and live output, 64 MiB per destination
+and 128 MiB for the replacement file. Apply checks eligibility again, so
+the final totals can differ. The free space estimate includes a 256 MiB
+capture reserve. Stop the command or use the dashboard stop button to
+finish after the current pack. Completed packs stay committed. Retry busy
+or changed packs later. A pack over the size budget remains readable in
+its existing format.
 
 **Before downgrading** to an earlier ttx or ttxd, run
 `ttx store compact --restore` to estimate the required space and
 `ttx store compact --restore --yes` to expand the shared records. Do this
 for each affected UID on the newer daemon. Resolve failures and deferred
 packs, then verify another restore preview reports zero eligible packs.
+Use this version or newer to restore packs with over 64 MiB of linked
+output. Large restores can delay other store maintenance during commit.
 Older clients cannot reconstruct shared records and older daemons refuse
 version 2 packs. Installing the new binaries alone never converts a pack.
 

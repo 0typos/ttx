@@ -387,12 +387,17 @@ pub fn compact_expired(path: &Path) -> io::Result<bool> {
     if !meta.is_file() || meta.nlink() != 1 || !COMPACT_BYTES.contains(&meta.len()) {
         return Ok(false);
     }
-    compact(path, meta.len()).map_err(|e| match e.sqlite_error_code() {
+    compact(path, meta.len()).map_err(maintenance_error)
+}
+
+/// A busy pack is safe to retry during either form of maintenance.
+fn maintenance_error(e: rusqlite::Error) -> io::Error {
+    match e.sqlite_error_code() {
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
             io::Error::new(io::ErrorKind::WouldBlock, e)
         }
         _ => other(e),
-    })
+    }
 }
 
 /// Reject unrelated files and extra schema objects before any maintenance.

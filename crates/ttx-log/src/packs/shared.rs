@@ -18,7 +18,7 @@ const MAGIC: &[u8; 4] = b"TTX2";
 const MAX_CHUNK: usize = 4096;
 const MIN_CHUNK: usize = 256;
 const PREFIX: usize = 12;
-const MAX_RECORDS: usize = 64 << 20;
+pub(super) const MAX_RECORDS: usize = 64 << 20;
 
 /// Version 1 never needs a lookup to unlink a raw row.
 pub(super) fn enabled(db: &Connection) -> io::Result<bool> {
@@ -171,11 +171,15 @@ pub(super) fn release(db: &Connection, predicate: &str, keys: &[&dyn ToSql]) -> 
 /// Deduplicate by byte equality. Hashes and the original bytes live only
 /// during preparation, never in a global or persistent catalogue.
 #[derive(Default)]
-pub(super) struct Dictionary(HashMap<Vec<u8>, (u32, u32)>);
+pub(super) struct Dictionary {
+    chunks: HashMap<Vec<u8>, (u32, u32)>,
+    bytes: usize,
+    last_id: u32,
+}
 
 impl Dictionary {
     /// Separate bytes from their recording metadata before finding boundaries.
-    pub(super) fn encode(&mut self, raw: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    pub(super) fn encode(&mut self, db: &Connection, raw: &[u8]) -> io::Result<Option<Vec<u8>>> {
         if raw.len() < HEADER + 32 || raw.len() > MAX_RECORDS {
             return Ok(None);
         }
@@ -199,13 +203,19 @@ impl Dictionary {
         while !payload.is_empty() {
             let n = boundary(payload);
             let chunk = &payload[..n];
-            let id = if let Some((id, refs)) = self.0.get_mut(chunk) {
+            let id = if let Some((id, refs)) = self.chunks.get_mut(chunk) {
                 *refs += 1;
                 *id
             } else {
-                let id = self.0.len() as u32 + 1;
-                self.0.insert(chunk.to_vec(), (id, 1));
-                id
+                // Close this window before adding a new chunk. Old links remain
+                // valid and later windows never reuse their IDs.
+                if self.bytes >= 64 << 20 || self.chunks.len() >= 262_144 {
+                    self.store(db)?;
+                }
+                self.last_id = self.last_id.checked_add(1).ok_or_else(damaged)?;
+                self.bytes += chunk.len();
+                self.chunks.insert(chunk.to_vec(), (self.last_id, 1));
+                self.last_id
             };
             blob.extend_from_slice(&id.to_le_bytes());
             payload = &payload[n..];
@@ -220,8 +230,9 @@ impl Dictionary {
     }
 
     /// Write in ID order to keep the new B-tree dense.
-    pub(super) fn store(self, db: &Connection) -> io::Result<()> {
-        let mut chunks: Vec<_> = self.0.into_iter().collect();
+    pub(super) fn store(&mut self, db: &Connection) -> io::Result<()> {
+        let mut chunks: Vec<_> = self.chunks.drain().collect();
+        self.bytes = 0;
         chunks.sort_unstable_by_key(|(_, (id, _))| *id);
         let mut encoder = zstd::bulk::Compressor::new(3)?;
         let mut insert = db
@@ -242,15 +253,42 @@ impl Dictionary {
     }
 }
 
-/// Prefer stable line boundaries roughly a KiB apart. A long line or
-/// binary stream is split at 4 KiB so a single piece is always bounded.
+/// Fixed Gear weights. Use the high bits of a deterministic generator
+/// so adjacent bytes do not share its short low-bit cycles.
+const GEAR: [u64; 256] = {
+    let mut table = [0; 256];
+    let mut state = 0x6f54_d1a2_u64;
+    let mut i = 0;
+    while i < table.len() {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        table[i] = state.rotate_left(32);
+        i += 1;
+    }
+    table
+};
+
+/// Prefer stable line endings. Without one, Gear's low ten bits depend
+/// only on the last ten bytes, so an insertion need not shift every cut.
+/// Neither fingerprint is used to decide byte equality.
 fn boundary(bytes: &[u8]) -> usize {
     let limit = bytes.len().min(MAX_CHUNK);
+    if limit <= MIN_CHUNK {
+        return limit;
+    }
     let mut end = 0;
     for line in bytes[..limit].split_inclusive(|&b| b == b'\n') {
         end += line.len();
-        if end >= MIN_CHUNK && crc32c(line).is_multiple_of(16) {
+        if end >= MIN_CHUNK && line.ends_with(b"\n") && crc32c(line).is_multiple_of(16) {
             return end;
+        }
+    }
+    let mut fingerprint = 0_u64;
+    for (i, &byte) in bytes[..limit].iter().enumerate() {
+        fingerprint = fingerprint
+            .wrapping_mul(2)
+            .wrapping_add(GEAR[usize::from(byte)]);
+        if i + 1 >= MIN_CHUNK && fingerprint.is_multiple_of(1024) {
+            return i + 1;
         }
     }
     limit

@@ -88,8 +88,15 @@ fn obsolete_rewrite_and_busy_reader_cannot_replace_the_pack() {
     assert_eq!(piped::find(&b, 2, 1), Found::None);
     let change = rewrite(&path, false);
     let db = writer(&path).unwrap();
-    db.execute_batch("BEGIN; SELECT run FROM output").unwrap();
-    assert!(change.commit().is_err());
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let blocked = Rewrite::prepare(&path, false, false).err().unwrap();
+    assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+    db.execute_batch("ROLLBACK; BEGIN; SELECT run FROM output")
+        .unwrap();
+    assert_eq!(
+        change.commit().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
     db.execute_batch("ROLLBACK").unwrap();
     assert_eq!(piped::find(&a, 1, 0), Found::Piped(piped::decode(&raw)));
     assert!(Rewrite::prepare(&path, true, true).unwrap().is_none());
@@ -260,4 +267,118 @@ fn data_version_catches_a_same_size_change_with_the_same_timestamp() {
         piped::find(&a, 3, 0),
         Found::Piped(piped::decode(&records("more")))
     );
+}
+
+#[test]
+fn inserted_bytes_resynchronize_in_long_lines_and_binary_output() {
+    for binary in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let run = run_at(root.path(), 1, 1);
+        let (path, id) = place(&run).unwrap();
+        let db = writer(&path).unwrap();
+        let mut state = 42_u64;
+        let mut data = vec![0; 256 * 1024];
+        for byte in &mut data {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let next = state.to_be_bytes()[0];
+            *byte = if binary { next } else { b' ' + next % 95 };
+        }
+        for cid in 1..=2 {
+            if cid == 2 {
+                data.splice(1024..1024, *b"inserted");
+            }
+            let mut raw = Vec::new();
+            piped::encode_into(&mut raw, cid, 0, piped::Kind::Data, &data);
+            insert(&db, &id, cid, 0, cid, &raw).unwrap();
+        }
+        rewrite(&path, false).commit().unwrap();
+        let shared: i64 = db
+            .query_row("SELECT sum(bytes) FROM content WHERE refs=2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            shared > data.len() as i64 * 9 / 10,
+            "{shared} shared, binary={binary}"
+        );
+        remove(&run, Some(1)).unwrap();
+        let Found::Piped(saved) = piped::find(&run, 2, 0) else {
+            panic!("surviving output unreadable");
+        };
+        assert_eq!(saved.records[0].data, data);
+    }
+}
+
+#[test]
+fn pagination_preserves_both_slots_across_signed_keys_and_expired_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let run = run_at(root.path(), 1, 1);
+    let (path, id) = place(&run).unwrap();
+    let mut db = writer(&path).unwrap();
+    let tx = db.transaction().unwrap();
+    let raw = records(&"entry\n".repeat(100));
+    for cid in -257_i64..257 {
+        for slot in 0..=1 {
+            insert(&tx, &id, cid as u64, slot, 1, &raw).unwrap();
+        }
+    }
+    tx.execute("UPDATE output SET records=NULL WHERE cid=-1 AND slot=1", [])
+        .unwrap();
+    tx.commit().unwrap();
+    let pack = Pack::open(&run).unwrap().unwrap();
+    let before = pack.list().unwrap();
+    for restore in [false, true] {
+        rewrite(&path, restore).commit().unwrap();
+        assert_eq!(pack.list().unwrap(), before);
+        assert_eq!(pack.find(u64::MAX, 1), Found::Expired);
+        for cid in [u64::MAX, 0, 255, 256] {
+            assert_eq!(pack.find(cid, 0), Found::Piped(piped::decode(&raw)));
+        }
+    }
+}
+
+#[test]
+#[ignore = "writes and restores a 65 MiB pack, run in release mode"]
+fn multiple_dictionary_windows_restore_after_late_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let run = run_at(root.path(), 1, 1);
+    let (path, id) = place(&run).unwrap();
+    let mut db = writer(&path).unwrap();
+    let tx = db.transaction().unwrap();
+    let output = |cid: u64| {
+        let mut data = vec![0; 256 * 1024];
+        for (i, block) in data.chunks_mut(128).enumerate() {
+            block[..8].copy_from_slice(&(cid * 2048 + i as u64).to_le_bytes());
+        }
+        let mut raw = Vec::new();
+        piped::encode_into(&mut raw, cid, 0, piped::Kind::Data, &data);
+        raw
+    };
+    for cid in 0..260 {
+        insert(&tx, &id, cid, 0, 1, &output(cid)).unwrap();
+    }
+    tx.commit().unwrap();
+    let preview = Rewrite::prepare(&path, false, false)
+        .unwrap()
+        .unwrap()
+        .sizes();
+    assert!(preview.0 > 64 << 20);
+    assert_eq!(rewrite(&path, false).commit().unwrap(), preview.1);
+    insert(&db, &id, 260, 0, 1, &output(260)).unwrap();
+    remove(&run, Some(1)).unwrap();
+    rewrite(&path, true).commit().unwrap();
+    assert!(!shared::enabled(&db).unwrap());
+    assert_eq!(piped::find(&run, 1, 0), Found::None);
+    for cid in 0..=260 {
+        if cid != 1 {
+            let actual: Vec<u8> = db
+                .query_row(
+                    "SELECT records FROM output WHERE cid=?",
+                    [cid as i64],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(actual, output(cid));
+        }
+    }
 }
