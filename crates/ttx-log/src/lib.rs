@@ -307,7 +307,18 @@ impl Reader {
         self.offset
     }
 
-    fn next_frame(&mut self) -> Option<Result<Vec<u8>, ReadError>> {
+    /// Read the next frame into a reusable buffer. As with the iterator, a
+    /// read error ends the stream. Only a successful read leaves a payload.
+    pub fn next_into(&mut self, payload: &mut Vec<u8>) -> Option<Result<(), ReadError>> {
+        payload.clear();
+        let result = self.read_frame(payload);
+        if matches!(result, Some(Err(_))) {
+            payload.clear();
+        }
+        result
+    }
+
+    fn read_frame(&mut self, payload: &mut Vec<u8>) -> Option<Result<(), ReadError>> {
         if self.done {
             return None;
         }
@@ -333,8 +344,7 @@ impl Reader {
         }
         let len = u64::from(len);
         let expected = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
-        let mut payload = Vec::new();
-        if let Err(error) = snapshot.take(len).read_to_end(&mut payload) {
+        if let Err(error) = snapshot.take(len).read_to_end(payload) {
             return self.stop(ReadError::Io(error));
         }
         if payload.len() as u64 != len {
@@ -342,16 +352,16 @@ impl Reader {
                 offset: frame_start,
             });
         }
-        if crc32c(&payload) != expected {
+        if crc32c(payload) != expected {
             return self.stop(ReadError::Corrupt {
                 offset: frame_start,
             });
         }
         self.offset = frame_start + FRAME_PREFIX_LEN as u64 + len;
-        Some(Ok(payload))
+        Some(Ok(()))
     }
 
-    fn stop(&mut self, err: ReadError) -> Option<Result<Vec<u8>, ReadError>> {
+    fn stop(&mut self, err: ReadError) -> Option<Result<(), ReadError>> {
         self.done = true;
 
         // Callers take `Truncated` for a writer still at work and try again.
@@ -371,7 +381,9 @@ impl Iterator for Reader {
     type Item = Result<Vec<u8>, ReadError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.next_frame()
+        let mut payload = Vec::new();
+        self.read_frame(&mut payload)
+            .map(|read| read.map(|()| payload))
     }
 }
 
@@ -608,6 +620,36 @@ mod tests {
             payloads,
             frames.iter().map(|f| f.to_vec()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn reusable_payload_never_exposes_a_previous_or_partial_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.seg");
+        write_segment(&path, &[b"first", b"", b"last"]);
+        let end = fs::metadata(&path).unwrap().len();
+        let mut reader = Reader::open_bounded(&path, end - 1).unwrap();
+        let mut payload = Vec::with_capacity(128);
+        let buffer = payload.as_ptr();
+        for expected in [b"first".as_slice(), b""] {
+            reader.next_into(&mut payload).unwrap().unwrap();
+            assert_eq!(payload, expected);
+            assert_eq!(payload.as_ptr(), buffer);
+        }
+        let cut = reader.offset();
+        assert!(matches!(
+            reader.next_into(&mut payload),
+            Some(Err(ReadError::Truncated { offset })) if offset == cut
+        ));
+        assert!(payload.is_empty());
+        assert_eq!(reader.offset(), cut);
+        assert!(reader.next_into(&mut payload).is_none());
+
+        let mut resumed = Reader::open_at(&path, cut).unwrap();
+        resumed.next_into(&mut payload).unwrap().unwrap();
+        assert_eq!(payload, b"last");
+        assert!(resumed.next_into(&mut payload).is_none());
+        assert!(payload.is_empty());
     }
 
     #[test]

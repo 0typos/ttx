@@ -1773,6 +1773,7 @@ impl HostReader {
         } = &mut self.host;
         let (bound, orphans) = (&mut self.bound, &mut self.orphans);
         let mut touched = std::collections::HashSet::new();
+        let mut payload = Vec::new();
         for (seg, from, len) in &mut self.read[resume..] {
             *len = size(seg);
             // A tty object's address means nothing across a reboot.
@@ -1786,7 +1787,7 @@ impl HostReader {
                 continue;
             };
             // A frame caught half written is read whole on a later pass.
-            while let Some(Ok(payload)) = reader.next() {
+            while let Some(Ok(())) = reader.next_into(&mut payload) {
                 *from = reader.offset();
                 let Ok(frame) = ttx_frame::decode(&payload) else {
                     continue;

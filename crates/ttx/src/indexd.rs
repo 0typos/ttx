@@ -754,7 +754,19 @@ fn one(
     // And in the run's pack, spelt as the files they were: a destination that moves from
     // its file to its row changes nothing here (P75).
     if run {
-        let packed = ttx_log::packs::packed(dir)?;
+        let packed = if entries
+            .iter()
+            .any(|p| p.extension().is_some_and(|ext| ext == ttx_log::piped::EXT))
+        {
+            // A loose file wins if packing stopped after writing its row.
+            ttx_log::packs::packed(dir)?
+        } else {
+            // No loose files to shadow rows. Avoid a failed stat per packed destination.
+            ttx_log::packs::Pack::open(dir)?
+                .map(|pack| pack.list())
+                .transpose()?
+                .unwrap_or_default()
+        };
         outputs.extend(packed.iter().map(|o| format!("{}:{}", o.name(), o.bytes)));
     }
     outputs.sort();
@@ -2980,6 +2992,22 @@ mod tests {
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
         assert_eq!(hits(&idx, "packedword"), 1);
         assert_eq!(idx.ingested(&key).expect("ingested"), source);
+
+        // If packing stopped before unlink, the loose file still wins, even
+        // if the row has a different size. The other row is still counted.
+        let empty = Record {
+            ts_unix_ns: 3 * S,
+            offset: 0,
+            kind: Kind::End,
+            data: Vec::new(),
+        }
+        .encode();
+        fs::write(&loose, &empty).unwrap();
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        let mixed = idx.ingested(&key).unwrap().unwrap();
+        assert_eq!(mixed.matches("1-0.out:").count(), 1);
+        assert!(mixed.contains(&format!("1-0.out:{}", empty.len())));
+        assert!(mixed.contains("2-0.expired:24"));
     }
 
     #[test]
