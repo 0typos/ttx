@@ -33,7 +33,7 @@ use ttx_index::{Derived, Index};
 use ttx_log::segment_id;
 
 use crate::ingest::{self, Session};
-use crate::textlog::TextLog;
+use crate::textlog::{ChunkMode, TextLog};
 
 /// The longest wait between passes, when no recording has grown.
 const EVERY: Duration = Duration::from_secs(60);
@@ -1333,8 +1333,13 @@ fn index_one(
         source
     };
     let finals;
-    let incremental =
-        !ended && expired.is_empty() && text_expired == 0 && !key.starts_with("runs/");
+    let intact = expired.is_empty() && text_expired == 0;
+    let mode = if intact {
+        ChunkMode::Intact
+    } else {
+        ChunkMode::AfterExpiry
+    };
+    let incremental = !ended && intact && !key.starts_with("runs/");
     let mut prefix = None;
     let mut indexed = 0;
     // What root's rules keep out of search, as the frames and the daemon's note say: the
@@ -1369,7 +1374,14 @@ fn index_one(
                         .and_then(|p| p.file_name())
                         .is_none_or(|name| name <= std::ffi::OsStr::new(watermark.trim()))
                 });
-            ended_log.chunks(&d.chunks, final_text_logged)?;
+            ended_log.chunks(
+                &d.chunks,
+                if final_text_logged {
+                    ChunkMode::Backfill
+                } else {
+                    mode
+                },
+            )?;
             finals = d.chunks.len();
             (d, &mut ended_log, None)
         } else {
@@ -1386,7 +1398,7 @@ fn index_one(
                 o.indexed_prefix = None;
             }
             let d = o.session.snapshot(facts, indexed)?;
-            o.log.chunks(o.session.final_chunks(), false)?;
+            o.log.chunks(o.session.final_chunks(), mode)?;
             pending = pending.into_iter().chain(o.session.pending_segment()).min();
             finals = o.session.final_chunks().len();
             (d, &mut o.log, Some(&mut o.rendered))
@@ -3190,6 +3202,41 @@ mod tests {
         ttx_log::tombstone::bury(&dir, "deleted\n").expect("bury");
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("forget");
         assert!(rows(&idx).is_empty() && !logged.exists());
+    }
+
+    #[test]
+    fn a_cold_replay_after_a_state_change_does_not_multiply_archived_hits() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("owned/1000").join(Id::now().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let segment = Id::now();
+        let path = dir.join(format!("{segment}.seg"));
+        let mut raw = ttx_log::Writer::create(&path, segment).unwrap();
+        raw.append(&output(1, &b"sameword\r\n".repeat(256)))
+            .unwrap();
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        for _ in 0..3 {
+            raw.append(&ttx_frame::encode(&v1::Frame {
+                body: Some(Body::State(v1::State::default())),
+                ..Default::default()
+            }))
+            .unwrap();
+            raw.sync().unwrap();
+            pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        }
+        drop(raw);
+        fs::write(dir.join(PRIVATE_CLOSED), b"").unwrap();
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        let before = idx.search("sameword", 100).unwrap();
+        assert!(before.len() > 1);
+
+        fs::write(ttx_log::tombstone::expired_marker(&path), "retention").unwrap();
+        fs::remove_file(path).unwrap();
+        let db = data.path().join("rebuilt.sqlite");
+        let mut rebuilt = ingest::open(&db).unwrap();
+        pass(data.path(), &db, &mut rebuilt, &mut HashMap::new()).unwrap();
+        assert_eq!(rebuilt.search("sameword", 100).unwrap(), before);
     }
 
     #[test]

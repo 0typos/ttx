@@ -28,6 +28,15 @@ const CONFIRMED: &str = "confirmed";
 
 type SyncedWriter = (Rotating, mpsc::Receiver<(Id, u64)>);
 
+pub(crate) enum ChunkMode {
+    /// Both raw and archived text still start at the beginning.
+    Intact,
+    /// Expiry may have shifted the cuts between chunks.
+    AfterExpiry,
+    /// The final watermark already covers the ordinary screen text.
+    Backfill,
+}
+
 pub struct TextLog {
     dir: PathBuf,
     w: Option<SyncedWriter>,
@@ -44,6 +53,7 @@ pub struct TextLog {
     /// log opens with a session, and is fed its whole list each time.
     fed: usize,
     fed_key: Option<ChunkKey>,
+    matching_prefix: bool,
     chunks: Vec<(Seen, String)>,
     /// By where they start, not by id: a record logged before the UUID ids
     /// (decision 52) is replaced by its re-derivation under its new id.
@@ -95,6 +105,7 @@ impl TextLog {
             unmatched_alternate_screens: HashMap::new(),
             fed: 0,
             fed_key: None,
+            matching_prefix: false,
             chunks: Vec::new(),
             commands: HashMap::new(),
             submissions: HashMap::new(),
@@ -225,6 +236,7 @@ impl TextLog {
             }
         }
         log.changed = previous != log.confirmed;
+        log.matching_prefix = !log.changed && !log.chunks.is_empty();
         Ok(log)
     }
 
@@ -254,11 +266,18 @@ impl TextLog {
     /// retained raw (after a restart, or an idle drop) produces logged text
     /// again, cut elsewhere: a chunk cut in a frame before the last logged
     /// one's cut frame holds only logged lines and is skipped; one cut in
-    /// that frame or later is logged, so the seam's lines may be there
-    /// twice, never missing. Screen snapshots can also be added to older
+    /// that frame or later is logged unless the entire prefix matches a
+    /// confirmed archive, so shifted cuts can overlap without losing lines.
+    /// Screen snapshots can also be added to older
     /// recordings that already logged their ordinary chunks.
-    pub fn chunks(&mut self, chunks: &[(Seen, String)], backfill_only: bool) -> io::Result<()> {
-        for (seen, text) in chunks.iter().skip(self.fed) {
+    pub fn chunks(&mut self, chunks: &[(Seen, String)], mode: ChunkMode) -> io::Result<()> {
+        for chunk in chunks.iter().skip(self.fed) {
+            // One frame can hold many identical chunks. Compare in order
+            // before appending, and never resume matching after a mismatch.
+            self.matching_prefix = self.matching_prefix
+                && matches!(mode, ChunkMode::Intact)
+                && self.chunks.get(self.fed) == Some(chunk);
+            let (seen, text) = chunk;
             let key = chunk_key(seen, self.fed_key);
             let command_screen = seen
                 .from
@@ -291,7 +310,9 @@ impl TextLog {
                         }
                     })
             } else {
-                backfill_only || self.last_chunk.is_some_and(|k| (key.0, key.1) < (k.0, k.1))
+                matches!(mode, ChunkMode::Backfill)
+                    || self.matching_prefix
+                    || self.last_chunk.is_some_and(|k| (key.0, key.1) < (k.0, k.1))
             };
             if skip {
                 self.fed += 1;
@@ -643,7 +664,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let chunk = (seen(1, [1; 16]), "intact".to_owned());
         let mut log = TextLog::open(dir.path(), "t").unwrap();
-        log.chunks(std::slice::from_ref(&chunk), false).unwrap();
+        log.chunks(std::slice::from_ref(&chunk), ChunkMode::Intact)
+            .unwrap();
         log.sync().unwrap();
         drop(log);
         let path = fs::read_dir(dir.path())
@@ -668,7 +690,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("archive");
         let mut log = TextLog::open(dir.path(), "t").expect("new log");
         let chunk = (seen(1, [1; 16]), "retained".to_owned());
-        log.chunks(std::slice::from_ref(&chunk), false)
+        log.chunks(std::slice::from_ref(&chunk), ChunkMode::Intact)
             .expect("chunk");
         log.sync().expect("sync");
         drop(log);
@@ -767,7 +789,8 @@ mod tests {
         for (was, text) in [(LEGACY_PIPED, "observed bytes"), (PIPED, "")] {
             let mut log = TextLog::open(dir.path(), "t").unwrap();
             assert_eq!(log.piped().next().unwrap().0.kind, was);
-            log.chunks(&[(seen.clone(), text.into())], true).unwrap();
+            log.chunks(&[(seen.clone(), text.into())], ChunkMode::Backfill)
+                .unwrap();
             log.sync().unwrap();
             drop(log);
             let reopened = TextLog::open(dir.path(), "t").unwrap();
@@ -788,7 +811,7 @@ mod tests {
         let old = (seen(90, segment), "existing screen text".into());
         let mut initial = TextLog::open(dir.path(), "t").expect("text log");
         initial
-            .chunks(std::slice::from_ref(&old), false)
+            .chunks(std::slice::from_ref(&old), ChunkMode::Intact)
             .expect("old archive");
         initial.sync().expect("sync old archive");
         drop(initial);
@@ -824,8 +847,9 @@ mod tests {
         ];
         for _ in 0..2 {
             let mut log = TextLog::open(dir.path(), "t").expect("text log");
-            log.chunks(&replay, true).expect("backfill");
-            log.chunks(&replay, true).expect("resume the same backfill");
+            log.chunks(&replay, ChunkMode::Backfill).expect("backfill");
+            log.chunks(&replay, ChunkMode::Backfill)
+                .expect("resume the same backfill");
             log.sync().expect("sync");
         }
         let expired = TextLog::open(dir.path(), "t").expect("text log");
@@ -834,6 +858,77 @@ mod tests {
             [old, visible, screen, alternate.clone(), alternate]
         );
         assert_eq!(expired.last_chunk.map(|(_, offset, _)| offset), Some(90));
+    }
+
+    #[test]
+    fn an_intact_replay_counts_identical_chunks_instead_of_repeating_the_cut_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = vec![(seen(1, Id::from_u128(1).to_bytes()), "same".to_owned()); 3];
+        let reopen = || TextLog::open(dir.path(), "t").unwrap();
+        let mut log = reopen();
+        log.chunks(&all[..2], ChunkMode::Intact).unwrap();
+        log.sync().unwrap();
+        for _ in 0..2 {
+            let mut resumed = reopen();
+            resumed.chunks(&all[..1], ChunkMode::Intact).unwrap();
+            resumed.chunks(&all, ChunkMode::Intact).unwrap();
+            resumed.sync().unwrap();
+            assert_eq!(reopen().chunks, all);
+        }
+
+        // The same words after a different cut may be distinct lines.
+        let mut shifted = all.clone();
+        shifted[0].0.first_unix_ns = 0;
+        let mut resumed = reopen();
+        resumed.chunks(&shifted, ChunkMode::Intact).unwrap();
+        resumed.sync().unwrap();
+        assert_eq!(reopen().chunks, [all, shifted].concat());
+    }
+
+    #[test]
+    fn an_alternate_screen_in_the_matching_prefix_consumes_only_one_occurrence() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = Id::from_u128(1).to_bytes();
+        let mut screen = seen(1, frame);
+        screen.kind = ALTERNATE_SCREEN.into();
+        let a = (screen, "A".to_owned());
+        let chunks = [a.clone(), (seen(1, frame), "B".to_owned()), a];
+        let reopen = || TextLog::open(dir.path(), "t").unwrap();
+        let mut log = reopen();
+        log.chunks(&chunks[..2], ChunkMode::Intact).unwrap();
+        log.sync().unwrap();
+        let mut resumed = reopen();
+        resumed.chunks(&chunks, ChunkMode::Intact).unwrap();
+        resumed.sync().unwrap();
+        assert_eq!(reopen().chunks, chunks);
+    }
+
+    #[test]
+    fn an_unconfirmed_prefix_is_not_used_to_skip_replayed_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = Id::from_u128(1).to_bytes();
+        let all = [
+            (seen(1, frame), "first".to_owned()),
+            (seen(2, frame), "second".to_owned()),
+        ];
+        let reopen = || TextLog::open(dir.path(), "t").unwrap();
+        let mut log = reopen();
+        log.chunks(&all[..1], ChunkMode::Intact).unwrap();
+        log.sync().unwrap();
+        let confirmed = dir.path().join(CONFIRMED);
+        let before = fs::read(&confirmed).unwrap();
+        log.chunks(&all, ChunkMode::Intact).unwrap();
+        log.sync().unwrap();
+
+        // The last complete frame survived, but its confirmation did not.
+        fs::write(&confirmed, before).unwrap();
+        let mut resumed = reopen();
+        resumed.chunks(&all, ChunkMode::Intact).unwrap();
+        resumed.sync().unwrap();
+        assert_eq!(
+            reopen().chunks,
+            [all[0].clone(), all[1].clone(), all[1].clone()]
+        );
     }
 
     #[test]
@@ -846,9 +941,10 @@ mod tests {
             (0..3).map(|i| (seen(1, f1), format!("one {i}"))).collect();
         chunks.extend((0..2).map(|i| (seen(2, f2), format!("two {i}"))));
         let mut log = TextLog::open(dir.path(), "t").expect("text log");
-        log.chunks(&chunks[..2], false)
+        log.chunks(&chunks[..2], ChunkMode::Intact)
             .expect("as far as the session got");
-        log.chunks(&chunks, false).expect("its whole list, later");
+        log.chunks(&chunks, ChunkMode::Intact)
+            .expect("its whole list, later");
         log.sync().expect("sync");
         assert_eq!(
             TextLog::open(dir.path(), "t").expect("text log").chunks,
@@ -873,10 +969,11 @@ mod tests {
             .collect();
         assert_eq!(ordinals, [0, 1, 2, 0, 1]);
 
-        // A replay after a restart: frame 1 is before the last logged cut
+        // A replay after expiry: frame 1 is before the last logged cut
         // frame and is skipped; frame 2 is the seam, logged again.
         let mut log = TextLog::open(dir.path(), "t").expect("text log");
-        log.chunks(&chunks, false).expect("replayed");
+        log.chunks(&chunks, ChunkMode::AfterExpiry)
+            .expect("replayed");
         log.sync().expect("sync");
         let mut want = chunks.clone();
         want.extend(chunks[3..].iter().cloned());
@@ -925,8 +1022,11 @@ mod tests {
         let mut log = TextLog::open(dir.path(), "t").expect("text log");
         log.records(&[], &[screen.clone(), ordinary])
             .expect("commands");
-        log.chunks(&[chunk(10, COMMAND_SCREEN), chunk(11, "committed")], false)
-            .expect("archived output");
+        log.chunks(
+            &[chunk(10, COMMAND_SCREEN), chunk(11, "committed")],
+            ChunkMode::Intact,
+        )
+        .expect("archived output");
         log.sync().expect("sync");
         let log = TextLog::open(dir.path(), "t").expect("text log");
 
