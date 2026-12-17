@@ -42,8 +42,7 @@ const RUN_BYTES: u64 = 60 << 20;
 /// And at this many argument frames: the indexer reads an open run whole at each pass,
 /// so a long build under one launcher is several runs, each naming the one before.
 const RUN_COMMANDS: usize = 2000;
-/// Reserve the last 1% for execs of already recorded commands. A launcher
-/// can start another run, but a wrapper and its replacement must stay together.
+/// Leave at least 1% for execs in place, even for a serial launcher.
 const ROTATE_AT: usize = RUN_COMMANDS - RUN_COMMANDS / 100;
 /// New runs a user may have opened between two syncs: each costs a directory and, sealed,
 /// four waits on the disk, on the thread that drains every terminal. Past it, a new launcher
@@ -123,6 +122,8 @@ type Start = (u64, ttx_log::unsearchable::At, PathBuf);
 #[derive(Default)]
 struct Commands {
     of: HashMap<u32, (Key, Id)>,
+    /// Number of distinct live processes in each run, including draining runs.
+    live: HashMap<Id, usize>,
     shared: crate::server::RunMembers,
     /// Where each one's first argument frame is, with its kernel id and its run's directory: a
     /// rule found at a later exec in place keeps the command out of search from its start.
@@ -130,6 +131,15 @@ struct Commands {
 }
 
 impl Commands {
+    /// Leave room for each live wrapper to exec once. The incoming command
+    /// needs both its launch and its own replacement. Before halfway even
+    /// a run made entirely of live wrappers has room for both.
+    fn rotate_before_launch(&self, run: &Run) -> bool {
+        run.commands >= ROTATE_AT
+            || (run.commands >= RUN_COMMANDS / 2
+                && run.commands + self.live.get(&run.id).copied().unwrap_or(0) + 2 > RUN_COMMANDS)
+    }
+
     fn get(&self, tgid: u32) -> Option<&Key> {
         self.of.get(&tgid).map(|(key, _)| key)
     }
@@ -137,28 +147,46 @@ impl Commands {
     /// Command `tgid` has an argument frame, `start`, in the run `key` names. Returns the
     /// command's first: an exec in place is the command it was.
     fn insert(&mut self, tgid: u32, key: Key, run: Id, start: Start) -> Start {
-        if self.of.insert(tgid, (key, run)) != Some((key, run)) {
-            self.starts.remove(&tgid);
+        let previous = self.of.insert(tgid, (key, run));
+        if previous != Some((key, run)) {
+            if let Some((_, old)) = previous {
+                self.leave(old);
+                self.starts.remove(&tgid);
+            }
+            *self.live.entry(run).or_default() += 1;
+            self.shared().insert(tgid, (key.0, run));
         }
-        self.shared().insert(tgid, (key.0, run));
         self.starts.entry(tgid).or_insert(start).clone()
     }
 
     fn remove(&mut self, tgid: u32) -> Option<(Key, Id)> {
         let removed = self.of.remove(&tgid)?;
+        self.leave(removed.1);
         self.starts.remove(&tgid);
         self.shared().remove(&tgid);
         Some(removed)
     }
 
+    fn leave(&mut self, id: Id) {
+        let count = self.live.get_mut(&id).expect("recorded command");
+        *count -= 1;
+        if *count == 0 {
+            self.live.remove(&id);
+        }
+    }
+
     fn clear(&mut self) {
         self.of.clear();
+        self.live.clear();
         self.starts.clear();
         self.shared().clear();
     }
 
     /// Forget only this generation of the launcher.
     fn forget_run(&mut self, id: Id) {
+        if self.live.remove(&id).is_none() {
+            return;
+        }
         self.of.retain(|_, (_, of)| *of != id);
         let of = &self.of;
         self.starts.retain(|tgid, _| of.contains_key(tgid));
@@ -318,7 +346,7 @@ impl Runs {
             }
         } else if let Some(run) = self.open.get(&key)
             && (run.full()
-                || (run.commands >= ROTATE_AT && draining < RUNS_PER_UID)
+                || (draining < RUNS_PER_UID && self.commands.rotate_before_launch(run))
                 || tombstone::is_tombstoned(&self.dir(uid, run.id)))
         {
             if draining >= RUNS_PER_UID && self.still_writing(uid, run.id) {
@@ -622,7 +650,7 @@ impl Runs {
         let dir = self.dir(uid, id);
         !tombstone::is_tombstoned(&dir)
             && dir.is_dir()
-            && (self.commands.of.values().any(|(_, of)| *of == id)
+            && (self.commands.live.contains_key(&id)
                 || self
                     .piped
                     .as_ref()
@@ -682,8 +710,6 @@ impl Runs {
             self.seal(key)?;
         }
         if !self.draining.is_empty() {
-            let live: std::collections::HashSet<Id> =
-                self.commands.of.values().map(|&(_, id)| id).collect();
             let pending: std::collections::HashSet<_> =
                 self.piped.iter().flat_map(|p| p.active_dirs()).collect();
             let done: Vec<_> = self
@@ -693,7 +719,8 @@ impl Runs {
                     let dir = self.dir(key.0, id);
                     (tombstone::is_tombstoned(&dir)
                         || !dir.is_dir()
-                        || (!live.contains(&id) && !pending.contains(dir.as_path())))
+                        || (!self.commands.live.contains_key(&id)
+                            && !pending.contains(dir.as_path())))
                     .then_some(id)
                 })
                 .collect();
@@ -1639,25 +1666,53 @@ mod tests {
     }
 
     #[test]
-    fn a_long_run_is_sealed_at_its_command_count_and_says_who_launched_it_beside_its_segments() {
+    fn reassigning_a_pid_releases_only_its_old_run() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runs = Runs::open(root.path(), "boot".into()).unwrap();
+        let mut h = header(10, 5, 77);
+        runs.args(time(1), &h, b"sh\0", false, None).unwrap();
+        runs.args(time(2), &h, b"cat\0", false, None).unwrap();
+        let original = runs.open[&(1000, 5, 77)].dir.clone();
+        runs.gone(5).unwrap();
+
+        // A reused PID recorded under a different owner takes a new route.
+        // Neither the exec nor the reassignment can pin the old run open.
+        h.uid = 1001;
+        runs.args(time(3), &h, b"new\0", false, None).unwrap();
+        runs.sync().unwrap();
+        assert!(original.join(CLOSED).is_file());
+        assert_eq!(runs.commands.shared()[&10].0, 1001);
+        assert_eq!(runs.exit(time(4), &process(10), 0).unwrap(), 1);
+        assert!(runs.commands.live.is_empty());
+    }
+
+    #[test]
+    fn a_burst_of_wrappers_can_all_exec_in_their_original_run() {
         let root = tempfile::tempdir().expect("tempdir");
         let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
-        for n in 0..RUN_COMMANDS as u32 + 1 {
-            runs.args(
-                time(u64::from(n) + 1),
-                &header(1000 + n, 5, 77),
-                b"",
-                false,
-                None,
-            )
-            .expect("args");
+        let wrappers = RUN_COMMANDS as u32 / 2;
+        for n in 0..wrappers {
+            runs.args(time(1), &header(1000 + n, 5, 77), b"sh\0", false, None)
+                .unwrap();
+        }
+
+        // A new process needs a successor. Each wrapper still has room
+        // to replace itself before its output and exit arrive.
+        runs.args(time(2), &header(10, 5, 77), b"other\0", false, None)
+            .unwrap();
+        for n in 0..wrappers {
+            runs.args(time(3), &header(1000 + n, 5, 77), b"cat\0", false, None)
+                .unwrap();
         }
         runs.sync().expect("sync");
+        assert_eq!(runs.skipped, 0);
         let both = runs_of(root.path(), 1000, (5, 77));
         assert_eq!(both.len(), 2);
+        assert_eq!(frames(&both[0]).len(), 1 + RUN_COMMANDS);
+        assert!(matches!(frames(&both[1]).last(), Some(Body::Args(a)) if a.tgid == 10));
         assert!(both.iter().all(|dir| !dir.join(CLOSED).exists()));
         assert_eq!(runs.exit(time(3000), &process(1000), 9).unwrap(), 1);
-        for n in 1..RUN_COMMANDS as u32 {
+        for n in 1..wrappers {
             runs.gone(1000 + n).unwrap();
         }
         runs.sync().unwrap();

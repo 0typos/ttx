@@ -825,9 +825,14 @@ most a day, and never in the host log. `sudo ttx debug dump` prints a run's
 segment; remove a run with `ttx store delete`, never by hand under `<data>/runs`. Each becomes a command in the index (found by `kernel-argv`, with
 its line, directory, exit and duration, and nothing of what it printed), so
 `ttx index commands`, search and the dashboard have them. A run holds at most
-2,000 program launches. Normally new commands move to the next run after
-1,980 launches, leaving 20 slots for programs that replace themselves with
-`exec`. This keeps a wrapper, the program it runs, and its exit together.
+2,000 program launches. Serial workloads normally move to the next run
+after 1,980 launches. With many commands running at once, the recorder
+moves new commands earlier to leave room for one more `exec` per live
+process. A wrapper, its replacement, output and exit stay in the same run.
+This can produce smaller runs when many processes never replace themselves.
+Longer chains of replacements can still exhaust the reserve. If a hard
+limit prevents recording a launch, the recorder reports `run-capacity`
+and continues to accept output and exits from existing commands.
 In the dashboard a run is a row under **no
 terminal** in the cabinet, in the day it started, with the program that launched its
 commands (`claude`, `codex`, `make`) as its kind; a run `ttx exec` launched is under
