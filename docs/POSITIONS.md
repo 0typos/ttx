@@ -1523,13 +1523,16 @@ What the skeptic's read changes:
   such markers exports whole where `*.expired` refused it; `held` no
   longer counts the markers' lengths; a rule's drop of such a command
   writes its line, and the destination reads removed, not expired.
-- Retention counts and expires what a run has in its pack as one thing:
-  the bytes of its unexpired rows, aged by the last of them to end, under
-  the user's cap and under the pipes' cap and age alike. Not the one
-  function above: that asks row by row, and retention asks every run each
-  minute, so each pack is counted once and again only when its stamp has
-  moved. No reason is kept with an expired row. A destination with a file
-  and a row both is counted twice until the packer takes the file.
+- Retention counts and expires a run's visible packed output together.
+  Both the user's output cap and the pipes policy charge the unexpired
+  rows, aged by the last of them to end. No reason is kept with an
+  expired row. An interruption after commit can leave a file or expiry
+  marker alongside its row. The loose name wins in listings, replay and
+  both retention checks. Each check recalculates the count and age only
+  for mixed runs, reusing one read-only connection while the pack is
+  unchanged. The full pack count stays cached by its stamp. Removing a
+  loose name alone can change which rows are visible. The next packing
+  pass still reclaims the duplicate physical copy.
 - A pack is made with `auto_vacuum = full`: what expires or is removed
   goes back to the disk, where a free list would wait for rows an hour
   that is over never gets.

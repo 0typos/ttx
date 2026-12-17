@@ -598,9 +598,6 @@ const RUN_FLOOR: u64 = 16 << 10;
 /// being written has its daemon's descriptor, and is at most its share of the cap. Returns
 /// how many went by age and how many by the cap (a run's packed output as one), and the
 /// bytes still held.
-// shortcut: a destination with both a file and a row (the packer cut short between its row
-// and its unlink) is counted twice, here and in `evict`, until the packer's next pass
-// takes the file; count the row only where there is no file if that is ever long.
 fn expire_kept_output(
     data: &Path,
     cap: u64,
@@ -609,7 +606,7 @@ fn expire_kept_output(
     packed: &Packed,
     pack_failed: &mut Option<String>,
 ) -> std::io::Result<(usize, usize, u64)> {
-    use ttx_log::piped;
+    use std::io::ErrorKind;
     let mut aged = 0;
     let mut gone = 0;
     let mut held = 0;
@@ -635,11 +632,14 @@ fn expire_kept_output(
                 .push((run.clone(), bytes, ended));
         }
     }
-    for user in users.flatten() {
-        if !user
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.parse::<u32>().is_ok())
+    let mut failure = None;
+    for user in users {
+        let user = user?;
+        if !user.file_type()?.is_dir()
+            || !user
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.parse::<u32>().is_ok())
         {
             continue;
         }
@@ -647,32 +647,11 @@ fn expire_kept_output(
         let user = user.path();
         let mut files: Vec<(PathBuf, u64, SystemTime)> =
             by_user.remove(user.as_path()).unwrap_or_default();
-        // A user's directory can go mid-pass, as a run's can.
-        let Ok(runs) = fs::read_dir(user) else {
-            continue;
-        };
-        for run in runs.flatten() {
-            let run = run.path();
-            if packed.quiet.unchanged(&run).is_some() {
-                continue;
+        if let Err(e) = include_loose_output(&user, &mut files, packed, pack_failed) {
+            if e.kind() != ErrorKind::NotFound {
+                failure.get_or_insert(e);
             }
-            let Ok(entries) = fs::read_dir(run) else {
-                continue;
-            };
-            files.extend(entries.flatten().filter_map(|e| {
-                let path = e.path();
-                if path.extension()? != piped::EXT {
-                    return None;
-                }
-                let meta = e.metadata().ok()?;
-                meta.is_file().then(|| {
-                    (
-                        path,
-                        meta.len(),
-                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                    )
-                })
-            }));
+            continue;
         }
         let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
         files.sort_by_key(|(_, _, mtime)| *mtime);
@@ -708,7 +687,84 @@ fn expire_kept_output(
         }
         held += total;
     }
-    Ok((aged, gone, held))
+    failure.map_or(Ok((aged, gone, held)), Err)
+}
+
+/// Reconcile this user's packed candidates with the loose files and
+/// markers visible now. On a listing failure skip this user only.
+fn include_loose_output(
+    user: &Path,
+    files: &mut Vec<(PathBuf, u64, SystemTime)>,
+    packed: &Packed,
+    pack_failed: &mut Option<String>,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use ttx_log::piped;
+    let mut mixed = HashMap::new();
+    let mut counts = ttx_log::packs::LiveCounts::default();
+    let mut loose = HashSet::new();
+
+    // A vanished directory is expected. An incomplete listing could
+    // charge a masked row and evict an unrelated run under the cap.
+    for entry in fs::read_dir(user)? {
+        let entry = entry?;
+        let run = entry.path();
+        if !entry.file_type()?.is_dir() {
+            if packed.runs.contains_key(&run) {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("packed run {} is not a directory", run.display()),
+                ));
+            }
+            continue;
+        }
+        if packed.quiet.unchanged(&run).is_some() {
+            continue;
+        }
+        let entries = match fs::read_dir(&run) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        loose.clear();
+        let has_rows = packed.runs.contains_key(&run);
+        for e in entries {
+            let e = e?;
+            let path = e.path();
+            if has_rows && let Some(dest) = ttx_log::packs::loose_destination(&path) {
+                loose.insert(dest);
+            }
+            if path.extension().is_none_or(|ext| ext != piped::EXT) {
+                continue;
+            }
+            let meta = match e.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if meta.is_file() {
+                files.push((path, meta.len(), meta.modified()?));
+            }
+        }
+        if !loose.is_empty() {
+            let kept = visible_packed(&mut counts, &run, &loose, pack_failed);
+            mixed.insert(run, kept);
+        }
+    }
+    if !mixed.is_empty() {
+        files.retain_mut(|(run, bytes, ended)| {
+            let Some(kept) = mixed.get(run) else {
+                return true;
+            };
+            let Some((len, ns)) = *kept else {
+                return false;
+            };
+            *bytes = len;
+            *ended = SystemTime::UNIX_EPOCH + Duration::from_nanos(ns);
+            true
+        });
+    }
+    Ok(())
 }
 
 /// A writer can finish or replace an output during sorting. Defer stale
@@ -809,6 +865,24 @@ impl Packing {
             },
         );
         (moved, failed)
+    }
+}
+
+/// A packer's commit can survive without its unlink. Recompute both
+/// bytes and age for mixed runs only. A loose name can disappear without
+/// touching the pack, so never cache this filtered count.
+fn visible_packed(
+    counts: &mut ttx_log::packs::LiveCounts,
+    run: &Path,
+    loose: &HashSet<(u64, u8)>,
+    failed: &mut Option<String>,
+) -> Option<(u64, u64)> {
+    match counts.excluding(run, loose) {
+        Ok(count) => count,
+        Err(e) => {
+            failed.get_or_insert_with(|| format!("count {}: {e}", run.display()));
+            None
+        }
     }
 }
 
@@ -1171,6 +1245,8 @@ fn evict(
         .collect();
     pass.deleted = deleted;
     let previous = std::mem::take(&mut packed.quiet);
+    let mut counts = ttx_log::packs::LiveCounts::default();
+    let mut loose = HashSet::new();
     for dir in dirs {
         if dir.parent() != Some(terminals.as_path())
             && run_owner(&dir).is_none()
@@ -1213,6 +1289,20 @@ fn evict(
             });
         }
         if kind == Kind::Pipes {
+            let visible = packed.runs.get(&dir).and_then(|&count| {
+                loose.clear();
+                loose.extend(
+                    names
+                        .iter()
+                        .filter_map(|p| ttx_log::packs::loose_destination(p)),
+                );
+                if loose.is_empty() {
+                    Some(count)
+                } else {
+                    visible_packed(&mut counts, &dir, &loose, &mut pass.pack_failed)
+                }
+            });
+
             // Logged with its run (`output_logged`), and never before it is finished (`may_go`).
             for path in names
                 .into_iter()
@@ -1238,7 +1328,7 @@ fn evict(
                 }
             }
             // What the run has in its pack goes together: it ended, and is logged with its run.
-            if let Some(&(bytes, ended_ns)) = packed.runs.get(&dir) {
+            if let Some((bytes, ended_ns)) = visible {
                 pass.output += bytes;
                 candidates.push(Candidate {
                     seg: dir.clone(),
@@ -1255,6 +1345,8 @@ fn evict(
             }
         }
     }
+    drop(counts);
+
     // A user's runs have a cap of their own, whatever the store holds: over it, that user's
     // oldest sealed runs go, logged or not, so no storm of commands can crowd out a terminal.
     let mut per_user: HashMap<u32, u64> = HashMap::new();
@@ -2666,6 +2758,104 @@ mod tests {
         );
         assert_eq!(piped::find(&old, 5, 0), piped::Found::Expired);
         assert!(matches!(piped::find(&new, 5, 0), piped::Found::Piped(_)));
+    }
+
+    #[test]
+    fn interrupted_packing_does_not_cost_an_older_run_its_output_under_either_cap() {
+        use ttx_log::{packs, piped};
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let run = |n| {
+            let dir = root.join("runs/1000").join(Id::from_u128(n).to_string());
+            segments(&dir, &["only"], 100, 95);
+            logged(root, &dir, "only");
+            fs::write(dir.join(crate::runs::CLOSED), b"").unwrap();
+            dir
+        };
+        let older = run(1);
+        let mixed = run(2);
+        let insert = |dir: &Path, slot, seconds: u64| {
+            let end = seconds * 1_000_000_000;
+            let mut records = Vec::new();
+            piped::encode_into(&mut records, end - 1, 0, piped::Kind::Data, b"kept");
+            piped::encode_into(&mut records, end, 4, piped::Kind::End, &[]);
+            let (pack, id) = packs::place(dir).unwrap();
+            packs::insert(&packs::writer(&pack).unwrap(), &id, 5, slot, end, &records).unwrap();
+            records
+        };
+        insert(&older, 0, 1);
+        insert(&mixed, 1, 2);
+
+        // The packer committed both slots but unlinked only stderr.
+        let records = insert(&mixed, 0, 90);
+        let loose = piped::path(&mixed, 5, 0);
+        fs::write(&loose, &records).unwrap();
+        let now = 100_000_000_000;
+        let mut packed = Packed::default();
+        packed.refresh(root).unwrap();
+        let check = |packed: &mut Packed, destinations: u64| {
+            let output = records.len() as u64 * destinations;
+            let policy = Policy {
+                raw_cap: 10_000,
+                kind_caps: [200 + output, 0, 0],
+                ..Policy::default()
+            };
+            let open = Mutex::default();
+            let pass = evict(root, &policy, now, &open, None, None, packed).unwrap();
+            assert!(pass.gone.is_empty(), "{pass:?}");
+            assert!(pass.pack_failed.is_none(), "{pass:?}");
+            assert_eq!(pass.output, output);
+            let mut failed = None;
+            let kept = expire_kept_output(root, output, 0, now, packed, &mut failed).unwrap();
+            assert_eq!(kept, (0, 0, output));
+            assert!(failed.is_none(), "{failed:?}");
+            for (dir, slot) in [(&older, 0), (&mixed, 1)] {
+                assert!(matches!(piped::find(dir, 5, slot), piped::Found::Piped(_)));
+            }
+        };
+        check(&mut packed, 3);
+
+        // A later pass sees a marker but the same unchanged pack.
+        expire_output(&loose, "expired").unwrap();
+        assert_eq!(piped::find(&mixed, 5, 0), piped::Found::Expired);
+        check(&mut packed, 2);
+
+        // The expired stdout must not keep older stderr young.
+        assert_eq!(
+            expire_kept_output(root, 0, 30, now, &packed, &mut None).unwrap(),
+            (2, 0, 0)
+        );
+        assert_eq!(piped::find(&mixed, 5, 1), piped::Found::Expired);
+    }
+
+    #[test]
+    fn an_unlistable_packed_run_cannot_evict_another_runs_output() {
+        use ttx_log::{packs, piped};
+        let data = tempfile::tempdir().unwrap();
+        let user = data.path().join("runs/1000");
+        let old = user.join(Id::from_u128(1).to_string());
+        let damaged = user.join(Id::from_u128(2).to_string());
+        let other = data.path().join("runs/1001");
+        let older = other.join(Id::from_u128(1).to_string());
+        let newer = other.join(Id::from_u128(2).to_string());
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&older).unwrap();
+        fs::create_dir_all(&newer).unwrap();
+        fs::write(&damaged, b"not a directory").unwrap();
+        let mut records = Vec::new();
+        piped::encode_into(&mut records, 1, 0, piped::Kind::Data, b"kept");
+        piped::encode_into(&mut records, 2, 4, piped::Kind::End, &[]);
+        for (dir, time) in [(&old, 1), (&damaged, 2), (&older, 1), (&newer, 2)] {
+            let (pack, id) = packs::place(dir).unwrap();
+            packs::insert(&packs::writer(&pack).unwrap(), &id, 5, 0, time, &records).unwrap();
+        }
+        let mut packed = Packed::default();
+        packed.refresh(data.path()).unwrap();
+        let cap = records.len() as u64;
+        assert!(expire_kept_output(data.path(), cap, 0, 7, &packed, &mut None).is_err());
+        assert!(matches!(piped::find(&old, 5, 0), piped::Found::Piped(_)));
+        assert_eq!(piped::find(&older, 5, 0), piped::Found::Expired);
+        assert!(matches!(piped::find(&newer, 5, 0), piped::Found::Piped(_)));
     }
 
     #[test]

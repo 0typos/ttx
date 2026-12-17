@@ -1138,9 +1138,9 @@ fn one(
     if run {
         let packed = if entries
             .iter()
-            .any(|p| p.extension().is_some_and(|ext| ext == ttx_log::piped::EXT))
+            .any(|p| ttx_log::packs::loose_destination(p).is_some())
         {
-            // A loose file wins if packing stopped after writing its row.
+            // A loose file or expiry marker wins over an older row.
             ttx_log::packs::packed(dir)?
         } else {
             // No loose files to shadow rows. Avoid a failed stat per packed destination.

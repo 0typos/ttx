@@ -206,9 +206,8 @@ impl Pack {
     }
 }
 
-/// The destinations of the run at `run` that are in its pack and have no file: what a
-/// listing of the run's directory no longer shows. One with a file too (the packer was cut
-/// short between the two) is left to that listing. A run with no pack has none.
+/// Destinations visible only in the pack. A loose file or its expiry
+/// marker takes precedence over the row, just as it does during replay.
 pub fn packed(run: &Path) -> io::Result<Vec<Output>> {
     let Some(pack) = Pack::open(run)? else {
         return Ok(Vec::new());
@@ -225,13 +224,14 @@ pub fn packed(run: &Path) -> io::Result<Vec<Output>> {
         if i >= rows.len() * 4 {
             let mut packed = Vec::with_capacity(rows.len());
             for row in rows {
-                if !piped::path(run, row.cid, row.slot).try_exists()? {
+                let file = piped::path(run, row.cid, row.slot);
+                if !file.try_exists()? && !crate::tombstone::expired_marker(&file).try_exists()? {
                     packed.push(row);
                 }
             }
             return Ok(packed);
         }
-        if let Some((cid, slot, false)) = loose(&entry?.file_name()) {
+        if let Some((cid, slot, _)) = loose(&entry?.file_name()) {
             files.insert((cid, slot));
         }
     }
@@ -404,6 +404,52 @@ pub fn live(pack: &Path) -> io::Result<Vec<(Id, u64, u64)>> {
     .map_err(other)?
     .collect::<Result<_, _>>()
     .map_err(other)
+}
+
+/// Count visible rows in mixed runs under the daemon's pack writer lock.
+/// Reuse one connection within a pass, never a count or a read transaction.
+#[derive(Default)]
+pub struct LiveCounts(Option<(PathBuf, Connection)>);
+
+impl LiveCounts {
+    /// The unexpired bytes and latest end time, or none if nothing
+    /// remains once loose files and expiry markers take precedence.
+    pub fn excluding(
+        &mut self,
+        run: &Path,
+        loose: &std::collections::HashSet<(u64, u8)>,
+    ) -> io::Result<Option<(u64, u64)>> {
+        let Some((path, id)) = place(run) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid run"));
+        };
+        if self.0.as_ref().is_none_or(|(old, _)| *old != path) {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            let db = Connection::open_with_flags(&path, flags).map_err(other)?;
+            db.busy_timeout(Duration::ZERO).map_err(other)?;
+            self.0 = Some((path, db));
+        }
+        let (_, db) = self.0.as_ref().expect("opened above");
+        let mut query = db.prepare_cached(
+            "SELECT cid, slot, bytes, ended_ns FROM output WHERE run=?1 AND records IS NOT NULL",
+        ).map_err(other)?;
+        let mut rows = query.query(params![id]).map_err(other)?;
+        let mut count = None;
+        while let Some(row) = rows.next().map_err(other)? {
+            let cid = row.get::<_, i64>(0).map_err(other)? as u64;
+            if !loose.contains(&(cid, row.get(1).map_err(other)?)) {
+                let (bytes, last) = count.get_or_insert((0u64, 0u64));
+                let len = u64::try_from(row.get::<_, i64>(2).map_err(other)?)
+                    .map_err(|_| io::Error::other("negative packed output byte count"))?;
+                *bytes = bytes
+                    .checked_add(len)
+                    .ok_or_else(|| io::Error::other("packed output byte count overflow"))?;
+                *last = (*last).max(row.get::<_, i64>(3).map_err(other)? as u64);
+            }
+        }
+        Ok(count)
+    }
 }
 
 /// Avoid rewriting tiny packs and bound the work of one VACUUM under the writer lock.
@@ -596,6 +642,12 @@ const BATCH: usize = 1000;
 #[cfg(test)]
 const BATCH: usize = 2;
 const BATCH_BYTES: usize = 8 << 20;
+
+/// The command and slot named by a loose output file or expiry marker.
+pub fn loose_destination(path: &Path) -> Option<(u64, u8)> {
+    let (cid, slot, _) = loose(path.file_name()?)?;
+    Some((cid, slot))
+}
 
 /// A destination by the name of its file, `<cid>-<slot>.out`, or of the marker left where
 /// that expired, `<cid>-<slot>.expired` (a segment's marker has its id for a name, and is
@@ -907,6 +959,78 @@ mod tests {
         assert_eq!(pack, Path::new("/data/packs/1000/00000002.sqlite"));
         let observed = Path::new("/data/terminals").join(Id::from_parts(1, 1).to_string());
         assert_eq!(place(&observed), None);
+    }
+
+    #[test]
+    fn mixed_counts_do_not_carry_rows_across_runs_hours_or_users() {
+        let data = tempfile::tempdir().unwrap();
+        let first = run_at(data.path(), 3, 1);
+        let second = run_at(data.path(), 3, 2);
+        let later = run_at(data.path(), 4, 1);
+        let other = data
+            .path()
+            .join("runs/1001")
+            .join(first.file_name().unwrap());
+        fs::create_dir_all(&other).unwrap();
+        let runs = [&first, &second, &later, &other];
+        let raw = records("message");
+        for (i, dir) in runs.into_iter().enumerate() {
+            let (path, id) = place(dir).unwrap();
+            let db = writer(&path).unwrap();
+            insert(&db, &id, 5, 0, 20, &raw).unwrap();
+            insert(&db, &id, 5, 1, i as u64 + 1, &raw).unwrap();
+        }
+        let mut counts = LiveCounts::default();
+        let mut loose = std::collections::HashSet::from([(5, 0)]);
+        for i in [0, 1, 0, 2, 3, 0] {
+            assert_eq!(
+                counts.excluding(runs[i], &loose).unwrap(),
+                Some((raw.len() as u64, i as u64 + 1)),
+            );
+        }
+        loose.insert((5, 1));
+        assert_eq!(counts.excluding(&first, &loose).unwrap(), None);
+        loose.clear();
+        assert_eq!(
+            counts.excluding(&first, &loose).unwrap(),
+            Some((2 * raw.len() as u64, 20))
+        );
+        expire(&first).unwrap();
+        assert_eq!(counts.excluding(&first, &loose).unwrap(), None);
+    }
+
+    #[test]
+    fn a_loose_expiry_marker_shadows_a_live_pack_row_in_each_listing_path() {
+        let data = tempfile::tempdir().unwrap();
+        let run = run_at(data.path(), 3, 1);
+        let (path, id) = place(&run).unwrap();
+        let db = writer(&path).unwrap();
+        insert(&db, &id, 5, 0, 2, &records("stale")).unwrap();
+        insert(&db, &id, 5, 1, 3, &records("sibling")).unwrap();
+        drop(db);
+        let marker = run.join("5-0.expired");
+        fs::write(&marker, []).unwrap();
+        assert_eq!(piped::find(&run, 5, 0), Found::Expired);
+        for extra in [0, 10] {
+            for cid in 0..extra {
+                fs::write(run.join(format!("junk-{cid}")), []).unwrap();
+            }
+            let rows = packed(&run).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].slot, 1);
+            assert!(!rows[0].expired);
+        }
+
+        // Once the marker is folded into the pack, the row itself says expired.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        assert_eq!(pack(&run, until, &mut Levelling::default()).unwrap().0, 1);
+        assert!(!marker.exists());
+        let pack = Pack::open(&run).unwrap().unwrap();
+        assert_eq!(pack.find(5, 0), Found::Expired);
+        assert_eq!(
+            pack.find(5, 1),
+            Found::Piped(piped::decode(&records("sibling")))
+        );
     }
 
     #[test]
