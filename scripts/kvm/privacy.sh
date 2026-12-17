@@ -1,7 +1,66 @@
 # The prelude starts this Bash script as PID 1 in an isolated guest.
 set -euo pipefail
 : "${data:?requires the KVM guest prelude}"
+
+# The login shell predates capture. A nested script shows output on it
+# without ever writing its own PTY master until we let it exit.
+cat >/tmp/private-output <<'CHILD'
+set -euo pipefail
+printf PRESTART-PRIVATE-%s OUTPUT
+while [[ ! -d /tmp/exit-private ]]; do sleep 0.02; done
+printf PRESTART-FINAL-%s OUTPUT
+CHILD
+cat >/tmp/existing-shell <<'SHELL'
+set -euo pipefail
+echo READY
+read -r _
+if ttx capture untrack; then exit 1; fi
+script -qefc 'ttx private bash /tmp/private-output && read -r _' /dev/null </tmp/relay.in
+echo RELAY-ENDED
+read -r _
+echo PRESTART-VISIBLE
+SHELL
+mkfifo /tmp/existing.in /tmp/relay.in
+exec 9<>/tmp/relay.in
+HOME=/tmp/home setpriv --reuid 1000 --regid 1000 --clear-groups \
+    script -qefc 'exec bash /tmp/existing-shell' /dev/null </tmp/existing.in >/tmp/existing.out 2>&1 &
+existing=$!
+exec 6>/tmp/existing.in
+for _ in {1..50}; do
+    if grep -qF READY /tmp/existing.out; then break; fi
+    settle 0.02
+done
+grep -qF READY /tmp/existing.out || fail 'session did not start before the daemon'
+
 LD_PRELOAD=/lib64/libttx-stall.so start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+await_display() {
+    for _ in {1..60}; do
+        if grep -qF "$1" /tmp/existing.out && ttx list --json | jq -e "$2" >/dev/null; then
+            return
+        fi
+        kill -0 "$existing" 2>/dev/null || break
+        settle 0.02
+    done
+    cat /tmp/existing.out
+    fail "wrong display state at $1"
+}
+printf '\n' >&6
+await_display PRESTART-PRIVATE-OUTPUT '[.items[] | select(.untracked and .processes == [])] | length == 3'
+dark PRESTART-PRIVATE-OUTPUT
+mkdir /tmp/exit-private
+await_display PRESTART-FINAL-OUTPUT 'any(.items[]; .tty == "pts0" and .untracked) and any(.items[]; .tty == "pts1" and (.untracked | not))'
+dark PRESTART-FINAL-OUTPUT
+printf '\n' >&9
+await_display RELAY-ENDED 'any(.items[]; .tty == "pts0" and (.untracked | not))'
+printf '\n' >&6
+wait "$existing" || { cat /tmp/existing.out; fail 'pre-start private command'; }
+exec 6>&- 9>&-
+grep -qF 'not your session' /tmp/existing.out || { cat /tmp/existing.out; fail 'manual untrack did not require a known leader'; }
+settle 0.3
+dark PRESTART-PRIVATE-OUTPUT
+dark PRESTART-FINAL-OUTPUT
+kept PRESTART-VISIBLE
+
 mkfifo /tmp/a.in
 script -qfc 'bash --norc --noprofile -i' /dev/null </tmp/a.in >/tmp/a.out 2>&1 &
 exec 7>/tmp/a.in

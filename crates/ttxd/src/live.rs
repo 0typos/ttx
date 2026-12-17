@@ -133,6 +133,60 @@ impl Process {
     fn membership(&self) -> (bool, u32) {
         (self.pid == self.sid, self.pid)
     }
+
+    /// Check one identity against one open proc directory. Terminal
+    /// processes must still have the same real uid as well.
+    fn verified_start(&self, proc_dir: &Path, require_foreground: bool) -> Option<u64> {
+        let dir = fs::File::open(proc_dir.join(self.pid.to_string())).ok()?;
+        let root = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        let current = parse_stat(self.pid, &fs::read(format!("{root}/stat")).ok()?)?;
+        let start = current.census_ticks()?;
+        if current.sid != self.sid
+            || current.ppid != self.ppid
+            || current.tty_index != self.tty_index
+            || current.comm != self.comm
+            || (require_foreground && (current.tpgid == 0 || current.pgid != current.tpgid))
+            || !crate::container::same_lifetime(self.image, start)
+            || (self.tty_index >= 0 && read_uid(&Path::new(&root).join("status"))? != self.uid?)
+        {
+            return None;
+        }
+        Some(start)
+    }
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct PrivateRoute {
+    /// Each outward terminal and the process bridging it, once.
+    pub hops: Vec<(u64, u32)>,
+    /// (Display, source PTY) for every external relay that can buffer
+    /// the last private bytes, even if several share the same display.
+    pub relays: Vec<(u64, u64)>,
+}
+
+/// A private route can depend on an existing session's leader and parent
+/// before the first write to its master. Pin both process lifetimes.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct DisplayProof {
+    bridge_start: Option<u64>,
+    leader: (u32, u64),
+    parent: (u32, u64),
+    parent_tty: u64,
+}
+
+impl DisplayProof {
+    /// A parent or a helper can hold a relay socket before writing
+    /// the master. Do not cross another terminal or a distinct writer.
+    pub fn socket_relayed(&self, live: &Live, sockets: &Sockets) -> bool {
+        sockets.connections().any(|(clients, peers)| {
+            clients
+                .iter()
+                .any(|&pid| live.terminal_process(pid).is_some())
+                && peers
+                    .iter()
+                    .any(|&pid| live.relay_helper(pid, self.parent.0))
+        })
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -865,6 +919,27 @@ impl Live {
         Some((self.index_of(found?)?, "socket"))
     }
 
+    /// Keep this walk bounded like socket_writer. An ordinary command
+    /// on a child terminal is not a helper of the terminal emulator.
+    fn relay_helper(&self, mut pid: u32, parent: u32) -> bool {
+        for _ in 0..64 {
+            if pid == parent {
+                return true;
+            }
+            if pid <= 1
+                || self.terminal_process(pid).is_some()
+                || self.written_by.contains_key(&pid)
+            {
+                return false;
+            }
+            let Some(p) = self.processes.get(&pid) else {
+                return false;
+            };
+            pid = p.ppid;
+        }
+        false
+    }
+
     /// The nearest writer to a socket endpoint without its own tty.
     fn socket_writer(&self, mut pid: u32) -> Option<(u32, &AddrMap<()>)> {
         if self.terminal_process(pid).is_some() {
@@ -986,6 +1061,55 @@ impl Live {
         leaders.next().is_none().then_some(pid)
     }
 
+    /// Only for darkening an outward display of a private terminal. A
+    /// kernel-observed bridge ties this exact tty to its session. Never
+    /// promote a census match to a leader for recording or access.
+    pub(super) fn census_display(
+        &self,
+        tty: u64,
+        by: u32,
+        uid: u32,
+        proc_dir: &Path,
+    ) -> Option<DisplayProof> {
+        let t = self.terminals.get(&tty)?;
+        let bridge = self.processes.get(&by)?;
+        let leader = self.processes.get(&bridge.sid)?;
+        let parent = self.processes.get(&leader.ppid)?;
+        if t.index < 0
+            || !t.members.contains(&(false, by))
+            || self.ctty_of(by) != Some((tty, t.index))
+            || (uid != 0 && bridge.uid != Some(uid))
+            || bridge.sid == 0
+            || t.members.iter().any(|&(is_leader, pid)| {
+                is_leader || self.processes.get(&pid).is_none_or(|p| p.sid != bridge.sid)
+            })
+            || leader.sid != leader.pid
+            || leader.tty_ptr != 0
+            || leader.tty_index != t.index
+            || (uid != 0 && leader.uid != Some(uid))
+            || leader.census_ticks().is_none()
+        {
+            return None;
+        }
+
+        // A proxy would need a keyboard attestation and a spool pause.
+        // A parent on another terminal could itself be an unseen relay.
+        if t.recording_proxy.is_some()
+            || self.is_proxy(parent.pid)
+            || parent.tty_ptr != 0
+            || parent.tty_index >= 0
+            || t.master_writers.iter().any(|&pid| pid != parent.pid)
+        {
+            return None;
+        }
+        Some(DisplayProof {
+            bridge_start: Some(bridge.verified_start(proc_dir, false)?),
+            leader: (leader.pid, leader.verified_start(proc_dir, false)?),
+            parent: (parent.pid, parent.verified_start(proc_dir, false)?),
+            parent_tty: 0,
+        })
+    }
+
     /// Resolve the leader against a single open proc directory. A display-only
     /// guess by pts number must never supply another recording's environment.
     pub fn leader_context(&self, tty: u64, index: i32) -> Option<(fs::File, Option<String>)> {
@@ -1070,24 +1194,108 @@ impl Live {
         (outer != tty_ptr && self.terminals.contains_key(&outer)).then_some((outer, proxy))
     }
 
+    /// A session leader can be a child of a relay such as script.
+    /// Its parent may already be forwarding output before the first
+    /// input write. Known ttx proxies follow their own attestation path.
+    fn display_parent(&self, tty: u64) -> Option<(&Process, &Process)> {
+        let leader = self.processes.get(&self.session_leader(tty)?)?;
+        let parent = self.processes.get(&leader.ppid)?;
+        (!self.is_proxy(parent.pid) && parent.tty_ptr != tty).then_some((leader, parent))
+    }
+
+    pub(super) fn verify_display_parent(
+        &self,
+        tty: u64,
+        uid: u32,
+        proc_dir: &Path,
+    ) -> Result<Option<DisplayProof>, String> {
+        let Some((leader, parent)) = self.display_parent(tty) else {
+            return Ok(None);
+        };
+        let invalid = "cannot verify the parent of a private display";
+        let require_foreground = parent.tty_index >= 0 && uid != 0;
+        if parent.tty_index >= 0
+            && (self.index_of(parent.tty_ptr) != Some(parent.tty_index)
+                || (uid != 0 && parent.uid != Some(uid)))
+        {
+            return Err(invalid.into());
+        }
+        Ok(Some(DisplayProof {
+            bridge_start: None,
+            leader: (
+                leader.pid,
+                leader.verified_start(proc_dir, false).ok_or(invalid)?,
+            ),
+            parent: (
+                parent.pid,
+                parent
+                    .verified_start(proc_dir, require_foreground)
+                    .ok_or(invalid)?,
+            ),
+            parent_tty: parent.tty_ptr,
+        }))
+    }
+
     /// `ttx private`'s walk outward from a fresh terminal: each terminal
     /// showing one already found, by relaying it (rule 1) or by running its
     /// proxy, with the process bridging the two, the terminal it was typed
-    /// in first. None when that terminal is unknown.
-    pub fn private_hops(&self, ptr: u64) -> Option<Vec<(u64, u32)>> {
-        let mut hops = vec![self.creator_terminal(ptr)?];
+    /// in first. Refuse a display we cannot identify by its kernel object.
+    pub(super) fn private_route(&self, ptr: u64) -> Result<PrivateRoute, String> {
+        let first = self.creator_terminal(ptr).ok_or(
+            "the daemon cannot find the terminal `ttx private` was typed in \
+             (it needs one, and a `ttx` it recognises)",
+        )?;
+        let mut hops = vec![first];
+        let mut relays = Vec::new();
         let mut next = 0;
         while let Some(&(t, _)) = hops.get(next) {
             next += 1;
-            let mut out = self.outer_relays(t);
-            out.extend(self.creator_terminal(t));
-            for (o, by) in out {
-                if o != ptr && !hops.iter().any(|(h, _)| *h == o) {
+            let proxy = self.owner_proxy(t);
+
+            // A census-only controlling terminal cannot be followed by
+            // object. Do not silently skip the display or guess by index.
+            if self
+                .master_writers(t)
+                .iter()
+                .copied()
+                .chain(proxy)
+                .any(|pid| {
+                    self.terminal_process(pid).is_some_and(|p| {
+                        p.tty_ptr == 0 || self.index_of(p.tty_ptr) != Some(p.tty_index)
+                    })
+                })
+            {
+                let index = self
+                    .index_of(t)
+                    .ok_or("a terminal showing this one has ended")?;
+                return Err(format!(
+                    "cannot verify the session and relays of pts{index}. Run `ttx private` directly in the outer terminal"
+                ));
+            }
+
+            // A parent may forward output before any input is written.
+            // Visit it first so the first write does not reorder the route.
+            let parent = self
+                .display_parent(t)
+                .filter(|(_, parent)| parent.tty_ptr != 0)
+                .map(|(_, parent)| (parent.tty_ptr, parent.pid));
+            for (o, by) in parent
+                .into_iter()
+                .chain(self.outer_relays(t))
+                .chain(self.creator_terminal(t))
+            {
+                if o == ptr {
+                    continue;
+                }
+                if proxy != Some(by) && !relays.contains(&(o, t)) {
+                    relays.push((o, t));
+                }
+                if !hops.iter().any(|(h, _)| *h == o) {
                     hops.push((o, by));
                 }
             }
         }
-        Some(hops)
+        Ok(PrivateRoute { hops, relays })
     }
 
     /// A private request must account for background clients and
@@ -2446,6 +2654,175 @@ mod tests {
         assert_eq!(live.relay_partners(0xc), [(0xb, 16)]);
     }
 
+    fn preexisting_display(parent: &str) -> (Live, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut live = Live::default();
+        let add = |pid, comm: &str, ppid, sid, tty, foreground| {
+            let root = dir.path().join(format!("{pid}"));
+            fs::create_dir(&root).unwrap();
+            let stat = format!(
+                "{pid} ({comm}) S {ppid} {pid} {sid} {tty} {foreground} {} 10\n",
+                "0 ".repeat(13)
+            );
+            fs::write(root.join("stat"), stat).unwrap();
+            fs::write(root.join("status"), "Uid:\t1000\t1000\t1000\t1000\n").unwrap();
+        };
+        add(50, parent, 1, 50, 0, 0);
+        add(100, "bash", 50, 100, 34819, 200);
+        live.census(dir.path());
+        add(200, "proc", 100, 100, 34819, 200);
+        live.meta(&MetaEvent {
+            ts_ns: clock_ns(libc::CLOCK_MONOTONIC),
+            uid: 1000,
+            ..meta(KIND_EXEC, 200, 100, 200, 100, 0xa, 3)
+        });
+        (live, dir)
+    }
+
+    #[test]
+    fn a_census_display_needs_one_kernel_session_and_grants_no_leader_access() {
+        let (mut live, dir) = preexisting_display("emulator");
+        let proof = live.census_display(0xa, 200, 1000, dir.path()).unwrap();
+        assert_eq!(proof.leader, (100, 10));
+        assert_eq!(live.session_leader(0xa), None);
+        assert!(live.leader_context(0xa, 3).is_none());
+        assert!(live.census_display(0xa, 200, 1001, dir.path()).is_none());
+        assert!(live.census_display(0xa, 200, 0, dir.path()).is_some());
+
+        // A matching pts in another session cannot supply the bridge.
+        live.meta(&meta(KIND_EXEC, 301, 300, 301, 300, 0xb, 3));
+        assert!(live.census_display(0xb, 200, 1000, dir.path()).is_none());
+        assert_eq!(live.census_display(0xa, 200, 1000, dir.path()), Some(proof));
+        live.meta(&meta(KIND_EXEC, 302, 300, 302, 300, 0xa, 3));
+        assert!(live.census_display(0xa, 200, 1000, dir.path()).is_none());
+        assert!(live.census_display(0xa, 200, 0, dir.path()).is_none());
+    }
+
+    #[test]
+    fn a_census_display_rechecks_lifetimes_and_ownership() {
+        let (live, dir) = preexisting_display("emulator");
+        let check = || live.census_display(0xa, 200, 1000, dir.path());
+        assert!(check().is_some());
+        for (file, before, after) in [
+            ("100/stat", " 10\n", " 11\n"),
+            ("50/stat", " 10\n", " 11\n"),
+            ("200/stat", " 100 34819", " 101 34819"),
+            ("100/stat", " 34819 ", " 34820 "),
+            ("100/status", "1000", "1001"),
+            ("200/status", "1000", "1001"),
+        ] {
+            let path = dir.path().join(file);
+            let original = fs::read_to_string(&path).unwrap();
+            fs::write(&path, original.replace(before, after)).unwrap();
+            assert!(check().is_none(), "accepted changed {file}: {before}");
+            fs::write(path, original).unwrap();
+        }
+        fs::remove_file(dir.path().join("50/stat")).unwrap();
+        assert!(check().is_none());
+    }
+
+    #[test]
+    fn a_census_display_cannot_hide_a_proxy_or_relay() {
+        let (live, dir) = preexisting_display("ttx");
+        assert!(live.census_display(0xa, 200, 1000, dir.path()).is_none());
+        assert!(live.census_display(0xa, 200, 0, dir.path()).is_none());
+
+        let (mut live, dir) = preexisting_display("emulator");
+        let proof = live.census_display(0xa, 200, 1000, dir.path()).unwrap();
+        let mut sockets = Sockets::default();
+        assert!(!proof.socket_relayed(&live, &sockets));
+        live.meta(&meta(KIND_EXEC, 301, 300, 301, 300, 0xb, 4));
+        sockets.add(301, 1);
+        sockets.add(50, 2);
+        sockets.peer.insert(1, 2);
+        assert!(proof.socket_relayed(&live, &sockets));
+        live.bytes(&bytes(0xa, 3, PTY_TYPE_MASTER, 301), 2, None);
+        assert!(live.census_display(0xa, 200, 1000, dir.path()).is_none());
+    }
+
+    #[test]
+    fn a_display_parent_can_relay_through_a_helper_before_its_first_write() {
+        let (mut live, dir) = preexisting_display("emulator");
+        let proof = live.census_display(0xa, 200, 1000, dir.path()).unwrap();
+        live.meta(&meta(KIND_EXEC, 51, 50, 51, 50, 0, -1));
+        live.meta(&meta(KIND_EXEC, 52, 51, 52, 50, 0, -1));
+        live.meta(&meta(KIND_EXEC, 301, 300, 301, 300, 0xb, 4));
+        let mut sockets = Sockets::default();
+        sockets.add(301, 1);
+        sockets.add(52, 2);
+        sockets.peer.insert(1, 2);
+        assert!(proof.socket_relayed(&live, &sockets));
+
+        // A helper below a separate terminal or writer belongs to that
+        // terminal. Do not blame its sockets on an earlier ancestor.
+        live.meta(&meta(KIND_EXEC, 51, 50, 51, 51, 0xc, 5));
+        assert!(!proof.socket_relayed(&live, &sockets));
+        live.meta(&meta(KIND_EXEC, 51, 50, 51, 50, 0, -1));
+        live.bytes(&bytes(0xc, 5, PTY_TYPE_MASTER, 51), 2, None);
+        assert!(!proof.socket_relayed(&live, &sockets));
+    }
+
+    #[test]
+    fn a_parent_display_must_be_owned_and_in_the_foreground() {
+        let (mut live, dir) = preexisting_display("emulator");
+        let child = dir.path().join("201");
+        fs::create_dir(&child).unwrap();
+        let stat = format!(
+            "201 (proc) S 200 201 201 34820 201 {} 10\n",
+            "0 ".repeat(13)
+        );
+        fs::write(child.join("stat"), stat).unwrap();
+        fs::write(child.join("status"), "Uid:\t1000\t1000\t1000\t1000\n").unwrap();
+        live.meta(&MetaEvent {
+            ts_ns: clock_ns(libc::CLOCK_MONOTONIC),
+            uid: 1000,
+            ..meta(KIND_EXEC, 201, 200, 201, 201, 0xb, 4)
+        });
+        let verify = |uid| live.verify_display_parent(0xb, uid, dir.path());
+        assert_eq!(verify(1000).unwrap().unwrap().parent_tty, 0xa);
+        assert!(verify(1001).is_err());
+
+        let path = dir.path().join("200/stat");
+        let stat = fs::read_to_string(&path).unwrap();
+        fs::write(&path, stat.replace(" 34819 200 ", " 34819 100 ")).unwrap();
+        assert!(verify(1000).is_err());
+        assert!(verify(0).unwrap().is_some());
+        fs::write(&path, stat.replace(" 34819 ", " 34821 ")).unwrap();
+        assert!(verify(0).is_err());
+    }
+
+    #[test]
+    fn a_private_route_includes_the_parent_terminal_before_the_first_write() {
+        let mut live = Live::default();
+        live.meta(&meta(KIND_EXEC, 100, 1, 100, 100, 0xa, 3));
+        live.meta(&meta(KIND_EXEC, 200, 100, 200, 100, 0xa, 3));
+        live.meta(&meta(KIND_EXEC, 201, 200, 201, 201, 0xb, 4));
+        let mut proxy = meta(KIND_EXEC, 300, 201, 300, 201, 0xb, 4);
+        proxy.comm[..4].copy_from_slice(b"ttx\0");
+        live.meta(&proxy);
+        live.meta(&meta(KIND_EXEC, 301, 300, 301, 301, 0xc, 5));
+        let displays = vec![(0xb, 300), (0xa, 200)];
+        let route = live.private_route(0xc).unwrap();
+        assert_eq!(route.hops, displays);
+        assert_eq!(route.relays, [(0xa, 0xb)]);
+        assert!(live.relay_partners(0xb).is_empty());
+        assert!(live.outer_relays(0xb).is_empty());
+        live.bytes(&bytes(0xb, 4, PTY_TYPE_MASTER, 200), 2, None);
+        let route = live.private_route(0xc).unwrap();
+        assert_eq!(route.hops, displays);
+        assert_eq!(route.relays, [(0xa, 0xb)]);
+
+        // An additional writer with the same pts number may be on a
+        // completely different terminal in a different devpts instance.
+        live.learn(400, b"400 (script) S 1 400 400 34819 400");
+        live.bytes(&bytes(0xb, 4, PTY_TYPE_MASTER, 400), 3, None);
+        assert!(
+            live.private_route(0xc)
+                .unwrap_err()
+                .contains("cannot verify the session and relays of pts4")
+        );
+    }
+
     #[test]
     fn a_census_match_by_index_is_not_an_observed_leader() {
         let mut live = Live::default();
@@ -2505,8 +2882,10 @@ mod tests {
         // pts3's proxy writes pts2 as a relay too (rule 1): no loop, no
         // repeat, and the private terminal itself is never a hop.
         live.bytes(&bytes(0xc, 9, PTY_TYPE_MASTER, 500), 1, None);
-        assert_eq!(live.private_hops(0xc), Some(vec![(0xb, 500), (0xa, 300)]));
-        assert_eq!(live.private_hops(0xa), None);
+        let route = live.private_route(0xc).unwrap();
+        assert_eq!(route.hops, [(0xb, 500), (0xa, 300)]);
+        assert!(route.relays.is_empty());
+        assert!(live.private_route(0xa).is_err());
         assert!(!live.socket_relayed(0xb, &Sockets::default(), &|_| false));
     }
 

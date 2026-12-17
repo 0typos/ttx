@@ -2762,6 +2762,9 @@ impl Loop {
             return Ok(Err(why));
         }
         self.pauses.commit(&step, caller, targets, &was_dark)?;
+        for &(display, relay) in &plan.route.relays {
+            self.pauses.hold_relay(display, relay);
+        }
 
         // Keep the exact object from authorization. Looking it up by
         // pts number again could select a different devpts namespace.
@@ -4369,6 +4372,7 @@ mod tests {
         assert!(check(&plan, &live, Some(&sockets)).is_err());
         assert!(plan.refresh_writers(&live, &pauses, &req, (0, 0)).unwrap());
         assert_eq!(plan.targets, [(10, 4), (20, 3), (30, 5)]);
+        assert_eq!(plan.route.relays, [(30, 20)]);
         assert!(check(&plan, &live, None).is_err());
         check(&plan, &live, Some(&sockets)).unwrap();
 

@@ -20,7 +20,9 @@ pub(super) struct TrackingPlan {
     pub owned: Vec<(Proxy, i32, usize)>,
     /// Proxy PID, operation, caller PID and pts number.
     pub attest: Vec<(u32, u8, u32, i32)>,
-    hops: Vec<(u64, u32)>,
+    pub route: live::PrivateRoute,
+    /// Target positions and verified lifetimes for private displays.
+    displays: Vec<(usize, live::DisplayProof)>,
     /// A new writer could be using sockets newer than our snapshot.
     writers: Option<Vec<Vec<u32>>>,
 }
@@ -59,7 +61,7 @@ impl TrackingPlan {
         // `ttx private`: each terminal outward that shows a dark one, by
         // relaying it or by running its proxy, with the process bridging
         // the two; the first such hop is the terminal it was typed in.
-        let mut hops: Vec<(u64, u32)> = Vec::new();
+        let mut route = live::PrivateRoute::default();
         if req.tracked {
             if let Some(partners) = pauses.groups.get(&ptr) {
                 targets.extend_from_slice(partners);
@@ -72,15 +74,8 @@ impl TrackingPlan {
         } else {
             targets.extend(live.relay_partners(ptr));
             if req.private {
-                let Some(found) = live.private_hops(ptr) else {
-                    return Err(
-                        "the daemon cannot find the terminal `ttx private` was typed in \
-                     (it needs one, and a `ttx` it recognises)"
-                            .into(),
-                    );
-                };
-                hops = found;
-                for &(t, _) in &hops {
+                route = live.private_route(ptr)?;
+                for &(t, _) in &route.hops {
                     let Some(i) = live.index_of(t) else {
                         return Err("a terminal showing this one has ended".into());
                     };
@@ -90,6 +85,8 @@ impl TrackingPlan {
                 }
             }
         }
+        let hops = &route.hops;
+        let mut displays = Vec::new();
         if req.uid != 0 {
             if !live::in_foreground(req.pid) {
                 return Err(format!("run it in the foreground of pts{index}"));
@@ -102,8 +99,26 @@ impl TrackingPlan {
             {
                 return Err("run `ttx private` in the foreground".into());
             }
-            for &(p, i) in &targets {
-                let owner = live.session_leader(p).and_then(live::uid_of);
+        }
+        for (n, &(p, i)) in targets.iter().enumerate() {
+            let leader = live.session_leader(p);
+            if req.private
+                && let Some(&(_, by)) = hops.iter().find(|&&(t, _)| t == p)
+            {
+                if leader.is_none() {
+                    // Root can override ownership, never an unknown relay.
+                    let display = live
+                        .census_display(p, by, req.uid, Path::new("/proc"))
+                        .ok_or_else(|| format!("cannot verify the session and relays of pts{i}"))?;
+                    displays.push((n, display));
+                    continue;
+                }
+                if let Some(display) = live.verify_display_parent(p, req.uid, Path::new("/proc"))? {
+                    displays.push((n, display));
+                }
+            }
+            if req.uid != 0 {
+                let owner = leader.and_then(live::uid_of);
                 if owner != Some(req.uid) {
                     return Err(format!(
                         "pts{i} is not your session (its leader runs as {})",
@@ -162,7 +177,8 @@ impl TrackingPlan {
             seen,
             owned,
             attest,
-            hops,
+            route,
+            displays,
             writers,
         })
     }
@@ -236,11 +252,18 @@ impl TrackingPlan {
             .strip_prefix(&self.targets[..])
             .ok_or(ROUTE_CHANGED)?;
         let hops = next
+            .route
             .hops
-            .strip_prefix(&self.hops[..])
+            .strip_prefix(&self.route.hops[..])
             .ok_or(ROUTE_CHANGED)?;
         if next.owned != self.owned
             || next.attest != self.attest
+            || !next.route.relays.starts_with(&self.route.relays)
+            || next
+                .displays
+                .iter()
+                .take_while(|(n, _)| *n < self.targets.len())
+                .ne(&self.displays)
             || !added.iter().map(|t| t.0).eq(hops.iter().map(|h| h.0))
         {
             return Err(ROUTE_CHANGED.into());
@@ -267,11 +290,17 @@ impl TrackingPlan {
                     .as_deref()
                     .is_some_and(|b| server::same_file(Path::new(&format!("/proc/{pid}/exe")), b))
             };
-            if let Some(&(_, i)) = self
+            let relayed = self
                 .targets
                 .iter()
                 .find(|&&(t, _)| live.socket_relayed(t, sockets, &configured))
-            {
+                .or_else(|| {
+                    self.displays
+                        .iter()
+                        .find(|(_, display)| display.socket_relayed(live, sockets))
+                        .map(|(n, _)| &self.targets[*n])
+                });
+            if let Some(&(_, i)) = relayed {
                 let why = if req.hold {
                     "this terminal cannot be held dark with the session, which stays hidden here"
                 } else {

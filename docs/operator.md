@@ -1066,6 +1066,16 @@ the shell's pty and records it whether or not a terminal is attached, so:
   private shell to exit. A separate manual pause still needs a resume.
   Neither root nor a client can resume the display while it is showing
   the private shell.
+  When a program such as `script` relays a nested terminal, the outer
+  display can still receive buffered output after the private command
+  exits. Recording can resume inside the nested terminal, but the outer
+  display stays paused until the relay's PTY closes. If you started an
+  interactive shell with `script`, exit that shell to close the relay.
+  The daemon also treats the foreground terminal that launched a terminal
+  emulator as a possible display. That terminal can stay paused until
+  the nested terminal closes, even if the emulator uses a separate window.
+  If the daemon cannot verify a display or its owner, the private command
+  will refuse to start. Run it directly in the outer terminal instead.
 - A session outlives your logout only if systemd keeps your processes and
   `$XDG_RUNTIME_DIR` (where it is found again): `loginctl enable-linger`, and
   `KillUserProcesses=no` in `logind.conf` (the default on most distributions).

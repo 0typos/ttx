@@ -149,6 +149,16 @@ impl Pauses {
         Ok(())
     }
 
+    /// The outer display is already held for the private command. Keep
+    /// it dark until the intermediate PTY has finished forwarding too.
+    pub(super) fn hold_relay(&mut self, display: u64, relay: u64) {
+        if let Some(h) = self.holds.get_mut(&display)
+            && !h.private.contains(&relay)
+        {
+            h.private.push(relay);
+        }
+    }
+
     pub(super) fn retire(&mut self, released: Vec<u64>) -> Vec<u64> {
         retired_displays(&mut self.holds, &mut self.groups, &mut self.timed, released)
     }
@@ -164,8 +174,8 @@ impl Pauses {
 struct Hold {
     /// Each holder by pid and start: one that has exited holds nothing.
     holders: Vec<(u32, u64)>,
-    /// Private shells by kernel object. These end at release, even if
-    /// the initial shell has already exited.
+    /// Private shells and buffering relays by kernel object. These end
+    /// at release, even if the initial shell has already exited.
     private: Vec<u64>,
     /// Losing the last client without a release cancels automatic
     /// restoration, including a timer or relay that predated the hold.
@@ -559,6 +569,31 @@ mod tests {
             )
             .unwrap();
         assert!(state.retire(vec![20]).is_empty());
+    }
+
+    #[test]
+    fn a_buffered_display_waits_for_the_relay_and_keeps_an_earlier_pause() {
+        for paused in [false, true] {
+            let mut state = Pauses::default();
+            state
+                .commit(
+                    &HoldStep::Private,
+                    (0, 0),
+                    &[(30, 3), (20, 2), (10, 1)],
+                    &[false, false, paused],
+                )
+                .unwrap();
+            state.hold_relay(10, 20);
+            assert_eq!(state.retire(vec![30]), [20]);
+            assert!(state.holds[&10].private.contains(&20));
+            let ready = state.retire(vec![20]);
+            if paused {
+                assert!(ready.is_empty());
+            } else {
+                assert_eq!(ready, [10]);
+            }
+            assert!(state.holds.is_empty());
+        }
     }
 
     #[test]
