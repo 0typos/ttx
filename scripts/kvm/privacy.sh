@@ -30,14 +30,28 @@ private_output() {
 
 # A PTY master may first write during the descriptor scan. Resolve
 # that writer with fresh socket evidence before committing any pause.
-mkfifo /tmp/late.in
+mkfifo /tmp/late.in /tmp/outer.in
+
+# Keep the outer script idle. EOF would inject another master write
+# independently of the one we release during the first scan.
+exec 9<>/tmp/outer.in
+cat >/tmp/late-writer <<'WRITER'
+set -euo pipefail
+LD_PRELOAD=/lib64/libttx-stall.so exec script -qec \
+    'unset LD_PRELOAD; exec ttx private sh -c "printf LATE-WRITER-%s OUTPUT"' \
+    /dev/null </tmp/late.in
+WRITER
 : >/run/ttx/count-dumps
 scans=1
-for outcome in retry fail; do
+for outcome in direct nested nested-fail; do
     : >/run/ttx/wait-for-writer
-    LD_PRELOAD=/lib64/libttx-stall.so script -qec \
-        'unset LD_PRELOAD; exec ttx private sh -c "printf LATE-WRITER-%s OUTPUT"' \
-        /dev/null </tmp/late.in >/tmp/late.out 2>&1 &
+    if [[ $outcome == direct ]]; then
+        bash /tmp/late-writer >/tmp/late.out 2>&1 &
+    else
+        # The first write also reveals the outer terminal that displays
+        # this session. The second scan must cover that display too.
+        script -qec 'exec bash /tmp/late-writer' /dev/null <&9 >/tmp/late.out 2>&1 &
+    fi
     late=$!
     exec 8>/tmp/late.in
     for _ in {1..100}; do
@@ -45,14 +59,14 @@ for outcome in retry fail; do
         settle 0.005
     done
     [[ $(grep -cF TTX-GUEST-SOCK-SCAN /tmp/daemon.err) == "$scans" ]] || fail "missing first scan"
-    if [[ $outcome == fail ]]; then : >/run/ttx/fail-peer-dump; fi
+    if [[ $outcome == nested-fail ]]; then : >/run/ttx/fail-peer-dump; fi
     printf '\n' >&8
-    if [[ $outcome == retry ]]; then
-        wait "$late" || { cat /tmp/late.out; fail "late PTY writer blocked the private command"; }
-        [[ $(grep -cF TTX-GUEST-SOCK-SCAN /tmp/daemon.err) == 2 ]] || fail "did not refresh the socket scan once"
+    if [[ $outcome != nested-fail ]]; then
+        wait "$late" || { cat /tmp/late.out; fail "late PTY writer blocked the $outcome private command"; }
+        [[ $(grep -cF TTX-GUEST-SOCK-SCAN /tmp/daemon.err) == $((scans + 1)) ]] || fail "did not refresh the socket scan once"
         grep -qF LATE-WRITER-OUTPUT /tmp/late.out || fail "private output missing"
         dark LATE-WRITER-OUTPUT
-        scans=3
+        scans=$((scans + 2))
     else
         if wait "$late"; then fail "accepted a failed rescan"; fi
         grep -qF 'cannot verify socket relays' /tmp/late.out || { cat /tmp/late.out; fail "missing rescan diagnostic"; }
@@ -61,6 +75,7 @@ for outcome in retry fail; do
     exec 8>&-
     [[ ! -e /run/ttx/wait-for-writer ]] || fail "missing late write"
 done
+exec 9>&-
 rm /run/ttx/count-dumps
 
 # A failed socket census cannot establish that a display is private.
@@ -73,6 +88,7 @@ ask 0 'pts0 paused' ttx capture pause pts0
 ask 0 'pts0 resumed' ttx capture resume pts0
 a 'echo AFTER-PEER-ERROR'
 kept AFTER-PEER-ERROR
+dark LATE-WRITER-OUTPUT
 rm /run/ttx/fail-peer-dump
 
 # A timer can expire while the private shell still shows output.

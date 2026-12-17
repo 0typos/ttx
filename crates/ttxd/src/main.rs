@@ -4308,6 +4308,112 @@ mod tests {
         assert!(check(&second, &live, &req).is_err());
     }
 
+    #[test]
+    fn a_late_relay_cannot_extend_an_attach_hold() {
+        let mut live = Live::default();
+        let me = std::process::id();
+        let caller = (me, live::start_ticks(me).unwrap());
+        let req = hold_request(me);
+        let pauses = Pauses::default();
+        live.meta(&event(KIND_EXEC, me, 1, 41, "client"));
+        let mut plan = TrackingPlan::resolve(&live, &pauses, &req).unwrap();
+        live.meta(&MetaEvent {
+            tty_index: 4,
+            ..event(KIND_EXEC, me + 1, 1, 42, "script")
+        });
+        live.bytes(&byte(41, 3, PTY_TYPE_MASTER, 2, me + 1), 2, None);
+        assert_eq!(live.relay_partners(41), [(42, 4)]);
+        assert!(plan.refresh_writers(&live, &pauses, &req, caller).is_err());
+    }
+
+    fn private_request(live: &mut Live) -> server::TrackRequest {
+        let proxy = std::process::id();
+        let child = proxy + 1;
+        live.meta(&event(KIND_EXEC, proxy, 1, 20, "ttx"));
+        live.meta(&MetaEvent {
+            tty_index: 4,
+            ..event(KIND_EXEC, child, proxy, 10, "sh")
+        });
+        server::TrackRequest {
+            private: true,
+            hold: false,
+            ..hold_request(child)
+        }
+    }
+
+    #[test]
+    fn a_late_private_display_needs_fresh_socket_evidence() {
+        let mut live = Live::default();
+        let req = private_request(&mut live);
+        let (script, server) = (req.pid + 1, req.pid + 2);
+        let pauses = Pauses::default();
+        live.meta(&MetaEvent {
+            tty_index: 5,
+            ..event(KIND_EXEC, script, 1, 30, "script")
+        });
+        let mut plan = TrackingPlan::resolve(&live, &pauses, &req).unwrap();
+        assert_eq!(plan.targets, [(10, 4), (20, 3)]);
+
+        live.meta(&MetaEvent {
+            tty_index: -1,
+            ..event(KIND_EXEC, server, 1, 0, "tmux")
+        });
+        live.bytes(&byte(30, 5, PTY_TYPE_MASTER, 2, server), 2, None);
+
+        // The first write by script reveals pts5 as another display.
+        live.bytes(&byte(20, 3, PTY_TYPE_MASTER, 2, script), 2, None);
+        let check = |plan: &TrackingPlan, live: &Live, sockets: Option<&sockets::Sockets>| {
+            plan.recheck(live, &pauses, &req, (0, 0), sockets)
+        };
+        let mut sockets = sockets::Sockets::default();
+        assert!(check(&plan, &live, Some(&sockets)).is_err());
+        assert!(plan.refresh_writers(&live, &pauses, &req, (0, 0)).unwrap());
+        assert_eq!(plan.targets, [(10, 4), (20, 3), (30, 5)]);
+        assert!(check(&plan, &live, None).is_err());
+        check(&plan, &live, Some(&sockets)).unwrap();
+
+        // The fresh census must check the new display too.
+        sockets.add(script, 1);
+        sockets.add(server, 2);
+        sockets.peer.insert(1, 2);
+        assert!(
+            check(&plan, &live, Some(&sockets))
+                .unwrap_err()
+                .contains("pts5 is drawn through a socket")
+        );
+
+        // A refresh may not discard an earlier display.
+        live.meta(&event(ttx_bpf_event::KIND_EXIT, script, 1, 30, "script"));
+        assert!(plan.refresh_writers(&live, &pauses, &req, (0, 0)).is_err());
+    }
+
+    #[test]
+    fn a_late_private_display_requiring_new_proxy_approval_is_refused() {
+        let mut live = Live::default();
+        let req = private_request(&mut live);
+        let pauses = Pauses::default();
+        let mut plan = TrackingPlan::resolve(&live, &pauses, &req).unwrap();
+
+        // The outer terminal has its own proxy. Use a live PID so the
+        // lifetime check succeeds and the added approval is what blocks it.
+        let outer = rustix::process::getppid().unwrap().as_raw_nonzero().get() as u32;
+        let script = req.pid + 1;
+        live.meta(&MetaEvent {
+            tty_index: -1,
+            ..event(KIND_EXEC, outer, 1, 0, "ttx")
+        });
+        live.meta(&MetaEvent {
+            tty_index: 5,
+            ..event(KIND_EXEC, script, outer, 30, "script")
+        });
+        live.bytes(&byte(20, 3, PTY_TYPE_MASTER, 2, script), 2, None);
+        let next = TrackingPlan::resolve(&live, &pauses, &req).unwrap();
+        assert_eq!(next.targets, [(10, 4), (20, 3), (30, 5)]);
+        assert_eq!(next.attest.len(), plan.attest.len() + 1);
+        assert!(plan.refresh_writers(&live, &pauses, &req, (0, 0)).is_err());
+        assert_eq!(plan.targets, [(10, 4), (20, 3)]);
+    }
+
     /// A ring in a file as the kernel maps it (consumer page, producer page, data) holding
     /// `items`, and its data bytes.
     fn ring_of(items: &[(ByteHeader, &[u8])]) -> (std::fs::File, u32) {

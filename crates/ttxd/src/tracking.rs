@@ -10,6 +10,8 @@ use crate::pauses::Pauses;
 use crate::server::{self, TrackRequest};
 use crate::sockets::Sockets;
 
+const ROUTE_CHANGED: &str = "terminal identity changed during tracking authorization";
+
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct TrackingPlan {
     pub targets: Vec<(u64, i32)>,
@@ -182,15 +184,15 @@ impl TrackingPlan {
         Ok(owned)
     }
 
-    /// Compare fresh evidence to the route that was authorized. Pending
-    /// releases and private claims may not have changed the live rows yet.
-    fn check_route(
+    /// Revalidate the caller and original terminals before resolving again.
+    /// Pending releases and private claims may not have changed the live rows yet.
+    fn resolve_again(
         &self,
         live: &Live,
         pauses: &Pauses,
         req: &TrackRequest,
         caller: (u32, u64),
-    ) -> Result<(), String> {
+    ) -> Result<Self, String> {
         if req.uid != 0 || req.hold || req.private {
             req.peer
                 .require_live()
@@ -198,16 +200,15 @@ impl TrackingPlan {
         }
         if (req.hold && live::start_ticks(caller.0) != Some(caller.1))
             || !live.same_terminals(&self.targets, &self.seen)
-            || Self::resolve(live, pauses, req)? != *self
         {
-            return Err("terminal identity changed during tracking authorization".into());
+            return Err(ROUTE_CHANGED.into());
         }
-        Ok(())
+        Self::resolve(live, pauses, req)
     }
 
-    /// Only before PAUSE. A master may first write during the socket
-    /// scan. Discard that scan and verify the original authorization
-    /// before trying again with the newly observed writers.
+    /// Only before PAUSE. A master's first write during the scan can
+    /// reveal another terminal displaying a private session. Keep all
+    /// original displays and approvals, then rescan the complete route.
     pub fn refresh_writers(
         &mut self,
         live: &Live,
@@ -215,22 +216,37 @@ impl TrackingPlan {
         req: &TrackRequest,
         caller: (u32, u64),
     ) -> Result<bool, String> {
-        let Some(writers) = &mut self.writers else {
+        let Some(writers) = &self.writers else {
             return Ok(false);
         };
-        let mut changed = false;
-        for (&(tty, _), old) in self.targets.iter().zip(writers) {
-            let current = live.master_writers(tty);
-            if old != current {
-                old.clear();
-                old.extend_from_slice(current);
-                changed = true;
-            }
+        if self
+            .targets
+            .iter()
+            .zip(writers)
+            .all(|(&(tty, _), old)| live.master_writers(tty) == old)
+        {
+            return Ok(false);
         }
-        if changed {
-            self.check_route(live, pauses, req, caller)?;
+        let next = self.resolve_again(live, pauses, req, caller)?;
+
+        // Only outward private hops can add targets. A hold has no hops.
+        // A new proxy would need its own keyboard attestation before PAUSE.
+        let added = next
+            .targets
+            .strip_prefix(&self.targets[..])
+            .ok_or(ROUTE_CHANGED)?;
+        let hops = next
+            .hops
+            .strip_prefix(&self.hops[..])
+            .ok_or(ROUTE_CHANGED)?;
+        if next.owned != self.owned
+            || next.attest != self.attest
+            || !added.iter().map(|t| t.0).eq(hops.iter().map(|h| h.0))
+        {
+            return Err(ROUTE_CHANGED.into());
         }
-        Ok(changed)
+        *self = next;
+        Ok(true)
     }
 
     pub fn recheck(
@@ -241,7 +257,9 @@ impl TrackingPlan {
         caller: (u32, u64),
         sockets: Option<&Sockets>,
     ) -> Result<(), String> {
-        self.check_route(live, pauses, req, caller)?;
+        if self.resolve_again(live, pauses, req, caller)? != *self {
+            return Err(ROUTE_CHANGED.into());
+        }
         if self.needs_sockets() {
             let sockets = sockets.ok_or("cannot verify socket relays without a fresh snapshot")?;
             let configured = |pid: u32| {
