@@ -1,10 +1,10 @@
 # Mixed load: twenty flooding pipes beside an observed and a managed terminal, with one
-# archive write stalled and one ring poll interrupted. Terminals lose nothing; pipes report their gaps.
+# archive write stalled and both kinds of poll interrupted. Terminals lose nothing; pipes report their gaps.
 set -e
 LD_PRELOAD=/lib64/libttx-stall.so ttxd --data-dir /var/lib/ttx --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes 2>/tmp/daemon.err &
 daemon=$!
 for ((attempt=0; attempt<100; attempt++)); do
-    kill -0 "$daemon"
+    kill -0 "$daemon" || { cat /tmp/daemon.err; fail "daemon stopped during mixed load startup"; }
     if ttx list >/dev/null 2>&1; then break; fi
     sleep 0.05
 done
@@ -103,6 +103,7 @@ echo "$gaps"
     fail "$packet_paths of 20 pipe recordings ($cause)"
 }
 [[ "$gaps" =~ bytes=[1-9][0-9]*\ destinations=20\ clean_ends=[1-9] ]] || fail "pipe gaps: $gaps"
+grep -qF TTX-GUEST-WAIT-EINTR /tmp/daemon.err || fail "the interrupted main wait was not exercised"
 grep -qF TTX-GUEST-POLL-EINTR /tmp/daemon.err || fail "the interrupted ring poll was not exercised"
 grep -qF TTX-MIX-WRITER-STALL /tmp/daemon.err || fail "the stalled archive write was not exercised"
 echo TTX-CONTROL-OK

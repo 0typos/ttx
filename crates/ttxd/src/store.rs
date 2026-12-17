@@ -225,7 +225,7 @@ pub struct Store {
     /// private processes it had no room to mark.
     args_lost: Option<[u64; 3]>,
     /// The kernel's count, as last read, of output records its ring had no room for.
-    out_lost: Option<u64>,
+    out_lost: u64,
     terminals: crate::addr_map::AddrMap<Terminal>,
     observed: HashMap<Id, crate::observed::Fanout>,
     observed_drops: (u64, u64),
@@ -389,7 +389,7 @@ impl Store {
             record_commands: false,
             origin: None,
             args_lost: None,
-            out_lost: None,
+            out_lost: 0,
             root: root.to_path_buf(),
             boot_id,
             clock,
@@ -433,24 +433,29 @@ impl Store {
         })
     }
 
-    /// The kernel's counts of what it could not hand over for commands without a terminal:
-    /// argument lists, privacy marks, and commands whose output it could not follow. A lost
-    /// command's exit would be read as another's, so open runs end here.
-    /// The kernel's count of output records it had no room for: one lost may have said a held
-    /// program writes to a command's file, so after a loss no file is read back.
-    pub fn out_lost(&mut self, lost: u64) {
-        if self.out_lost.is_some_and(|before| lost > before)
+    /// A dropped notice may have said a held program writes to a command's file.
+    /// Wait for all writers through this frontier before revoking readback. A
+    /// nonzero first sample can cover a loss in the pinned backlog.
+    pub fn prepare_pipe_output(&mut self, args_caught_up: bool, lost: u64) -> bool {
+        if !args_caught_up {
+            return false;
+        }
+        if lost > self.out_lost
             && let Some(piped) = self.runs.piped.as_mut()
         {
             piped.not_read_back(None);
         }
-        self.out_lost = Some(lost);
+        self.out_lost = lost;
+        true
     }
 
     pub fn args_dropped(&self) -> Option<u64> {
         self.args_lost.map(|counters| counters[0])
     }
 
+    /// The kernel's counts of lost argument lists, privacy marks and commands
+    /// whose output it could not follow. A lost command's exit would be read
+    /// as another's, so open runs end here.
     pub fn args_lost(&mut self, lost: [u64; 3]) {
         // Pinned counts outlive a daemon: the first reading is where this one starts from.
         let seen = self.args_lost.replace(lost).unwrap_or(lost);
@@ -793,10 +798,15 @@ impl Store {
         self.byte_ring = Some(ring);
     }
 
-    /// Forget the byte ring and anything kept for it: another is read from here.
-    pub fn reset_byte_ring(&mut self) {
+    /// Cursors, replay and loss counters belong to one generation of kernel maps.
+    pub fn reset_rings(&mut self) {
         self.byte_ring = None;
         self.replay = None;
+        self.meta_positions = None;
+        self.args_positions = None;
+        self.out_positions = None;
+        self.args_lost = None;
+        self.out_lost = 0;
     }
 
     /// Write the queued receipts, then acknowledge what `ring` has read. A store that cannot
@@ -4689,6 +4699,64 @@ mod tests {
         assert_eq!(run_of(0xabc), (Some((0xabc, 3)), true));
         assert_eq!(run_of(0xdef), (Some((0xdef, -1)), false));
         assert_eq!(run_of(0), (None, false));
+    }
+
+    #[test]
+    fn a_lost_notice_covers_files_registered_by_the_argument_pass() {
+        use std::os::unix::fs::MetadataExt;
+        use ttx_log::piped::{Found, find};
+
+        let root = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let mut store = opened(root.path());
+        store.runs.piped = Some(crate::piped::Piped::new(64));
+        let out = tempfile::NamedTempFile::new().unwrap();
+        fs::write(out.path(), b"abcdef").unwrap();
+        let uid = out.as_file().metadata().unwrap().uid();
+        let follow = |store: &mut Store, cid| {
+            store.runs.piped.as_mut().unwrap().follow(
+                cid,
+                (50, uid),
+                run.path().into(),
+                &[v1::Stdio {
+                    fd: 1,
+                    kind: v1::stdio::Kind::File.into(),
+                    ..Default::default()
+                }],
+                [Some(out.as_file().try_clone().unwrap()), None],
+            );
+        };
+        let drain = |store: &mut Store, cid, lost| {
+            assert!(store.prepare_pipe_output(true, lost));
+            let piped = store.runs.piped.as_mut().unwrap();
+            piped.data(1, cid, 0, 0, b"ab");
+            piped.end(2, cid, 0, 6);
+            let Found::Piped(kept) = find(run.path(), cid, 0) else {
+                panic!("missing output for {cid}");
+            };
+            assert_eq!(kept.seen(), Some(6));
+            kept.kept()
+        };
+
+        // A pinned backlog can include a loss before the first counter sample.
+        follow(&mut store, 1);
+        assert_eq!(drain(&mut store, 1, 7), 2);
+
+        // A busy ARG reservation holds up OUT. The next pass registers the writer.
+        assert!(!store.prepare_pipe_output(false, 8));
+        follow(&mut store, 2);
+        assert_eq!(drain(&mut store, 2, 8), 2);
+
+        // Later files are still recoverable once the counter is stable.
+        follow(&mut store, 3);
+        assert_eq!(drain(&mut store, 3, 8), 6);
+
+        // The replacement map counts from zero.
+        store.args_lost([9, 0, 0]);
+        store.reset_rings();
+        assert_eq!(store.args_dropped(), None);
+        follow(&mut store, 4);
+        assert_eq!(drain(&mut store, 4, 1), 2);
     }
 
     #[test]

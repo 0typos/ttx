@@ -1276,9 +1276,43 @@ mod tests {
         let h = piped_command(std::process::id(), 89, 0);
         runs.args(time(89), &h, b"sh\0", false, None).unwrap();
         runs.piped.as_mut().unwrap().data(90, 89, 0, 0, b"abcdefgh");
-        runs.pause(11, 7);
+        runs.pause(Some((11, 7))).unwrap();
         runs.sync().unwrap();
         run_dirs(root, 1000).pop().unwrap()
+    }
+
+    #[test]
+    fn an_idle_stop_does_not_authorize_a_stale_handoff() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runs = Runs::new(root.path(), "boot".into());
+        fs::write(root.path().join("command-handoff-v1"), b"previous").unwrap();
+        assert!(runs.pause(None).is_err());
+        assert!(runs.pause(Some((11, 7))).is_err());
+        runs.piped = Some(crate::piped::Piped::new(8));
+        assert!(runs.pause(Some((11, 7))).is_err());
+    }
+
+    #[test]
+    fn a_stale_handoff_blocks_a_clean_stop_but_keeps_current_bytes() {
+        use ttx_log::piped::{self, Kind};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("command-handoff-v1");
+        fs::write(&path, b"previous").unwrap();
+        let mut runs = Runs::new(root.path(), "boot".into());
+        runs.piped = Some(crate::piped::Piped::new(8));
+        let h = piped_command(std::process::id(), 89, 0);
+        runs.args(time(89), &h, b"sh\0", false, None).unwrap();
+        runs.piped.as_mut().unwrap().data(90, 89, 0, 0, b"abcdefgh");
+        assert_eq!(
+            runs.pause(Some((11, 7))).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        runs.sync().unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"previous");
+        let dir = run_dirs(root.path(), 1000).pop().unwrap();
+        let kept = piped::read(&piped::path(&dir, 89, 0)).unwrap();
+        assert_eq!(kept.text(|_| panic!("unexpected gap")), b"abcdefgh");
+        assert_eq!(kept.end.unwrap().kind, Kind::Cut);
     }
 
     #[test]
@@ -1310,7 +1344,7 @@ mod tests {
                 1
             );
             if repeat {
-                runs.pause(11, 7);
+                runs.pause(Some((11, 7))).unwrap();
                 runs.sync().unwrap();
                 continue;
             }

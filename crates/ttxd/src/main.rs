@@ -1051,7 +1051,7 @@ struct Daemon {
     pending: bool,
     /// The last pass typed a request: another may be queued behind it.
     typed: bool,
-    /// When a pass last read process events: see [`PROCESS_EVERY`].
+    /// When a pass last read process events or left queued commands: see [`PROCESS_EVERY`].
     process_seen: Instant,
     /// When a pass last read command output, or left some unread: see [`PIPED_RECENT`].
     piped_seen: Instant,
@@ -1206,15 +1206,18 @@ impl Daemon {
         let before = self.run.totals.byte_items;
         let meta_before = self.run.store.meta_consumer();
         let piped_before = self.run.store.piped_consumer();
-        let more = self.run.drain()?;
-        if self.run.store.meta_consumer() != meta_before {
+        let work = self.run.drain()?;
+
+        // Pipe output wakes no one. Use the short process timer while a
+        // known backlog remains instead of waiting out the idle interval.
+        if work == Drain::CommandsPending || self.run.store.meta_consumer() != meta_before {
             self.process_seen = Instant::now();
         }
         if self.run.store.piped_consumer() != piped_before || self.run.store.piped_unread() {
             self.piped_seen = Instant::now();
         }
-        self.pending = more;
-        self.paced = more && self.run.totals.byte_items - before < PACE_BELOW;
+        self.pending = work == Drain::TerminalPending;
+        self.paced = self.pending && self.run.totals.byte_items - before < PACE_BELOW;
         self.notice_privacy_stop()?;
         // Keys are typed only once everything the terminal already said is
         // written, and one request a pass, so each one's echo is written
@@ -1236,7 +1239,7 @@ impl Daemon {
     }
 
     /// Wait for a ring, the bell or the rules' watch, until [`wait_for`](Self::wait_for) says.
-    /// Returns what poll returned.
+    /// An interrupted wait behaves like a timeout, with no ready descriptors.
     fn wait(&mut self) -> anyhow::Result<i32> {
         if self.paced {
             std::thread::sleep(PACE);
@@ -1244,16 +1247,25 @@ impl Daemon {
         let wait = i32::try_from(self.wait_for().as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
         // SAFETY: fds is a valid, initialised array for the call.
         let ready = unsafe { libc::poll(self.fds.as_mut_ptr(), self.fds.len() as _, wait) };
-        // Before the channels are read: a send after this rings again.
-        self.bell.answer();
-        // Only a ring's readiness says frames may be waiting.
-        self.spoken |= self.fds[..2].iter().any(|fd| fd.revents != 0);
         if ready < 0 {
+            // A nonblocking read of a quiet bell would overwrite EINTR with EAGAIN.
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
                 return Err(err).context("poll");
             }
+            for fd in &mut self.fds {
+                fd.revents = 0;
+            }
+            return Ok(0);
         }
+
+        // Before the channels are read: a send after this rings again.
+        if self.fds[2].revents & libc::POLLIN != 0 {
+            self.bell.answer();
+        }
+
+        // Only a ring's readiness says frames may be waiting.
+        self.spoken |= self.fds[..2].iter().any(|fd| fd.revents != 0);
         Ok(ready)
     }
 
@@ -1301,7 +1313,7 @@ impl Daemon {
             if resuming {
                 // Retire old holds only once the pre-shell bytes have drained.
                 // Any hold starting during hook attachment queues its own exec.
-                while self.run.drain()? {}
+                while self.run.drain()? == Drain::TerminalPending {}
                 lock(&self.run.live)?.lose_metadata(monotonic_ns());
                 self.run.cap.arm_resume(true)?;
                 let held = self.run.cap.rule_tasks()?;
@@ -1465,7 +1477,7 @@ impl Daemon {
     /// Type one request's keys once the rings are drained, answer it, and note it on record.
     fn type_request(&mut self, req: server::TypeRequest) -> anyhow::Result<()> {
         let mut passes = 0;
-        while passes < DRAIN_PASSES && self.run.drain()? {
+        while passes < DRAIN_PASSES && self.run.drain()? == Drain::TerminalPending {
             passes += 1;
         }
         let unsure = lock(&self.run.live).map_or(true, |model| model.uncertain_through != 0);
@@ -1782,32 +1794,32 @@ impl Daemon {
         self.run
             .store
             .cut_all_observed("the capture daemon stopped");
-        let mut pipe_tail = None;
-        // Pinned programs keep producing: a stop does not wait out a flood.
+
+        // Each pass takes fixed producer snapshots. An exit consumed on a
+        // later pass can have its own queued end, beyond the first snapshot.
         let stop_by = Instant::now() + STOP_DRAIN;
-        let mut cut_short = false;
-        loop {
-            if self.run.drain()? {
-                if Instant::now() < stop_by {
-                    continue;
+        let cut_short = loop {
+            let before = self.run.store.piped_consumer();
+            let work = self.run.drain()?;
+            if work == Drain::Quiet {
+                break false;
+            }
+            if Instant::now() >= stop_by {
+                if work == Drain::CommandsPending {
+                    // A command backlog does not invalidate terminal bindings
+                    // or prevent active writers from resuming on pinned maps.
+                    eprintln!(
+                        "ttxd: command drain timed out: exited commands may have incomplete output"
+                    );
                 }
-                // Events still held or unread go unwritten: the next start must not trust
-                // a replay that lacks them.
-                cut_short = true;
-                break;
+                break work == Drain::TerminalPending;
             }
-            let Some(positions) = self.run.store.out_positions.as_ref() else {
-                break;
-            };
-            // Give queued pipe ends a bounded chance to clear busy argument
-            // reservations. Pinned hooks may keep producing after this snapshot.
-            let (target, deadline) = *pipe_tail
-                .get_or_insert_with(|| (positions.producer.read(), Instant::now() + FLUSH_EVERY));
-            if positions.consumer.read() >= target || Instant::now() >= deadline {
-                break;
+
+            // A busy reservation must not spin for the entire stop budget.
+            if work == Drain::CommandsPending && self.run.store.piped_consumer() == before {
+                std::thread::sleep(PACE);
             }
-            std::thread::yield_now();
-        }
+        };
         account_drops(
             &self.run.cap,
             &mut self.run.store,
@@ -1815,21 +1827,25 @@ impl Daemon {
             &mut self.byte_drops,
             &mut self.output_drops,
         )?;
-        if self.pinned
+        let generation = if self.pinned
             && !cut_short
             && !self.run.store.in_outage()
             && self.run.store.record_commands
-            && let Some(dropped) = self.run.store.args_dropped()
         {
             self.run
                 .store
-                .runs
-                .pause(self.run.cap.byte_map_id(), dropped);
-        }
+                .args_dropped()
+                .map(|dropped| (self.run.cap.byte_map_id(), dropped))
+        } else {
+            None
+        };
+        let handoff = self.run.store.runs.pause(generation);
         if let Some(piped) = self.run.store.runs.piped.as_mut() {
             piped.stop(health::unix_ns());
         }
         stored(&mut self.run.store, Store::sync).context("final sync")?;
+        handoff.context("cannot rule out a stale command handoff at shutdown")?;
+
         // A stop in an outage is not clean: the next start must not trust a
         // replay whose gap and releases never reached the disk.
         if self.run.store.in_outage() {
@@ -1879,8 +1895,16 @@ fn prepare_store(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Service the capture rings once. Returns whether terminal bytes or
-/// lifecycle metadata need another pass. Each budget is checked before
+/// Terminal ordering takes priority. Only shutdown needs both sets of
+/// producer snapshots drained before it can finish.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Drain {
+    TerminalPending,
+    CommandsPending,
+    Quiet,
+}
+
+/// Service the capture rings once. Each budget is checked before
 /// taking an item, whose drop acknowledges it to the kernel.
 fn drain(
     cap: &mut Capture,
@@ -1890,7 +1914,7 @@ fn drain(
     bad_version: &mut u64,
     meta_drops: &mut u64,
     untracked: Option<&ttx_bpf::Untracked>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Drain> {
     let shared = live;
     let mut live = lock(shared)?;
     // A release that preceded a byte no newer than this cutoff has already
@@ -1906,7 +1930,7 @@ fn drain(
     store.args_lost(command_counters(cap)?);
     if !hold_meta(cap, store, &mut live, totals, bad_version)? {
         store.publish_open();
-        return Ok(true);
+        return Ok(Drain::TerminalPending);
     }
     // Where the output ring stands before the arguments are read.
     if store.out_positions.is_none()
@@ -1918,12 +1942,12 @@ fn drain(
         .out_positions
         .as_ref()
         .map(|positions| positions.producer.read());
-    // Read after the snapshot: a held program's notice dropped before it is counted by now,
-    // so no file is read back for output up to it.
-    store.out_lost(
-        cap.stat(ttx_bpf_event::STAT_OUT_DROP)
-            .context("read output drop counter")?,
-    );
+
+    // Sample after the output frontier and before the argument frontier. A dropped
+    // notice can concern a writer whose descriptor this very pass will register.
+    let out_lost = cap
+        .stat(ttx_bpf_event::STAT_OUT_DROP)
+        .context("read output drop counter")?;
     let args_caught_up = read_args(cap, store, &live, totals, bad_version)?;
     darken_muted(cap, store)?;
     let bytes_pending = write_bytes(cap, store, &mut live, totals, bad_version, frontier)?;
@@ -1944,13 +1968,26 @@ fn drain(
     // Service terminal writes before pipe output. Keep the bounded pipe pass
     // so queued end records can report their exact trailing gaps.
     // The snapshot and argument budget keep output behind its command metadata.
-    if args_caught_up && let Some(target) = out_target {
+    if let Some(target) = out_target
+        && store.prepare_pipe_output(args_caught_up, out_lost)
+    {
         let (processes, runs) = write_pipe_output(cap, store, totals, bad_version, target);
         if !processes.is_empty() {
             lock(shared)?.wrote(processes, runs);
         }
     }
-    Ok(terminal_work_pending)
+
+    if terminal_work_pending {
+        Ok(Drain::TerminalPending)
+    } else if !args_caught_up
+        || out_target
+            .zip(store.piped_consumer())
+            .is_some_and(|(target, at)| at < target)
+    {
+        Ok(Drain::CommandsPending)
+    } else {
+        Ok(Drain::Quiet)
+    }
 }
 
 fn command_counters(cap: &Capture) -> anyhow::Result<[u64; 3]> {
@@ -3100,7 +3137,7 @@ impl Loop {
     }
 
     /// One pass over the rings: see [`drain`].
-    fn drain(&mut self) -> anyhow::Result<bool> {
+    fn drain(&mut self) -> anyhow::Result<Drain> {
         drain(
             &mut self.cap,
             &mut self.store,
@@ -3146,7 +3183,9 @@ fn drain_quiet(
     untracked: Option<&ttx_bpf::Untracked>,
 ) -> anyhow::Result<bool> {
     for _ in 0..DRAIN_PASSES {
-        if !drain(cap, store, live, totals, bad_version, meta_drops, untracked)? {
+        if drain(cap, store, live, totals, bad_version, meta_drops, untracked)?
+            != Drain::TerminalPending
+        {
             return Ok(true);
         }
     }
@@ -3654,7 +3693,7 @@ fn capture(
                     store
                         .try_recover(&mut totals)
                         .context("finish recording old rings")?;
-                } else if !more {
+                } else if more != Drain::TerminalPending {
                     break;
                 } else if Instant::now() >= drain_by {
                     eprintln!(
@@ -3676,9 +3715,6 @@ fn capture(
                 }
             }
             store.set_legacy_metadata(false);
-            store.meta_positions = None;
-            store.args_positions = None;
-            store.out_positions = None;
             store
                 .sync()
                 .context("flush old rings before replacing them")?;
@@ -3693,8 +3729,7 @@ fn capture(
         }
         _ => {}
     }
-    // A new ring from here: nothing of the old one's reader or replay applies to it.
-    store.reset_byte_ring();
+    store.reset_rings();
     // From here until the new programs attach nothing is hooked, so a tty
     // object may be released and its address reused unseen.
     store.forget_all().context("forget bindings")?;

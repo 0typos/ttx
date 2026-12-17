@@ -56,9 +56,17 @@ impl Handoff {
             .write(true)
             .mode(0o600)
             .open(path)?;
-        file.write_all(blake3::hash(&bytes).as_bytes())?;
-        file.write_all(&bytes)?;
-        file.sync_all()
+        let result = file
+            .write_all(blake3::hash(&bytes).as_bytes())
+            .and_then(|()| file.write_all(&bytes))
+            .and_then(|()| file.sync_all());
+
+        // A failed sync can leave a complete, valid checksum. Only remove a
+        // file we created, never one that made create_new fail.
+        if result.is_err() {
+            let _ = fs::remove_file(path);
+        }
+        result
     }
 
     fn take(path: &Path) -> io::Result<Option<Self>> {
@@ -89,10 +97,28 @@ impl Runs {
         data.join(HANDOFF).try_exists()
     }
 
+    /// A clean-stop marker must never authorize a checkpoint from an older
+    /// stop, even when this generation has no live commands to hand over.
+    pub(crate) fn pause(&mut self, generation: Option<(u32, u64)>) -> io::Result<()> {
+        let path = self.root.with_file_name(HANDOFF);
+        if let Some((map, dropped)) = generation
+            && self.save_handoff(&path, map, dropped)
+        {
+            return Ok(());
+        }
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        }
+    }
+
     /// Save only the current command of each live process. Anything else
     /// (including exited commands awaiting a missing end) is cut as usual.
-    pub(crate) fn pause(&mut self, map: u32, args_dropped: u64) {
-        let Some(piped) = &mut self.piped else { return };
+    fn save_handoff(&mut self, path: &Path, map: u32, args_dropped: u64) -> bool {
+        let Some(piped) = &mut self.piped else {
+            return false;
+        };
         let now = crate::monotonic_ns();
         let mut runs = HashMap::new();
         for (&tgid, &(key, id)) in &self.commands.of {
@@ -131,7 +157,7 @@ impl Runs {
             });
         }
         if runs.is_empty() {
-            return;
+            return false;
         }
         let saved = Handoff {
             boot: self.boot_id.clone(),
@@ -140,13 +166,15 @@ impl Runs {
             limit: piped.limit(),
             runs: runs.into_values().collect(),
         };
-        if let Err(e) = saved.save(&self.root.with_file_name(HANDOFF)) {
+        if let Err(e) = saved.save(path) {
             eprintln!("ttxd: cannot save command handoff: {e}");
             for run in saved.runs {
                 let dir = self.dir(run.key.0, Id::from_u128(run.id));
                 self.restore_run(run, &dir, false);
             }
+            return false;
         }
+        true
     }
 
     /// Decide which unclosed runs can drain before publishing any closure

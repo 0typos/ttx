@@ -539,8 +539,10 @@ impl Piped {
             .and_then(|(held, start)| read_back(&held, uid, start, half, confirmed));
         let mut failed = false;
         if let Some(parts) = filled {
-            let head = if dest.out.is_some() {
-                piped::read(&piped::path(dir, cid, slot))
+            let head = if let Some(file) = &dest.out {
+                // Read our own captured head even if the path changed.
+                let name = format!("/proc/self/fd/{}", file.as_raw_fd());
+                piped::read(std::path::Path::new(&name))
             } else {
                 Ok(piped::Piped::default())
             };
@@ -587,7 +589,7 @@ impl Piped {
                 }
                 if !holes.is_empty() {
                     let combined = records.into_iter().chain(holes).chain([end(confirmed)]);
-                    if replace(dir, cid, slot, combined).is_ok() {
+                    if replace(dir, cid, slot, dest.out.as_ref(), combined).is_ok() {
                         return;
                     }
                     failed = true;
@@ -600,7 +602,7 @@ impl Piped {
         let wrote = if dest.tail.is_empty() && dest.out.is_none() {
             end_alone(dir, cid, slot, &end)
         } else {
-            let mut bytes = dest.take_tail();
+            let mut bytes = dest.encode_tail();
             piped::encode_into(&mut bytes, end.ts_unix_ns, end.offset, end.kind, &[]);
             write(&mut dest, dir, cid, slot, &bytes)
         };
@@ -631,7 +633,7 @@ struct PendingDest {
 impl Dest {
     /// A second stop without intervening writes can leave the saved suffix
     /// alone. An end in that state is just one more header at EOF.
-    fn take_tail(&mut self) -> Vec<u8> {
+    fn encode_tail(&mut self) -> Vec<u8> {
         let mut bytes = Vec::new();
         if self.saved_head.is_some() && !self.tail_changed {
             self.saved_head = None;
@@ -647,9 +649,6 @@ impl Dest {
                 );
             }
         }
-        self.tail.clear();
-        self.tail_len = 0;
-        self.tail_capacity = 0;
         bytes
     }
 
@@ -665,10 +664,24 @@ impl Dest {
                 .map_or(0, |m| m.len()),
         };
         let starts = self.tail.iter().map(|(start, _)| *start).collect();
-        let bytes = self.take_tail();
-        if !bytes.is_empty() || self.saved_head.is_some() {
-            write(self, dir, cid, slot, &bytes)?;
+        let bytes = self.encode_tail();
+        if (!bytes.is_empty() || self.saved_head.is_some())
+            && let Err(error) = write(self, dir, cid, slot, &bytes)
+        {
+            // Shutdown retries with a Cut. Even a short first write must be
+            // replaced from its original boundary, just like a saved suffix.
+            if self.out.is_some() {
+                self.saved_head = Some(head);
+                self.tail_changed = true;
+            }
+            return Err(error);
         }
+
+        // The suffix reached disk. Even if the stat or the other slot fails,
+        // shutdown must only append the end to this destination.
+        self.tail.clear();
+        self.tail_len = 0;
+        self.tail_capacity = 0;
         let file = self
             .out
             .as_ref()
@@ -892,7 +905,12 @@ fn write(
             return Err(io::ErrorKind::NotFound.into());
         }
         let path = piped::path(dir, cid, slot);
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        // Resumes already own a verified descriptor. A fresh destination must
+        // be new, and a short checkpoint must be rewritable by seeking.
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?;
         // Deleted between the look and the making: the deletion has already swept the
         // directory, so this file is removed here or nowhere.
         if gone(dir, cid) {
@@ -921,8 +939,12 @@ fn replace(
     dir: &std::path::Path,
     cid: u64,
     slot: u8,
+    current: Option<&File>,
     mut records: impl Iterator<Item = Record>,
 ) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use std::os::unix::fs::MetadataExt;
+
     let path = piped::path(dir, cid, slot);
     let removed = || gone(dir, cid) || tombstone::expired_marker(&path).exists();
     if removed() {
@@ -932,7 +954,18 @@ fn replace(
     let mut file = File::create_new(&temp)?;
     let placed = records
         .try_for_each(|r| file.write_all(&r.encode()))
-        .and_then(|()| fs::rename(&temp, &path));
+        .and_then(|()| {
+            let Some(current) = current else {
+                return renameat_with(CWD, &temp, CWD, &path, RenameFlags::NOREPLACE)
+                    .map_err(io::Error::from);
+            };
+            let ours = current.metadata()?;
+            let named = fs::symlink_metadata(&path)?;
+            if (ours.dev(), ours.ino()) != (named.dev(), named.ino()) {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            fs::rename(&temp, &path)
+        });
     if let Err(e) = placed {
         let _ = fs::remove_file(&temp);
         return Err(e);
@@ -1230,6 +1263,33 @@ mod tests {
     }
 
     #[test]
+    fn readback_never_replaces_another_destinations_file() {
+        for head in [false, true] {
+            let run = tempfile::tempdir().unwrap();
+            let out = tempfile::NamedTempFile::new().unwrap();
+            fs::write(out.path(), b"abcdefgh").unwrap();
+            let mut writer = Piped::new(8);
+            writer.follow(
+                5,
+                (50, own()),
+                run.path().into(),
+                &[stdio(1, v1::stdio::Kind::File)],
+                [Some(File::open(out.path()).unwrap()), None],
+            );
+            let path = piped::path(run.path(), 5, 0);
+            if head {
+                writer.data(1, 5, 0, 0, b"ab");
+                fs::rename(&path, run.path().join("ours")).unwrap();
+            }
+            fs::write(&path, b"previous").unwrap();
+            writer.end(2, 5, 0, 8);
+            assert_eq!(fs::read(path).unwrap(), b"previous");
+            assert!(!run.path().join(READBACK).exists());
+            assert_eq!(writer.failed, 1);
+        }
+    }
+
+    #[test]
     fn readback_cannot_restore_an_expired_destination() {
         let run = tempfile::tempdir().expect("tempdir");
         let out = tempfile::NamedTempFile::new().expect("file");
@@ -1348,6 +1408,142 @@ mod tests {
         let p = kept(run.path(), 7, 0);
         assert!(p.records.iter().all(|r| r.kind == Kind::Data));
         assert_eq!(p.seen(), Some(4));
+    }
+
+    #[test]
+    fn a_tail_only_checkpoint_never_appends_to_an_existing_path() {
+        let run = tempfile::tempdir().unwrap();
+        let old = piped::path(run.path(), 7, 0);
+        fs::write(&old, b"previous").unwrap();
+        std::os::unix::fs::symlink(&old, piped::path(run.path(), 8, 0)).unwrap();
+        for cid in [7, 8] {
+            let mut writer = Piped::new(8);
+            writer.follow(
+                cid,
+                (70, own()),
+                run.path().into(),
+                &[stdio(1, v1::stdio::Kind::Pipe)],
+                [None, None],
+            );
+            writer.data(1, cid, 0, 4, b"efgh");
+            assert!(writer.pause(70, run.path(), crate::monotonic_ns()).is_err());
+            writer.stop(2);
+            assert_eq!(fs::read(&old).unwrap(), b"previous");
+            assert_eq!(writer.failed, 1);
+        }
+    }
+
+    #[test]
+    fn a_failed_second_checkpoint_keeps_both_tails_for_shutdown() {
+        let run = tempfile::tempdir().unwrap();
+        let mut writer = Piped::new(8);
+        let both = [
+            stdio(1, v1::stdio::Kind::Pipe),
+            stdio(2, v1::stdio::Kind::Pipe),
+        ];
+        writer.follow(7, (70, own()), run.path().into(), &both, [None, None]);
+        writer.data(1, 7, 0, 0, b"abcdefgh");
+        writer.data(2, 7, 1, 4, b"WXYZ");
+
+        // Only stderr still needs a file. Fail its open after stdout was saved.
+        let blocked = piped::path(run.path(), 7, 1);
+        fs::create_dir(&blocked).unwrap();
+        assert!(writer.pause(70, run.path(), crate::monotonic_ns()).is_err());
+        fs::remove_dir(&blocked).unwrap();
+        writer.stop(3);
+        let stdout = kept(run.path(), 7, 0);
+        let stderr = kept(run.path(), 7, 1);
+        assert_eq!(stdout.records.len(), 2);
+        assert_eq!(stdout.text(|_| panic!("missing stdout")), b"abcdefgh");
+        assert_eq!(stderr.text(|n| format!("[{n}]").into_bytes()), b"[4]WXYZ");
+        for dest in [stdout, stderr] {
+            assert_eq!(dest.seen(), Some(8));
+            assert_eq!(dest.end.unwrap().kind, Kind::Cut);
+        }
+        assert_eq!(writer.tail_held, 0);
+    }
+
+    #[test]
+    fn shutdown_retries_a_short_checkpoint_write_at_the_original_boundary() {
+        const CHILD: &str = "TTX_TEST_CHECKPOINT_SHORT_WRITE";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "piped::tests::shutdown_retries_a_short_checkpoint_write_at_the_original_boundary"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{} {}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+
+        // A private test process owns its signal disposition and size limit.
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+
+        // SAFETY: getrlimit writes to a valid local and SIG_IGN takes no callback.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+        let short = libc::rlimit {
+            rlim_cur: piped::HEADER as u64 + 4 + 1,
+            ..limit
+        };
+        for (restarts, initial) in [(0, &b"abcdefgh"[..]), (1, b"abcd"), (2, b"abcdefgh")] {
+            let run = tempfile::tempdir().unwrap();
+            let mut writer = Piped::new(8);
+            writer.follow(
+                7,
+                (70, own()),
+                run.path().into(),
+                &[stdio(1, v1::stdio::Kind::Pipe)],
+                [None, None],
+            );
+            writer.data(1, 7, 0, 0, initial);
+            for _ in 0..restarts {
+                let pending = writer
+                    .pause(70, run.path(), crate::monotonic_ns())
+                    .unwrap()
+                    .unwrap();
+                writer = Piped::new(8);
+                assert!(writer.restore(pending, run.path(), own(), 70, None, true));
+            }
+            if restarts == 1 {
+                writer.data(2, 7, 0, 4, b"efgh");
+            }
+            if restarts == 2 {
+                writer.data(2, 7, 0, 8, b"ij");
+            }
+
+            // SAFETY: valid soft limits scoped to this isolated process.
+            let result = unsafe {
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &short), 0);
+                let result = writer.pause(70, run.path(), crate::monotonic_ns());
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+                result
+            };
+            assert!(result.is_err(), "restart count {restarts}");
+            writer.stop(3);
+            let output = kept(run.path(), 7, 0);
+            let expected: &[u8] = if restarts == 2 {
+                b"abcd[2]ghij"
+            } else {
+                b"abcdefgh"
+            };
+            assert_eq!(
+                output.text(|n| format!("[{n}]").into_bytes()),
+                expected,
+                "restart count {restarts}"
+            );
+            assert_eq!(output.kept(), 8);
+            assert_eq!(output.end.unwrap().kind, Kind::Cut);
+        }
     }
 
     #[test]
