@@ -150,8 +150,18 @@ fn fit_observed_keys(data: &Path, request: &mut SearchChildRequest, max_input: u
     }
 }
 
+/// Check canonical owner prefixes. Observed terminal IDs have no prefix,
+/// so the caller must establish their membership separately.
+fn owner_key(recording: &str, uid: u32, observed: impl FnOnce() -> bool) -> Option<RecordingKey> {
+    let key = RecordingKey::parse(recording)?;
+    let authorized = match key {
+        RecordingKey::Run(owner, _) | RecordingKey::Owned(owner, _) => owner == uid,
+        RecordingKey::Observed(_) => observed(),
+    };
+    authorized.then_some(key)
+}
+
 /// Check the worker's claims before reading even the recording's privacy notes.
-/// Refresh observed ownership once per page in case it changed during the query.
 fn retain_owner_hits(
     data: &Path,
     uid: u32,
@@ -160,20 +170,32 @@ fn retain_owner_hits(
 ) {
     let owners = LazyLock::new(|| owners_cached(data));
     reply.hits.retain(|hit| {
-        let Some(key) = RecordingKey::parse(&hit.recording) else {
-            return false;
-        };
-        let authorized = match key {
-            RecordingKey::Run(owner, _) | RecordingKey::Owned(owner, _) => owner == uid,
-            RecordingKey::Observed(_) => {
-                observed.contains(&hit.recording)
-                    && owners
-                        .get(&hit.recording)
-                        .is_some_and(|records| sole_owner(records, uid))
-            }
-        };
-        authorized && recording_available(data, &key.dir(data))
+        owner_key(&hit.recording, uid, || {
+            observed.contains(&hit.recording)
+                && owners
+                    .get(&hit.recording)
+                    .is_some_and(|records| sole_owner(records, uid))
+        })
+        .is_some_and(|key| recording_available(data, &key.dir(data)))
     });
+}
+
+/// A revoked row can be a cursor or a command collected on a previous
+/// page. Dropping it would turn a full page into a false end of history.
+fn confirm_observed(data: &Path, uid: u32, observed: &HashSet<&str>) -> Result<(), Status> {
+    if !observed.is_empty() {
+        let owners = owners_cached(data);
+        if !observed.iter().all(|key| {
+            owners
+                .get(*key)
+                .is_some_and(|records| sole_owner(records, uid))
+        }) {
+            return Err(Status::aborted(
+                "terminal ownership changed, retry the command listing",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Intersect a request's recording with its already authorized scope.
@@ -427,7 +449,6 @@ pub(super) fn commands_child(
     let refill_until = Instant::now() + REFILL_BUDGET;
     let window = (req.started_since_unix_ns, req.started_before_unix_ns);
     let windowed = window != (None, None);
-    let keys = scope.query_keys(data, req.recording.clone(), req.filters.as_ref())?;
     let limit = req.limit.clamp(1, 250);
     let excludes_runs = req
         .filters
@@ -443,15 +464,30 @@ pub(super) fn commands_child(
         ..Default::default()
     };
 
+    // The recording cabinet and start windows need explicit recording
+    // names. Grants and named recordings are already bounded to one key.
+    let indexed = !windowed
+        && !req.recordings_only
+        && req.recording.is_none()
+        && data.join("index/index.sqlite").is_file();
+    if indexed && let HistoryScope::Owner(uid) = scope {
+        request.owner_uid = Some(uid);
+        request.terminals_only = req.terminals_only || excludes_runs;
+        request.keys = observed_keys(data, uid, req.filters.as_ref());
+        if let Some(filters) = &req.filters {
+            retain_kinds(data, &mut request.keys, &filters.kinds);
+        }
+        fit_observed_keys(data, &mut request, super::HISTORY_INPUT);
+        return command_pages(binary, data, req, request, None, refill_until);
+    }
+
     // A caller that may read every recording, asking of them all: the worker reads the
     // index without a list, which would name the whole store and take a walk of it to
     // make. What it returns is still checked against the store below. An older worker
     // does not know the question and says so by leaving `all_applied` unset.
     // With no index yet there is nothing to ask: the listed path answers an empty store.
-    let everything = keys.is_none()
-        && !windowed
-        && !req.recordings_only
-        && data.join("index/index.sqlite").is_file();
+    let keys = scope.query_keys(data, req.recording.clone(), req.filters.as_ref())?;
+    let everything = keys.is_none() && indexed;
     request.all = everything;
     request.terminals_only = everything && (req.terminals_only || excludes_runs);
     let unlisted = everything
@@ -533,11 +569,12 @@ fn command_pages(
     let matches = req
         .filters
         .as_ref()
-        .filter(|f| f.on_recordings() && request.keys.len() != 1)
+        .filter(|f| f.on_recordings() && (request.owner_uid.is_some() || request.keys.len() != 1))
         .map(|filters| recording_filter(data, filters));
     let mut checked = HashMap::new();
     let mut unsearchable = Unsearchables::default();
     let mut commands = Vec::with_capacity(limit);
+    let mut observed = HashSet::new();
     let next_page_before = loop {
         let continuing = request.page_before != req.page_before;
         let mut reply = match first.take() {
@@ -560,6 +597,11 @@ fn command_pages(
                 "update ttx to list all commands",
             ));
         }
+        if request.owner_uid.is_some() && !reply.owner_applied {
+            return Err(Status::failed_precondition(
+                "update ttx to list commands by owner",
+            ));
+        }
         if req.filters.is_some() && !reply.filters_applied {
             return Err(Status::failed_precondition(
                 "update ttx to apply command metadata filters",
@@ -579,7 +621,17 @@ fn command_pages(
             row.id.len() == 16
                 && i64::try_from(row.start_ns).is_ok()
                 && req.command_id.as_ref().is_none_or(|id| *id == row.id)
-                && (request.all || keys.contains(&row.recording))
+                && match request.owner_uid {
+                    Some(uid) => owner_key(&row.recording, uid, || {
+                        let Some(key) = keys.get(&row.recording) else {
+                            return false;
+                        };
+                        observed.insert(key.as_str());
+                        true
+                    })
+                    .is_some(),
+                    None => request.all || keys.contains(&row.recording),
+                }
                 && !(req.terminals_only
                     && req.recording.is_none()
                     && row.recording.starts_with("runs/"))
@@ -591,6 +643,10 @@ fn command_pages(
                     }
                 })
         });
+
+        if let Some(uid) = request.owner_uid {
+            confirm_observed(data, uid, &observed)?;
+        }
 
         // Advance past expired and rejected rows, but never past an unconsumed
         // match when the response fills in the middle of a worker page.
@@ -625,12 +681,18 @@ fn command_pages(
         if commands.len() == limit || next.is_none() {
             break next;
         }
-        if matches.is_none() || Instant::now() >= refill_until {
+        if (matches.is_none() && request.owner_uid.is_none()) || Instant::now() >= refill_until {
             break next;
         }
         request.page_before = next;
         request.limit = 250;
     };
+
+    // A slow recording check or a failed refill can leave earlier rows
+    // waiting. Check the entire result again before handing it to the caller.
+    if let Some(uid) = request.owner_uid {
+        confirm_observed(data, uid, &observed)?;
+    }
     if req.command_id.is_none() {
         for row in &mut commands {
             row.output = None;
@@ -646,6 +708,7 @@ fn command_pages(
         next_page_before,
         oldest_first: req.oldest_first,
         all_applied: false,
+        ..Default::default()
     })
 }
 
@@ -2238,6 +2301,156 @@ exec /bin/cat "$index/reply-next"
                     id: vec![1; 16],
                 })
             );
+        });
+    }
+
+    #[test]
+    fn a_revoked_observed_command_cannot_end_a_page_or_supply_a_cursor() {
+        let store = tempfile::tempdir().unwrap();
+        let data = store.path();
+        let id = Id::from_u128(1);
+        std::fs::create_dir_all(data.join("terminals").join(id.to_string())).unwrap();
+        std::fs::create_dir(data.join("host")).unwrap();
+        let add_owner = |uid: u32| {
+            write_segment(
+                &data.join("host"),
+                Id::from_u128(uid.into()),
+                Body::Owner(v1::Owner {
+                    id: id.to_bytes().to_vec(),
+                    uids: vec![uid],
+                    ..Default::default()
+                }),
+            );
+        };
+        add_owner(10);
+        let keys = observed_keys(data, 10, None);
+        assert_eq!(keys, [id.to_string()]);
+        add_owner(100);
+        let request = SearchChildRequest {
+            owner_uid: Some(10),
+            keys,
+            limit: 1,
+            ..Default::default()
+        };
+        let first = ListStoreCommandsReply {
+            commands: vec![StoreCommand {
+                recording: id.to_string(),
+                id: vec![1; 16],
+                ..Default::default()
+            }],
+            owner_applied: true,
+            ..Default::default()
+        };
+        let error = command_pages(
+            &data.join("unused"),
+            data,
+            &ListStoreCommandsRequest::default(),
+            request,
+            Some(first),
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Aborted);
+    }
+
+    #[test]
+    #[ignore = "runs the production history sandbox inside a disposable user namespace"]
+    fn sandboxed_owner_commands_require_scope_on_every_page_and_refill_past_expiry() {
+        with_history_runtime(|| {
+            let store = tempfile::tempdir().unwrap();
+            let data = store.path();
+            let labels = Mutex::new(Labels::load(data));
+            let id = Id::from_u128(1);
+            let expired = format!("runs/10/{id}");
+            let foreign = format!("runs/100/{id}");
+            let shell = format!("owned/10/{id}");
+            let observed = Id::from_u128(2);
+            let large = format!("runs/10/{observed}");
+            for key in [&foreign, &shell, &large] {
+                std::fs::create_dir_all(data.join(key)).unwrap();
+            }
+            std::fs::write(data.join(&large).join("one.out"), [0; 10]).unwrap();
+            std::fs::write(data.join(&shell).join("one.out"), [0; 9]).unwrap();
+            std::fs::create_dir(data.join("host")).unwrap();
+            write_segment(
+                &data.join("host"),
+                observed,
+                Body::Owner(v1::Owner {
+                    id: observed.to_bytes().to_vec(),
+                    uids: vec![10],
+                    ..Default::default()
+                }),
+            );
+            for oldest_first in [false, true] {
+                let row = |key: &str, n: u8| StoreCommand {
+                    recording: key.into(),
+                    id: vec![if oldest_first { n } else { 10 - n }; 16],
+                    start_ns: 42,
+                    ..Default::default()
+                };
+
+                // A single observed key does not narrow the whole request to
+                // one recording. Run the other direction without any filter.
+                let filters = oldest_first.then(|| CommandFilters {
+                    smaller_than_bytes: Some(10),
+                    ..Default::default()
+                });
+                let request = ListStoreCommandsRequest {
+                    limit: 1,
+                    filters: filters.clone(),
+                    oldest_first,
+                    ..Default::default()
+                };
+                let mut child = SearchChildRequest {
+                    owner_uid: Some(10),
+                    keys: vec![observed.to_string()],
+                    limit: 1,
+                    filters,
+                    oldest_first,
+                    ..Default::default()
+                };
+                let mut reply = ListStoreCommandsReply {
+                    commands: vec![row(&expired, 1)],
+                    filters_applied: oldest_first,
+                    oldest_first,
+                    ..Default::default()
+                };
+                let worker = history_worker(data, "__commands", &child, &reply);
+                std::fs::write(data.join("index/index.sqlite"), []).unwrap();
+                let list =
+                    || commands_child(&worker, data, HistoryScope::Owner(10), &request, &labels);
+                assert_eq!(list().unwrap_err().code(), tonic::Code::FailedPrecondition);
+                reply.owner_applied = true;
+                history_worker(data, "__commands", &child, &reply);
+
+                child.limit = 250;
+                child.page_before = Some(CommandPageBefore {
+                    start_ns: 42,
+                    id: row(&expired, 1).id,
+                });
+                std::fs::write(data.join("index/expected-next"), child.encode_to_vec()).unwrap();
+                reply.page_applied = true;
+                reply.commands = vec![
+                    row(&shell, 1),
+                    row(&foreign, 2),
+                    row(&large, 3),
+                    row(&shell, 4),
+                ];
+                for supported in [false, true] {
+                    reply.owner_applied = supported;
+                    std::fs::write(data.join("index/reply-next"), reply.encode_to_vec()).unwrap();
+                    if !supported {
+                        assert_eq!(list().unwrap_err().code(), tonic::Code::FailedPrecondition);
+                    } else {
+                        let expected = if oldest_first {
+                            row(&shell, 4)
+                        } else {
+                            row(&large, 3)
+                        };
+                        assert_eq!(list().unwrap().commands, [expected]);
+                    }
+                }
+            }
         });
     }
 

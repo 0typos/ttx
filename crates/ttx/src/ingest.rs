@@ -592,10 +592,18 @@ fn scaled_nanos(value: Option<u64>, unit: u64, flag: &str) -> anyhow::Result<Opt
 fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
     let (request, json) = command_selectors(args)?;
     let detail = request.command_id.is_some();
-    if detail || request.recording.is_some() || !request.query.is_empty() {
-        require_store_selectors(request.recording.clone())?;
-    }
-    let mut reply = newest_commands(request, list_store)?;
+    let mut reply = newest_commands(request, |req| {
+        let check = detail || req.recording.is_some() || !req.query.is_empty();
+        let recording = req.recording.clone();
+        let reply = list_store(req)?;
+
+        // Older daemons prove selector support with a separate recording
+        // lookup. Never print their rows until that proof succeeds.
+        if check && !reply.selectors_applied {
+            require_store_selectors(recording)?;
+        }
+        Ok(reply)
+    })?;
     if json {
         let records = reply
             .commands
@@ -669,15 +677,14 @@ fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Recording filters may leave a page short or empty. The CLI promises the
+/// Expiry or recording filters may leave a page short or empty. The CLI promises the
 /// newest matches, so follow the daemon's exclusive cursor until we have them.
 fn newest_commands(
     mut request: ListStoreCommandsRequest,
     mut list: impl FnMut(ListStoreCommandsRequest) -> anyhow::Result<ListStoreCommandsReply>,
 ) -> anyhow::Result<ListStoreCommandsReply> {
     let mut reply = list(request.clone())?;
-    if request.command_id.is_some() || !request.filters.as_ref().is_some_and(|f| f.on_recordings())
-    {
+    if request.command_id.is_some() {
         return Ok(reply);
     }
     let limit = request.limit as usize;
@@ -1216,27 +1223,24 @@ fn cut(mut s: String) -> String {
 /// `SearchChildRequest` on stdin; a `SearchStoreReply` on stdout.
 pub fn search_child(args: &[String]) -> anyhow::Result<()> {
     use ttx_frame::Message;
-    let (idx, req) = history_request(args)?;
+    let (idx, mut req) = history_request(args)?;
     let limit = usize::try_from(req.limit).unwrap_or(50);
     let filters = index_filters(req.filters.as_ref())?;
     let page = ttx_index::SearchPage {
-        after: Some(req.search_cursor).filter(|cursor| !cursor.is_empty()),
+        after: Some(std::mem::take(&mut req.search_cursor)).filter(|cursor| !cursor.is_empty()),
         oldest_first: req.oldest_first,
         // Well under the daemon's limit on this child, so a long walk is answered with
         // how far it got and not killed with nothing.
         budget: Some(Duration::from_secs(1)),
     };
-    let found = if let Some(uid) = req.owner_uid {
-        anyhow::ensure!(!req.all, "conflicting search scopes");
-        let owner = ttx_index::SearchOwner {
-            uid,
-            observed: &req.keys,
-            kinds: req.filters.as_ref().map_or(&[], |f| &f.kinds),
-        };
-        idx.search_owner_page(&req.query, owner, limit, &filters, &page)
-    } else {
-        let keys = (!req.all).then_some(req.keys.as_slice());
-        idx.search_page(&req.query, keys, limit, &filters, &page)
+    let found = match history_scope(&req)? {
+        ttx_index::HistoryScope::Owner(owner) => {
+            idx.search_owner_page(&req.query, owner, limit, &filters, &page)
+        }
+        ttx_index::HistoryScope::All => idx.search_page(&req.query, None, limit, &filters, &page),
+        ttx_index::HistoryScope::Keys(keys) => {
+            idx.search_page(&req.query, Some(keys), limit, &filters, &page)
+        }
     }
     .context("search")?;
     let reply = ttx_api::v1::SearchStoreReply {
@@ -1312,10 +1316,33 @@ fn match_filters(
     index_filters(Some(filters))
 }
 
+/// The daemon supplies either a whole-store grant, an owner or explicit keys.
+fn history_scope(
+    req: &ttx_api::v1::SearchChildRequest,
+) -> anyhow::Result<ttx_index::HistoryScope<'_>> {
+    use ttx_index::HistoryScope;
+    Ok(if let Some(uid) = req.owner_uid {
+        anyhow::ensure!(
+            !req.all && !req.counts && !req.matches,
+            "conflicting search scopes"
+        );
+        HistoryScope::Owner(ttx_index::SearchOwner {
+            uid,
+            observed: &req.keys,
+            kinds: req.filters.as_ref().map_or(&[], |f| &f.kinds),
+        })
+    } else if req.all {
+        HistoryScope::All
+    } else {
+        HistoryScope::Keys(&req.keys)
+    })
+}
+
 /// List derived commands in the sandbox with a read-only index handle.
 pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
     use ttx_frame::Message;
     let (idx, req) = history_request(args)?;
+    let scope = history_scope(&req)?;
     if req.matches {
         // A repeated protobuf field can be sent one entry at a time. Keep
         // only one expanded stamp here. The parent checks the wire size and
@@ -1378,9 +1405,9 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
             Ok((i64::try_from(page.start_ns)?, page.id.as_slice()))
         })
         .transpose()?;
-    let rows = idx.ordered_commands(
-        (!req.all).then_some(req.keys.as_slice()),
-        req.all && req.terminals_only,
+    let rows = idx.scoped_commands(
+        scope,
+        (req.all || req.owner_uid.is_some()) && req.terminals_only,
         if id.is_some() { 1 } else { limit },
         &req.query,
         id,
@@ -1422,6 +1449,8 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
         page_applied: req.page_before.is_some(),
         next_page_before: None,
         all_applied: req.all,
+        owner_applied: req.owner_uid.is_some(),
+        ..Default::default()
     };
     std::io::stdout().write_all(&reply.encode_to_vec())?;
     Ok(())
@@ -2184,21 +2213,27 @@ mod tests {
             page_applied: true,
             ..Default::default()
         };
-        let mut n = 3;
-        let rows = newest_commands(request.clone(), |req| {
-            assert_eq!(req.limit, if n == 3 { 2 } else { 1 });
-            assert_eq!(
-                req.page_before.map(|p| p.id),
-                (n != 3).then(|| vec![n + 1; 16])
-            );
-            let result = page(n);
-            n -= 1;
-            Ok(result)
-        })
-        .unwrap();
-        assert_eq!(rows.commands[0].id, vec![3; 16]);
-        assert_eq!(rows.commands[1].id, vec![1; 16]);
-        assert!(newest_commands(request, |_| Ok(page(2))).is_err());
+        for filters in [None, request.filters.clone()] {
+            let request = ListStoreCommandsRequest {
+                filters,
+                ..request.clone()
+            };
+            let mut n = 3;
+            let rows = newest_commands(request.clone(), |req| {
+                assert_eq!(req.limit, if n == 3 { 2 } else { 1 });
+                assert_eq!(
+                    req.page_before.map(|p| p.id),
+                    (n != 3).then(|| vec![n + 1; 16])
+                );
+                let result = page(n);
+                n -= 1;
+                Ok(result)
+            })
+            .unwrap();
+            assert_eq!(rows.commands[0].id, vec![3; 16]);
+            assert_eq!(rows.commands[1].id, vec![1; 16]);
+            assert!(newest_commands(request, |_| Ok(page(2))).is_err());
+        }
     }
 
     #[test]

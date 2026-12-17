@@ -295,9 +295,44 @@ by command line and time, then checks membership in the caller's allowed
 keys. The daemon verifies visibility and measures eligible candidates,
 caching the measurement across worker pages for that request.
 
-The owner still pays to enumerate authorized keys. A scope close to the
-8 MiB worker input limit can require eager measurement to fit. An
-oversized remaining scope is refused. A rare filter can span many pages.
+### Paging an owner's commands
+
+With about 40,200 run directories, a command lookup for an absent word
+made roughly 108,700 `statx` calls on the daemon's worker threads in each
+of two 1.1 s `perf stat` samples. The index now selects runs and managed
+shells by UID before the page limit. The daemon sends only the eligible
+observed terminal IDs. It checks the returned keys, live directories,
+deletion markers and privacy rules. If a returned terminal loses proof
+of sole ownership during the request, retry from the original cursor.
+
+A release probe timed the daemon through the sandboxed worker, excluding
+CLI and RPC startup. Each median covers five warm first-page requests
+for up to 50 commands at a fixed cutoff. The ordered command IDs matched
+the baseline through two pages in both directions.
+
+| Selection | Before | Indexed owner scope and adaptive scan |
+| --- | ---: | ---: |
+| Newest first | 332.6 ms | 24.7 ms |
+| Oldest first | 346.9 ms | 22.4 ms |
+| `cargo`, newest first | 464.3 ms | 24.4 ms |
+| `cargo`, oldest first | 468.7 ms | 42.5 ms |
+| `cargo`, pipes only | 352.9 ms | 10.5 ms |
+| Terminals only | 325.1 ms | 47.4 ms |
+| Absent text | 405.3 ms | 54.0 ms |
+
+A literal search tries 2,048 executions next to the cursor. If it finds
+some matches but too few to fill the page, it tries up to 32,768. Going
+straight to 32,768 cost 84.7 ms on a miss. Stopping at 12,288 cost
+152.8 ms for oldest-first `cargo`. An incomplete probe falls back to
+the distinct command lines in the same snapshot. Rare searches can
+still scale with the number and length of those lines.
+
+Upgrade the worker and daemon together. The daemon requires confirmation
+of owner scoping on every worker page. No migration is needed. Named
+recordings, grants and recording start windows still use explicit keys.
+An explicit list that exceeds 8 MiB after filtering is refused.
+
+A rare recording filter or expired recordings can span many pages.
 Follow-up workers share a 1.5 s budget, with an exclusive timestamp and
 command ID cursor for the next request. The CLI follows continuations
 to fill its result, so total lookup time can be longer. The first worker

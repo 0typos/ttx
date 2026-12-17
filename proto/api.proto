@@ -704,6 +704,10 @@ message ListStoreCommandsReply {
   // From the daemon's worker to the daemon only: it read every recording, as asked.
   bool all_applied = 6;
   bool oldest_first = 7;
+  // Worker to daemon only. The requested owner scope was applied before LIMIT.
+  bool owner_applied = 8;
+  // Daemon to CLI. Recording, text and command ID selectors are understood.
+  bool selectors_applied = 9;
 }
 
 message StoreRecordings {
@@ -961,12 +965,12 @@ message SearchChildRequest {
   bool matches = 11;
   reserved 12;
   reserved "patterns";
-  // For the command worker, with `all`: leave out the commands of runs.
+  // For the command worker, with `all` or `owner_uid`: omit runs.
   bool terminals_only = 13;
   // For the search worker: a search request's `cursor` and `oldest_first`.
   bytes search_cursor = 14;
   bool oldest_first = 15;
-  // Output search only. Include this user's runs and managed shells by
+  // Output search and command listings. Include runs and managed shells by
   // key prefix. In this mode keys lists only authorized observed terminals.
   optional uint32 owner_uid = 16;
 }

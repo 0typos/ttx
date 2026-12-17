@@ -2089,6 +2089,7 @@ impl Ttxd for Service {
                 None => owner_history_scope(uid, &peer, "store commands are listed")?,
             };
             let mut reply = commands_child(binary, data, scope, &req, &labels)?;
+            reply.selectors_applied = !req.recordings_only;
             if let Some(token) = &req.token {
                 grant_recording(&grants, token, uid, binary)?;
             }

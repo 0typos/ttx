@@ -352,6 +352,40 @@ pub struct SearchOwner<'a> {
     pub kinds: &'a [String],
 }
 
+impl SearchOwner<'_> {
+    /// Membership tests against the places table, shared by both searches.
+    /// Only a numeric UID and fixed names enter SQL. The final slash keeps
+    /// a login such as 10 distinct from 100.
+    fn terms(&self, terminals_only: bool) -> Vec<String> {
+        let mut terms = vec!["p.key IN (SELECT key FROM temp.allowed)".to_owned()];
+        for (kind, dir) in [("pipes", "runs"), ("shells", "owned")] {
+            if terminals_only && kind == "pipes" {
+                continue;
+            }
+            if self.kinds.is_empty() || self.kinds.iter().any(|k| k == kind) {
+                terms.push(format!("p.key GLOB '{dir}/{}/*'", self.uid));
+            }
+        }
+        terms
+    }
+}
+
+/// Look up each prefix separately so SQLite can use the places key index.
+fn owner_places(terms: &[String]) -> String {
+    terms
+        .iter()
+        .map(|term| format!("SELECT p.id FROM places p WHERE {term}"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ")
+}
+
+/// Recordings eligible before ordering and limiting a history page.
+pub enum HistoryScope<'a> {
+    All,
+    Keys(&'a [String]),
+    Owner(SearchOwner<'a>),
+}
+
 /// How one page of a search is taken.
 #[derive(Default)]
 pub struct SearchPage {
@@ -1419,8 +1453,9 @@ impl Index {
 
     /// The newest `limit` commands, newest first.
     pub fn commands(&self, limit: usize) -> Result<Vec<CommandRow>, Error> {
-        self.commands_where(
-            (None, false, false),
+        self.page_commands(
+            None,
+            false,
             limit,
             "",
             None,
@@ -1580,33 +1615,52 @@ impl Index {
         page_before: Option<(i64, &[u8])>,
         oldest_first: bool,
     ) -> Result<Vec<CommandRow>, Error> {
-        if let Some(keys) = keys {
-            self.allow_keys(keys)?;
-        }
-        self.commands_where(
-            (keys.map(<[String]>::len), terminals_only, oldest_first),
+        self.scoped_commands(
+            keys.map_or(HistoryScope::All, HistoryScope::Keys),
+            terminals_only,
             limit,
             text,
             id,
             metadata,
             page_before,
+            oldest_first,
         )
     }
 
-    /// Read the command rows after applying any recording filter.
-    fn commands_where(
+    /// Page command rows within an explicit list, a login's scope or the whole store.
+    #[expect(clippy::too_many_arguments, reason = "one listing's selectors")]
+    pub fn scoped_commands(
         &self,
-        (scope_len, terminals_only, oldest_first): (Option<usize>, bool, bool),
+        scope: HistoryScope<'_>,
+        terminals_only: bool,
         limit: usize,
         text: &str,
         id: Option<&[u8]>,
         metadata: &CommandFilters<'_>,
         page_before: Option<(i64, &[u8])>,
+        oldest_first: bool,
     ) -> Result<Vec<CommandRow>, Error> {
-        let only_allowed = scope_len.is_some();
-        if scope_len == Some(0) {
-            return Ok(Vec::new());
-        }
+        // The observed IDs are only part of an owner's scope. Even an empty
+        // list may include runs and managed shells by UID.
+        let mut single = false;
+        let mut owner_terms = None;
+        let membership = match scope {
+            HistoryScope::All => String::new(),
+            HistoryScope::Keys([]) => return Ok(Vec::new()),
+            HistoryScope::Keys(keys) => {
+                self.allow_keys(keys)?;
+                single = keys.len() == 1;
+                "AND EXISTS (SELECT 1 FROM temp.allowed a WHERE a.key = p.key)".to_owned()
+            }
+            HistoryScope::Owner(owner) => {
+                self.allow_keys(owner.observed)?;
+                let terms = owner.terms(terminals_only);
+                let condition = format!("AND ({})", terms.join(" OR "));
+                owner_terms = Some(terms);
+                condition
+            }
+        };
+        let only_allowed = !membership.is_empty();
 
         // Optional predicates in COMMAND_FILTERS alone cannot seek to a time
         // bound. Apply it inside the probe too, before counting its candidates.
@@ -1660,11 +1714,6 @@ impl Index {
 
         // A dense page need only touch the executions beside the cursor. The
         // outer query still applies every predicate, including recording scope.
-        let membership = if only_allowed {
-            "AND EXISTS (SELECT 1 FROM temp.allowed a WHERE a.key = p.key)"
-        } else {
-            ""
-        };
         let read = |from: &str,
                     by_text: &str,
                     probe: bool,
@@ -1719,7 +1768,7 @@ impl Index {
 
         // A single recording has its own time-ordered range. Seek straight
         // into it even if the latest global page belongs to other users.
-        if scope_len == Some(1) && id.is_none() && text.is_empty() && metadata.commands.is_empty() {
+        if single && id.is_none() && text.is_empty() && metadata.commands.is_empty() {
             return read(
                 "executions cmd INDEXED BY executions_place",
                 "",
@@ -1734,31 +1783,46 @@ impl Index {
                 || !text.is_empty()
                 || *metadata != CommandFilters::default())
         {
-            let source = format!(
-                "(SELECT * FROM executions cmd INDEXED BY executions_start
-              WHERE TRUE {cursor} {bounds} ORDER BY cmd.start_ns {order}, cmd.id {order} LIMIT {}) cmd",
-                limit * 8
-            );
-            let rows = read(
-                &source,
-                "AND (:text = '' OR instr(lower(cl.text),lower(:text)) > 0)",
-                true,
-                membership,
-            )?;
-            if rows.len() as i64 == limit {
-                return Ok(rows);
+            // A literal found in the first stretch often fills a page a bit
+            // further on. Only widen that probe when it found matches. A
+            // miss goes straight to the distinct command lines.
+            let first = if text.is_empty() { limit * 8 } else { 2048 };
+            for cap in [first, 32_768] {
+                let source = format!(
+                    "(SELECT * FROM executions cmd INDEXED BY executions_start
+                     WHERE TRUE {cursor} {bounds}
+                     ORDER BY cmd.start_ns {order}, cmd.id {order} LIMIT {cap}) cmd"
+                );
+                let rows = read(
+                    &source,
+                    "AND (:text = '' OR instr(lower(cl.text),lower(:text)) > 0)",
+                    true,
+                    &membership,
+                )?;
+                if rows.len() as i64 == limit {
+                    return Ok(rows);
+                }
+                if text.is_empty() || rows.is_empty() {
+                    break;
+                }
             }
         }
         let Some(by_text) = self.text_test(text, !metadata.commands.is_empty())? else {
             return Ok(Vec::new());
         };
         let (from, filter) = if only_allowed && id.is_none() && by_text != MATCH_BY_LINE {
-            self.conn.execute_batch(
+            let places = owner_terms.as_deref().map_or_else(
+                || {
+                    "SELECT p.id FROM temp.allowed a CROSS JOIN places p ON a.key = p.key"
+                        .to_owned()
+                },
+                owner_places,
+            );
+            self.conn.execute_batch(&format!(
                 "CREATE TEMP TABLE IF NOT EXISTS allowed_places(id INTEGER PRIMARY KEY);
                  DELETE FROM temp.allowed_places;
-                 INSERT INTO temp.allowed_places(id)
-                 SELECT p.id FROM temp.allowed a CROSS JOIN places p ON a.key = p.key;",
-            )?;
+                 INSERT INTO temp.allowed_places(id) {places};"
+            ))?;
             let small_scope = self.below_limit(
                 "temp.allowed_places ap CROSS JOIN executions cmd INDEXED BY executions_place ON cmd.place = ap.id",
                 self.sorted,
@@ -1775,7 +1839,7 @@ impl Index {
                 )
             }
         } else {
-            ("executions cmd", membership)
+            ("executions cmd", membership.as_str())
         };
         read(from, by_text, false, filter)
     }
@@ -1793,15 +1857,38 @@ impl Index {
             "CREATE TEMP TABLE IF NOT EXISTS lines_hit(id INTEGER PRIMARY KEY);
              DELETE FROM temp.lines_hit;",
         )?;
-        let lines = self.conn.execute(
-            concat!(
-                "INSERT INTO temp.lines_hit
-                 SELECT cl.id FROM command_lines cl
-                  WHERE (?1 = '' OR instr(lower(cl.text), lower(?1)) > 0)",
-                line_patterns!()
-            ),
-            [text],
-        )?;
+        let lines = if patterns {
+            self.conn.execute(
+                concat!(
+                    "INSERT INTO temp.lines_hit
+                     SELECT cl.id FROM command_lines cl
+                     WHERE (?1 = '' OR instr(lower(cl.text), lower(?1)) > 0)",
+                    line_patterns!()
+                ),
+                [text],
+            )?
+        } else {
+            // Match SQLite's instr(lower(text), lower(needle)) literally,
+            // including embedded NULs and ASCII-only case folding. Reuse one
+            // buffer across distinct lines instead of allocating per execution.
+            let needle = text.to_ascii_lowercase();
+            let mut line = String::new();
+            let mut scan = self.conn.prepare("SELECT id, text FROM command_lines")?;
+            let mut insert = self
+                .conn
+                .prepare("INSERT INTO temp.lines_hit VALUES (?1)")?;
+            let mut rows = scan.query([])?;
+            let mut hits = 0;
+            while let Some(row) = rows.next()? {
+                line.clear();
+                line.push_str(row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?);
+                line.make_ascii_lowercase();
+                if line.contains(&needle) {
+                    hits += insert.execute([row.get::<_, i64>(0)?])?;
+                }
+            }
+            hits
+        };
         if lines == 0 {
             return Ok(None);
         }
@@ -1965,22 +2052,10 @@ impl Index {
         page: &SearchPage,
     ) -> Result<Hits, Error> {
         self.allow_keys(owner.observed)?;
-        let mut terms = vec!["key IN (SELECT key FROM temp.allowed)".to_owned()];
-
-        // Only a numeric UID and fixed directory names enter this SQL. The
-        // trailing slash distinguishes UIDs that share leading digits.
-        for (kind, dir) in [("pipes", "runs"), ("shells", "owned")] {
-            if owner.kinds.is_empty() || owner.kinds.iter().any(|k| k == kind) {
-                terms.push(format!("key GLOB '{dir}/{}/*'", owner.uid));
-            }
-        }
-        let places = terms
-            .iter()
-            .map(|term| format!("SELECT id FROM places WHERE {term}"))
-            .collect::<Vec<_>>()
-            .join(" UNION ALL ");
+        let terms = owner.terms(false);
+        let places = owner_places(&terms);
         let by_row = format!(
-            "AND EXISTS (SELECT 1 FROM places WHERE id = r.place AND ({}))",
+            "AND EXISTS (SELECT 1 FROM places p WHERE p.id = r.place AND ({}))",
             terms.join(" OR ")
         );
         self.search_where(
@@ -3780,6 +3855,28 @@ mod tests {
     }
 
     #[test]
+    fn distinct_line_scan_agrees_with_the_literal_time_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = Index::open(&dir.path().join("index.sqlite")).unwrap();
+        for text in ["Echo %_\\", "echo x", "CAFÉ", "café", "one\0TWO", ""] {
+            idx.conn.execute(INSERT_LINE, [text]).unwrap();
+        }
+        for needle in ["ECHO", "%_", "\\", "café", "É", "two", "\0T", "absent"] {
+            idx.text_test(needle, false).unwrap();
+            let different: i64 = idx
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM command_lines
+                 WHERE (instr(lower(text),lower(?1)) > 0) != (id IN temp.lines_hit)",
+                    [needle],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(different, 0, "{needle:?}");
+        }
+    }
+
+    #[test]
     fn command_pages_keep_every_id_at_a_shared_timestamp() {
         use ttx_model::{Coord, Method};
 
@@ -3855,6 +3952,30 @@ mod tests {
         let scoped = ["mine".to_string(), "missing".to_string()];
         for sorted in [1, SORTED] {
             idx.sorted = sorted;
+            for oldest in [false, true] {
+                let owner = SearchOwner {
+                    uid: 1000,
+                    observed: &keys,
+                    kinds: &[],
+                };
+                let rows = idx
+                    .scoped_commands(
+                        HistoryScope::Owner(owner),
+                        false,
+                        300,
+                        "",
+                        None,
+                        &filters,
+                        None,
+                        oldest,
+                    )
+                    .unwrap();
+                let mut expected = [5, 3, 2, 1].map(|id| Id::from_u128(id).to_bytes());
+                if oldest {
+                    expected.reverse();
+                }
+                assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
+            }
             for keys in [keys.as_slice(), scoped.as_slice()] {
                 for oldest in [false, true] {
                     let rows = idx

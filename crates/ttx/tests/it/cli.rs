@@ -220,12 +220,20 @@ fn search_worker(
     db: &std::path::Path,
     req: &ttx_api::v1::SearchChildRequest,
 ) -> ttx_api::v1::SearchStoreReply {
+    history_worker(db, "__search", req)
+}
+
+fn history_worker<R: ttx_frame::Message + Default>(
+    db: &std::path::Path,
+    operation: &str,
+    req: &ttx_api::v1::SearchChildRequest,
+) -> R {
     use std::io::Write;
     use ttx_frame::Message;
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"))
         .env("XDG_STATE_HOME", common::state_home())
         .env_remove("TTX_SPOOL")
-        .args(["__search", &db.display().to_string()])
+        .args([operation, &db.display().to_string()])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -238,7 +246,121 @@ fn search_worker(
         .expect("request");
     let out = child.wait_with_output().expect("reply");
     assert!(out.status.success());
-    ttx_api::v1::SearchStoreReply::decode(out.stdout.as_slice()).expect("decode")
+    R::decode(out.stdout.as_slice()).expect("decode")
+}
+
+#[test]
+fn owner_command_pages_restrict_text_ids_and_ties_before_the_limit() {
+    use ttx_api::v1::{
+        CommandFilters, CommandPageBefore, ListStoreCommandsReply, SearchChildRequest,
+    };
+    use ttx_id::Id;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite");
+    let mut idx = ttx_index::Index::open(&db).unwrap();
+    let id = Id::from_u128(1).to_string();
+    let run = format!("runs/10/{id}");
+    let shell = format!("owned/10/{id}");
+    let keys = [
+        format!("runs/100/{id}"),
+        run.clone(),
+        Id::from_u128(2).to_string(),
+        id.clone(),
+        shell.clone(),
+        format!("owned/1/{id}"),
+    ];
+    for (i, key) in keys.iter().enumerate() {
+        let cmd = ttx_model::Command {
+            id: Id::from_u128(i as u128 + 1),
+            start: ttx_model::Coord {
+                segment: Id::from_u128(1),
+                offset: 24,
+                byte: 0,
+            },
+            start_ns: 42,
+            end_ns: Some(43),
+            text: Some("echo needle".into()),
+            exit: Some(0),
+            method: ttx_model::Method::Osc133,
+            output: None,
+            cwd: None,
+            submission: None,
+            principal: None,
+            pid: None,
+            ppid: None,
+            stdio: None,
+            cid: None,
+            output_bytes: None,
+        };
+        idx.replace(
+            key,
+            "s",
+            &ttx_index::Derived {
+                commands: vec![cmd],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    drop(idx);
+    let list = |req: &SearchChildRequest| -> ListStoreCommandsReply {
+        history_worker(&db, "__commands", req)
+    };
+    let request = SearchChildRequest {
+        owner_uid: Some(10),
+        keys: vec![id.clone()],
+        limit: 1,
+        ..Default::default()
+    };
+    for oldest_first in [true, false] {
+        let mut req = SearchChildRequest {
+            oldest_first,
+            ..request.clone()
+        };
+        let mut expected = [&run, &id, &shell];
+        if !oldest_first {
+            expected.reverse();
+        }
+        for key in expected {
+            let reply = list(&req);
+            assert!(reply.owner_applied && !reply.all_applied);
+            assert_eq!(reply.commands.len(), 1);
+            let row = &reply.commands[0];
+            assert_eq!(&row.recording, key);
+            req.page_before = Some(CommandPageBefore {
+                start_ns: row.start_ns,
+                id: row.id.clone(),
+            });
+        }
+        assert!(list(&req).commands.is_empty());
+    }
+    let mut req = SearchChildRequest {
+        limit: 50,
+        query: "NEEDLE".into(),
+        ..request
+    };
+    let names = |req: &SearchChildRequest| {
+        list(req)
+            .commands
+            .into_iter()
+            .map(|c| c.recording)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&req), [shell.clone(), id.clone(), run.clone()]);
+    req.terminals_only = true;
+    req.query.clear();
+    assert_eq!(names(&req), [shell, id]);
+    req.terminals_only = false;
+    req.keys.clear();
+    req.filters = Some(CommandFilters {
+        kinds: vec!["pipes".into()],
+        ..Default::default()
+    });
+    assert_eq!(names(&req), [run]);
+    for (id, count) in [(1, 0), (2, 1), (3, 0), (5, 0)] {
+        req.command_id = Some(Id::from_u128(id).to_bytes().to_vec());
+        assert_eq!(names(&req).len(), count);
+    }
 }
 
 #[test]
