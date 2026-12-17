@@ -24,12 +24,21 @@ everyone. A paused terminal can report a coarse `pause_reason` and, for a
 timer, its estimated `pause_until_unix_ms`. Only `untracked` tells you
 whether the daemon still has the terminal paused.
 
+`GetCallerTerminal` takes no arguments. The daemon identifies the socket
+peer's controlling PTY from kernel events and verifies the process in procfs.
+It returns at most one terminal, without process or relay details. The
+recording visibility rules above apply. If the daemon cannot verify the
+terminal or the caller can only see their own processes, the row is absent.
+After a clean takeover of pinned capture, this lookup can show a still-open
+recording ID before the next byte. The daemon needs fresh evidence of the
+same terminal. The recovered ID alone cannot authorize sending input.
+
 Each RPC needs one of the following. The comment on each RPC in the proto
 file has the details.
 
 | Needs | RPCs |
 |---|---|
-| Any caller (the answer is scoped to the caller's uid) | `ListTerminals`, `ListRuns`, `SetTracking` (a terminal the caller owns), `ListGrants`, `ListKeys`, `ListKeyRequests`, `ListAccessRequests`, `RequestAccess` (a session of the caller's own), `ListSessionGroups`, `ListRules`, `SetLevel` (reading), `Mute` (listing the caller's own mutes), `WatchHealth` |
+| Any caller (the answer is scoped to the caller's uid) | `ListTerminals`, `GetCallerTerminal`, `ListRuns`, `SetTracking` (a terminal the caller owns), `ListGrants`, `ListKeys`, `ListKeyRequests`, `ListAccessRequests`, `RequestAccess` (a session of the caller's own), `ListSessionGroups`, `ListRules`, `SetLevel` (reading), `Mute` (listing the caller's own mutes), `WatchHealth` |
 | Root | `GetStorage`, `SetRetention`, `SendInput`, `WatchObservedLive`, `SetLevel` (setting), `RecheckIndex` (every recording), `Mute` (a program), `ListRuns` with `include_previews`, and the `recording_id` and `resolve_managed` selectors of `ListTerminals` |
 | A person shown, or root | `IssueGrant`, `PreemptLock` (by pid), `DeleteRecording`, `PruneRecordings`, `Mute` (a process), `SetLabel`, `RecheckIndex` (one recording), `SearchStore`, and `ListStoreCommands`, `WatchCommands`, `ExportStore` and `ExportCommand` without a token; `CreateKey`, `AddToKey`, `ExtendKey`, `RevokeKey`, `DecideKeyRequest`, `DecideAccessRequest`, `AddSessionGroup` |
 | A token (`TTX_TOKEN`) with a bit | `SearchGrantedStore` (`r`), `ListStoreCommands`, `WatchCommands`, `ExportStore`, `ExportCommand` with a token (`r`), `WatchLive` (`l`), `AcquireLock`, `ReleaseLock` (`x` or `w`), `AttenuateGrant`, `WhoHolds`, `PreemptLock` (by token), `CheckGrant` (a proxy checking a holder's bit) |
@@ -309,8 +318,11 @@ reads with `--storage`. `terminal.seen` says whether the daemon sees this
 terminal. `shell_recording` is the id of the owned recording of the
 `ttx shell` this runs in (`TTX_TERMINAL`); `ttx list` gives its store key
 as that terminal's `managed_store`. The terminal's pause fields have the
-same meaning as in `ttx list --json`. If several live terminals share a pts
-number, `terminal.error` explains the ambiguity.
+same meaning as in `ttx list --json`. Terminals in different containers can
+share a pts number. Status uses `GetCallerTerminal` directly even with
+`--storage`. If the daemon is too old or the lookup times out,
+`terminal.error` explains why `seen` and `recording` are null. The other
+sections still report independently.
 
 ```json
 {

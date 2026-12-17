@@ -6,8 +6,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use ttx_api::procfs::controlling_terminal;
 use ttx_api::v1::{
-    GetStorageRequest, HealthNotice, LevelReply, ListTerminalsRequest, SetLevelRequest,
+    GetCallerTerminalRequest, GetStorageRequest, HealthNotice, LevelReply, SetLevelRequest,
     StorageStatus, Terminal, WatchHealthRequest,
 };
 
@@ -73,14 +74,7 @@ fn gather(storage: bool) -> Report {
     let answered = crate::client::daemon_call(deadline, async |client| {
         Ok(tokio::join!(
             async { answer(client.clone().set_level(SetLevelRequest::default())).await },
-            async {
-                answer(
-                    client
-                        .clone()
-                        .list_terminals(ListTerminalsRequest::default()),
-                )
-                .await
-            },
+            here(client.clone(), tty),
             recent_notices(client.clone(), now),
             async {
                 if ask_storage {
@@ -109,9 +103,9 @@ fn gather(storage: bool) -> Report {
         now_unix_ns: crate::now_unix_ns(),
     };
     match answered {
-        Ok((level, terminals, notices, storage)) => {
+        Ok((level, terminal, notices, storage)) => {
             report.level = level;
-            report.terminal = terminals.and_then(|reply| here(reply.terminals, tty));
+            report.terminal = terminal;
             report.notices = notices;
             report.storage = storage;
         }
@@ -162,48 +156,42 @@ async fn recent_notices(
     Ok(recent)
 }
 
-/// The daemon's row for this terminal. A census row (no kernel object yet) can share
-/// its index with the live one, so the live one wins.
-// shortcut: a pts number from a private devpts (a container) names some other host
-// terminal here; matching by kernel object needs the daemon to resolve the caller.
-fn here(terminals: Vec<Terminal>, tty: Option<i32>) -> Result<Option<Terminal>, String> {
+/// A container can keep its parent's procfs mount. Use the PID in that
+/// mount's namespace, which may differ from the one returned by getpid().
+fn controlling_pts(proc: &Path) -> Option<i32> {
+    let pid = std::fs::read_link(proc.join("self")).ok()?;
+    controlling_terminal(proc, pid.to_str()?.parse().ok()?).map(|(_, index)| index)
+}
+
+/// Only the daemon can bind this caller to an exact PTY. Never substitute
+/// another session that happens to have the same number in a different devpts.
+async fn here(
+    mut client: ttx_api::v1::ttxd_client::TtxdClient<tonic::transport::Channel>,
+    tty: Option<i32>,
+) -> Result<Option<Terminal>, String> {
     let Some(index) = tty else { return Ok(None) };
-    let mut rows = terminals.into_iter().filter(|t| t.index == index);
-    let mut best = rows.next();
-    for row in rows.filter(|t| t.tty_ptr != 0) {
-        if best.as_ref().is_some_and(|t| t.tty_ptr != 0) {
-            return Err(format!("several live terminals are pts{index}"));
+
+    // With --storage, sudo relays the privileged calls. The daemon must
+    // see this process as the peer for the terminal lookup.
+    if crate::relay::enabled() {
+        client = crate::client::connect_lazy().map_err(|e| e.to_string())?;
+    }
+    let reply = answer(async {
+        match client
+            .get_caller_terminal(GetCallerTerminalRequest {})
+            .await
+        {
+            Err(e) if e.code() == tonic::Code::Unimplemented => Err(tonic::Status::unimplemented(
+                "update ttxd to identify the caller's terminal",
+            )),
+            result => result,
         }
-        best = Some(row);
+    })
+    .await?;
+    if reply.terminal.as_ref().is_some_and(|t| t.index != index) {
+        return Err("the controlling terminal changed".to_owned());
     }
-    Ok(best)
-}
-
-/// The person's terminal as `ptsN`'s N, from the controlling terminal in `stat`, which
-/// holds when stdin is redirected. Under `sudo` with `use_pty` that is sudo's own pty:
-/// the topmost of the `sudo` processes above this one holds the person's.
-pub(crate) fn controlling_pts(proc: &Path) -> Option<i32> {
-    let (_, mut ppid, mut tty) = stat(&proc.join("self/stat"))?;
-    while let Some((true, parent, parent_tty)) = stat(&proc.join(ppid.to_string()).join("stat")) {
-        (ppid, tty) = (parent, parent_tty);
-    }
-    pts_index(tty)
-}
-
-/// Whether this is sudo, its parent PID and its controlling terminal.
-fn stat(path: &Path) -> Option<(bool, u32, u32)> {
-    let stat = std::fs::read(path).ok()?;
-    let (name, mut fields) = ttx_api::procfs::stat_parts(&stat)?;
-    let parent = fields.nth(1)?.parse().ok()?;
-    let tty = fields.nth(2)?.parse().ok()?;
-    Some((name == b"sudo", parent, tty))
-}
-
-/// A device number's pts index: pty slaves are major 136, with a 20-bit minor.
-fn pts_index(dev: u32) -> Option<i32> {
-    let major = (dev >> 8) & 0xfff;
-    let minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
-    (major == 136).then(|| i32::try_from(minor).ok()).flatten()
+    Ok(reply.terminal)
 }
 
 /// A span of seconds in its two largest units.
@@ -676,21 +664,6 @@ mod tests {
     }
 
     #[test]
-    fn the_live_row_wins_over_a_census_row_of_the_same_pts() {
-        let row = |index, tty_ptr| Terminal {
-            index,
-            tty_ptr,
-            ..Default::default()
-        };
-        let rows = vec![row(4, 0), row(5, 9), row(4, 7)];
-        assert_eq!(here(rows.clone(), Some(4)).unwrap().unwrap().tty_ptr, 7);
-        assert_eq!(here(vec![row(4, 0)], Some(4)).unwrap().unwrap().tty_ptr, 0);
-        assert_eq!(here(rows.clone(), Some(6)), Ok(None));
-        assert_eq!(here(rows, None), Ok(None));
-        assert!(here(vec![row(4, 7), row(4, 8)], Some(4)).is_err());
-    }
-
-    #[test]
     fn under_sudo_the_terminal_is_the_topmost_sudos() {
         let proc = tempfile::tempdir().expect("tempdir");
         let pts = |n: u32| (136 << 8) | n;
@@ -702,20 +675,31 @@ mod tests {
                 format!("{pid} ({comm}) S {ppid} 1 1 {tty} 0 4194304 0\n"),
             )
             .expect("write stat");
+            std::fs::write(dir.join("status"), b"Uid:\t1000\t0\t0\t0\n").unwrap();
         };
+
         // fish on pts/3 > sudo on pts/3 > sudo's monitor on pts/9 > ttx on pts/9.
-        write("self", "ttx", 30, pts(9));
+        write("40", "ttx", 30, pts(9));
         write("30", "sudo", 20, pts(9));
         write("20", "sudo", 10, pts(3));
         write("10", "fish (x)", 1, pts(3));
+        std::os::unix::fs::symlink("40", proc.path().join("self")).unwrap();
+        assert_eq!(controlling_terminal(proc.path(), 40), Some((20, 3)));
         assert_eq!(controlling_pts(proc.path()), Some(3));
-        // Without sudo above it, its own.
-        std::fs::remove_dir_all(proc.path().join("30")).expect("rm");
+
+        // An unprivileged process named sudo does not redirect the lookup.
+        std::fs::write(
+            proc.path().join("30/status"),
+            b"Uid:\t1000\t1000\t1000\t1000\n",
+        )
+        .unwrap();
         assert_eq!(controlling_pts(proc.path()), Some(9));
     }
 
     #[test]
     fn a_pts_device_number_gives_its_index_and_nothing_else_does() {
+        use ttx_api::procfs::pts_index;
+
         let dev = |major: u32, minor: u32| (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12);
         assert_eq!(pts_index(dev(136, 3)), Some(3));
         assert_eq!(pts_index(dev(136, 300)), Some(300));

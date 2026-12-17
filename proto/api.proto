@@ -16,6 +16,9 @@ service Ttxd {
   // Root sees every known terminal. Other callers see their own terminals
   // and their own processes on shared terminals.
   rpc ListTerminals(ListTerminalsRequest) returns (ListTerminalsReply);
+  // Status of the peer's own controlling PTY, with ListTerminals' visibility
+  // rules. The caller cannot name a PID, device or recording.
+  rpc GetCallerTerminal(GetCallerTerminalRequest) returns (GetCallerTerminalReply);
   // The runs of commands started without a terminal that are open and whose
   // launcher still runs: the caller's own; root's, every user's. A run is filed
   // under the user whose session started it, so its processes can include
@@ -1402,6 +1405,13 @@ message ListTerminalsRequest {
 
 message ListTerminalsReply {
   repeated Terminal terminals = 1;
+}
+
+message GetCallerTerminalRequest {}
+
+message GetCallerTerminalReply {
+  // Absent without a verified, visible PTY. No process or relay details.
+  Terminal terminal = 1;
 }
 
 message ListRunsRequest {

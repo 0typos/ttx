@@ -1097,6 +1097,12 @@ Run `ttx status` in the affected terminal or `ttx list` to see what is
 keeping capture paused. The dashboard shows the same reason for live
 sessions with a recording. Open a session to see the next step.
 
+Two containers can each have a `pts0`. Run `ttx status` or
+`ttx capture resume` inside the terminal you mean. A timed pause follows
+the original terminal even when another one has the same number. It cannot
+resume a replacement terminal or override a privacy hold. Root's explicit
+`ttx capture resume pts0` is refused while the number is ambiguous.
+
 | Pause reason | What to do |
 |---|---|
 | Manual pause | Run `ttx capture resume` in that terminal when ready. |

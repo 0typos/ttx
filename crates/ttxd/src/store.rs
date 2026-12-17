@@ -901,6 +901,15 @@ impl Store {
         self.known.len()
     }
 
+    /// A clean takeover can display an existing ID before the next byte.
+    /// This snapshot neither opens segments nor creates live input targets.
+    pub(super) fn resumable_ids(&self) -> crate::addr_map::AddrMap<(i32, Id)> {
+        self.known
+            .iter()
+            .map(|(&ptr, k)| (ptr, (k.index, k.id)))
+            .collect()
+    }
+
     /// End every terminal, open or resumable: a release may have gone
     /// unseen, so any address could now belong to another tty object. The
     /// next sighting of each gets a fresh id.
@@ -2727,9 +2736,11 @@ mod tests {
         let mut store = open();
         let shared = store.open_ids();
         store.publish_open();
+        assert_eq!(store.resumable_ids().get(&1), Some(&(1, id)));
         assert_eq!(*shared.lock().expect("open IDs"), HashSet::from([id]));
         store.meta(&release(1, 1), &mut written).expect("release");
         store.publish_open();
+        assert!(store.resumable_ids().is_empty());
         assert!(shared.lock().expect("open IDs").is_empty());
     }
 

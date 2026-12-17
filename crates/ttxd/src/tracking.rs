@@ -29,11 +29,20 @@ pub(super) struct TrackingPlan {
 
 impl TrackingPlan {
     pub fn resolve(live: &Live, pauses: &Pauses, req: &TrackRequest) -> Result<Self, String> {
-        let (ptr, index) = if req.uid == 0 && req.index >= 0 {
-            match live.unique(req.index) {
-                Some(ptr) => (ptr, req.index),
-                None => return Err(format!("no single terminal pts{}", req.index)),
+        let (ptr, index) = if let Some((ptr, first_seen, owner)) = req.expected_terminal {
+            // Only the daemon can supply a timer's saved kernel identity.
+            // Another devpts can use the same number throughout the pause.
+            if !live.same_terminals(&[(ptr, req.index)], &[first_seen])
+                || (owner != 0 && live.session_leader(ptr).and_then(live::uid_of) != Some(owner))
+            {
+                return Err("the paused terminal has ended".into());
             }
+            (ptr, req.index)
+        } else if req.uid == 0 && req.index >= 0 {
+            let ptr = live
+                .unique(req.index)
+                .ok_or_else(|| format!("no single terminal pts{}", req.index))?;
+            (ptr, req.index)
         } else {
             let Some((ptr, index)) = live.ctty_of(req.pid) else {
                 return Err("the daemon has not seen your terminal".into());
@@ -45,16 +54,6 @@ impl TrackingPlan {
         };
         if !live.has(ptr) {
             return Err("the terminal has ended".into());
-        }
-        if req
-            .expected_terminal
-            .is_some_and(|(expected, first_seen, owner)| {
-                (expected, first_seen) != (ptr, live.first_seen(ptr))
-                    || (owner != 0
-                        && live.session_leader(ptr).and_then(live::uid_of) != Some(owner))
-            })
-        {
-            return Err("the paused terminal has ended".into());
         }
         let mut targets = vec![(ptr, index)];
 

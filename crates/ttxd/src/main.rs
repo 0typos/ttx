@@ -606,6 +606,9 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         &lock(&live)?.untracked,
     )?;
     pauses.recovered_status(&mut *lock(&live)?);
+    if generation.is_some() {
+        lock(&live)?.resumable_ids = store.resumable_ids();
+    }
     let (request_tx, requests) = std::sync::mpsc::sync_channel(server::CONTROL_QUEUE);
     let (observe_tx, observations) =
         std::sync::mpsc::sync_channel::<observed::Request>(server::LIVE_STREAMS);
@@ -618,12 +621,14 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         health.emit("pty-owner", 1, "the kernel PTY owner hook is unavailable");
     }
     let pending_spools = Arc::new(owned::PendingSpools::default());
+    let applied_before = lock(&live)?.applied_before.clone();
     let socket = ttx_api::socket_path();
     server::spawn(
         &socket,
         Arc::clone(&live),
         Some(server::Tracking {
             storage: Arc::clone(&storage),
+            applied_before,
             owners,
             requests: Rung::new(request_tx, &bell),
             typing,
@@ -1432,16 +1437,9 @@ impl Daemon {
             if self.run.meta_drops != timed_evidence {
                 break;
             }
-            // Still that terminal, still led as the one who paused it.
-            let same = {
-                let l = lock(&self.run.live)?;
-                l.unique(index) == Some(ptr)
-                    && l.first_seen(ptr) == first_seen
-                    && (uid == 0 || l.session_leader(ptr).and_then(live::uid_of) == Some(uid))
-            };
-            if !same {
-                continue;
-            }
+
+            // TrackingPlan verifies the saved lifetime and owner after the
+            // drain, including any PTY release that was still on the ring.
             let (done, _) = tokio::sync::oneshot::channel();
             let req = server::TrackRequest {
                 pid: 0,
@@ -1947,6 +1945,7 @@ fn drain(
             storage_result(store, result).context("close inherited terminal exclusions")?;
         }
     }
+    live.publish_progress(frontier);
     // write_bytes has published the whole pass, including bytes that
     // preceded an exit processed after the last terminal write.
     store
@@ -4254,6 +4253,43 @@ mod tests {
             expected_terminal: None,
             done: tokio::sync::oneshot::channel().0,
         }
+    }
+
+    #[test]
+    fn a_timer_follows_one_pty_lifetime_even_when_its_number_is_ambiguous() {
+        let me = std::process::id();
+        let uid = live::uid_of(me).unwrap();
+        let mut live = Live::default();
+        live.meta(&event(KIND_EXEC, me, 1, 41, "shell"));
+        live.meta(&event(KIND_EXEC, me + 1, 1, 42, "other"));
+        let pauses = Pauses::default();
+        let mut req = server::TrackRequest {
+            tracked: true,
+            hold: false,
+            pause: true,
+            index: 3,
+            ..hold_request(0)
+        };
+        assert!(TrackingPlan::resolve(&live, &pauses, &req).is_err());
+        req.expected_terminal = Some((41, 1, uid));
+        let plan = TrackingPlan::resolve(&live, &pauses, &req).unwrap();
+        assert_eq!(plan.targets, [(41, 3)]);
+
+        // A changed owner or a recycled address cannot resume this terminal.
+        req.expected_terminal = Some((41, 1, uid.saturating_add(1)));
+        assert!(TrackingPlan::resolve(&live, &pauses, &req).is_err());
+        req.expected_terminal = Some((41, 1, uid));
+        let release = event(KIND_RELEASE, me, 1, 41, "shell");
+        live.held.push_back(release);
+        assert!(TrackingPlan::resolve(&live, &pauses, &req).is_err());
+        live.held.clear();
+        live.meta(&release);
+        assert!(TrackingPlan::resolve(&live, &pauses, &req).is_err());
+        live.meta(&MetaEvent {
+            ts_ns: 2,
+            ..event(KIND_EXEC, me, 1, 41, "shell")
+        });
+        assert!(TrackingPlan::resolve(&live, &pauses, &req).is_err());
     }
 
     #[test]

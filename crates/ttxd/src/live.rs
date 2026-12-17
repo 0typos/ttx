@@ -25,6 +25,8 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
+use tokio::sync::watch;
+pub(crate) use ttx_api::procfs::pts_index;
 use ttx_api::v1::{self as api, PauseReason};
 use ttx_bpf_event::{ByteHeader, MetaEvent, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
 use ttx_id::Id;
@@ -136,7 +138,7 @@ impl Process {
 
     /// Check one identity against one open proc directory. Terminal
     /// processes must still have the same real uid as well.
-    fn verified_start(&self, proc_dir: &Path, require_foreground: bool) -> Option<u64> {
+    pub(super) fn verified_start(&self, proc_dir: &Path, require_foreground: bool) -> Option<u64> {
         let dir = fs::File::open(proc_dir.join(self.pid.to_string())).ok()?;
         let root = format!("/proc/self/fd/{}", dir.as_raw_fd());
         let current = parse_stat(self.pid, &fs::read(format!("{root}/stat")).ok()?)?;
@@ -281,6 +283,8 @@ pub(crate) fn mask_processes(row: &mut api::Terminal, pause: PauseStatus) {
 
 #[derive(Debug)]
 pub struct Live {
+    /// Process events strictly before this time have reached the model.
+    pub(crate) applied_before: watch::Sender<u64>,
     /// Process events read but not yet applied: they wait for the bytes
     /// written before them (the drain loop merges the rings by time).
     pub held: std::collections::VecDeque<MetaEvent>,
@@ -294,6 +298,9 @@ pub struct Live {
     /// Pins identify which terminals were private, but not which other
     /// paused terminals were displaying them before a restart or gap.
     recovered: HashMap<u64, bool>,
+    /// Clean takeover hints for status only. Input and proxy authorization
+    /// still require a recording observed in this daemon's lifetime.
+    pub(super) resumable_ids: AddrMap<(i32, Id)>,
     processes: HashMap<u32, Process>,
     terminals: AddrMap<Terminal>,
     relay_commands: Vec<String>,
@@ -313,11 +320,13 @@ impl Default for Live {
 impl Live {
     pub fn new(relay_commands: Vec<String>) -> Live {
         Live {
+            applied_before: watch::Sender::new(0),
             held: std::collections::VecDeque::new(),
             uncertain_through: 0,
             untracked: HashSet::new(),
             pause_status: HashMap::new(),
             recovered: HashMap::new(),
+            resumable_ids: Default::default(),
             processes: HashMap::new(),
             terminals: Default::default(),
             relay_commands,
@@ -326,10 +335,23 @@ impl Live {
         }
     }
 
+    /// A busy PTY need not go quiet for status. Once metadata is read and
+    /// sorted, only the oldest unapplied event can hold back a reader.
+    pub(super) fn publish_progress(&self, frontier: u64) {
+        if !self.applied_before.is_closed() {
+            let before = self
+                .held
+                .front()
+                .map_or(frontier, |e| e.ts_ns.min(frontier));
+            let _ = self.applied_before.send(before);
+        }
+    }
+
     pub fn lose_metadata(&mut self, through: u64) {
         self.uncertain_through = through;
         self.processes.clear();
         self.terminals.clear();
+        self.resumable_ids.clear();
         self.written_by.clear();
         self.released.clear();
         self.held.retain(|event| event.ts_ns > through);
@@ -347,6 +369,7 @@ impl Live {
     pub(super) fn forget_pause(&mut self, ptr: u64) {
         self.untracked.remove(&ptr);
         self.pause_status.remove(&ptr);
+        self.resumable_ids.remove(&ptr);
     }
 
     pub(crate) fn may_display_private(&self, ptr: u64) -> bool {
@@ -414,6 +437,7 @@ impl Live {
             // the tty it has just taken.
             ttx_bpf_event::KIND_EXEC | ttx_bpf_event::KIND_CTTY => {
                 if ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 && ev.tty_ptr != 0 {
+                    self.resumable_ids.remove(&ev.tty_ptr);
                     self.untracked.insert(ev.tty_ptr);
                     self.pause_status
                         .insert(ev.tty_ptr, PauseStatus::new(PauseReason::Private));
@@ -602,13 +626,17 @@ impl Live {
         self.terminals.get(&tty_ptr).map_or(0, |t| t.first_seen_ns)
     }
 
+    /// A queued release or private claim invalidates an earlier view of a PTY.
+    fn invalidates_terminal(ev: &MetaEvent) -> bool {
+        ev.kind == ttx_bpf_event::KIND_RELEASE
+            || (ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1)
+    }
+
     /// Every target must still name the object we authorized before a drain.
     pub fn same_terminals(&self, targets: &[(u64, i32)], seen: &[u64]) -> bool {
         targets.len() == seen.len()
             && !self.held.iter().any(|ev| {
-                (ev.kind == ttx_bpf_event::KIND_RELEASE
-                    || (ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1))
-                    && targets.iter().any(|&(ptr, _)| ptr == ev.tty_ptr)
+                Self::invalidates_terminal(ev) && targets.iter().any(|&(ptr, _)| ptr == ev.tty_ptr)
             })
             && targets.iter().zip(seen).all(|(&(ptr, index), &then)| {
                 self.terminals
@@ -692,14 +720,7 @@ impl Live {
         let mut dark: HashMap<_, _> = self
             .untracked
             .iter()
-            .map(|&ptr| {
-                let hint = if self.may_display_private(ptr) {
-                    private
-                } else {
-                    self.pause_status.get(&ptr).copied().unwrap_or_default()
-                };
-                (ptr, hint)
-            })
+            .map(|&ptr| (ptr, self.pause_hint(ptr)))
             .collect();
         dark.extend(
             self.held
@@ -719,6 +740,72 @@ impl Live {
             }
         }
         dark
+    }
+
+    /// Recovered displays keep their privacy hold ahead of any lesser pause.
+    fn pause_hint(&self, ptr: u64) -> PauseStatus {
+        if self.may_display_private(ptr) {
+            PauseStatus::new(PauseReason::Private)
+        } else {
+            self.pause_status.get(&ptr).copied().unwrap_or_default()
+        }
+    }
+
+    /// Snapshot one process and its exact controlling PTY. No census match
+    /// by number, process list, socket scan or relay resolution is needed.
+    pub(crate) fn caller_terminal(
+        &self,
+        pid: u32,
+        index: i32,
+        uid: u32,
+    ) -> Option<(Process, Listed)> {
+        use ttx_bpf_event::{KIND_CTTY, KIND_EXEC, KIND_EXIT};
+
+        let process = self.processes.get(&pid)?;
+        let ptr = process.tty_ptr;
+        let t = self.terminals.get(&ptr)?;
+        if ptr == 0
+            || process.tty_index != index
+            || t.index != index
+            || self.held.iter().any(|ev| {
+                (ev.tty_ptr == ptr && Self::invalidates_terminal(ev))
+                    || (ev.kind == KIND_CTTY && ev.tgid == pid)
+                    || (matches!(ev.kind, KIND_EXEC | KIND_EXIT) && ev.pid == pid)
+            })
+        {
+            return None;
+        }
+        let login = self
+            .session_leader(ptr)
+            .and_then(|leader| self.processes.get(&leader)?.uid)
+            == Some(uid);
+        let pause = self.untracked.contains(&ptr).then(|| self.pause_hint(ptr));
+        let id = t.id.or_else(|| {
+            let &(saved_index, id) = self.resumable_ids.get(&ptr)?;
+            (saved_index == index
+                && t.first_seen_ns != 0
+                && pause.is_none_or(|p| p.reason() == PauseReason::Resume))
+            .then_some(id)
+        });
+        let mut terminal = api::Terminal {
+            index,
+            tty_ptr: ptr,
+            id: id.map(|id| id.to_bytes().to_vec()).unwrap_or_default(),
+            last_output_unix_ns: t.last_output_unix_ns,
+            relayed_by_index: -1,
+            ..Default::default()
+        };
+        if let Some(pause) = pause {
+            mask_processes(&mut terminal, pause);
+        }
+        Some((
+            process.clone(),
+            Listed {
+                terminal,
+                first_seen: t.first_seen_ns,
+                login,
+            },
+        ))
     }
 
     /// The listing, sorted by pts index, including unresolved startup sessions.
@@ -1562,16 +1649,6 @@ pub(crate) fn clock_ns(clock: libc::clockid_t) -> u64 {
     u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
 }
 
-/// A pts device number encodes the minor across two fields.
-pub(crate) fn pts_index(tty_nr: u32) -> Option<i32> {
-    let major = (tty_nr >> 8) & 0xfff;
-    if !(136..=143).contains(&major) {
-        return None;
-    }
-    let minor = (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00);
-    i32::try_from((major - 136) * 256 + minor).ok()
-}
-
 /// `/proc/<pid>/stat`: `pid (comm) state ppid pgrp session tty_nr ...`.
 /// The comm may contain spaces and parentheses, so split after the last
 /// `)`. `tty_nr` encodes major and minor; devpts is major 136..143 and the
@@ -2080,6 +2157,106 @@ mod tests {
         assert_eq!(rows[0].tty_ptr, 0);
         assert_eq!(rows[0].session_leader.as_ref().map(|p| p.pid), Some(42));
         assert!(live.list(&Sockets::default(), 1002).is_empty());
+    }
+
+    #[test]
+    fn status_waits_for_earlier_metadata_but_not_for_later_output() {
+        let mut live = Live::default();
+        let progress = live.applied_before.subscribe();
+        live.held.push_back(MetaEvent {
+            ts_ns: 30,
+            ..meta(KIND_EXEC, 10, 1, 10, 10, 40, 3)
+        });
+        live.publish_progress(20);
+        assert_eq!(*progress.borrow(), 20);
+        live.publish_progress(40);
+        assert_eq!(*progress.borrow(), 30);
+        live.held.clear();
+        live.publish_progress(50);
+        assert_eq!(*progress.borrow(), 50);
+    }
+
+    #[test]
+    fn caller_status_needs_an_exact_visible_terminal_and_a_stable_process() {
+        let mut live = Live::default();
+        for (pid, ptr) in [(10, 40), (20, 41)] {
+            live.meta(&MetaEvent {
+                uid: 101,
+                ..meta(KIND_EXEC, pid, 1, pid, pid, ptr, 3)
+            });
+            live.bytes(
+                &bytes(ptr, 3, PTY_TYPE_SLAVE, pid),
+                123,
+                Some(Id::from_u128(ptr.into())),
+            );
+        }
+        let status =
+            |live: &Live, uid, creator| live.caller_terminal(10, 3, uid)?.1.visible(uid, creator);
+        let row = status(&live, 101, None).unwrap();
+        assert_eq!(row.id, Id::from_u128(40).to_bytes());
+        assert!(row.processes.is_empty() && row.session_leader.is_none());
+        assert!(live.caller_terminal(10, 4, 101).is_none());
+        assert!(live.caller_terminal(11, 3, 101).is_none());
+        assert!(status(&live, 202, Some(101)).is_none());
+        assert_eq!(status(&live, 202, Some(202)).unwrap().tty_ptr, 40);
+
+        // A new claim by this same PID can name a different pts3.
+        live.held
+            .push_back(meta(ttx_bpf_event::KIND_CTTY, 10, 1, 10, 10, 41, 3));
+        assert!(status(&live, 0, None).is_none());
+        live.held.clear();
+        live.restore_pauses(HashMap::from([(40, false), (41, true)]));
+        let row = status(&live, 101, None).unwrap();
+        assert!(row.untracked);
+        assert_eq!(row.pause_reason(), PauseReason::Private);
+        live.held
+            .push_back(meta(KIND_RELEASE, 99, 1, 99, 99, 40, 3));
+        assert!(status(&live, 101, None).is_none());
+        live.lose_metadata(2);
+        assert!(status(&live, 0, None).is_none());
+    }
+
+    #[test]
+    fn a_takeover_hint_can_identify_a_quiet_pty_but_cannot_target_input() {
+        let mut live = Live::default();
+        let id = Id::from_u128(123);
+        let exec = meta(KIND_EXEC, 10, 1, 10, 10, 40, 3);
+        let displayed = |live: &Live| {
+            let (_, row) = live.caller_terminal(10, 3, 0)?;
+            let bytes = row.terminal.id.as_slice().try_into().ok()?;
+            Some(Id::from_bytes(bytes))
+        };
+        live.resumable_ids.insert(40, (3, id));
+        assert_eq!(displayed(&live), None);
+        live.meta(&exec);
+        assert_eq!(displayed(&live), Some(id));
+        assert!(!live.has_recording(40, id));
+        assert_eq!(live.tty_of(id), None);
+        assert!(
+            live.caller_terminal(10, 3, 101)
+                .unwrap()
+                .1
+                .visible(101, Some(0))
+                .is_none()
+        );
+
+        live.resumable_ids.insert(40, (4, id));
+        assert_eq!(displayed(&live), None);
+        live.resumable_ids.insert(40, (3, id));
+        live.untracked.insert(40);
+        live.pause_status
+            .insert(40, PauseStatus::new(PauseReason::Resume));
+        assert_eq!(displayed(&live), Some(id));
+        live.pause_status.get_mut(&40).unwrap().blocker = Some(PauseReason::Private);
+        assert_eq!(displayed(&live), None);
+
+        live.meta(&meta(KIND_RELEASE, 10, 1, 10, 10, 40, 3));
+        live.meta(&exec);
+        assert_eq!(displayed(&live), None);
+        live.resumable_ids.insert(40, (3, id));
+        live.lose_metadata(2);
+        live.meta(&MetaEvent { ts_ns: 3, ..exec });
+        assert_eq!(displayed(&live), None);
     }
 
     #[test]

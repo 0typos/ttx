@@ -2,6 +2,8 @@
 //! permits arbitrary bytes, parentheses and newlines in a process name.
 //! Identity checks must use the original bytes or the numeric fields.
 
+use std::fs;
+use std::path::Path;
 use std::str::SplitAsciiWhitespace;
 
 /// The unmodified name and fields starting at field 3 (state) of a
@@ -20,6 +22,47 @@ pub fn stat_parts(stat: &[u8]) -> Option<(&[u8], SplitAsciiWhitespace<'_>)> {
 /// Field 22 in clock ticks since boot.
 pub fn start_ticks(stat: &[u8]) -> Option<u64> {
     stat_parts(stat)?.1.nth(19)?.parse().ok()
+}
+
+/// A devpts device number encodes the minor across two fields.
+pub fn pts_index(tty_nr: u32) -> Option<i32> {
+    let major = (tty_nr >> 8) & 0xfff;
+    if !(136..=143).contains(&major) {
+        return None;
+    }
+    let minor = (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00);
+    i32::try_from((major - 136) * 256 + minor).ok()
+}
+
+/// The process using the person's terminal and its pts number. With sudo's
+/// use_pty, the outermost sudo still has the original controlling terminal.
+/// The number alone cannot identify a PTY across devpts instances.
+pub fn controlling_terminal(proc: &Path, mut pid: u32) -> Option<(u32, i32)> {
+    let read = |pid: u32| {
+        let dir = proc.join(pid.to_string());
+        let stat = fs::read(dir.join("stat")).ok()?;
+        let (name, mut fields) = stat_parts(&stat)?;
+        let parent = fields.nth(1)?.parse().ok()?;
+        let tty = fields.nth(2)?.parse().ok()?;
+
+        // A process name alone must not redirect its child to another PTY.
+        let sudo = name == b"sudo"
+            && status_field(&fs::read(dir.join("status")).ok()?, b"Uid:")?
+                .split_ascii_whitespace()
+                .nth(1)
+                == Some("0");
+        Some((sudo, parent, tty))
+    };
+    let (_, mut parent, mut tty) = read(pid)?;
+
+    // Bound the walk even if many adjacent processes are called sudo.
+    for _ in 0..8 {
+        let Some((true, next, outer)) = read(parent) else {
+            return Some((pid, pts_index(tty)?));
+        };
+        (pid, parent, tty) = (parent, next, outer);
+    }
+    None
 }
 
 /// A field in a `status` file. Only that line needs to be text.

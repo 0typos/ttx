@@ -42,7 +42,8 @@ use ttx_api::v1::{
     WatchHealthRequest, WatchLiveRequest,
 };
 use ttx_api::v1::{
-    GetStorageRequest, ListRunsReply, ListRunsRequest, SetRetentionRequest, StorageStatus,
+    GetCallerTerminalReply, GetCallerTerminalRequest, GetStorageRequest, ListRunsReply,
+    ListRunsRequest, SetRetentionRequest, StorageStatus,
 };
 use ttx_api::{ExportFailure, caps};
 
@@ -193,6 +194,8 @@ pub struct LevelState {
 pub struct Tracking {
     /// Effective caps and the last completed retention sample.
     pub storage: Arc<Mutex<StorageStatus>>,
+    /// Only subscribe here. The capture loop publishes the ordered time.
+    pub applied_before: tokio::sync::watch::Sender<u64>,
     /// Read-only creation evidence for terminal listings.
     pub owners: Option<ttx_bpf::loader::PtyOwners>,
     pub requests: Rung<std::sync::mpsc::SyncSender<TrackRequest>>,
@@ -260,6 +263,9 @@ static HISTORY_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Def
 static COMMAND_WATCHES: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
 static LIVE_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
 static PRIVATE_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
+static STATUS_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
+const STATUS_PER_UID: usize = 8;
+const STATUS_READERS: usize = 32;
 const HISTORY_PER_UID: usize = 2;
 const HISTORY_CHILDREN: usize = 6;
 const LIVE_PER_UID: usize = 2;
@@ -1532,6 +1538,81 @@ impl Ttxd for Service {
         .await
         .map_err(|_| Status::internal("listing runs failed"))??;
         Ok(Response::new(ListRunsReply { runs }))
+    }
+
+    async fn get_caller_terminal(
+        &self,
+        request: Request<GetCallerTerminalRequest>,
+    ) -> Result<Response<GetCallerTerminalReply>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
+        peer.require_live()?;
+        let tracking = self.tracking()?;
+        let slot = UserSlot::take(&STATUS_RUNNING, uid, STATUS_PER_UID, STATUS_READERS)
+            .ok_or_else(|| Status::resource_exhausted("too many terminal status requests"))?;
+
+        // The peer may have connected before its exec crossed the rings.
+        // Wait off the capture lock until the model includes that point.
+        {
+            let mut applied = tracking.applied_before.subscribe();
+            let now = crate::live::clock_ns(libc::CLOCK_MONOTONIC);
+            tracking.bell.ring();
+            let ready = applied.wait_for(|&before| before > now);
+            if !matches!(
+                tokio::time::timeout(Duration::from_millis(250), ready).await,
+                Ok(Ok(_))
+            ) {
+                return Err(Status::unavailable("terminal events have not caught up"));
+            }
+        }
+
+        let live = Arc::clone(&self.live);
+        let row = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let proc = Path::new("/proc");
+            let Some((subject, index)) = ttx_api::procfs::controlling_terminal(proc, pid) else {
+                return Ok(None);
+            };
+            let snapshot = live
+                .lock()
+                .map_err(|_| Status::internal("live model poisoned"))?
+                .caller_terminal(subject, index, uid);
+            let Some((process, row)) = snapshot else {
+                return Ok(None);
+            };
+
+            // No procfs I/O under the capture lock. The socket peer and the
+            // process observed on the PTY must both still be the originals.
+            if process.verified_start(proc, false).is_none() {
+                return Ok(None);
+            }
+            peer.require_live()?;
+            Ok::<_, Status>(Some(row))
+        })
+        .await
+        .map_err(|_| Status::internal("identifying the caller's terminal failed"))??;
+        let terminal = row.and_then(|row| {
+            let creator = tracking
+                .owners
+                .as_ref()
+                .and_then(|map| map.observed(row.terminal.tty_ptr, row.first_seen));
+            let mut t = row.visible(uid, creator)?;
+            if let Ok(bytes) = <[u8; 16]>::try_from(t.id.as_slice()) {
+                let id = Id::from_bytes(bytes);
+
+                // Storage failure can retire a binding without a PTY release.
+                if !tracking.open.lock().is_ok_and(|open| open.contains(&id)) {
+                    t.id.clear();
+                    t.last_output_unix_ns = 0;
+                } else if (uid == 0 || t.owner_uid == Some(uid))
+                    && let Ok(labels) = self.labels.try_lock()
+                {
+                    t.label = labels.get(&id.to_string()).cloned();
+                }
+            }
+            Some(t)
+        });
+        Ok(Response::new(GetCallerTerminalReply { terminal }))
     }
 
     async fn list_terminals(
