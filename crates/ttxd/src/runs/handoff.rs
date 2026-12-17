@@ -331,6 +331,7 @@ impl Runs {
                 opened: Instant::now() - age.min(super::RUN_AGE),
                 bytes: saved.bytes,
                 commands: saved.commands,
+                last_direct_ns: 0,
             };
             self.draining.insert(id, (key, run));
             self.commands

@@ -84,6 +84,9 @@ struct Run {
     opened: Instant,
     bytes: u64,
     commands: usize,
+    /// Only a direct child witnesses this launcher's lifetime. Descendants
+    /// may keep running after it exits. Use the exit event's clock here.
+    last_direct_ns: u64,
 }
 
 impl Run {
@@ -345,8 +348,7 @@ impl Runs {
         self.commands.starts.get(&tgid).map(|s| s.0)
     }
 
-    /// Record what a command was started with, in its launcher's run, opening one if need be.
-    /// Returns the frames written.
+    #[cfg(test)]
     pub(crate) fn args(
         &mut self,
         time: v1::Time,
@@ -354,6 +356,20 @@ impl Runs {
         area: &[u8],
         fresh: bool,
         launcher: Launcher,
+    ) -> io::Result<u64> {
+        self.record_args(time, h, area, fresh, launcher, true)
+    }
+
+    /// Record the command in its launcher's run. Only inherit a recorded
+    /// parent's run if that process was current at the child's exec.
+    pub(crate) fn record_args(
+        &mut self,
+        time: v1::Time,
+        h: &ArgsHeader,
+        area: &[u8],
+        fresh: bool,
+        launcher: Launcher,
+        inherit: bool,
     ) -> io::Result<u64> {
         self.settle()?;
         let muted = self.mutes.as_ref().is_some_and(|mutes| {
@@ -384,7 +400,7 @@ impl Runs {
         // Started by a command that is itself on record (the shell an agent ran, starting
         // what its line says): one more command of that launcher's run, not a run of its own
         // per shell. The frame still names its parent.
-        if let Some(of) = self.commands.get(h.ppid).filter(|of| of.0 == uid) {
+        if inherit && let Some(of) = self.commands.get(h.ppid).filter(|of| of.0 == uid) {
             key = *of;
         }
         // A launcher that cannot be told from another of its number, or one too many for
@@ -396,6 +412,7 @@ impl Runs {
         if h.ppid == 0 || h.parent_start_ns == 0 || crowded {
             key = (uid, 0, 0);
         }
+        let mut last_direct_ns = 0;
         if let Some((original, id)) = prior {
             key = original;
             // Exec in place must stay with its original command for privacy
@@ -420,12 +437,20 @@ impl Runs {
                 self.skipped += 1;
                 return Ok(0);
             }
+            last_direct_ns = run.last_direct_ns;
             self.seal(key)?;
         }
+        let direct = key.1 != 0 && (key.1, key.2) == (h.ppid, h.parent_start_ns);
         let frames = if prior.is_some() || self.open.contains_key(&key) {
             0
         } else {
-            self.start_run(key, time, fresh, launcher)?;
+            self.start_run(
+                key,
+                time,
+                fresh,
+                launcher.filter(|_| direct),
+                last_direct_ns,
+            )?;
             1
         };
         // Where it runs, for a command just started: later, the number may be another
@@ -475,6 +500,9 @@ impl Runs {
             })),
         };
         let at = append(run, &frame)?;
+        if direct {
+            run.last_direct_ns = run.last_direct_ns.max(h.ts_ns);
+        }
         run.commands += 1;
         let dir = self.dir(key.0, run_id);
         let Some(Body::Args(args)) = &frame.body else {
@@ -561,6 +589,7 @@ impl Runs {
         time: v1::Time,
         fresh: bool,
         launcher: Launcher,
+        last_direct_ns: u64,
     ) -> io::Result<()> {
         let uid = key.0;
         let id = Id::try_now()?;
@@ -577,6 +606,7 @@ impl Runs {
             opened: Instant::now(),
             bytes: 0,
             commands: 0,
+            last_direct_ns,
         };
 
         // Fetch both fields before the append, from the same verified process.
@@ -584,7 +614,7 @@ impl Runs {
             .then(|| launcher_description(key.1, key.2))
             .flatten()
             .unwrap_or_default();
-        let (tty, terminal) = launcher.filter(|_| key.1 != 0).unzip();
+        let (tty, terminal) = launcher.unzip();
         let terminal_id = terminal.flatten();
         let origin = self.origin.clone().map(|origin| v1::Origin {
             user: self
@@ -681,20 +711,7 @@ impl Runs {
             )?;
             frames += 1;
         }
-        // An exit names no start: any open run this pid launched is its own. A reused
-        // number's run would only be sealed early, and its launcher's next command opens
-        // another.
-        if !self.open.is_empty() {
-            let launched: Vec<Key> = self
-                .open
-                .keys()
-                .filter(|key| key.1 != 0 && key.1 == process.tgid)
-                .copied()
-                .collect();
-            for key in launched {
-                self.seal(key)?;
-            }
-        }
+        self.seal_launchers(process.tgid, time.mono_ns)?;
         Ok(frames)
     }
 
@@ -711,16 +728,22 @@ impl Runs {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .exited(tgid, mono_ns);
         }
-        if !self.open.is_empty() {
-            let launched: Vec<Key> = self
-                .open
-                .keys()
-                .filter(|key| key.1 != 0 && key.1 == tgid)
-                .copied()
-                .collect();
-            launched.into_iter().try_for_each(|key| self.seal(key))?;
+        self.seal_launchers(tgid, mono_ns)
+    }
+
+    /// An exit carries no process start time. If a direct child was seen
+    /// later, prefer leaving a possible new launcher's run open.
+    pub(crate) fn seal_launchers(&mut self, tgid: u32, mono_ns: u64) -> io::Result<()> {
+        if tgid == 0 || self.open.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let launched: Vec<Key> = self
+            .open
+            .iter()
+            .filter(|(key, run)| key.1 == tgid && run.last_direct_ns <= mono_ns)
+            .map(|(&key, _)| key)
+            .collect();
+        launched.into_iter().try_for_each(|key| self.seal(key))
     }
 
     /// Process events were lost. Nothing is written here (the disk may be why): the runs
@@ -2087,6 +2110,40 @@ mod tests {
     }
 
     #[test]
+    fn inherited_rotation_keeps_the_direct_launch_time_and_omits_the_childs_tty() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runs = Runs::open(root.path(), "boot".into()).unwrap();
+        let mut parent = header(8, 7, 300);
+        parent.ts_ns = 22;
+        parent.cid = 22;
+        runs.args(time(22), &parent, b"sh", false, None).unwrap();
+        let key = (1000, 7, 300);
+        let first = runs.open[&key].id;
+        runs.open.get_mut(&key).unwrap().commands = ROTATE_AT;
+
+        let mut child = header(9, 8, 400);
+        child.ts_ns = 24;
+        child.cid = 24;
+        let tty = v1::TtyRef {
+            tty_ptr: 77,
+            index: 3,
+        };
+        runs.args(time(24), &child, b"true", false, Some((tty, Some(first))))
+            .unwrap();
+        let successor = runs.open[&key].id;
+        assert_ne!(successor, first);
+        runs.gone(7, 19).unwrap();
+        assert!(runs.open.contains_key(&key));
+        runs.sync().unwrap();
+        let record = &frames(&runs.open[&key].dir)[0];
+        assert!(
+            matches!(record, Body::Run(r) if r.launcher_tty.is_none() && r.terminal.is_empty())
+        );
+        runs.gone(7, 23).unwrap();
+        assert!(!runs.open.contains_key(&key));
+    }
+
+    #[test]
     fn a_launch_near_rotation_keeps_its_exec_output_and_exit_together() {
         use ttx_log::piped::{Found, find};
 
@@ -2252,6 +2309,7 @@ mod tests {
             opened: Instant::now(),
             bytes: 0,
             commands: 0,
+            last_direct_ns: 0,
         };
         let mut bytes = 0;
         for (unix_ns, text) in [

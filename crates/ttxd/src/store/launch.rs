@@ -1,30 +1,110 @@
 //! Launch decisions for arguments that drain ahead of held process events.
 
-use std::collections::VecDeque;
+use std::cell::{Cell, OnceCell};
 use std::io;
 
-use ttx_bpf_event::{ArgsHeader, MetaEvent};
+use ttx_bpf_event::{
+    ArgsHeader, KIND_CTTY, KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, MetaEvent,
+};
 use ttx_frame::v1;
 
-use super::{Store, Written, event_process};
+use super::{Known, Store, Written, event_process};
+use crate::addr_map::AddrMap;
 
 /// A read-only view for one pass. The terminal drain still owns these events.
+#[derive(Default)]
 pub(crate) struct Queued<'a> {
-    held: &'a VecDeque<MetaEvent>,
+    held: &'a [MetaEvent],
+    exits: OnceCell<Vec<&'a MetaEvent>>,
+    cuts: OnceCell<AddrMap<u64>>,
+    exit_scans: Cell<u8>,
+    tty_scans: Cell<u8>,
 }
 
 impl<'a> Queued<'a> {
-    pub(crate) fn new(held: &'a VecDeque<MetaEvent>) -> Self {
-        Self { held }
+    /// Do the terminal drain's stable sort before resolving launches.
+    pub(crate) fn ordered(held: &'a mut [MetaEvent]) -> Self {
+        held.sort_by_key(|ev| ev.ts_ns);
+        Self {
+            held,
+            ..Self::default()
+        }
     }
 
-    fn exit(&self, tgid: u32, first: u64, until: u64) -> Option<&MetaEvent> {
-        self.held.iter().find(|ev| {
-            ev.kind == ttx_bpf_event::KIND_EXIT
-                && ev.tgid == tgid
-                && (first..until).contains(&ev.ts_ns)
-        })
+    /// A short queue or a single lookup is cheaper to scan directly.
+    /// Grouping exits by PID costs about eight scans on a full ring.
+    fn scan(&self, scans: &Cell<u8>, limit: u8) -> bool {
+        if self.held.len() <= 128 {
+            return true;
+        }
+        if scans.get() >= limit {
+            return false;
+        }
+        scans.set(scans.get() + 1);
+        true
     }
+
+    pub(super) fn exit(&self, tgid: u32, first: u64, until: u64) -> Option<&MetaEvent> {
+        if self.scan(&self.exit_scans, 8) {
+            return self.held.iter().find(|ev| {
+                ev.kind == KIND_EXIT && ev.tgid == tgid && (first..until).contains(&ev.ts_ns)
+            });
+        }
+        let exits = self.exits.get_or_init(|| {
+            let mut exits: Vec<_> = self.held.iter().filter(|ev| ev.kind == KIND_EXIT).collect();
+            exits.sort_by_key(|ev| ev.tgid);
+            exits
+        });
+        let i = exits.partition_point(|ev| (ev.tgid, ev.ts_ns) < (tgid, first));
+        exits
+            .get(i)
+            .copied()
+            .filter(|ev| ev.tgid == tgid && ev.ts_ns < until)
+    }
+
+    pub(super) fn launcher(&self, store: &Store, h: &ArgsHeader) -> Option<Known> {
+        let ptr = h.parent_tty;
+        let k = store.recorded(ptr)?;
+        if k.bound_ns > h.ts_ns || store.is_private(ptr) {
+            return None;
+        }
+        let cut = if self.scan(&self.tty_scans, 1) {
+            self.held
+                .iter()
+                .find(|ev| ev.tty_ptr == ptr && invalidates(ev, k))
+                .map(|ev| ev.ts_ns)
+        } else {
+            // Bindings stay fixed while arguments drain. An outage
+            // prevents further store operations in this pass.
+            let cuts = self.cuts.get_or_init(|| {
+                let mut cuts = AddrMap::default();
+                for ev in self.held {
+                    if ev.tty_ptr != 0
+                        && store
+                            .recorded(ev.tty_ptr)
+                            .is_some_and(|k| invalidates(ev, k))
+                    {
+                        cuts.entry(ev.tty_ptr).or_insert(ev.ts_ns);
+                    }
+                }
+                cuts
+            });
+            cuts.get(&ptr).copied()
+        };
+        cut.is_none_or(|at| h.ts_ns < at).then_some(k)
+    }
+}
+
+/// Releases and private claims cut the entire lifetime, even across an
+/// idle reopen. A conflicting number must contradict the latest reading.
+fn invalidates(ev: &MetaEvent, k: Known) -> bool {
+    if ev.kind == KIND_RELEASE || (ev.kind == KIND_CTTY && ev.ret == 1) {
+        return ev.ts_ns >= k.first_bound_ns;
+    }
+    ev.ts_ns >= k.bound_ns
+        && ev.tty_index >= 0
+        && ev.tty_index != k.index
+        && (matches!(ev.kind, KIND_CTTY | KIND_EXEC) || (ev.kind == KIND_HANDOFF && ev.ret == 0))
 }
 
 impl Store {
@@ -64,7 +144,7 @@ impl Store {
         fresh: bool,
         w: &mut Written,
     ) -> io::Result<()> {
-        self.args_with_held(h, area, fresh, &Queued::new(&VecDeque::new()), w)
+        self.args_with_held(h, area, fresh, &Queued::ordered(&mut []), w)
     }
 
     /// Finish an earlier command before admitting a new one at its PID.
@@ -83,7 +163,7 @@ impl Store {
         }
         // The terminal its launcher is on, and the recording that terminal has, if any.
         let launcher = (h.parent_tty != 0).then(|| {
-            let bound = self.recorded(h.parent_tty);
+            let bound = queued.launcher(self, h);
             (
                 v1::TtyRef {
                     tty_ptr: h.parent_tty,
@@ -92,8 +172,14 @@ impl Store {
                 bound.map(|k| k.id),
             )
         });
+        let inherit = self
+            .runs
+            .first_command(h.ppid)
+            .is_some_and(|first| first <= h.ts_ns && queued.exit(h.ppid, first, h.ts_ns).is_none());
         let time = self.clock.time(h.ts_ns);
-        w.frames += self.runs.args(time, h, area, fresh, launcher)?;
+        w.frames += self
+            .runs
+            .record_args(time, h, area, fresh, launcher, inherit)?;
         Ok(())
     }
 }

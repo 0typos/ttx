@@ -1936,7 +1936,7 @@ fn drain(
     let out_lost = cap
         .stat(ttx_bpf_event::STAT_OUT_DROP)
         .context("read output drop counter")?;
-    let args_caught_up = read_args(cap, store, &live, totals, bad_version)?;
+    let args_caught_up = read_args(cap, store, &mut live, totals, bad_version)?;
     if cap.supports_mutes() {
         darken_muted(cap, store)?;
     }
@@ -2117,7 +2117,7 @@ fn hold_meta(
 fn read_args(
     cap: &mut Capture,
     store: &mut Store,
-    live: &Live,
+    live: &mut Live,
     totals: &mut Written,
     bad_version: &mut u64,
 ) -> anyhow::Result<bool> {
@@ -2130,7 +2130,7 @@ fn read_args(
     let args_target = args_positions
         .as_ref()
         .map(|positions| (positions, positions.producer.read()));
-    let queued = store::Queued::new(&live.held);
+    let queued = store::Queued::ordered(live.held.make_contiguous());
     let mut budget = DRAIN_BUDGET;
     while budget > 0
         && args_target.is_some_and(|(positions, target)| positions.consumer.read() < target)
@@ -2195,7 +2195,6 @@ fn write_bytes(
     bad_version: &mut u64,
     frontier: u64,
 ) -> anyhow::Result<bool> {
-    live.held.make_contiguous().sort_by_key(|ev| ev.ts_ns);
     let observing = store.observed_drop_cursor().is_some();
     let budget = if observing {
         observed::DRAIN_BUDGET

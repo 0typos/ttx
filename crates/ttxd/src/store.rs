@@ -1407,6 +1407,9 @@ impl Store {
                 .runs
                 .first_command(ev.tgid)
                 .is_some_and(|cid| cid > ev.ts_ns);
+        if old_exit {
+            self.runs.seal_launchers(ev.tgid, ev.ts_ns)?;
+        }
         if hidden {
             if exit && !old_exit {
                 self.runs.gone(ev.tgid, ev.ts_ns)?;
