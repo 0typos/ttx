@@ -13,13 +13,18 @@ use super::{Error, Index, SCHEMA_VERSION, sql_u64};
 const KEEP: i64 = 4096;
 
 /// All fields whose changes matter to a command history reader.
-const STATE: &str = "
+macro_rules! state_sql {
+    () => {
+        "
     SELECT c.id, c.start_segment, c.start_offset, c.start_byte,
            c.start_ns, c.end_ns, c.text, c.exit, c.cwd, c.method, c.submission, c.principal,
            c.pid, c.ppid, c.stdio, c.cid, c.output_bytes,
            b.from_segment, b.from_offset, b.from_byte, b.to_segment, b.to_offset, b.to_byte,
            b.first_witness, b.last_witness
-    FROM commands c LEFT JOIN command_output_bounds b ON c.id = b.id";
+    FROM commands c LEFT JOIN command_output_bounds b ON c.id = b.id"
+    };
+}
+const STATE: &str = state_sql!();
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS command_journal (
@@ -235,14 +240,6 @@ pub(super) fn prepare_temp(tx: &rusqlite::Connection) -> Result<(), Error> {
     Ok(())
 }
 
-fn selection(tail: bool) -> &'static str {
-    if tail {
-        "c.id IN (SELECT id FROM temp.derived_commands) AND +c.terminal = ?1"
-    } else {
-        "c.terminal = ?1"
-    }
-}
-
 /// Capture the previous state in the writer's memory for a semantic diff.
 pub(super) fn before_replace(
     tx: &Transaction<'_>,
@@ -250,13 +247,22 @@ pub(super) fn before_replace(
     deleted: bool,
     tail: bool,
 ) -> Result<(), Error> {
-    let selected = selection(tail);
     reset_if_dirty(tx)?;
     if !deleted {
-        tx.execute(
-            &format!("INSERT INTO temp.previous_commands {STATE} WHERE {selected}"),
-            [recording],
-        )?;
+        let sql = if tail {
+            concat!(
+                "INSERT INTO temp.previous_commands ",
+                state_sql!(),
+                " WHERE c.id IN (SELECT id FROM temp.derived_commands) AND +c.terminal = ?1"
+            )
+        } else {
+            concat!(
+                "INSERT INTO temp.previous_commands ",
+                state_sql!(),
+                " WHERE c.terminal = ?1"
+            )
+        };
+        tx.prepare_cached(sql)?.execute([recording])?;
     }
     Ok(())
 }
@@ -268,42 +274,65 @@ pub(super) fn after_replace(
     deleted: bool,
     tail: bool,
 ) -> Result<(), Error> {
-    let selected = selection(tail);
     if deleted {
         // Invalidate live cursors and erase all references to forgotten history.
         return reset(tx);
     }
-    tx.execute(
-        &format!(
-            "WITH changed AS (
-                {STATE} WHERE {selected}
-                EXCEPT SELECT * FROM temp.previous_commands
-             )
-             INSERT INTO command_events (terminal, command, removed)
-             SELECT ?1, id, 0 FROM changed
-             UNION ALL
-             SELECT ?1, p.id, 1 FROM temp.previous_commands p
-             WHERE NOT EXISTS (SELECT 1 FROM commands c WHERE c.id = p.id AND c.terminal = ?1)
-             ORDER BY 2",
-        ),
-        [recording],
-    )?;
-    tx.execute_batch("DELETE FROM temp.previous_commands;")?;
-    tx.execute(
-        // Written only where it differs: a pass that changed nothing writes nothing.
-        "UPDATE command_journal
-         SET dirty = 0, floor = max(floor, coalesce((
-             SELECT seq FROM command_events ORDER BY seq DESC LIMIT 1 OFFSET ?1
-         ), 0))
-         WHERE dirty OR floor < coalesce((
-             SELECT seq FROM command_events ORDER BY seq DESC LIMIT 1 OFFSET ?1
-         ), 0)",
-        [KEEP],
-    )?;
-    tx.execute(
-        "DELETE FROM command_events WHERE seq <= (SELECT floor FROM command_journal)",
-        [],
-    )?;
+    let sql = if tail {
+        concat!(
+            "WITH changed AS (",
+            state_sql!(),
+            " WHERE c.id IN (SELECT id FROM temp.derived_commands) AND +c.terminal = ?1 ",
+            "EXCEPT SELECT * FROM temp.previous_commands",
+            ") ",
+            "INSERT INTO command_events (terminal, command, removed) ",
+            "SELECT ?1, id, 0 FROM changed ",
+            "UNION ALL ",
+            "SELECT ?1, p.id, 1 FROM temp.previous_commands p ",
+            "WHERE NOT EXISTS (SELECT 1 FROM commands c WHERE c.id = p.id AND c.terminal = ?1) ",
+            "ORDER BY 2"
+        )
+    } else {
+        concat!(
+            "WITH changed AS (",
+            state_sql!(),
+            " WHERE c.terminal = ?1 ",
+            "EXCEPT SELECT * FROM temp.previous_commands",
+            ") ",
+            "INSERT INTO command_events (terminal, command, removed) ",
+            "SELECT ?1, id, 0 FROM changed ",
+            "UNION ALL ",
+            "SELECT ?1, p.id, 1 FROM temp.previous_commands p ",
+            "WHERE NOT EXISTS (SELECT 1 FROM commands c WHERE c.id = p.id AND c.terminal = ?1) ",
+            "ORDER BY 2"
+        )
+    };
+    let inserted = tx.prepare_cached(sql)?.execute([recording])?;
+    tx.prepare_cached("DELETE FROM temp.previous_commands")?
+        .execute([])?;
+    if inserted > 0 {
+        let floor: i64 = tx
+            .prepare_cached(
+                "SELECT coalesce((SELECT seq FROM command_events ORDER BY seq DESC LIMIT 1 OFFSET ?1), 0)",
+            )?
+            .query_row([KEEP], |row| row.get(0))?;
+        let updated = tx
+            .prepare_cached(
+                "UPDATE command_journal SET dirty = 0, floor = max(floor, ?1)
+                 WHERE dirty OR floor < ?1",
+            )?
+            .execute([floor])?;
+        if updated > 0 {
+            tx.prepare_cached(
+                "DELETE FROM command_events WHERE seq <= (SELECT floor FROM command_journal)",
+            )?
+            .execute([])?;
+        }
+    } else {
+        // Still clear dirty if a trigger flipped it without inserting events.
+        tx.prepare_cached("UPDATE command_journal SET dirty = 0 WHERE dirty")?
+            .execute([])?;
+    }
     Ok(())
 }
 

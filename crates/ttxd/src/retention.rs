@@ -71,6 +71,8 @@ struct Pass {
     /// Directories of runs and observed recordings that are deleted and still there: the
     /// deleter's sweep takes a piece of them after the pass.
     deleted: Vec<PathBuf>,
+    /// Whether any packed output row was expired during this pass.
+    packed_expired: bool,
 }
 
 /// The limits only a start sets.
@@ -179,6 +181,7 @@ pub fn spawn(
                     pack_failed.get_or_insert(format!("count: {e}"));
                 }
                 let mut raw_held = None;
+                let packed_expired;
                 match owners.and_then(|owners| evict(
                     &data,
                     &policy,
@@ -192,6 +195,7 @@ pub fn spawn(
                         notify(&health, &policy, &pass);
                         pack_failed = pack_failed.or(pass.pack_failed);
                         raw_held = Some(pass.held);
+                        packed_expired = pass.packed_expired;
                         // Under the lock deletions take, and never on the capture thread.
                         if let Err(e) = crate::delete::sweep(
                             &pass.deleted,
@@ -205,7 +209,11 @@ pub fn spawn(
                             );
                         }
                     }
-                    Err(e) => health.emit("retention-failed", 1, &format!("retention failed: {e}")),
+                    Err(e) => {
+                        // Eviction may have expired packed candidates before failing.
+                        packed_expired = true;
+                        health.emit("retention-failed", 1, &format!("retention failed: {e}"));
+                    }
                 }
                 let text_bytes = match evict_text(&data, policy.text_cap, now, &open) {
                     Ok((n, held)) => {
@@ -230,8 +238,11 @@ pub fn spawn(
                         None
                     }
                 };
-                // Again: the pass above may have expired what the pipes' cap or age took.
-                if let Err(e) = packed.refresh(&data) {
+                // Only rescan packs when eviction actually expired packed output (mirror
+                // lock was held continuously since the first refresh).
+                if packed_expired
+                    && let Err(e) = packed.refresh(&data)
+                {
                     pack_failed.get_or_insert(format!("count: {e}"));
                 }
                 // A cap of zero: no output is kept, and none is taken by it; an age still
@@ -281,6 +292,7 @@ pub fn spawn(
                 if let Err(e) = packed.compact_one(&data, SystemTime::now(), filesystem_bytes) {
                     pack_failed.get_or_insert(format!("compact expired output: {e}"));
                 }
+                drop(_pass);
                 if let Some(failed) = pack_failed {
                     health.emit(
                         "retention-pack",
@@ -612,6 +624,17 @@ fn expire_kept_output(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0, 0)),
         Err(e) => return Err(e),
     };
+    // Group packed runs by user directory once: O(|packed.runs|) instead of O(U * |packed.runs|).
+    let mut by_user: HashMap<&Path, Vec<(PathBuf, u64, SystemTime)>> = HashMap::new();
+    for (run, &(bytes, ended_ns)) in &packed.runs {
+        if let Some(parent) = run.parent() {
+            let ended = SystemTime::UNIX_EPOCH + Duration::from_nanos(ended_ns);
+            by_user
+                .entry(parent)
+                .or_default()
+                .push((run.clone(), bytes, ended));
+        }
+    }
     for user in users.flatten() {
         if !user
             .file_name()
@@ -622,15 +645,8 @@ fn expire_kept_output(
         }
         // A run's directory, for what it has in its pack; else a file.
         let user = user.path();
-        let mut files: Vec<(PathBuf, u64, SystemTime)> = packed
-            .runs
-            .iter()
-            .filter(|(run, _)| run.parent() == Some(user.as_path()))
-            .map(|(run, &(bytes, ended_ns))| {
-                let ended = SystemTime::UNIX_EPOCH + Duration::from_nanos(ended_ns);
-                (run.clone(), bytes, ended)
-            })
-            .collect();
+        let mut files: Vec<(PathBuf, u64, SystemTime)> =
+            by_user.remove(user.as_path()).unwrap_or_default();
         // A user's directory can go mid-pass, as a run's can.
         let Ok(runs) = fs::read_dir(user) else {
             continue;
@@ -704,7 +720,7 @@ fn output_done(path: &Path) -> bool {
             at.elapsed()
                 .is_ok_and(|age| age > Duration::from_secs(24 * 3600))
         });
-    abandoned || ttx_log::piped::read(path).is_ok_and(|p| p.end.is_some())
+    abandoned || ttx_log::piped::finished(path)
 }
 
 /// How long one pass may spend moving ended output into packs, deletions waiting on it.
@@ -956,6 +972,7 @@ impl Packed {
     fn refresh(&mut self, data: &Path) -> std::io::Result<()> {
         let mut failure = None;
         let mut packs = HashMap::new();
+        let mut changed = false;
         for user in subdirs(&data.join(ttx_log::packs::DIR)) {
             let Some(runs) = user.file_name().map(|uid| data.join("runs").join(uid)) else {
                 continue;
@@ -996,28 +1013,40 @@ impl Packed {
                     let held = self.packs.remove(&pack).filter(|c| {
                         c.stamp == stamp && c.read.duration_since(stamp).is_ok_and(|d| d > STILL)
                     });
-                    held.map_or_else(|| count(stamp, m.len()), Ok)
+                    match held {
+                        Some(held) => Ok(held),
+                        None => {
+                            changed = true;
+                            count(stamp, m.len())
+                        }
+                    }
                 });
                 match counted {
                     Ok(counted) => {
                         packs.insert(pack, counted);
                     }
                     Err(e) => {
+                        changed = true;
                         failure.get_or_insert(e);
                     }
                 }
             }
         }
+        if !self.packs.is_empty() {
+            changed = true;
+        }
         self.packs = packs;
-        self.runs = self
-            .packs
-            .values()
-            .flat_map(|c| {
-                c.runs
-                    .iter()
-                    .map(|(run, bytes, ended)| (run.clone(), (*bytes, *ended)))
-            })
-            .collect();
+        if changed {
+            self.runs = self
+                .packs
+                .values()
+                .flat_map(|c| {
+                    c.runs
+                        .iter()
+                        .map(|(run, bytes, ended)| (run.clone(), (*bytes, *ended)))
+                })
+                .collect();
+        }
         failure.map_or(Ok(()), Err)
     }
 }
@@ -1387,6 +1416,9 @@ impl Pass {
 
     /// Account for a candidate that went.
     fn release(&mut self, c: &Candidate) {
+        if c.packed {
+            self.packed_expired = true;
+        }
         let held = if c.output {
             &mut self.output
         } else {
@@ -1526,23 +1558,48 @@ fn saved_twice(
     if whole.is_empty() {
         return HashSet::new();
     }
+    let whole_keys: HashSet<(&str, u32, u64, u32)> = whole
+        .iter()
+        .map(|(uid, owner)| {
+            (
+                owner.boot.as_str(),
+                owner.proxy.pid,
+                owner.proxy.start,
+                *uid,
+            )
+        })
+        .collect();
+    let open_ids = open.lock().ok().map(|ids| ids.clone());
     owners
         .iter()
         .filter(|(_, records)| {
-            whole.iter().any(|(uid, owner)| {
-                records.iter().all(|o| {
-                    o.proxy_pid == owner.proxy.pid
-                        && o.boot_id == owner.boot
-                        // A pid is reused within a boot: only a record that knows the start counts.
-                        && o.proxy_start != 0
-                        && o.proxy_start == owner.proxy.start
-                        && crate::delete::sole(o, *uid)
+            let Some(first) = records.first() else {
+                return true;
+            };
+            // A pid is reused within a boot: only a record that knows the start counts.
+            let Some(&uid) = first.uids.first() else {
+                return false;
+            };
+            if first.proxy_start == 0 {
+                return false;
+            }
+            let key = (
+                first.boot_id.as_str(),
+                first.proxy_pid,
+                first.proxy_start,
+                uid,
+            );
+            whole_keys.contains(&key)
+                && records.iter().all(|o| {
+                    o.proxy_pid == first.proxy_pid
+                        && o.boot_id == first.boot_id
+                        && o.proxy_start == first.proxy_start
+                        && crate::delete::sole(o, uid)
                 })
-            })
         })
         .filter(|(id, _)| {
             id.parse()
-                .is_ok_and(|id: Id| open.lock().is_ok_and(|ids| !ids.contains(&id)))
+                .is_ok_and(|id: Id| open_ids.as_ref().is_some_and(|ids| !ids.contains(&id)))
         })
         .map(|(id, _)| terminals.join(id))
         .collect()

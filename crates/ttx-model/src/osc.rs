@@ -71,63 +71,137 @@ impl Scanner {
         start: Option<Coord>,
         mut found: impl FnMut(usize, Option<Coord>, Mark),
     ) {
-        for (i, &b) in data.iter().enumerate() {
-            if b == 0x1b {
-                self.escape = start.and_then(|at| {
-                    let byte = at.byte.checked_add(u32::try_from(i).ok()?)?;
-                    Some(Coord { byte, ..at })
-                });
-            }
-            self.state = match (self.state, b) {
-                (State::Ground, 0x1b) => State::Esc,
-                (State::Ground, _) => State::Ground,
-                (State::Esc | State::OscEsc, b']') => {
-                    self.body.clear();
-                    self.overflow = false;
-                    self.opening = self.escape;
-                    State::Osc
+        let mut i = 0;
+        while i < data.len() {
+            match self.state {
+                State::Ground => {
+                    let Some(rel) = memchr::memchr(0x1b, &data[i..]) else {
+                        break;
+                    };
+                    i += rel;
+                    self.note_escape(start, i);
+                    self.state = State::Esc;
+                    i += 1;
                 }
-                (State::Esc, b'P' | b'X' | b'^' | b'_') => State::Str,
-                (State::Esc, 0x1b) => State::Esc,
-                (State::Esc, _) => State::Ground,
-                (State::Osc, 0x07) => {
-                    self.dispatch(i, &mut found);
-                    State::Ground
-                }
-                (State::Osc, 0x1b) => State::OscEsc,
-                // CAN and SUB abort a sequence.
-                (State::Osc, 0x18 | 0x1a) => State::Ground,
-                // Other C0 controls inside an OSC are ignored, as the
-                // emulator ignores them.
-                (State::Osc, 0..=0x1f) => State::Osc,
-                (State::Osc, _) => {
-                    if self.body.len() < MAX_BODY {
-                        self.body.push(b);
+                State::Str => {
+                    let Some(rel) = memchr::memchr3(0x1b, 0x18, 0x1a, &data[i..]) else {
+                        break;
+                    };
+                    i += rel;
+                    let b = data[i];
+                    if b == 0x1b {
+                        self.note_escape(start, i);
+                        self.state = State::StrEsc;
                     } else {
-                        self.overflow = true;
+                        self.state = State::Ground;
                     }
-                    State::Osc
+                    i += 1;
                 }
-                (State::OscEsc, b'\\') => {
-                    self.dispatch(i, &mut found);
-                    State::Ground
+                State::Osc => {
+                    let rest = &data[i..];
+                    let run = rest.iter().position(|&b| b < 0x20).unwrap_or(rest.len());
+                    if run > 0 {
+                        let space = MAX_BODY - self.body.len();
+                        if run <= space {
+                            self.body.extend_from_slice(&rest[..run]);
+                        } else {
+                            self.body.extend_from_slice(&rest[..space]);
+                            self.overflow = true;
+                        }
+                        i += run;
+                        if i == data.len() {
+                            break;
+                        }
+                    }
+                    let b = data[i];
+                    self.state = match b {
+                        0x07 => {
+                            self.dispatch(i, &mut found);
+                            State::Ground
+                        }
+                        0x1b => {
+                            self.note_escape(start, i);
+                            State::OscEsc
+                        }
+                        // CAN and SUB abort a sequence.
+                        0x18 | 0x1a => State::Ground,
+                        // Other C0 controls inside an OSC are ignored, as the
+                        // emulator ignores them.
+                        _ => State::Osc,
+                    };
+                    i += 1;
                 }
-                // ESC then anything else ends the OSC unterminated and
-                // starts a new escape.
-                (State::OscEsc, 0x1b) => State::Esc,
-                (State::OscEsc, _) => State::Ground,
-                (State::Str, 0x1b) => State::StrEsc,
-                (State::Str, 0x18 | 0x1a) => State::Ground,
-                (State::Str, _) => State::Str,
-                (State::StrEsc, b'\\') => State::Ground,
-                (State::StrEsc, 0x1b) => State::StrEsc,
-                (State::StrEsc, _) => State::Str,
-            };
+                State::Esc => {
+                    let b = data[i];
+                    if b == 0x1b {
+                        self.note_escape(start, i);
+                    }
+                    self.state = match b {
+                        b']' => {
+                            self.body.clear();
+                            self.overflow = false;
+                            self.opening = self.escape;
+                            State::Osc
+                        }
+                        b'P' | b'X' | b'^' | b'_' => State::Str,
+                        0x1b => State::Esc,
+                        _ => State::Ground,
+                    };
+                    i += 1;
+                }
+                State::OscEsc => {
+                    let b = data[i];
+                    if b == 0x1b {
+                        self.note_escape(start, i);
+                    }
+                    self.state = match b {
+                        b'\\' => {
+                            self.dispatch(i, &mut found);
+                            State::Ground
+                        }
+                        b']' => {
+                            self.body.clear();
+                            self.overflow = false;
+                            self.opening = self.escape;
+                            State::Osc
+                        }
+                        // ESC then anything else ends the OSC unterminated and
+                        // starts a new escape.
+                        0x1b => State::Esc,
+                        _ => State::Ground,
+                    };
+                    i += 1;
+                }
+                State::StrEsc => {
+                    let b = data[i];
+                    if b == 0x1b {
+                        self.note_escape(start, i);
+                    }
+                    self.state = match b {
+                        b'\\' => State::Ground,
+                        0x1b => State::StrEsc,
+                        _ => State::Str,
+                    };
+                    i += 1;
+                }
+            }
         }
     }
 
+    #[inline]
+    fn note_escape(&mut self, start: Option<Coord>, i: usize) {
+        self.escape = start.and_then(|at| {
+            let byte = at.byte.checked_add(u32::try_from(i).ok()?)?;
+            Some(Coord { byte, ..at })
+        });
+    }
+
     pub fn reset(&mut self) {
-        *self = Scanner::default();
+        self.state = State::Ground;
+        self.body.clear();
+        self.overflow = false;
+        self.escape = None;
+        self.opening = None;
     }
 
     fn dispatch(&mut self, at: usize, found: &mut impl FnMut(usize, Option<Coord>, Mark)) {
@@ -174,6 +248,9 @@ fn parse(body: &[u8]) -> Option<Mark> {
 
 fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
+    if memchr::memchr(b'%', bytes).is_none() {
+        return Some(s.to_owned());
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {

@@ -140,6 +140,8 @@ pub struct Live {
     wrote: HashMap<u32, u64>,
     /// When each run, by store key, last had output, for a day after.
     run_wrote: HashMap<String, u64>,
+    /// Pids currently recorded in any terminal's `master_writers` (avoids O(T) exit scans).
+    master_writer_pids: std::collections::HashSet<u32>,
 }
 
 impl Default for Live {
@@ -159,6 +161,7 @@ impl Live {
             released: Vec::new(),
             wrote: HashMap::new(),
             run_wrote: HashMap::new(),
+            master_writer_pids: std::collections::HashSet::new(),
         }
     }
 
@@ -166,6 +169,7 @@ impl Live {
         self.uncertain_through = through;
         self.processes.clear();
         self.terminals.clear();
+        self.master_writer_pids.clear();
         self.released.clear();
         self.wrote.clear();
         self.held.retain(|event| event.ts_ns > through);
@@ -254,8 +258,10 @@ impl Live {
                 self.processes.remove(&ev.pid);
                 self.wrote.remove(&ev.pid);
                 // A reused pid must not inherit the master.
-                for t in self.terminals.values_mut() {
-                    t.master_writers.retain(|&w| w != ev.pid);
+                if self.master_writer_pids.remove(&ev.pid) {
+                    for t in self.terminals.values_mut() {
+                        t.master_writers.retain(|&w| w != ev.pid);
+                    }
                 }
             }
             ttx_bpf_event::KIND_HANDOFF => {
@@ -284,6 +290,7 @@ impl Live {
             PTY_TYPE_SLAVE => t.last_output_unix_ns = t.last_output_unix_ns.max(unix_ns),
             PTY_TYPE_MASTER if !t.master_writers.contains(&h.tgid) => {
                 t.master_writers.push(h.tgid);
+                self.master_writer_pids.insert(h.tgid);
             }
             _ => {}
         }

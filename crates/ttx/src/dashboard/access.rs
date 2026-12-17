@@ -6,6 +6,7 @@
 //! built for the browser names each field it sends, so a secret added to a listing later is
 //! not passed on by default.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,10 +21,9 @@ use ttx_api::v1::{
     ListSessionGroupsRequest, SessionGroups,
 };
 
-use super::history::user;
+use super::history::{passwd_map, user_name};
 use super::passkey::{Passkey, Session};
-use super::{Dashboard, Reply, answered, daemon, dashboard_call, id_string};
-use crate::client::connect;
+use super::{Dashboard, Reply, answered, connect_shared, daemon, dashboard_call, id_string};
 
 /// Everything the Access page lists. Each part is asked for on its own: a daemon that refuses
 /// or does not know one leaves the others to be shown, with what it said in that part's place.
@@ -40,12 +40,16 @@ pub(super) async fn listing(
         })
     });
     let reply = dashboard_call(async {
-        let mut daemon = connect().await?;
+        let mut tokens_client = connect_shared()?;
+        let mut keys_client = tokens_client.clone();
+        let mut rules_client = tokens_client.clone();
         // The dashboard runs on the host it shows: its own account names serve.
-        let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-        let tokens = daemon.list_grants(ListGrantsRequest {}).await;
-        let keys = daemon.list_keys(ListKeysRequest::default()).await;
-        let rules = daemon.list_rules(ListRulesRequest {}).await;
+        let users = passwd_map();
+        let (tokens, keys, rules) = tokio::join!(
+            tokens_client.list_grants(ListGrantsRequest {}),
+            keys_client.list_keys(ListKeysRequest::default()),
+            rules_client.list_rules(ListRulesRequest {}),
+        );
         Ok(json!({
             "tokens": part(tokens.map(|reply| reply.into_inner().grants.iter().map(token_json).collect())),
             "keys": part(keys.map(|reply| reply.into_inner().keys.iter().map(|key| key_json(key, &users)).collect())),
@@ -71,8 +75,7 @@ pub(super) async fn listing(
 /// page. The groups a session started in are in its user's own registry, not the daemon's list.
 pub(super) async fn groups() -> Reply {
     dashboard_call(async {
-        let reply = connect()
-            .await?
+        let reply = connect_shared()?
             .list_session_groups(ListSessionGroupsRequest {})
             .await?
             .into_inner();
@@ -201,7 +204,7 @@ fn token_json(grant: &Grant) -> Value {
 }
 
 /// A service key as the page lists it, with the recent uses the daemon keeps of it.
-fn key_json(key: &KeyInfo, users: &str) -> Value {
+fn key_json(key: &KeyInfo, users: &HashMap<u32, String>) -> Value {
     // An entry that names no letters of its own allows what the key was made with.
     let may = |bits: &str| caps::show(if bits.is_empty() { &key.bits } else { bits });
     let sessions = key.sessions.iter().map(|session| {
@@ -213,14 +216,14 @@ fn key_json(key: &KeyInfo, users: &str) -> Value {
         .map(|scope| json!({ "group": scope.group, "may": may(&scope.bits) }));
     let uses = key.uses.iter().map(|used| {
         json!({
-            "at_ms": used.unix_ns / 1_000_000, "holder": user(users, used.holder_uid),
+            "at_ms": used.unix_ns / 1_000_000, "holder": user_name(users, used.holder_uid),
             "pid": used.pid, "exe": used.exe, "session": id_string(&used.session),
             "may": may(&used.bits),
         })
     });
     json!({
-        "id": id_string(&key.id), "name": key.name, "owner_uid": key.owner_uid, "owner": user(users, key.owner_uid),
-        "holder": user(users, key.holder_uid), "may": caps::show(&key.bits),
+        "id": id_string(&key.id), "name": key.name, "owner_uid": key.owner_uid, "owner": user_name(users, key.owner_uid),
+        "holder": user_name(users, key.holder_uid), "may": caps::show(&key.bits),
         "sessions": sessions.collect::<Vec<_>>(), "groups": groups.collect::<Vec<_>>(),
         "follow": key.follow, "may_request": key.may_request, "barred": key.barred.len(),
         "created_by": key.created_by, "created_ms": key.created_unix_ns / 1_000_000,
@@ -342,7 +345,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let listed = key_json(&key, "");
+        let listed = key_json(&key, &std::collections::HashMap::new());
         assert_eq!(listed["sessions"][0]["may"], "r");
         assert_eq!(listed["sessions"][1]["may"], "x");
     }

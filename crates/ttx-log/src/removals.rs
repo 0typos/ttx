@@ -289,8 +289,9 @@ impl Ledger {
     }
 }
 
-/// Every ledger this process has read, by its path.
-static LEDGERS: Mutex<Option<HashMap<PathBuf, Ledger>>> = Mutex::new(None);
+/// Every ledger this process has read, keyed by its parent directory to avoid
+/// allocating `parent.join(LEDGER)` on every lookup.
+static LEDGERS: Mutex<Option<HashMap<PathBuf, (PathBuf, Ledger)>>> = Mutex::new(None);
 /// This process is the one that writes the ledgers: what it holds is all there is, and it
 /// looks at no file again to answer.
 static WRITER: AtomicBool = AtomicBool::new(false);
@@ -301,16 +302,18 @@ fn with<T>(parent: &Path, f: impl FnOnce(&mut Ledger, &Path) -> T) -> io::Result
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ledgers = ledgers.get_or_insert_with(HashMap::new);
-    let path = parent.join(LEDGER);
-    if !ledgers.contains_key(&path) {
-        ledgers.insert(path.clone(), Ledger::load(&path)?);
-    } else if !WRITER.load(Ordering::Relaxed) {
-        ledgers
-            .get_mut(&path)
-            .expect("checked above")
-            .refresh(&path);
+    if let Some((path, ledger)) = ledgers.get_mut(parent) {
+        if !WRITER.load(Ordering::Relaxed) {
+            ledger.refresh(path);
+        }
+        return Ok(f(ledger, path));
     }
-    Ok(f(ledgers.get_mut(&path).expect("read above"), &path))
+    let path = parent.join(LEDGER);
+    let ledger = Ledger::load(&path)?;
+    let (path, ledger) = ledgers
+        .entry(parent.to_path_buf())
+        .or_insert((path, ledger));
+    Ok(f(ledger, path))
 }
 
 /// The directory a recording is in, and its name there.
@@ -351,6 +354,20 @@ pub fn removed_from(dir: &Path, cid: u64) -> bool {
     })
 }
 
+/// Whether the ledger says any command starting at `(segment, offset)` of the run at `dir`
+/// had its output removed, without cloning the recording's command map.
+pub fn has_removed_offset(dir: &Path, segment: [u8; 16], offset: u64) -> bool {
+    place(dir).is_some_and(|(parent, name)| {
+        with(parent, |ledger, _| {
+            ledger
+                .commands
+                .get(name)
+                .is_some_and(|cids| cids.values().any(|at| *at == (segment, offset)))
+        })
+        .unwrap_or(false)
+    })
+}
+
 /// Make this process the ledgers' writer, reading each of `parents`' now: from here it
 /// answers from what it holds, and a ledger that cannot be read, or is damaged inside, is
 /// an error, not silence.
@@ -364,7 +381,7 @@ pub fn writer(parents: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
         // Afresh, whatever an earlier look held: that look forgave what this must not.
         let ledger = Ledger::load(&path)?;
         ledger.writable()?;
-        ledgers.insert(path, ledger);
+        ledgers.insert(parent, (path, ledger));
     }
     WRITER.store(true, Ordering::Relaxed);
     Ok(())
@@ -381,27 +398,45 @@ impl Follower {
     /// the first, and again where the ledger was rewritten. A ledger that cannot be read
     /// gives none, and is read from the same place next time.
     pub fn news(&mut self, parent: &Path) -> Vec<Removal> {
+        self.read_tail(parent, false).unwrap_or_default()
+    }
+
+    /// Like [`news`](Self::news), but ensures the ledger is synced to disk before
+    /// returning new records, skipping `sync_all` completely when nothing changed.
+    pub(crate) fn news_synced(&mut self, parent: &Path) -> io::Result<Vec<Removal>> {
+        self.read_tail(parent, true)
+    }
+
+    /// Advance only after reading complete records from the same open file.
+    fn read_tail(&mut self, parent: &Path, sync: bool) -> io::Result<Vec<Removal>> {
         let path = parent.join(LEDGER);
-        let Ok(file) = File::open(&path) else {
-            return Vec::new();
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         };
-        let Ok(meta) = file.metadata() else {
-            return Vec::new();
-        };
+        let meta = file.metadata()?;
         let at = match self.0.get(&path) {
             Some(&(dev, ino, at)) if (dev, ino) == (meta.dev(), meta.ino()) && at <= meta.len() => {
+                if at == meta.len() {
+                    return Ok(Vec::new());
+                }
                 at
             }
             _ => 0,
         };
-        let mut tail = vec![0u8; (meta.len() - at) as usize];
-        if file.read_exact_at(&mut tail, at).is_err() {
-            return Vec::new();
+        // On the disk before it is acted on: a line may be there unflushed (a
+        // batch's, a rule's), and a row taken on a line a crash then loses
+        // would be gone from a run that reads as never removed.
+        if sync {
+            file.sync_all()?;
         }
+        let mut tail = vec![0u8; (meta.len() - at) as usize];
+        file.read_exact_at(&mut tail, at)?;
         let (removals, read) = decode(&tail);
         self.0
             .insert(path, (meta.dev(), meta.ino(), at + read as u64));
-        removals
+        Ok(removals)
     }
 }
 
@@ -608,6 +643,20 @@ mod tests {
         append(parent.path(), &[gone("d")], true).expect("append");
         rewrite(parent.path(), |r| (r.name != "c").then_some(r)).expect("rewrite");
         assert!(removed(&dir("d")) && !removed(&dir("c")));
+    }
+
+    #[test]
+    fn a_follower_resets_its_cursor_on_an_empty_ledger() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut follower = Follower::default();
+        append(parent.path(), &[gone("a")], true).unwrap();
+        let ledger = parent.path().join(LEDGER);
+        let first = fs::read(&ledger).unwrap();
+        assert_eq!(follower.news(parent.path()), [gone("a")]);
+        fs::write(&ledger, []).unwrap();
+        assert!(follower.news(parent.path()).is_empty());
+        fs::write(&ledger, first).unwrap();
+        assert_eq!(follower.news_synced(parent.path()).unwrap(), [gone("a")]);
     }
 
     #[test]

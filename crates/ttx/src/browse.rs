@@ -48,7 +48,7 @@ pub fn run() -> anyhow::Result<()> {
 
 /// Raw screen lifetime. Restore the terminal even when a draw or RPC fails.
 struct Terminal {
-    out: io::Stdout,
+    out: io::BufWriter<io::Stdout>,
     color: bool,
 }
 
@@ -56,7 +56,7 @@ impl Terminal {
     fn enter() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         let mut state = Self {
-            out: io::stdout(),
+            out: io::BufWriter::with_capacity(16 * 1024, io::stdout()),
             color: std::env::var_os("NO_COLOR").is_none(),
         };
         execute!(state.out, EnterAlternateScreen, EnableBracketedPaste, Hide)?;

@@ -321,8 +321,10 @@ fn recording_sizes(dir: &Path) -> anyhow::Result<serde_json::Value> {
         }
         let mut reader = Reader::open_bounded(&path, len)?;
         let mut start = reader.offset();
-        while let Some(payload) = reader.next() {
-            match ttx_frame::decode(&payload?)?.body {
+        let mut payload = Vec::new();
+        while let Some(read) = reader.next_into(&mut payload) {
+            read?;
+            match ttx_frame::decode(&payload)?.body {
                 Some(Body::Output(o)) => output += o.data.len() as u64,
                 Some(Body::Input(i)) => {
                     let retained = i.admitted.len() as u64;
@@ -364,8 +366,9 @@ fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> 
     let mut notes = Vec::new();
     let mut streams = serde_json::Map::new();
     let mut pending_output = false;
+    let ends = piped::Ends::read(dir);
     for (slot, name, stream) in [(0u8, "its output", "stdout"), (1, "its error", "stderr")] {
-        match piped::find(dir, cid, slot) {
+        match ends.find(dir, cid, slot) {
             Found::Piped(p) => {
                 let (parts, after) = p.parts();
                 let mut retained = 0u64;
@@ -512,10 +515,14 @@ fn cast_command(
             segment_id(&path) == Some(segment),
             "segment header disagrees with filename"
         );
+        let mut payload = Vec::new();
         loop {
             let here = (segment, reader.offset());
-            let Some(payload) = reader.next() else { break };
-            let frame = ttx_frame::decode(&payload?)?;
+            let Some(read) = reader.next_into(&mut payload) else {
+                break;
+            };
+            read?;
+            let frame = ttx_frame::decode(&payload)?;
             if here < from {
                 if let Some(Body::State(state)) = frame.body
                     && state.cols > 0
@@ -612,20 +619,23 @@ fn cast(
             }
             Err(e) => return Err(e).with_context(|| format!("open {}", seg.display())),
         };
+        let mut payload = Vec::new();
         loop {
             if c.preview.as_ref().is_some_and(|bytes| bytes.cut) {
                 return c.finish(out);
             }
             let offset = reader.offset();
-            let Some(payload) = reader.next() else { break };
-            let payload = match payload {
-                Ok(payload) => payload,
+            let Some(read) = reader.next_into(&mut payload) else {
+                break;
+            };
+            match read {
+                Ok(()) => {}
                 Err(ReadError::Truncated { .. } | ReadError::Corrupt { .. }) if found_start => {
                     c.gap(out, c.last_frame, "gap: unreadable segment tail")?;
                     break;
                 }
                 Err(e) => return Err(e).with_context(|| format!("read {}", seg.display())),
-            };
+            }
             let Ok(f) = ttx_frame::decode(&payload) else {
                 if found_start {
                     c.gap(out, c.last_frame, "gap: unreadable frame")?;
@@ -739,11 +749,12 @@ impl BytePreview {
         use ttx_log::piped::{self, Found, Kind};
         let mut preview = Self::default();
         let mut found = false;
+        let ends = piped::Ends::read(dir);
         for (slot, name) in [(0, "stdout"), (1, "stderr")] {
             if preview.cut {
                 break;
             }
-            let stream = match piped::find(dir, cid, slot) {
+            let stream = match ends.find(dir, cid, slot) {
                 Found::Piped(stream) => stream,
                 Found::Unreadable => return Err(ExportFailure::Unreadable.into()),
                 Found::Removed | Found::Expired => {
@@ -974,12 +985,22 @@ impl Cast {
             incomplete_tail(&self.pending)
         };
         let cut = self.pending.len() - keep;
-        let text = String::from_utf8_lossy(&self.pending[..cut]).into_owned();
-        let tail = self.pending.split_off(cut);
-        self.pending = tail;
-        if !text.is_empty() {
-            self.event(out, self.pending_at, "o", &text)?;
+        if cut > 0 {
+            let at = self.pending_at;
+            self.last_event = at.max(self.last_event);
+            if self.start_ns == 0 {
+                self.start_ns = self.last_event;
+            }
+            let secs = self.secs(self.last_event);
+            let text = String::from_utf8_lossy(&self.pending[..cut]);
+            write!(out, "[{secs:.6}, \"o\", ")?;
+            write_json(out, &text)?;
+            out.write_all(b"]\n")?;
         }
+        if keep > 0 {
+            self.pending.copy_within(cut.., 0);
+        }
+        self.pending.truncate(keep);
         Ok(())
     }
 
@@ -994,12 +1015,9 @@ impl Cast {
         if self.start_ns == 0 {
             self.start_ns = self.last_event;
         }
-        writeln!(
-            out,
-            "[{:.6}, \"{kind}\", {}]",
-            self.secs(self.last_event),
-            json(text)
-        )?;
+        write!(out, "[{:.6}, \"{kind}\", ", self.secs(self.last_event))?;
+        write_json(out, text)?;
+        out.write_all(b"]\n")?;
         Ok(())
     }
 }
@@ -1022,24 +1040,52 @@ fn incomplete_tail(b: &[u8]) -> usize {
     0
 }
 
-fn json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+fn write_json(out: &mut impl Write, s: &str) -> std::io::Result<()> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.write_all(b"\"")?;
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f | 0x7f => {
+                if start < i {
+                    out.write_all(&bytes[start..i])?;
+                }
+                let buf = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ];
+                out.write_all(&buf)?;
+                start = i + 1;
+                continue;
             }
-            c => out.push(c),
+            _ => continue,
+        };
+        if start < i {
+            out.write_all(&bytes[start..i])?;
         }
+        out.write_all(esc)?;
+        start = i + 1;
     }
-    out.push('"');
-    out
+    if start < bytes.len() {
+        out.write_all(&bytes[start..])?;
+    }
+    out.write_all(b"\"")
+}
+
+fn json(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len() + 2);
+    write_json(&mut out, s).expect("Vec write never fails");
+    String::from_utf8(out).expect("JSON escaping preserves UTF-8")
 }
 
 #[cfg(test)]

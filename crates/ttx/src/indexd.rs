@@ -70,6 +70,7 @@ struct Open {
     text_expired: usize,
     raw_expired: usize,
     indexed_prefix: Option<ttx_index::LivePrefix>,
+    rendered: Option<String>,
 }
 
 /// Time until we can take a change, and until another full scan is due.
@@ -256,6 +257,7 @@ enum Changed {
 struct Watch {
     fd: OwnedFd,
     watched: HashMap<i32, (PathBuf, Kind)>,
+    paths: HashMap<PathBuf, (u64, u64)>,
 
     /// An overflow or an unwatched tree during a sweep still needs a fresh sweep.
     rescan: bool,
@@ -274,6 +276,7 @@ impl Watch {
             // SAFETY: the descriptor was just created and nothing else owns it.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             watched: HashMap::new(),
+            paths: HashMap::new(),
             rescan: false,
             recover_after: Instant::now(),
         })
@@ -302,6 +305,19 @@ impl Watch {
 
     /// Watch one directory. One not there yet is announced by its parent's watch.
     fn add(&mut self, dir: &Path, kind: Kind) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let id = match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => (meta.dev(), meta.ino()),
+            Ok(_) => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.paths.remove(dir);
+                return true;
+            }
+            Err(_) => return false,
+        };
+        if self.paths.get(dir) == Some(&id) {
+            return true;
+        }
         let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
             return false;
         };
@@ -323,7 +339,13 @@ impl Watch {
             )
         };
         if added >= 0 {
-            self.watched.insert(added, (dir.to_owned(), kind));
+            let owned = dir.to_owned();
+            if let Some((old, _)) = self.watched.insert(added, (owned.clone(), kind))
+                && old != owned
+            {
+                self.paths.remove(&old);
+            }
+            self.paths.insert(owned, id);
             return true;
         }
         std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
@@ -401,10 +423,19 @@ impl Watch {
                 // Removed watches and queue overflow (wd -1) both need a full pass; but for
                 // the watch of a deleted recording whose directory went, which the pass
                 // forgets by its ledger line.
-                if mask & libc::IN_IGNORED != 0
-                    && let Some((dir, Kind::Recording)) = self.watched.remove(&watch)
-                    && ttx_log::tombstone::is_tombstoned(&dir)
-                {
+                if mask & libc::IN_Q_OVERFLOW != 0 {
+                    self.paths.clear();
+                    all = true;
+                    continue;
+                }
+                if mask & libc::IN_IGNORED != 0 {
+                    if let Some((dir, kind)) = self.watched.remove(&watch) {
+                        self.paths.remove(&dir);
+                        if kind == Kind::Recording && ttx_log::tombstone::is_tombstoned(&dir) {
+                            continue;
+                        }
+                    }
+                    all = true;
                     continue;
                 }
                 match self.watched.get(&watch) {
@@ -1237,6 +1268,7 @@ fn index_one(
                 text_expired,
                 raw_expired: expired.len(),
                 indexed_prefix: None,
+                rendered: None,
             },
         );
     }
@@ -1245,7 +1277,7 @@ fn index_one(
         // Recheck the archive when it becomes the only copy. Keep the live
         // renderer and its command state across the raw segment boundary.
         if o.raw_expired != expired.len() {
-            o.log.verify(key)?;
+            o.log.verify()?;
             o.raw_expired = expired.len();
         }
         o.seen = Instant::now();
@@ -1290,41 +1322,42 @@ fn index_one(
             let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
             u64::try_from(since.as_nanos()).ok()
         });
-    let (mut derived, log): (Derived, &mut TextLog) = if ended {
-        let o = open.remove(dir).context("open terminal")?;
-        let d = o.session.finish_closed(facts, closed_ns)?;
-        ended_log = o.log;
-        // The completed log already holds the full screen and seam between
-        // segments. Replaying a retained suffix cuts the same lines again.
-        let final_text_logged = text_expired == 0
-            && fs::read_to_string(text.join(RENDERED)).is_ok_and(|watermark| {
-                segments
-                    .last()
-                    .and_then(|p| p.file_name())
-                    .is_none_or(|name| name <= std::ffi::OsStr::new(watermark.trim()))
-            });
-        ended_log.chunks(&d.chunks, final_text_logged)?;
-        finals = d.chunks.len();
-        (d, &mut ended_log)
-    } else {
-        let o = open.get_mut(dir).context("open terminal")?;
-        if incremental {
-            let ingested = idx.ingested(key)?;
-            if let Some(previous) = o.indexed_prefix.take()
-                && idx.prefix_is_current(&previous, ingested.as_deref())?
-            {
-                prefix = Some(previous);
-            }
-            indexed = prefix.as_ref().map_or(0, ttx_index::LivePrefix::committed);
+    let (mut derived, log, mut rendered): (Derived, &mut TextLog, Option<&mut Option<String>>) =
+        if ended {
+            let o = open.remove(dir).context("open terminal")?;
+            let d = o.session.finish_closed(facts, closed_ns)?;
+            ended_log = o.log;
+            // The completed log already holds the full screen and seam between
+            // segments. Replaying a retained suffix cuts the same lines again.
+            let final_text_logged = text_expired == 0
+                && fs::read_to_string(text.join(RENDERED)).is_ok_and(|watermark| {
+                    segments
+                        .last()
+                        .and_then(|p| p.file_name())
+                        .is_none_or(|name| name <= std::ffi::OsStr::new(watermark.trim()))
+                });
+            ended_log.chunks(&d.chunks, final_text_logged)?;
+            finals = d.chunks.len();
+            (d, &mut ended_log, None)
         } else {
-            o.indexed_prefix = None;
-        }
-        let d = o.session.snapshot(facts, indexed)?;
-        o.log.chunks(o.session.final_chunks(), false)?;
-        pending = pending.into_iter().chain(o.session.pending_segment()).min();
-        finals = o.session.final_chunks().len();
-        (d, &mut o.log)
-    };
+            let o = open.get_mut(dir).context("open terminal")?;
+            if incremental {
+                let ingested = idx.ingested(key)?;
+                if let Some(previous) = o.indexed_prefix.take()
+                    && idx.prefix_is_current(&previous, ingested.as_deref())?
+                {
+                    prefix = Some(previous);
+                }
+                indexed = prefix.as_ref().map_or(0, ttx_index::LivePrefix::committed);
+            } else {
+                o.indexed_prefix = None;
+            }
+            let d = o.session.snapshot(facts, indexed)?;
+            o.log.chunks(o.session.final_chunks(), false)?;
+            pending = pending.into_iter().chain(o.session.pending_segment()).min();
+            finals = o.session.final_chunks().len();
+            (d, &mut o.log, Some(&mut o.rendered))
+        };
     // Take the frozen records before a replay interrupted by expiry can
     // replace a previously complete command with a shortened one.
     let (mut submissions, mut commands) = log.frozen(expired);
@@ -1368,10 +1401,24 @@ fn index_one(
         })
     };
 
+    let done_name = done.map(|seg| {
+        seg.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    });
+    let rendered_unchanged = done_name.is_some()
+        && pending.is_none()
+        && rendered.as_deref().and_then(|r| r.as_deref()) == done_name.as_deref()
+        && text.join(RENDERED).is_file();
+
     // An older marker would make a crash after commit look like successful
     // publication. Absence tells the next pass to retry even with a current index.
-    if done.is_some() || pending.is_some() {
+    if (done.is_some() || pending.is_some()) && !rendered_unchanged {
         revoke_rendered(text)?;
+        if let Some(slot) = rendered.as_mut() {
+            **slot = None;
+        }
     }
     let mut chunks = if !expired.is_empty() {
         log.text(derived.chunks, finals)
@@ -1401,14 +1448,12 @@ fn index_one(
         );
         // Nor what the ledger says was removed, by where its command starts: the log may
         // still hold it, from a pass that crossed the removal.
+        let removed_from: HashSet<([u8; 16], u64)> = removed.values().copied().collect();
         chunks.retain(|(seen, text)| {
             !matches!(
                 seen.kind.as_str(),
                 ttx_index::PIPED | ttx_index::LEGACY_PIPED
-            ) || !text.is_empty()
-                && !seen
-                    .from
-                    .is_some_and(|from| removed.values().any(|at| *at == from))
+            ) || !text.is_empty() && !seen.from.is_some_and(|from| removed_from.contains(&from))
         });
     }
     submissions.extend(derived.submissions);
@@ -1464,11 +1509,15 @@ fn index_one(
 
     // Retention trusts this marker as soon as it appears. Advance it only
     // once both the derived log and the index transaction have succeeded.
-    if let Some(seg) = done {
-        let name = seg.file_name().unwrap_or_default().to_string_lossy();
+    if let Some(name) = done_name
+        && !rendered_unchanged
+    {
         // With no derived records the text log has not created its directory.
         fs::create_dir_all(text)?;
         write_atomic(&text.join(RENDERED), name.as_bytes())?;
+        if let Some(o) = open.get_mut(dir) {
+            o.rendered = Some(name);
+        }
     }
     Ok(())
 }
@@ -2171,6 +2220,7 @@ mod tests {
                 text_expired: 0,
                 raw_expired: 0,
                 indexed_prefix: None,
+                rendered: None,
             },
         )]);
         super::pass(

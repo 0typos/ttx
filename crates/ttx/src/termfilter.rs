@@ -45,8 +45,48 @@ pub(crate) struct Filter {
 impl Filter {
     /// Append to `out` what of `input` may reach the viewer's terminal.
     pub(crate) fn push(&mut self, input: &[u8], out: &mut Vec<u8>) {
-        for &b in input {
-            self.byte(b, out);
+        out.reserve(input.len());
+        let mut i = 0;
+        while i < input.len() {
+            match self.state {
+                State::Ground => {
+                    let rest = &input[i..];
+                    let run = rest
+                        .iter()
+                        .position(|&b| b == ESC || b == ENQ)
+                        .unwrap_or(rest.len());
+                    if run > 0 {
+                        out.extend_from_slice(&rest[..run]);
+                        i += run;
+                        if i == input.len() {
+                            break;
+                        }
+                    }
+                    let b = input[i];
+                    i += 1;
+                    if b == ESC {
+                        self.start();
+                    }
+                }
+                State::Discard => {
+                    let rest = &input[i..];
+                    let Some(rel) = rest.iter().position(|&b| matches!(b, ESC | CAN | SUB)) else {
+                        break;
+                    };
+                    i += rel;
+                    let b = input[i];
+                    i += 1;
+                    match b {
+                        ESC => self.state = State::DiscardEscape,
+                        CAN | SUB => self.reset(),
+                        _ => {}
+                    }
+                }
+                _ => {
+                    self.byte(input[i], out);
+                    i += 1;
+                }
+            }
         }
     }
 

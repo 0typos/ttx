@@ -840,24 +840,34 @@ impl Deriver {
 /// An argv as a shell would need it typed: words with anything special
 /// single-quoted.
 fn shell_words(argv: &[String]) -> String {
-    argv.iter()
-        .enumerate()
-        .map(|(i, a)| {
-            // A first word with `=` would read as an assignment, and a
-            // leading `=` expands in zsh.
-            let assignment = a.contains('=') && (i == 0 || a.starts_with('='));
-            let plain = !a.is_empty()
-                && !assignment
-                && a.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@+%".contains(c));
-            if plain {
-                a.clone()
-            } else {
-                format!("'{}'", a.replace('\'', r"'\''"))
+    let cap: usize = argv.iter().map(|a| a.len() + 3).sum();
+    let mut out = String::with_capacity(cap);
+    for (i, a) in argv.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        // A first word with `=` would read as an assignment, and a
+        // leading `=` expands in zsh.
+        let assignment = a.as_bytes().contains(&b'=') && (i == 0 || a.starts_with('='));
+        let plain = !a.is_empty()
+            && !assignment
+            && a.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@+%".contains(&b));
+        if plain {
+            out.push_str(a);
+        } else {
+            out.push('\'');
+            let mut rest = a.as_str();
+            while let Some(at) = rest.find('\'') {
+                out.push_str(&rest[..at]);
+                out.push_str(r"'\''");
+                rest = &rest[at + 1..];
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+            out.push_str(rest);
+            out.push('\'');
+        }
+    }
+    out
 }
 
 /// A UUIDv7, time-sortable by the evidence's wall clock, its random bits a
@@ -865,14 +875,16 @@ fn shell_words(argv: &[String]) -> String {
 /// evidence always gives the same id, and a command started by a return
 /// differs from the return's submission.
 fn id(kind: u8, terminal: Id, at: Coord, unix_ns: u64) -> Id {
-    let mut h = blake3::Hasher::new();
-    h.update(&[kind]);
-    h.update(&terminal.to_bytes());
-    h.update(&at.segment.to_bytes());
-    h.update(&at.offset.to_le_bytes());
-    h.update(&at.byte.to_le_bytes());
-    let mut r = [0u8; 16];
-    r.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    let mut buf = [0u8; 45];
+    buf[0] = kind;
+    buf[1..17].copy_from_slice(&terminal.to_bytes());
+    buf[17..33].copy_from_slice(&at.segment.to_bytes());
+    buf[33..41].copy_from_slice(&at.offset.to_le_bytes());
+    buf[41..45].copy_from_slice(&at.byte.to_le_bytes());
+    let digest = blake3::hash(&buf);
+    let r: [u8; 16] = digest.as_bytes()[..16]
+        .try_into()
+        .expect("blake3 produces 32 bytes");
     Id::from_parts(unix_ns / 1_000_000, u128::from_le_bytes(r))
 }
 

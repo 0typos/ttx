@@ -77,6 +77,8 @@ struct Dest {
     gaps: bool,
     /// Where the latest chunks began: one given a place already taken is put after the rest.
     recent: VecDeque<u64>,
+    /// Upper bound of offsets currently in `recent` to skip scanning on monotonic writes.
+    max_recent: u64,
     /// Original offset for overlap precedence, then the bytes still held after trimming.
     tail: VecDeque<(u64, Record)>,
     tail_len: u64,
@@ -326,7 +328,10 @@ impl Piped {
         let len = bytes.len() as u64;
         // Two writers given one place in the stream: the second goes after what is known, so
         // its bytes are kept, if not in their place.
-        let offset = if dest.recent.contains(&offset) {
+        let offset = if !dest.recent.is_empty()
+            && offset <= dest.max_recent
+            && dest.recent.contains(&offset)
+        {
             dest.next
         } else {
             offset
@@ -335,6 +340,7 @@ impl Piped {
             dest.recent.pop_front();
         }
         dest.recent.push_back(offset);
+        dest.max_recent = dest.max_recent.max(offset);
         if offset > dest.next {
             dest.gaps = true;
         }
@@ -406,15 +412,33 @@ impl Piped {
     /// Finish what is overdue: a destination whose command exited and whose end did not come,
     /// one whose command is gone unseen, and every one in a run that was deleted.
     pub(crate) fn sync(&mut self, now_unix_ns: u64) {
+        if self.cmds.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut tombstoned: HashMap<&std::path::Path, bool> = HashMap::new();
+        let pid_alive = |tgid: u32| -> bool {
+            let Ok(pid) = i32::try_from(tgid) else {
+                return false;
+            };
+            if pid <= 0 {
+                return false;
+            }
+            // SAFETY: kill(pid, 0) sends no signal and only checks process existence.
+            let rc = unsafe { libc::kill(pid, 0) };
+            rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        };
         let due: Vec<u64> = self
             .cmds
             .iter()
             .filter(|(_, cmd)| {
-                cmd.exited.is_some_and(|at| at.elapsed() >= END_WAIT)
-                    || cmd.since.elapsed() >= LONGEST
-                    || (cmd.exited.is_none()
-                        && !std::path::Path::new(&format!("/proc/{}", cmd.tgid)).exists())
-                    || tombstone::is_tombstoned(&cmd.dir)
+                cmd.exited
+                    .is_some_and(|at| now.saturating_duration_since(at) >= END_WAIT)
+                    || now.saturating_duration_since(cmd.since) >= LONGEST
+                    || (cmd.exited.is_none() && !pid_alive(cmd.tgid))
+                    || *tombstoned
+                        .entry(cmd.dir.as_path())
+                        .or_insert_with(|| tombstone::is_tombstoned(&cmd.dir))
             })
             .map(|(cid, _)| *cid)
             .collect();
@@ -424,10 +448,10 @@ impl Piped {
             };
             // Gone unseen: the end is given its time to come, from here.
             if cmd.exited.is_none()
-                && cmd.since.elapsed() < LONGEST
+                && now.saturating_duration_since(cmd.since) < LONGEST
                 && !tombstone::is_tombstoned(&cmd.dir)
             {
-                cmd.exited = Some(Instant::now());
+                cmd.exited = Some(now);
                 continue;
             }
             self.cut(cid, now_unix_ns);

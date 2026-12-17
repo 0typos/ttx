@@ -98,16 +98,22 @@ fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
 #[derive(Default)]
 struct Decoder {
     buf: Vec<u8>,
+    pos: usize,
 }
 
 impl Decoder {
     fn push(&mut self, bytes: &[u8]) {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     /// The next whole frame; an error for one larger than [`MAX_FRAME`].
     fn next(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
-        let Some(head) = self.buf.get(..5) else {
+        let unread = &self.buf[self.pos..];
+        let Some(head) = unread.get(..5) else {
             return Ok(None);
         };
         let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
@@ -117,12 +123,21 @@ impl Decoder {
                 "frame too large",
             ));
         }
-        if self.buf.len() < 5 + len {
+        if unread.len() < 5 + len {
             return Ok(None);
         }
-        let kind = self.buf[0];
-        let payload = self.buf[5..5 + len].to_vec();
-        self.buf.drain(..5 + len);
+        let kind = unread[0];
+        let payload = unread[5..5 + len].to_vec();
+        self.pos += 5 + len;
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 4096 && self.pos * 2 >= self.buf.len() {
+            let rem = self.buf.len() - self.pos;
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(rem);
+            self.pos = 0;
+        }
         Ok(Some((kind, payload)))
     }
 }
@@ -600,7 +615,7 @@ struct Conn {
     since: std::time::Instant,
     tty: String,
     decoder: Decoder,
-    out: Vec<u8>,
+    out: std::collections::VecDeque<u8>,
     gone: bool,
     /// Its terminal is dark for the session's present dark: it is shown output.
     darkened: bool,
@@ -615,13 +630,15 @@ impl Conn {
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        self.out.extend_from_slice(bytes);
+        self.out.extend(bytes);
         self.flush();
     }
 
     fn flush(&mut self) {
         while !self.out.is_empty() && !self.gone {
-            match self.stream.write(&self.out) {
+            let (first, second) = self.out.as_slices();
+            let bufs = [io::IoSlice::new(first), io::IoSlice::new(second)];
+            match self.stream.write_vectored(&bufs) {
                 Ok(0) => self.gone = true,
                 Ok(n) => {
                     self.out.drain(..n);
@@ -718,7 +735,7 @@ impl Clients {
             since: std::time::Instant::now(),
             tty: String::new(),
             decoder: Decoder::default(),
-            out: Vec::new(),
+            out: std::collections::VecDeque::new(),
             gone: false,
             darkened: false,
             may_darken: false,
@@ -992,7 +1009,9 @@ impl Clients {
             .filter(|c| c.hello.is_some() && (recorded || (dark && c.darkened)))
         {
             for chunk in bytes.chunks(MAX_FRAME) {
-                c.out.extend_from_slice(&frame(OUTPUT, chunk));
+                c.out.push_back(OUTPUT);
+                c.out.extend((chunk.len() as u32).to_le_bytes());
+                c.out.extend(chunk);
             }
             c.flush();
             if !c.writer() && c.out.len() > VIEWER_BACKLOG {
@@ -1083,7 +1102,9 @@ impl Clients {
     /// One deadline for them all: a stuck viewer does not hold the others' exit codes.
     pub(crate) fn end(mut self, code: i32) {
         for c in self.conns.iter_mut().filter(|c| c.hello.is_some()) {
-            c.out.extend_from_slice(&frame(ENDED, &code.to_le_bytes()));
+            c.out.push_back(ENDED);
+            c.out.extend(4u32.to_le_bytes());
+            c.out.extend(code.to_le_bytes());
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {

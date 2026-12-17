@@ -136,6 +136,7 @@ fn write(
     let mut reported = 0u64;
     let mut synced = Instant::now();
     let mut cost = Duration::ZERO;
+    let mut scratch = Vec::new();
     loop {
         // Sync on a deadline, busy or idle; sooner while frames wait.
         let every = if pending == 0 {
@@ -194,7 +195,7 @@ fn write(
                     ..Default::default()
                 })),
             };
-            if append(&mut segment, &gap).is_ok() {
+            if append(&mut segment, &gap, &mut scratch).is_ok() {
                 pending += dropped;
             } else {
                 failed += take(&mut pending) + dropped;
@@ -202,7 +203,7 @@ fn write(
             }
         }
         if let Some(frame) = frame {
-            if append(&mut segment, &frame).is_ok() {
+            if append(&mut segment, &frame, &mut scratch).is_ok() {
                 pending += 1;
                 pending_at = frame.time.or(pending_at);
             } else {
@@ -229,9 +230,10 @@ fn write(
     }
 }
 
-fn append(segment: &mut Rotating, frame: &v1::Frame) -> std::io::Result<()> {
+fn append(segment: &mut Rotating, frame: &v1::Frame, scratch: &mut Vec<u8>) -> std::io::Result<()> {
     let key = frame.time.map(|t| t.unix_ns / 1_000_000);
-    segment.append(key, &ttx_frame::encode(frame))
+    ttx_frame::encode_into(frame, scratch);
+    segment.append(key, scratch)
 }
 
 #[cfg(test)]

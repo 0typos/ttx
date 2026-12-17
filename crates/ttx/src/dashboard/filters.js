@@ -32,12 +32,15 @@ const Filters = (() => {
   // its words: `ttx-shell` typed on a line is the origin "ttx shell".
   const norm = text => String(text).trim().toLowerCase().replace(/[\s_-]+/g, " ");
   const slug = text => norm(text).replaceAll(" ", "-");
-  // Whether `text` holds `want` as whole words: `ps` is in `sudo ps aux` and `/usr/bin/ps`, and
-  // not in `git push upstream`. Something typed is looked for as itself, not as a piece of a
-  // longer word; `matches` with an expression finds pieces.
-  function hasWords(text, want) {
+  // Compile a whole-word matcher once per filter condition: `ps` is in `sudo ps aux` and
+  // `/usr/bin/ps`, and not in `git push upstream`.
+  function wordPattern(want) {
     const words = norm(want).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return Boolean(words) && new RegExp(`(?<![\\p{L}\\p{N}])${words}(?![\\p{L}\\p{N}])`, "u").test(norm(text));
+    return words ? new RegExp(`(?<![\\p{L}\\p{N}])${words}(?![\\p{L}\\p{N}])`, "u") : null;
+  }
+  function hasWords(text, want) {
+    const pattern = wordPattern(want);
+    return Boolean(pattern) && pattern.test(norm(text));
   }
 
   const UNITS = { s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5 };
@@ -69,7 +72,15 @@ const Filters = (() => {
     const text = String(value ?? "").trim();
     if (!OPS[field.type].includes(op)) throw new Error(`"${op}" does not apply to this field`);
     if (!text) throw new Error("it has no value");
-    const any = check => item => [field.get(item)].flat().some(held => held != null && check(held));
+    const any = check => item => {
+      const held = field.get(item);
+      if (held == null) return false;
+      if (Array.isArray(held)) {
+        for (let i = 0; i < held.length; i++) if (held[i] != null && check(held[i])) return true;
+        return false;
+      }
+      return check(held);
+    };
     if (field.type === "text") {
       if (op === "matches") {
         let pattern;
@@ -79,7 +90,9 @@ const Filters = (() => {
       // The daemon compares directory paths literally, even in a filter with alternatives.
       if (name === "directory" && op === "is") return any(held => held === text);
       const want = norm(text);
-      return any(op === "is" ? held => norm(held) === want : held => hasWords(held, text));
+      if (op === "is") return any(held => norm(held) === want);
+      const pattern = wordPattern(text);
+      return any(held => Boolean(pattern) && pattern.test(norm(held)));
     }
     if (field.type === "time") {
       const [from, to] = range(op, text, now);

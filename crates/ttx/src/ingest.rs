@@ -1748,6 +1748,8 @@ fn host_segments(host: &Path) -> Vec<PathBuf> {
     groups.into_iter().flatten().collect()
 }
 
+type HostSegmentState = (PathBuf, u64, u64, Option<(u64, u64, u64)>);
+
 /// The host segments replayed so far, so that a later read takes in only
 /// what the daemon has written since.
 #[derive(Default)]
@@ -1755,8 +1757,9 @@ pub(crate) struct HostReader {
     pub(crate) host: Host,
     /// The owned recordings' proxies, read once each.
     pub(crate) owned: OwnedProxies,
-    /// Each segment replayed, the offset its next frame starts at, and its length then.
-    read: Vec<(PathBuf, u64, u64)>,
+    /// Each segment replayed: path, next frame offset, logical length, and last seen file
+    /// identity `(dev, ino, file_len)` so unchanged historical segments skip `logical_len()`.
+    read: Vec<HostSegmentState>,
     bound: HashMap<u64, String>,
     /// Facts about a tty not yet bound: the daemon writes a terminal frame
     /// at the terminal's first byte, after the session leader's exec and
@@ -1807,23 +1810,37 @@ impl HostReader {
         host: &Path,
         mut progress: impl FnMut(&mut OwnedProxies),
     ) -> HashSet<String> {
+        use std::os::unix::fs::MetadataExt;
         let segments = host_segments(host);
+        let file_id = |seg: &Path| fs::metadata(seg).ok().map(|m| (m.dev(), m.ino(), m.len()));
         let size = |seg: &Path| ttx_log::logical_len(seg).unwrap_or(0);
         // The daemon only appends, and only to its newest segment. Anything
         // else (a segment gone, cut short, changed, or out of order) is replayed whole.
         let newest = self.read.len().saturating_sub(1);
-        let appended =
-            self.read.len() <= segments.len()
-                && self.read.iter().zip(&segments).enumerate().all(
-                    |(at, ((seen, from, len), now))| {
-                        seen == now
-                            && if at == newest {
-                                size(now) >= *from
-                            } else {
-                                size(now) == *len
-                            }
-                    },
-                );
+        let appended = self.read.len() <= segments.len()
+            && self.read.iter().zip(&segments).enumerate().all(
+                |(at, ((seen, from, len, stamp), now))| {
+                    if seen != now {
+                        return false;
+                    }
+                    let (Some((dev, ino, old_size)), Some((new_dev, new_ino, new_size))) =
+                        (*stamp, file_id(now))
+                    else {
+                        return false;
+                    };
+                    if (dev, ino) != (new_dev, new_ino) {
+                        return false;
+                    }
+                    if old_size == new_size {
+                        return true;
+                    }
+                    if at == newest {
+                        size(now) >= *from
+                    } else {
+                        size(now) == *len
+                    }
+                },
+            );
         if !appended {
             *self = Self {
                 owned: std::mem::take(&mut self.owned),
@@ -1836,8 +1853,12 @@ impl HostReader {
         // and reading them again would take their boot for a new one.
         let resume = self.read.len().saturating_sub(1);
         let known = self.read.len();
-        self.read
-            .extend(segments.into_iter().skip(known).map(|seg| (seg, 0, 0)));
+        self.read.extend(
+            segments
+                .into_iter()
+                .skip(known)
+                .map(|seg| (seg, 0, 0, None)),
+        );
         let Host {
             facts: out,
             boots,
@@ -1847,8 +1868,12 @@ impl HostReader {
         let mut touched = std::collections::HashSet::new();
         let mut payload = Vec::new();
         let mut frames = 0;
-        for (seg, from, len) in &mut self.read[resume..] {
-            *len = size(seg);
+        for (seg, from, len, stamp) in &mut self.read[resume..] {
+            let cur_stamp = file_id(seg);
+            if *stamp != cur_stamp || cur_stamp.is_none() {
+                *len = size(seg);
+                *stamp = cur_stamp;
+            }
             // A tty object's address means nothing across a reboot.
             let dir = seg.parent().map(Path::to_path_buf);
             if dir != self.boot_dir {
@@ -1961,15 +1986,23 @@ impl HostReader {
                     _ => continue,
                 };
                 if let Some(terminal) = bound.get(&ptr) {
-                    touched.insert(terminal.clone());
-                    out.entry(terminal.clone()).or_default().push((at, fact));
+                    if !touched.contains(terminal) {
+                        touched.insert(terminal.clone());
+                    }
+                    if let Some(facts) = out.get_mut(terminal) {
+                        facts.push((at, fact));
+                    } else {
+                        out.insert(terminal.clone(), vec![(at, fact)]);
+                    }
                 } else if ptr != 0 {
                     orphans.entry(ptr).or_default().push((at, fact));
                 }
             }
         }
         for terminal in &touched {
-            if let Some(facts) = out.get_mut(terminal) {
+            if let Some(facts) = out.get_mut(terminal)
+                && !facts.is_sorted_by_key(|(t, _)| *t)
+            {
                 facts.sort_by_key(|(t, _)| *t);
             }
         }
@@ -3073,6 +3106,24 @@ mod tests {
         writer.sync().expect("sync moved segment");
         let _ = reader.read(host.path());
         assert_eq!(reader.host.facts[&one.to_string()].len(), 4);
+
+        // An equal-size replacement at the same path must also be replayed.
+        let swapped = boot.join("replacement");
+        let mut fresh = ttx_log::Writer::create(&swapped, Id::now()).unwrap();
+        fresh.append(&frame(1, terminal(two, 17))).unwrap();
+        fresh.append(&frame(2, exec(17))).unwrap();
+        fresh.sync().unwrap();
+        let old = before.join(format!("{}.seg", Id::from_u128(5)));
+        assert_eq!(
+            fs::metadata(&old).unwrap().len(),
+            fs::metadata(&swapped).unwrap().len()
+        );
+        fs::rename(swapped, old).unwrap();
+        assert_eq!(
+            said(reader.read(host.path()).0),
+            said(&host_facts(host.path()))
+        );
+        assert!(!reader.host.facts.contains_key(&zero.to_string()));
 
         fs::remove_file(&replacement).expect("remove remaining segment");
         assert_eq!(

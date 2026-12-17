@@ -100,6 +100,7 @@ pub fn place(run: &Path) -> Option<(PathBuf, [u8; 16])> {
 pub struct Pack {
     db: Connection,
     run: [u8; 16],
+    decoder: std::cell::RefCell<shared::Decoder>,
 }
 
 impl Pack {
@@ -115,7 +116,11 @@ impl Pack {
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let db = Connection::open_with_flags(&path, flags).map_err(other)?;
-        Ok(Some(Pack { db, run }))
+        Ok(Some(Pack {
+            db,
+            run,
+            decoder: std::cell::RefCell::new(shared::Decoder::new()?),
+        }))
     }
 
     /// A destination's row: its records, or that they expired; `Found::None` for no row.
@@ -139,7 +144,8 @@ impl Pack {
         let Some(row) = rows.next().map_err(other)? else {
             return Ok(Found::None);
         };
-        Ok(match shared::records(&self.db, row)? {
+        let mut decoder = self.decoder.borrow_mut();
+        Ok(match shared::records(&self.db, row, &mut decoder)? {
             Some(bytes) => Found::Piped(piped::decode(&bytes)),
             None => Found::Expired,
         })
@@ -208,7 +214,30 @@ pub fn packed(run: &Path) -> io::Result<Vec<Output>> {
         return Ok(Vec::new());
     };
     let mut rows = pack.list()?;
-    rows.retain(|row| !piped::path(run, row.cid, row.slot).exists());
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+
+    // Large packs usually share a directory with very few loose files.
+    // Bound both the scan and its set by the number of packed rows.
+    let mut files = std::collections::HashSet::new();
+    for (i, entry) in fs::read_dir(run)?.enumerate() {
+        if i >= rows.len() * 4 {
+            let mut packed = Vec::with_capacity(rows.len());
+            for row in rows {
+                if !piped::path(run, row.cid, row.slot).try_exists()? {
+                    packed.push(row);
+                }
+            }
+            return Ok(packed);
+        }
+        if let Some((cid, slot, false)) = loose(&entry?.file_name()) {
+            files.insert((cid, slot));
+        }
+    }
+    if !files.is_empty() {
+        rows.retain(|row| !files.contains(&(row.cid, row.slot)));
+    }
     Ok(rows)
 }
 
@@ -502,19 +531,14 @@ impl Levelling {
                             continue;
                         }
                     };
-                    // On the disk before it is acted on: a line may be there unflushed (a
-                    // batch's, a rule's), and a row taken on a line a crash then loses
-                    // would be gone from a run that reads as never removed.
-                    match std::fs::File::open(user.join(crate::removals::LEDGER)) {
-                        Ok(ledger) => {
-                            if let Err(e) = ledger.sync_all() {
-                                failure.get_or_insert(e);
-                                continue;
-                            }
+                    let removals = match self.follower.news_synced(&user) {
+                        Ok(removals) => removals,
+                        Err(e) => {
+                            failure.get_or_insert(e);
+                            continue;
                         }
-                        Err(_) => continue,
-                    }
-                    for removal in self.follower.news(&user) {
+                    };
+                    for removal in removals {
                         let whole = removal.whole();
                         if whole || removal.cid != 0 {
                             asked.push((user.join(&removal.name), (!whole).then_some(removal.cid)));
@@ -584,6 +608,12 @@ fn loose(name: &std::ffi::OsStr) -> Option<(u64, u8, bool)> {
         _ => return None,
     };
     let (cid, slot) = stem.split_once('-')?;
+    if [cid, slot]
+        .iter()
+        .any(|s| s.starts_with('+') || (s.len() > 1 && s.starts_with('0')))
+    {
+        return None;
+    }
     Some((cid.parse().ok()?, slot.parse().ok()?, marker))
 }
 
@@ -620,12 +650,12 @@ pub fn pack(
     markers.sort_unstable();
     let (mut moved, mut db) = (0, None);
     let (mut batch, mut held) = (Vec::new(), 0);
-    let mut write = |db: &Connection, batch: &mut Vec<(u64, u8, u64, Vec<u8>)>| {
+    let mut write = |db: &Connection, batch: &mut Vec<(u64, u8, piped::EndMeta, Vec<u8>)>| {
         let rows = db.unchecked_transaction().map_err(other)?;
         // Most batches are in a current, raw-only pack. One version read
         // per batch keeps a second primary-key lookup off that path.
         let shared = shared::enabled(&rows)?;
-        for (cid, slot, ended_ns, records) in batch.iter() {
+        for (cid, slot, end, records) in batch.iter() {
             if shared {
                 shared::release(
                     &rows,
@@ -633,7 +663,7 @@ pub fn pack(
                     params![id, *cid as i64, *slot],
                 )?;
             }
-            write_raw(&rows, &id, *cid, *slot, *ended_ns, records)?;
+            write_raw(&rows, &id, *cid, *slot, end.ts_unix_ns, Some(*end), records)?;
         }
         rows.commit().map_err(other)?;
         let ended: Vec<(u64, u8)> = batch.drain(..).map(|(cid, slot, ..)| (cid, slot)).collect();
@@ -665,11 +695,11 @@ pub fn pack(
         let Ok(records) = std::fs::read(&file) else {
             continue;
         };
-        let Some(end) = piped::decode(&records).end else {
+        let Some(end) = piped::end_record(&records) else {
             continue;
         };
         held += records.len();
-        batch.push((cid, slot, end.ts_unix_ns, records));
+        batch.push((cid, slot, end, records));
     }
     if let Some(db) = &db
         && !batch.is_empty()
@@ -714,17 +744,20 @@ fn take_markers(
 ) -> io::Result<usize> {
     use std::time::UNIX_EPOCH;
     let rows = db.unchecked_transaction().map_err(other)?;
+    let shared = shared::enabled(&rows)?;
     for (cid, slot, _, meta) in expired {
         // When it expired: when it ended is not kept.
         let at = meta
             .modified()
             .ok()
             .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
-        shared::release(
-            &rows,
-            "run=? AND cid=? AND slot=?",
-            params![id, *cid as i64, slot],
-        )?;
+        if shared {
+            shared::release(
+                &rows,
+                "run=? AND cid=? AND slot=?",
+                params![id, *cid as i64, slot],
+            )?;
+        }
         rows.execute(
             "insert into output (run, cid, slot, bytes, ended_ns, crc, records)
              values (?1, ?2, ?3, ?4, ?5, 0, null)
@@ -800,7 +833,8 @@ pub fn insert(
         "run=? AND cid=? AND slot=?",
         params![run, cid as i64, slot],
     )?;
-    write_raw(db, run, cid, slot, ended_ns, records)
+    let end = piped::end_record(records);
+    write_raw(db, run, cid, slot, ended_ns, end, records)
 }
 
 /// The enclosing transaction has already released any previous links.
@@ -810,9 +844,9 @@ fn write_raw(
     cid: u64,
     slot: u8,
     ended_ns: u64,
+    end: Option<piped::EndMeta>,
     records: &[u8],
 ) -> io::Result<()> {
-    let end = piped::decode(records).end;
     db.prepare_cached(
         "insert or replace into output (run, cid, slot, bytes, ended_ns, crc, seen, kind, records)
          values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -825,8 +859,8 @@ fn write_raw(
         records.len() as i64,
         ended_ns as i64,
         crate::crc32c(records),
-        end.as_ref().map(|end| end.offset as i64),
-        end.as_ref().map(|end| end.kind as u8),
+        end.map(|end| end.offset as i64),
+        end.map(|end| end.kind as u8),
         records
     ])
     .map(|_| ())
@@ -899,6 +933,11 @@ mod tests {
             piped::Ends::read(&run).find(&run, 5, 0),
             Found::Piped(found)
         );
+        for alias in ["05-0.out", "5-00.out", "+5-0.out"] {
+            std::fs::write(run.join(alias), []).unwrap();
+        }
+        assert_eq!(packed(&run).unwrap().len(), 1);
+
         // Loose and packed both, as a packer cut short leaves them: the file is read.
         std::fs::write(piped::path(&run, 5, 0), records("loose")).expect("loose");
         assert_eq!(
@@ -906,6 +945,12 @@ mod tests {
             Found::Piped(piped::decode(&records("loose")))
         );
         assert_eq!(packed(&run).expect("packed"), []);
+
+        // An active run with many loose destinations uses direct probes.
+        for cid in 6..16 {
+            std::fs::write(piped::path(&run, cid, 0), []).unwrap();
+        }
+        assert_eq!(packed(&run).unwrap(), []);
         std::fs::remove_file(piped::path(&run, 5, 0)).expect("unlink");
         let listed = packed(&run).expect("packed");
         assert_eq!(listed.len(), 1);

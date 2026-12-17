@@ -12,11 +12,10 @@ use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 use tonic::transport::{Endpoint, Uri};
 use ttx_api::v1::ttxd_client::TtxdClient;
+use ttx_api::v1::{GetStorageRequest, ListRunsRequest, Run};
 use ttx_api::v1::{
-    CommitPrivateSegmentReply, CommitPrivateSegmentRequest, FinishPrivateRecordingRequest,
     ListTerminalsRequest, Process, QueueOwnedSpoolRequest, SetTrackingRequest, Terminal,
 };
-use ttx_api::v1::{GetStorageRequest, ListRunsRequest, Run};
 
 use crate::json;
 
@@ -670,28 +669,6 @@ pub(crate) fn hand_off_spool(spool: &File) {
     });
 }
 
-/// Ask the daemon to persist the producer's synced prefixes.
-pub(crate) fn commit_private_segment(
-    request: CommitPrivateSegmentRequest,
-    deadline: Duration,
-) -> anyhow::Result<CommitPrivateSegmentReply> {
-    daemon_call(Some(deadline), async |mut client| {
-        Ok(client.commit_private_segment(request).await?.into_inner())
-    })
-}
-
-/// Confirm completion after all synced data and index prefixes were acknowledged.
-pub(crate) fn finish_private_recording(id: ttx_id::Id, deadline: Duration) -> anyhow::Result<()> {
-    daemon_call(Some(deadline), async |mut client| {
-        client
-            .finish_private_recording(FinishPrivateRecordingRequest {
-                recording: id.to_bytes().into(),
-            })
-            .await?;
-        Ok(())
-    })
-}
-
 /// Run the whole Unix-socket call, optionally with a deadline.
 pub(crate) fn daemon_call<T>(
     deadline: Option<Duration>,
@@ -712,6 +689,19 @@ pub(crate) fn daemon_call<T>(
                 ok => ok,
             }
         })
+}
+
+/// Create a lazy-reconnecting tonic client for the daemon's Unix socket.
+/// Multiplexes concurrent RPCs over a single HTTP/2 connection and reconnects
+/// automatically across daemon restarts.
+pub fn connect_lazy() -> anyhow::Result<TtxdClient<tonic::transport::Channel>> {
+    let endpoint = Endpoint::try_from("http://ttxd")?;
+    let path = ttx_api::socket_path();
+    let channel = endpoint.connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+        let path = path.clone();
+        async move { UnixStream::connect(path).await.map(TokioIo::new) }
+    }));
+    Ok(TtxdClient::new(channel))
 }
 
 /// Connect to the daemon's Unix socket from an existing Tokio runtime.
@@ -754,25 +744,26 @@ pub async fn connect() -> anyhow::Result<TtxdClient<tonic::transport::Channel>> 
     Ok(TtxdClient::new(channel))
 }
 
-fn fetch() -> anyhow::Result<Vec<Terminal>> {
-    with_daemon(async |mut c| {
-        let reply = c
-            .list_terminals(ListTerminalsRequest::default())
-            .await
-            .context("list terminals")?;
-        Ok(reply.into_inner().terminals)
+/// Live terminals and open runs fetched concurrently on a single daemon connection.
+fn fetch_live() -> anyhow::Result<(Vec<Terminal>, Vec<Run>)> {
+    with_daemon(async |mut terminals_client| {
+        let mut runs_client = terminals_client.clone();
+        let terminals = async {
+            let reply = terminals_client
+                .list_terminals(ListTerminalsRequest::default())
+                .await
+                .context("list terminals")?;
+            Ok::<_, anyhow::Error>(reply.into_inner().terminals)
+        };
+        let runs = async {
+            match runs_client.list_runs(ListRunsRequest::default()).await {
+                Ok(reply) => Ok(reply.into_inner().runs),
+                Err(status) if status.code() == tonic::Code::Unimplemented => Ok(Vec::new()),
+                Err(status) => Err(anyhow::Error::from(status).context("list runs")),
+            }
+        };
+        tokio::try_join!(terminals, runs)
     })
-}
-
-/// The open runs whose launcher still runs; none from a daemon that cannot list them.
-fn fetch_runs() -> anyhow::Result<Vec<Run>> {
-    with_daemon(
-        async |mut c| match c.list_runs(ListRunsRequest::default()).await {
-            Ok(reply) => Ok(reply.into_inner().runs),
-            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(Vec::new()),
-            Err(status) => Err(anyhow::Error::from(status).context("list runs")),
-        },
-    )
 }
 
 /// A change of capture: `ttx capture untrack`, `track`, `pause`, `resume`, and
@@ -1248,6 +1239,7 @@ struct Pruning {
     removed: Vec<String>,
     summary: Option<ttx_api::v1::PruneSummary>,
     log: Option<(std::path::PathBuf, std::io::LineWriter<File>)>,
+    dry_out: Option<std::io::BufWriter<std::io::Stdout>>,
     progress: Option<std::time::Instant>,
 }
 
@@ -1269,6 +1261,7 @@ impl Pruning {
             removed: Vec::new(),
             summary: None,
             log: None,
+            dry_out: (!delete).then(|| std::io::BufWriter::new(std::io::stdout())),
             progress: std::io::stderr()
                 .is_terminal()
                 .then(std::time::Instant::now),
@@ -1330,8 +1323,11 @@ impl Pruning {
         if !self.delete {
             let (n, bytes) = self.kinds.entry(kind).or_default();
             (*n, *bytes) = (*n + 1, *bytes + r.bytes);
+            let out = self
+                .dry_out
+                .get_or_insert_with(|| std::io::BufWriter::new(std::io::stdout()));
             writeln!(
-                std::io::stdout(),
+                out,
                 "{:<KEY_WIDTH$} {:>11}  last write {last_write:>4} ago",
                 r.key,
                 mib(r.bytes),
@@ -1343,10 +1339,12 @@ impl Pruning {
             (*n, *bytes) = (*n + 1, *bytes + r.bytes);
             let own = r.key.rsplit('/').next().unwrap_or_default();
             self.copies += r.removed.iter().filter(|id| *id != own).count() as u64;
-            for id in &r.removed {
-                // The store has it gone: a local copy that will not go is said, not fatal.
-                if let Err(e) = bury_spool(id) {
-                    eprintln!("ttx: {id}: {e:#}");
+            if kind != "pipes" {
+                for id in &r.removed {
+                    // The store has it gone: a local copy that will not go is said, not fatal.
+                    if let Err(e) = bury_spool(id) {
+                        eprintln!("ttx: {id}: {e:#}");
+                    }
                 }
             }
             self.removed.extend(r.removed.iter().cloned());
@@ -1378,7 +1376,10 @@ impl Pruning {
         Ok(())
     }
 
-    fn finish(&self) -> anyhow::Result<()> {
+    fn finish(&mut self) -> anyhow::Result<()> {
+        if let Some(out) = &mut self.dry_out {
+            out.flush()?;
+        }
         if self.progress.is_some() && self.delete {
             eprint!("\r\x1b[2K");
         }
@@ -1468,7 +1469,7 @@ fn mib(bytes: u64) -> String {
 }
 
 pub fn list() -> anyhow::Result<()> {
-    let terminals = fetch()?;
+    let (terminals, runs) = fetch_live()?;
     let out = std::io::stdout();
     let mut out = out.lock();
     writeln!(
@@ -1504,7 +1505,6 @@ pub fn list() -> anyhow::Result<()> {
                 .map_or_else(|| "?".into(), |uid| format!("uid{uid}"))
         )?;
     }
-    let runs = fetch_runs()?;
     if runs.is_empty() {
         return Ok(());
     }
@@ -1538,8 +1538,7 @@ pub fn list() -> anyhow::Result<()> {
 /// `ttx list --json` (and with `--tree`): the terminals, their processes included, and the
 /// runs.
 pub fn list_json() -> anyhow::Result<()> {
-    let terminals = fetch()?;
-    let runs = fetch_runs()?;
+    let (terminals, runs) = fetch_live()?;
     crate::json::print("ttx.list/1", list_value(&terminals, &runs, now_unix_ns()))
 }
 
@@ -1595,7 +1594,7 @@ fn launcher(r: &Run) -> String {
 }
 
 pub fn tree() -> anyhow::Result<()> {
-    let terminals = fetch()?;
+    let (terminals, runs) = fetch_live()?;
     let out = std::io::stdout();
     let mut out = out.lock();
     for t in &terminals {
@@ -1632,7 +1631,7 @@ pub fn tree() -> anyhow::Result<()> {
         }
     }
     let now = now_unix_ns();
-    for r in fetch_runs()? {
+    for r in runs {
         print_run(&mut out, &r, now)?;
     }
     Ok(())
@@ -2103,6 +2102,7 @@ mod tests {
                 ..Default::default()
             }),
             log: None,
+            dry_out: None,
             progress: None,
         };
         assert_eq!(

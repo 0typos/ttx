@@ -191,6 +191,7 @@ pub struct Journal(Arc<Mutex<Option<Queue>>>);
 struct Queue {
     file: File,
     pending: Vec<Receipt>,
+    buf: Vec<u8>,
     /// A torn receipt could not be cut off: what follows would be read out of step, so
     /// nothing more is written until a checkpoint truncates the file.
     torn: bool,
@@ -243,16 +244,17 @@ impl Queue {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let mut bytes = Vec::with_capacity(self.pending.len() * RECORD);
+        self.buf.clear();
+        self.buf.reserve(self.pending.len() * RECORD);
         for receipt in &self.pending {
-            bytes.extend_from_slice(&receipt.encode());
+            self.buf.extend_from_slice(&receipt.encode());
         }
         let mut written = 0;
         let result = loop {
-            if written == bytes.len() {
+            if written == self.buf.len() {
                 break Ok(());
             }
-            match self.file.write(&bytes[written..]) {
+            match self.file.write(&self.buf[written..]) {
                 Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => written += n,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -320,6 +322,7 @@ impl Receipts {
         *queue = Some(Queue {
             file,
             pending: Vec::new(),
+            buf: Vec::new(),
             torn: false,
         });
         drop(queue);

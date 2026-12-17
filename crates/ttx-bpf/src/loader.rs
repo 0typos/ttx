@@ -814,10 +814,14 @@ impl Capture {
             let Some(ebpf) = self._ebpf.as_mut() else {
                 return Ok(());
             };
+            let mut btf = None;
             for name in WRITES {
                 if enable && !loaded(ebpf, name) {
-                    let btf = AyaBtf::from_sys_fs().map_err(LoadError::KernelBtf)?;
-                    reattach(ebpf, &btf, None, name, &self.spliced).inspect_err(|_| {
+                    let btf = match btf.as_ref() {
+                        Some(btf) => btf,
+                        None => btf.insert(AyaBtf::from_sys_fs().map_err(LoadError::KernelBtf)?),
+                    };
+                    reattach(ebpf, btf, None, name, &self.spliced).inspect_err(|_| {
                         if loaded(ebpf, name) {
                             let _ = unload(ebpf, name);
                         }

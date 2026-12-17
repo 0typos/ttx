@@ -46,7 +46,8 @@ const Transcript = (() => {
       else if (code >= 90 && code <= 97) pen.fg = named16[code - 82];
       else if (code >= 100 && code <= 107) pen.bg = named16[code - 92];
     }
-    return pen;
+    return pen.fg || pen.bg || pen.bold || pen.dim || pen.italic || pen.underline || pen.inverse || pen.strike
+      ? pen : null;
   }
 
   // Transcript rows do not wrap at the viewer's window edge. Ordinary rows
@@ -278,6 +279,33 @@ const Transcript = (() => {
     const source = raw.replace(/\r\n/g, "\n").replace(hidden, "");
     const colours = /\x1b\[([0-9:;]*)m/g;
     const bare = source.replace(colours, "");
+    if ((!styled || bare === source) && !/[^\x20-\x7e\t\n]/.test(bare)) {
+      const part = from || to !== Infinity ? bare.split("\n").slice(from, to).join("\n") : bare;
+      if (!part.includes("\t")) {
+        append(part.trimEnd(), null);
+        return;
+      }
+      const tabs = ["", " ", "  ", "   ", "    ", "     ", "      ", "       ", "        "];
+      let out = "", pos = 0, col = 0, budget = 8 << 20;
+      for (let i = 0; i < part.length; i++) {
+        const ch = part.charCodeAt(i);
+        if (ch === 10) {
+          col = 0;
+        } else if (ch === 9) {
+          if (i > pos) out += part.slice(pos, i);
+          const spaces = 8 - (col & 7);
+          if ((budget -= spaces) < 0) throw limit;
+          out += tabs[spaces];
+          col += spaces;
+          pos = i + 1;
+        } else {
+          col++;
+        }
+      }
+      if (pos < part.length) out += part.slice(pos);
+      append(out.trimEnd(), null);
+      return;
+    }
     if (!special.test(bare)) {
       if (!styled || bare === source) {
         const part = from || to !== Infinity ? bare.split("\n").slice(from, to).join("\n") : bare;
@@ -285,23 +313,53 @@ const Transcript = (() => {
         return;
       }
 
-      // A coloured log with no cursor movement needs neither rows nor cells.
-      if (!from && to === Infinity) {
-        let left = bare.trimEnd().length, start = 0, pen = null, count = 0;
-        for (const match of source.matchAll(colours)) {
-          if (!left) return;
-          const n = Math.min(match.index - start, left);
-          if (n) {
-            if (++count > MAX_RUNS) throw limit;
-            append(source.slice(start, start + n), pen);
-            left -= n;
+      // A coloured log with no cursor movement needs neither rows nor cells, even for a line slice.
+      if (to <= from) return;
+      let pen = null;
+      let segment = source;
+      if (from || to !== Infinity) {
+        let line = 0, lineStart = 0;
+        if (from > 0) {
+          let pos = -1;
+          while (line < from) {
+            pos = source.indexOf("\n", pos + 1);
+            if (pos === -1) return;
+            line++;
           }
-          if (match[1].length < 256) pen = rendition(pen ?? {}, match[1]);
-          start = match.index + match[0].length;
+          lineStart = pos + 1;
         }
-        if (left) append(source.slice(start, start + left), pen);
-        return;
+        let lineEnd = source.length;
+        if (to !== Infinity) {
+          let pos = lineStart - 1;
+          while (line < to) {
+            pos = source.indexOf("\n", pos + 1);
+            if (pos === -1) break;
+            line++;
+          }
+          if (pos !== -1) lineEnd = pos;
+        }
+        if (lineStart > 0) {
+          for (const match of source.slice(0, lineStart).matchAll(colours)) {
+            if (match[1].length < 256) pen = rendition(pen ?? {}, match[1]);
+          }
+        }
+        segment = source.slice(lineStart, lineEnd);
       }
+      const segmentBare = segment === source ? bare : segment.replace(colours, "");
+      let left = segmentBare.trimEnd().length, start = 0, count = 0;
+      for (const match of segment.matchAll(colours)) {
+        if (!left) return;
+        const n = Math.min(match.index - start, left);
+        if (n) {
+          if (++count > MAX_RUNS) throw limit;
+          append(segment.slice(start, start + n), pen);
+          left -= n;
+        }
+        if (match[1].length < 256) pen = rendition(pen ?? {}, match[1]);
+        start = match.index + match[0].length;
+      }
+      if (left) append(segment.slice(start, start + left), pen);
+      return;
     }
     const lines = layout(styled ? source : bare, styled);
     const runs = [];
@@ -407,7 +465,20 @@ const Transcript = (() => {
   function unicodePage(raw, start = 0) {
     const rows = [];
     let next = start;
-    for (const { segment } of graphemes.segment(raw.slice(start))) {
+    // Only a cluster beginning in the first 8192 code units can be shown.
+    // Grow the lookahead for a long cluster, without scanning the entire log
+    // for an ASCII break on every page of a non-Latin transcript.
+    let window = 16384, segments;
+    for (;;) {
+      let end = start + window;
+      if (/[\uD800-\uDBFF]/.test(raw.charAt(end - 1))) end++;
+      segments = graphemes.segment(raw.slice(start, end));
+      if (end >= raw.length) break;
+      const last = segments.containing(8191);
+      if (last.index + last.segment.length < end - start) break;
+      window *= 2;
+    }
+    for (const { segment } of segments) {
       if (rows.length >= 256 || next - start >= 8192) break;
       const chars = [...clipCodes(segment, 64)];
       const name = segment === "\r\n" ? "CR LF" : labels.get(segment.codePointAt(0));

@@ -2009,6 +2009,7 @@ name = "ttx-model"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "memchr",
  "ttx-id",
 ]
 

@@ -300,6 +300,11 @@ fn by_hand_or_root(uid: u32, peer: &PeerPin, what: &str) -> Result<String, Statu
 /// of that uid running the configured `ttx` that answers as a proxy, checked
 /// as a grant's proxy is before and after it is asked.
 fn live_sessions(owner: Option<u32>, binary: &Path) -> Vec<(Proxy, u32, Session)> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(bin_meta) = std::fs::metadata(binary) else {
+        return Vec::new();
+    };
+    let bin_id = (bin_meta.dev(), bin_meta.ino());
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -312,6 +317,15 @@ fn live_sessions(owner: Option<u32>, binary: &Path) -> Vec<(Proxy, u32, Session)
         else {
             continue;
         };
+
+        // Skip unrelated processes before reading status and start time.
+        // Recheck the configured proxy on both sides of the session query.
+        let Ok(exe_meta) = std::fs::metadata(format!("/proc/{pid}/exe")) else {
+            continue;
+        };
+        if (exe_meta.dev(), exe_meta.ino()) != bin_id {
+            continue;
+        }
         let (Some(uid), Some(start)) = (crate::live::uid_of(pid), crate::live::start_ticks(pid))
         else {
             continue;

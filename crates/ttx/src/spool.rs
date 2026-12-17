@@ -208,6 +208,12 @@ impl Outbox {
     /// Run disk and network work on separate threads so a delayed daemon cannot stall the writer.
     fn upload(&self, id: Id) -> anyhow::Result<()> {
         let mut bound = false;
+        // Reuse one Tokio runtime and one lazy-reconnecting HTTP/2 Unix socket channel
+        // across all uploads instead of building a fresh runtime + handshake every 50ms.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut client = rt.block_on(async { client::connect_lazy() })?;
         loop {
             let mut pending = self.pending();
             let request = loop {
@@ -230,12 +236,31 @@ impl Outbox {
             };
             drop(pending);
             let began = std::time::Instant::now();
-            let result = if let Some(request) = request {
-                client::commit_private_segment(request.clone(), RETRY)
-                    .map(|reply| Some((request, reply)))
-            } else {
-                client::finish_private_recording(id, RETRY).map(|()| None)
-            };
+            let result: anyhow::Result<
+                Option<(
+                    CommitPrivateSegmentRequest,
+                    ttx_api::v1::CommitPrivateSegmentReply,
+                )>,
+            > = rt.block_on(async {
+                if let Some(request) = request {
+                    let req = request.clone();
+                    let reply = tokio::time::timeout(RETRY, client.commit_private_segment(req))
+                        .await??
+                        .into_inner();
+                    Ok(Some((request, reply)))
+                } else {
+                    tokio::time::timeout(
+                        RETRY,
+                        client.finish_private_recording(
+                            ttx_api::v1::FinishPrivateRecordingRequest {
+                                recording: id.to_bytes().into(),
+                            },
+                        ),
+                    )
+                    .await??;
+                    Ok(None)
+                }
+            });
             match result {
                 Ok(None) => return Ok(()),
                 Ok(Some((request, reply))) => {

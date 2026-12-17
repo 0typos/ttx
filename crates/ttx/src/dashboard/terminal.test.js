@@ -128,6 +128,17 @@ test("control pictures and Unicode expose the decoded stream without normalizati
   assert.equal(unicodePage(log, page.next).rows[0].codes, "U+00E9");
 });
 
+test("Unicode pages preserve a cluster spanning the lookahead and resume on non-Latin text", () => {
+  const cluster = "e" + "\u0301".repeat(16382) + "\u{E0100}";
+  const log = cluster + "界".repeat(20000);
+  const page = unicodePage(log);
+  assert.equal(page.next, cluster.length);
+  assert.equal(page.rows.length, 1);
+  const next = unicodePage(log, page.next);
+  assert.equal(next.next, page.next + 256);
+  assert.ok(next.rows.every(row => row.codes === "U+754C"));
+});
+
 test("head and tail boundaries do not manufacture a partial grapheme", () => {
   for (const glyph of ["👩‍💻", "👩🏾", "e\u0301", "🇯🇵", "\r\n"]) {
     for (let i = 1; i < glyph.length; i++) {

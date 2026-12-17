@@ -268,12 +268,11 @@ impl Control {
         if watchers.is_empty() {
             return;
         }
-        let mut frame = Vec::with_capacity(bytes.len().min(ttx_api::proxy::LIVE_BLOCK) + 4);
         for data in bytes.chunks(ttx_api::proxy::LIVE_BLOCK) {
-            frame.clear();
-            frame.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            frame.extend_from_slice(data);
-            watchers.retain_mut(|s| s.write(&frame).is_ok_and(|n| n == frame.len()));
+            let header = (data.len() as u32).to_le_bytes();
+            let bufs = [std::io::IoSlice::new(&header), std::io::IoSlice::new(data)];
+            let want = header.len() + data.len();
+            watchers.retain_mut(|s| s.write_vectored(&bufs).is_ok_and(|n| n == want));
         }
     }
 

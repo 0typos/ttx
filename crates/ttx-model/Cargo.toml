@@ -8,4 +8,5 @@ rust-version.workspace = true
 
 [dependencies]
 blake3 = "1"
+memchr = "2"
 ttx-id = { path = "../ttx-id" }

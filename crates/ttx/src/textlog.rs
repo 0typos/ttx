@@ -79,6 +79,11 @@ impl TextLog {
     /// Open the log in `dir` (created on the first record), reading what is
     /// there.
     pub fn open(dir: &Path, terminal: &str) -> anyhow::Result<TextLog> {
+        Self::scan(dir, Some(terminal))
+    }
+
+    /// Verification validates every frame but need not retain its decoded history.
+    fn scan(dir: &Path, terminal: Option<&str>) -> anyhow::Result<TextLog> {
         let mut log = TextLog {
             dir: dir.to_owned(),
             w: None,
@@ -108,23 +113,32 @@ impl TextLog {
             Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(e.into()),
         };
-        let mut segs = Vec::new();
+        let mut dir_entries = Vec::new();
+        let mut names = HashSet::new();
         for entry in entries {
             let entry = entry?;
+            names.insert(entry.file_name());
+            dir_entries.push(entry);
+        }
+        let has_sibling = |path: &Path, ext: &str| {
+            path.with_extension(ext)
+                .file_name()
+                .is_some_and(|n| names.contains(n))
+        };
+        let mut segs = Vec::new();
+        for entry in dir_entries {
             let path = entry.path();
             // Before length records, a synced index header is the remaining
             // evidence of a missing segment. Retention leaves an explicit marker.
             if previous.is_empty()
                 && path.extension().is_some_and(|e| e == "idx")
                 && entry.metadata()?.len() > 0
-                && !path.with_extension("seg").try_exists()?
-                && !path.with_extension("expired").try_exists()?
+                && !has_sibling(&path, "seg")
+                && !has_sibling(&path, "expired")
             {
                 anyhow::bail!("missing derived segment for {}", path.display());
             }
-            if path.extension().is_some_and(|e| e == "seg")
-                && !ttx_log::tombstone::expired_marker(&path).try_exists()?
-            {
+            if path.extension().is_some_and(|e| e == "seg") && !has_sibling(&path, "expired") {
                 anyhow::ensure!(
                     entry.file_type()?.is_file(),
                     "invalid text segment {}",
@@ -134,6 +148,7 @@ impl TextLog {
             }
         }
         segs.sort();
+        let mut payload = Vec::new();
         for seg in segs {
             let at = || format!("read derived text {}", seg.display());
             let mut reader = match Reader::open(&seg) {
@@ -148,9 +163,10 @@ impl TextLog {
                 result => result.with_context(at)?,
             };
             let id = reader.stream().to_string();
-            for payload in reader.by_ref() {
+            while let Some(read) = reader.next_into(&mut payload) {
                 // An unfinished append is safe only beyond the synced boundary checked below.
-                let payload = match payload {
+                match read {
+                    Ok(()) => {}
                     Err(ReadError::Truncated { .. })
                         if previous.contains_key(&id)
                             || fs::metadata(seg.with_extension("idx"))
@@ -158,9 +174,10 @@ impl TextLog {
                     {
                         break;
                     }
-                    other => other.with_context(at)?,
-                };
+                    Err(other) => return Err(other).with_context(at),
+                }
                 let frame = ttx_frame::decode(&payload).with_context(at)?;
+                let Some(terminal) = terminal else { continue };
                 match frame.body {
                     Some(Body::Chunk(c)) => {
                         let seen = seen_of(terminal, &c);
@@ -199,7 +216,8 @@ impl TextLog {
         }
         for (id, end) in &previous {
             let id = Id::parse_canonical(id).context("invalid confirmed segment id")?;
-            if !dir.join(format!("{id}.expired")).try_exists()? {
+            let expired_name = std::ffi::OsString::from(format!("{id}.expired"));
+            if !names.contains(&expired_name) {
                 anyhow::ensure!(
                     log.confirmed.get(&id.to_string()).is_some_and(|n| n >= end),
                     "missing or shortened derived segment {id}, expected {end} bytes"
@@ -211,8 +229,8 @@ impl TextLog {
     }
 
     /// Re-read before relying on archived frames, keeping this writer's feed position.
-    pub fn verify(&self, terminal: &str) -> anyhow::Result<()> {
-        let disk = Self::open(&self.dir, terminal)?;
+    pub fn verify(&self) -> anyhow::Result<()> {
+        let disk = Self::scan(&self.dir, None)?;
         anyhow::ensure!(
             disk.confirmed == self.confirmed,
             "derived archive changed during capture"

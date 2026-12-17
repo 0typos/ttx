@@ -805,6 +805,7 @@ fn command_start(dir: &Path, cid: u64) -> Option<([u8; 16], u64)> {
         .filter(|p| p.extension().is_some_and(|x| x == "seg"))
         .collect();
     segments.sort();
+    let mut payload = Vec::new();
     for segment in segments {
         let (Some(id), Ok(mut reader)) = (ttx_log::segment_id(&segment), Reader::open(&segment))
         else {
@@ -812,7 +813,7 @@ fn command_start(dir: &Path, cid: u64) -> Option<([u8; 16], u64)> {
         };
         loop {
             let at = reader.offset();
-            let Some(Ok(payload)) = reader.next() else {
+            let Some(Ok(())) = reader.next_into(&mut payload) else {
                 break;
             };
             if let Ok(ttx_frame::v1::Frame {
@@ -1036,6 +1037,28 @@ mod tests {
         fs::create_dir_all(&d).expect("mkdir");
         fs::write(d.join("a.seg"), b"screen").expect("write");
         id
+    }
+
+    #[test]
+    fn replacing_a_segment_at_the_same_size_invalidates_cached_owners() {
+        let data = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let id = Id::now().to_string();
+        owned_by(data.path(), &[(&id, &[1000], 7, "boot")]);
+        owned_by(other.path(), &[(&id, &[1001], 7, "boot")]);
+        let path = host_segments(data.path()).unwrap().pop().unwrap();
+        let replacement = host_segments(other.path()).unwrap().pop().unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            fs::metadata(&replacement).unwrap().len()
+        );
+        let first = crate::server::try_owners_cached(data.path()).unwrap();
+        assert_eq!(first[&id][0].uids, [1000]);
+        fs::rename(replacement, path).unwrap();
+        let second = crate::server::try_owners_cached(data.path()).unwrap();
+        assert_eq!(second[&id].len(), 1);
+        assert_eq!(second[&id][0].uids, [1001]);
+        assert_eq!(first[&id][0].uids, [1000]);
     }
 
     #[test]

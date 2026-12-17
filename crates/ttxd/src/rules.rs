@@ -249,19 +249,26 @@ impl Rules {
     /// Resolve each path again. Returns whether a path names another file than before, and a
     /// line for each path that names none or names a script.
     pub fn resolve(&mut self) -> (bool, Warnings) {
+        if self.files.is_empty() {
+            return (false, Vec::new());
+        }
         let (mut changed, mut warnings) = (false, Vec::new());
         let mounts = mount_devices();
+        let mut current: Vec<Option<FileKey>> = Vec::with_capacity(self.files.len());
         for (path, keys, not) in &mut self.files {
             *not = None;
             match file(path, &mounts) {
-                Ok(key) if !keys.contains(&key) => {
-                    keys.push(key);
-                    changed = true;
+                Ok(key) => {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                        changed = true;
+                    }
+                    current.push(Some(key));
                 }
-                Ok(_) => {}
                 Err(why) => {
                     warnings.push(format!("rule program {}: {why}", path.display()));
                     *not = Some(why);
+                    current.push(None);
                 }
             }
         }
@@ -269,8 +276,7 @@ impl Rules {
         // may be another file's.
         if self.files.iter().any(|(_, keys, _)| keys.len() > 1) {
             let running = running_files(&mounts);
-            for (path, keys, _) in &mut self.files {
-                let now = file(path, &mounts).ok();
+            for ((_, keys, _), now) in self.files.iter_mut().zip(current) {
                 let before = keys.len();
                 keys.retain(|k| Some(*k) == now || running.contains(&(k.dev, k.ino)));
                 changed |= keys.len() != before;

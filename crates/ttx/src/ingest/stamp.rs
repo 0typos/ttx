@@ -2,12 +2,19 @@
 //! representation so an older indexer sees an unfamiliar, stale stamp.
 //! Older prune readers require a plain "rules " prefix and skip it.
 
+use std::cell::RefCell;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use zstd::bulk::{Compressor, Decompressor};
 
 const TAG: &str = "run-zstd1:";
 const MAX: usize = 64 * 1024;
+
+thread_local! {
+    static ENCODER: RefCell<Option<Compressor<'static>>> = const { RefCell::new(None) };
+    static DECODER: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
+}
 
 /// Compress only complete runs whose inputs are still available to an older
 /// indexer. A failed or unprofitable compression leaves the plain stamp intact.
@@ -18,9 +25,18 @@ pub(crate) fn pack(source: &str) -> Option<String> {
     {
         return None;
     }
-    let mut encoder = Compressor::new(1).ok()?;
-    encoder.include_checksum(true).ok()?;
-    let compressed = encoder.compress(source.as_bytes()).ok()?;
+    let compressed = ENCODER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let encoder = match slot.as_mut() {
+            Some(encoder) => encoder,
+            None => {
+                let mut encoder = Compressor::new(1).ok()?;
+                encoder.include_checksum(true).ok()?;
+                slot.insert(encoder)
+            }
+        };
+        encoder.compress(source.as_bytes()).ok()
+    })?;
     let packed = format!("{TAG}{}", STANDARD.encode(compressed));
     (packed.len() < source.len()).then_some(packed)
 }
@@ -38,9 +54,19 @@ fn unpack(source: &str) -> Option<String> {
         return None;
     }
     let bytes = STANDARD.decode(encoded).ok()?;
-    let mut decoder = Decompressor::new().ok()?;
-    decoder.window_log_max(16).ok()?;
-    let mut stamp = String::from_utf8(decoder.decompress(&bytes, MAX).ok()?).ok()?;
+    let raw = DECODER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let decoder = match slot.as_mut() {
+            Some(decoder) => decoder,
+            None => {
+                let mut decoder = Decompressor::new().ok()?;
+                decoder.window_log_max(16).ok()?;
+                slot.insert(decoder)
+            }
+        };
+        decoder.decompress(&bytes, MAX).ok()
+    })?;
+    let mut stamp = String::from_utf8(raw).ok()?;
     if !stamp.starts_with("rules ") {
         return None;
     }

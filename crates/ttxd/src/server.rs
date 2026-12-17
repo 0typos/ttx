@@ -300,10 +300,20 @@ impl Drop for UserSlot {
 /// the last look stopped: a scan of them all on every search or listing would be unbounded
 /// work any uid could ask for.
 #[derive(Default)]
+struct OwnerSegment {
+    stopped: u64,
+    /// Device, inode and physical size at the last successful read.
+    stamp: Option<(u64, u64, u64)>,
+    logical_len: u64,
+    records: Vec<crate::delete::OwnerRecord>,
+}
+
+#[derive(Default)]
 struct OwnersCache {
-    /// Per host segment: where reading stopped, and the records found before there.
-    read: HashMap<PathBuf, (u64, Vec<crate::delete::OwnerRecord>)>,
+    read: HashMap<PathBuf, OwnerSegment>,
     merged: Arc<crate::delete::Owners>,
+    // Invalidation must survive an error partway through the directory walk.
+    merged_dirty: bool,
 }
 
 static OWNERS: LazyLock<Mutex<OwnersCache>> = LazyLock::new(Default::default);
@@ -315,30 +325,46 @@ fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
 
 /// Destructive operations must distinguish missing evidence from a failed scan.
 pub(crate) fn try_owners_cached(data: &Path) -> io::Result<Arc<crate::delete::Owners>> {
+    use std::os::unix::fs::MetadataExt;
     // Held across the walk: sizes read before another caller advanced the cache would
     // pass for shrunken segments and have them read again from the start.
     let mut cache = OWNERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let segs = crate::delete::host_segments(data)?
-        .into_iter()
-        .map(|path| ttx_log::logical_len(&path).map(|len| (path, len)))
-        .collect::<io::Result<Vec<_>>>()?;
+    let paths = crate::delete::host_segments(data)?;
     let before = cache.read.len();
     cache
         .read
-        .retain(|path, _| segs.binary_search_by(|(seg, _)| seg.cmp(path)).is_ok());
-    let mut changed = cache.read.len() != before;
+        .retain(|path, _| paths.binary_search(path).is_ok());
+    if cache.read.len() != before {
+        cache.merged_dirty = true;
+    }
     let mut pending = Vec::new();
-    for (path, len) in &segs {
-        let (stopped, records) = cache.read.entry(path.clone()).or_default();
-        // A segment shorter than it was read is another file by that name.
-        if *len < *stopped {
-            (*stopped, changed) = (0, true);
-            records.clear();
+    for path in &paths {
+        let meta = std::fs::metadata(path)?;
+        let file_id = (meta.dev(), meta.ino(), meta.len());
+        let segment = cache.read.entry(path.clone()).or_default();
+        if segment.stamp == Some(file_id) && segment.stopped >= segment.logical_len {
+            continue;
         }
-        if *stopped < *len {
-            pending.push((path, *stopped, None));
+        let len = ttx_log::logical_len(path)?;
+        let replaced = segment
+            .stamp
+            .is_some_and(|(dev, ino, _)| (dev, ino) != (file_id.0, file_id.1));
+        let reset = replaced || len < segment.stopped;
+        if reset {
+            *segment = OwnerSegment::default();
+        }
+
+        // Keep an unfinished frame eligible for retry even at the same physical size.
+        if segment.stopped < len {
+            pending.push((path, segment.stopped, (file_id, len), None));
+        } else {
+            segment.stamp = Some(file_id);
+            segment.logical_len = len;
+        }
+        if reset {
+            cache.merged_dirty = true;
         }
     }
 
@@ -353,7 +379,7 @@ pub(crate) fn try_owners_cached(data: &Path) -> io::Result<Arc<crate::delete::Ow
         let queue = Mutex::new(pending.iter_mut());
         let read = || loop {
             let next = queue.lock().expect("owner scan queue").next();
-            let Some((path, offset, result)) = next else {
+            let Some((path, offset, _, result)) = next else {
                 break;
             };
             *result = crate::delete::owners_from(path, *offset).ok();
@@ -376,7 +402,10 @@ pub(crate) fn try_owners_cached(data: &Path) -> io::Result<Arc<crate::delete::Ow
     // Retry failed parallel opens with no other readers competing for file
     // descriptors. Cache successful reads but never serve a partial merge.
     let mut failure = None;
-    for (path, offset, result) in pending {
+    let mut appended = Vec::new();
+    let rebuild =
+        cache.merged_dirty || pending.iter().any(|(path, ..)| Some(*path) != paths.last());
+    for (path, offset, (file_id, len), result) in pending {
         let (more, at) = match result {
             Some(read) => read,
             None => match crate::delete::owners_from(path, offset) {
@@ -389,19 +418,31 @@ pub(crate) fn try_owners_cached(data: &Path) -> io::Result<Arc<crate::delete::Ow
                 }
             },
         };
-        let (stopped, records) = cache.read.get_mut(path).expect("queued host segment");
-        changed |= !more.is_empty();
-        records.extend(more);
-        *stopped = at;
+        let segment = cache.read.get_mut(path).expect("queued host segment");
+        if !more.is_empty() {
+            if !rebuild {
+                appended.extend(more.iter().cloned());
+            }
+            segment.records.extend(more);
+        }
+        segment.stopped = at;
+        segment.logical_len = len;
+        segment.stamp = Some(file_id);
     }
-    if changed {
+    if rebuild {
         let mut merged = crate::delete::Owners::default();
-        for (path, _) in &segs {
-            for (id, owner) in &cache.read[path].1 {
+        for path in &paths {
+            for (id, owner) in &cache.read[path].records {
                 merged.entry(id.clone()).or_default().push(owner.clone());
             }
         }
         cache.merged = Arc::new(merged);
+        cache.merged_dirty = false;
+    } else if !appended.is_empty() {
+        let merged = Arc::make_mut(&mut cache.merged);
+        for (id, owner) in appended {
+            merged.entry(id).or_default().push(owner);
+        }
     }
     failure.map_or_else(|| Ok(Arc::clone(&cache.merged)), Err)
 }
@@ -4455,20 +4496,28 @@ fn indexed_as_is(dir: &Path, source: &str) -> bool {
     else {
         return false;
     };
-    let names = |named: String| {
-        source.match_indices(&named).any(|(at, _)| {
-            source[..at].ends_with([',', ' ', '"', '['])
-                && !source[at + named.len()..].starts_with(|c: char| c.is_ascii_digit())
-        })
-    };
+    let tokens: HashSet<&str> = source
+        .split([',', ' ', '"', '[', ']'])
+        .filter(|tok| tok.contains(':'))
+        .collect();
+    let is_run = dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "runs");
     // What its pack holds of it counts as the files it was.
-    let Ok(packed) = ttx_log::packs::packed(dir) else {
-        return false;
+    let packed = if is_run {
+        match ttx_log::packs::packed(dir) {
+            Ok(packed) => packed,
+            Err(_) => return false,
+        }
+    } else {
+        Vec::new()
     };
     packed
         .iter()
         .filter(|output| !output.expired)
-        .all(|output| names(format!("{}:{}", output.name(), output.bytes)))
+        .all(|output| tokens.contains(format!("{}:{}", output.name(), output.bytes).as_str()))
         && entries.iter().all(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !(name.ends_with(".seg") || name.ends_with(".out")) {
@@ -4488,7 +4537,7 @@ fn indexed_as_is(dir: &Path, source: &str) -> bool {
                     return name.ends_with(".out") && e.kind() == std::io::ErrorKind::NotFound;
                 }
             };
-            names(format!("{name}:{len}"))
+            tokens.contains(format!("{name}:{len}").as_str())
         })
 }
 

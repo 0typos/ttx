@@ -198,6 +198,39 @@ pub fn decode(bytes: &[u8]) -> Piped {
     piped
 }
 
+/// End record metadata parsed without copying record payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndMeta {
+    pub ts_unix_ns: u64,
+    pub offset: u64,
+    pub kind: Kind,
+}
+
+/// Extract the end record metadata of `bytes` by walking record headers without
+/// allocating or copying payload bytes. Matches `decode(bytes).end` exactly.
+pub fn end_record(bytes: &[u8]) -> Option<EndMeta> {
+    let mut rest = bytes;
+    while rest.len() >= HEADER {
+        let word = |at: usize| u64::from_le_bytes(rest[at..at + 8].try_into().expect("8 bytes"));
+        let len = u32::from_le_bytes(rest[16..20].try_into().expect("4 bytes")) as usize;
+        let kind = Kind::from_u8(rest[20])?;
+        if rest.len() < HEADER + len {
+            return None;
+        }
+        let ts_unix_ns = word(0);
+        let offset = word(8);
+        rest = &rest[HEADER + len..];
+        if kind.ends() {
+            return rest.is_empty().then_some(EndMeta {
+                ts_unix_ns,
+                offset,
+                kind,
+            });
+        }
+    }
+    None
+}
+
 /// Whether a destination's file has its end, read from its last record alone (which
 /// carries no bytes): finished, it changes no more.
 pub fn finished(path: &Path) -> bool {
@@ -243,13 +276,41 @@ pub fn find(run: &Path, cid: u64, slot: u8) -> Found {
     Ends::read(run).find(run, cid, slot)
 }
 
-/// A destination's own file, or its expiry marker.
-fn find_file(run: &Path, cid: u64, slot: u8) -> Found {
+/// A destination's own file (only if finished when `only_finished`), or its expiry marker.
+fn find_file(run: &Path, cid: u64, slot: u8, only_finished: bool) -> Found {
+    use std::io::{Read, Seek, SeekFrom};
     let file = path(run, cid, slot);
-    match read(&file) {
-        Ok(piped) => Found::Piped(piped),
-        Err(_) if crate::tombstone::expired_marker(&file).exists() => Found::Expired,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Found::None,
+    let mut handle = match fs::File::open(&file) {
+        Ok(handle) => handle,
+        Err(_) if crate::tombstone::expired_marker(&file).exists() => return Found::Expired,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Found::None,
+        Err(_) => return Found::Unreadable,
+    };
+    let meta = match handle.metadata() {
+        Ok(meta) if meta.is_file() => meta,
+        _ => return Found::Unreadable,
+    };
+    let len = meta.len();
+    if only_finished {
+        if len < HEADER as u64 {
+            return Found::Piped(Piped::default());
+        }
+        let mut last = [0u8; HEADER];
+        if handle.seek(SeekFrom::Start(len - HEADER as u64)).is_err()
+            || handle.read_exact(&mut last).is_err()
+        {
+            return Found::Unreadable;
+        }
+        if !(last[16..20] == [0; 4] && Kind::from_u8(last[20]).is_some_and(Kind::ends)) {
+            return Found::Piped(Piped::default());
+        }
+        if handle.seek(SeekFrom::Start(0)).is_err() {
+            return Found::Unreadable;
+        }
+    }
+    let mut bytes = Vec::new();
+    match handle.read_to_end(&mut bytes) {
+        Ok(_) => Found::Piped(decode(&bytes)),
         Err(_) => Found::Unreadable,
     }
 }
@@ -268,8 +329,8 @@ pub struct Ends {
     /// The run's commands whose output was removed on purpose, as the ledger had them.
     removed: HashSet<u64>,
     /// The run's pack, where its ended destinations go from their files; or that it has
-    /// one that could not be opened.
-    pack: Option<io::Result<crate::packs::Pack>>,
+    /// one that could not be opened. Cached on first open if a pack appears mid-pass.
+    pack: std::cell::RefCell<Option<io::Result<crate::packs::Pack>>>,
 }
 
 impl Ends {
@@ -298,7 +359,7 @@ impl Ends {
             unreadable,
             ends,
             removed: crate::removals::removed_commands(run).into_keys().collect(),
-            pack: crate::packs::Pack::open(run).transpose(),
+            pack: std::cell::RefCell::new(crate::packs::Pack::open(run).transpose()),
         }
     }
 
@@ -329,22 +390,38 @@ impl Ends {
 
     /// Find a command's destination in the run these ends were read from, as [`find`] does.
     pub fn find(&self, run: &Path, cid: u64, slot: u8) -> Found {
+        self.find_inner(run, cid, slot, false)
+    }
+
+    /// Like [`find`](Self::find), but avoids reading and decoding an unfinished loose `.out`
+    /// file (returning `Found::Piped(Piped::default())` with `end: None` in O(1) via trailer check).
+    pub fn find_finished(&self, run: &Path, cid: u64, slot: u8) -> Found {
+        self.find_inner(run, cid, slot, true)
+    }
+
+    fn find_inner(&self, run: &Path, cid: u64, slot: u8, only_finished: bool) -> Found {
         if self.removed.contains(&cid) {
             return Found::Removed;
         }
         // The file first: a packer cut short leaves both, and they hold the same.
-        let packed = |found| match (found, &self.pack) {
-            (Found::None, Some(Ok(pack))) => pack.find(cid, slot),
-            (Found::None, Some(Err(_))) => Found::Unreadable,
-            // No pack when these ends were read: one made since may have taken the file.
-            (Found::None, None) => match crate::packs::Pack::open(run) {
-                Ok(Some(pack)) => pack.find(cid, slot),
-                Ok(None) => Found::None,
-                Err(_) => Found::Unreadable,
-            },
-            (found, _) => found,
+        let found = find_file(run, cid, slot, only_finished);
+        let found = match found {
+            Found::None => {
+                let mut pack_slot = self.pack.borrow_mut();
+                if pack_slot.is_none()
+                    && let Some(opened) = crate::packs::Pack::open(run).transpose()
+                {
+                    *pack_slot = Some(opened);
+                }
+                match pack_slot.as_ref() {
+                    Some(Ok(pack)) => pack.find(cid, slot),
+                    Some(Err(_)) => Found::Unreadable,
+                    None => Found::None,
+                }
+            }
+            other => other,
         };
-        match packed(find_file(run, cid, slot)) {
+        match found {
             Found::None if self.unreadable => Found::Unreadable,
             Found::None => self.found(cid, slot),
             found => found,

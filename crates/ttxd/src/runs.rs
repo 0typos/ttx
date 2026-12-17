@@ -145,9 +145,10 @@ impl Commands {
     }
 
     fn remove(&mut self, tgid: u32) -> Option<(Key, Id)> {
-        self.shared().remove(&tgid);
+        let removed = self.of.remove(&tgid)?;
         self.starts.remove(&tgid);
-        self.of.remove(&tgid)
+        self.shared().remove(&tgid);
+        Some(removed)
     }
 
     fn clear(&mut self) {
@@ -528,12 +529,12 @@ impl Runs {
                 .exited(process.tgid);
         }
         if let Some((key, id)) = self.commands.remove(process.tgid)
-            && !tombstone::is_tombstoned(&self.dir(key.0, id))
             && let Some(run) = self
                 .draining
                 .get_mut(&id)
                 .map(|(_, run)| run)
                 .or_else(|| self.open.get_mut(&key).filter(|run| run.id == id))
+            && !tombstone::is_tombstoned(&run.dir)
         {
             append(
                 run,
@@ -551,14 +552,16 @@ impl Runs {
         // An exit names no start: any open run this pid launched is its own. A reused
         // number's run would only be sealed early, and its launcher's next command opens
         // another.
-        let launched: Vec<Key> = self
-            .open
-            .keys()
-            .filter(|key| key.1 != 0 && key.1 == process.tgid)
-            .copied()
-            .collect();
-        for key in launched {
-            self.seal(key)?;
+        if !self.open.is_empty() {
+            let launched: Vec<Key> = self
+                .open
+                .keys()
+                .filter(|key| key.1 != 0 && key.1 == process.tgid)
+                .copied()
+                .collect();
+            for key in launched {
+                self.seal(key)?;
+            }
         }
         Ok(frames)
     }
@@ -576,13 +579,16 @@ impl Runs {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .exited(tgid);
         }
-        let launched: Vec<Key> = self
-            .open
-            .keys()
-            .filter(|key| key.1 != 0 && key.1 == tgid)
-            .copied()
-            .collect();
-        launched.into_iter().try_for_each(|key| self.seal(key))
+        if !self.open.is_empty() {
+            let launched: Vec<Key> = self
+                .open
+                .keys()
+                .filter(|key| key.1 != 0 && key.1 == tgid)
+                .copied()
+                .collect();
+            launched.into_iter().try_for_each(|key| self.seal(key))?;
+        }
+        Ok(())
     }
 
     /// Process events were lost. Nothing is written here (the disk may be why): the runs

@@ -25,7 +25,7 @@
 * { box-sizing: border-box; }
 /* Scrollbars are thin and the colour of a border until the pane is pointed at or holds the keyboard. */
 * { scrollbar-width: thin; scrollbar-color: var(--stroke) transparent; }
-:hover, :focus-within { scrollbar-color: var(--muted) transparent; }
+:is(html, #drawer, #recorded-box, .tape-bar, .facts, .command-output, .tape-scroll, #player-frame, #replay-tabs, .cond-rows, .inspect-scroll, .compare):is(:hover, :focus-within) { scrollbar-color: var(--muted) transparent; }
 body { margin: 0; font-variant-numeric: tabular-nums; }
 [hidden] { display: none !important; }
 ::selection { color: var(--base); background: var(--cyan); }
@@ -59,7 +59,7 @@ kbd { font: .74rem var(--mono); color: var(--ink); border: 1px solid var(--strok
 .connection::before { content: ""; inline-size: .5rem; block-size: .5rem; border-radius: 50%; background: currentColor; }
 .connection[data-state=live] { color: var(--cyan); }
 .connection[data-state=live]::before, .session-row-state[data-live]::before { animation: pulse 2s ease-out infinite; }
-@keyframes pulse { from { box-shadow: 0 0 0 0 currentColor; } to { box-shadow: 0 0 0 .45rem transparent; } }
+@keyframes pulse { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.25); opacity: .55; } }
 .connection[data-state=pending] { color: var(--yellow); }
 .connection[data-state=error], .error { color: var(--magenta); }
 #report-error { background: var(--surface); padding: .6rem .9rem; border-inline-start: 3px solid var(--magenta); margin-block-end: 1rem; }

@@ -344,6 +344,7 @@ impl Reader {
         }
         let len = u64::from(len);
         let expected = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
+        payload.reserve((len as usize).min(64 << 10));
         if let Err(error) = snapshot.take(len).read_to_end(payload) {
             return self.stop(ReadError::Io(error));
         }

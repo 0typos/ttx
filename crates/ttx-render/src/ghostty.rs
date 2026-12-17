@@ -148,8 +148,13 @@ impl Ghostty {
             end,
             rectangle: false,
         };
-        let mut text = std::mem::take(&mut self.carry);
-        text.push_str(&self.format(Some(&selection), false)?);
+        let mut text = if self.carry.is_empty() {
+            self.format(Some(&selection), false)?
+        } else {
+            let mut text = std::mem::take(&mut self.carry);
+            text.push_str(&self.format(Some(&selection), false)?);
+            text
+        };
         self.clear_scrollback()?;
         if wrapped {
             // The last line goes on in the screen: hold it back, spaces and
@@ -275,19 +280,32 @@ fn row_wraps(gref: &ffi::GhosttyGridRef) -> bool {
 
 /// Trailing blanks off every line, blank tail lines dropped.
 fn push(out: &mut Vec<Text>, kind: Kind, text: &str) {
-    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
-    let text = lines.join("\n").trim_end_matches('\n').to_owned();
-    if !text.trim().is_empty() {
-        out.push(Text { kind, text });
+    let mut joined = String::with_capacity(text.len());
+    for (i, line) in text.lines().enumerate() {
+        if i > 0 {
+            joined.push('\n');
+        }
+        joined.push_str(line.trim_end());
+    }
+    let trimmed_len = joined.trim_end_matches('\n').len();
+    joined.truncate(trimmed_len);
+    if !joined.trim().is_empty() {
+        out.push(Text { kind, text: joined });
     }
 }
 
 /// The earliest alternate-screen leave sequence in `bytes`.
 fn alt_leave(bytes: &[u8]) -> Option<usize> {
-    ALT_LEAVE
-        .iter()
-        .filter_map(|seq| bytes.windows(seq.len()).position(|w| w == *seq))
-        .min()
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'\x1b') {
+        let at = i + rel;
+        let rest = &bytes[at..];
+        if ALT_LEAVE.iter().any(|seq| rest.starts_with(seq)) {
+            return Some(at);
+        }
+        i = at + 1;
+    }
+    None
 }
 
 impl Render for Ghostty {
@@ -362,8 +380,13 @@ impl Render for Ghostty {
             end: self.grid_ref(active, self.cols - 1, u32::from(y))?,
             rectangle: false,
         };
-        let text = self.format(Some(&selection), true)?;
-        Ok(Some(text.trim_end().to_owned()))
+        let mut text = self.format(Some(&selection), true)?;
+        text.truncate(text.trim_end().len());
+        Ok(Some(text))
+    }
+
+    fn on_alternate(&self) -> Result<bool, Error> {
+        Ghostty::on_alternate(self)
     }
 
     fn finish(&mut self, out: &mut Vec<Text>) -> Result<(), Error> {
@@ -378,8 +401,13 @@ impl Render for Ghostty {
             self.write(CANCEL_TO_PRIMARY);
         }
         self.harvest(out)?;
-        let mut text = std::mem::take(&mut self.carry);
-        text.push_str(&self.format(None, false)?);
+        let text = if self.carry.is_empty() {
+            self.format(None, false)?
+        } else {
+            let mut text = std::mem::take(&mut self.carry);
+            text.push_str(&self.format(None, false)?);
+            text
+        };
         push(out, Kind::Screen, &text);
         Ok(())
     }
@@ -391,8 +419,13 @@ impl Render for Ghostty {
             return Ok(now);
         }
         self.harvest(out)?;
-        let mut text = self.carry.clone();
-        text.push_str(&self.format(None, false)?);
+        let text = if self.carry.is_empty() {
+            self.format(None, false)?
+        } else {
+            let mut text = self.carry.clone();
+            text.push_str(&self.format(None, false)?);
+            text
+        };
         push(&mut now, Kind::Screen, &text);
         Ok(now)
     }

@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
@@ -20,8 +20,7 @@ use ttx_api::v1::{
     ListStoreCommandsRequest, SearchStoreRequest, StoreHit,
 };
 
-use super::{Dashboard, Reply, access, command_json, dashboard_call, parse_id};
-use crate::client::connect;
+use super::{Dashboard, Reply, access, command_json, connect_shared, dashboard_call, parse_id};
 use crate::ingest::fts_query;
 
 const PAGE: u32 = 40;
@@ -60,18 +59,18 @@ impl Listings {
     /// rows of the version a browser said it holds, while that is kept.
     fn version(
         &mut self,
-        rows: HashMap<String, u64>,
+        rows: &HashMap<String, u64>,
         held: Option<u64>,
     ) -> (u64, Option<HashMap<String, u64>>) {
         let held = held
             .and_then(|held| self.kept.iter().find(|(version, _)| *version == held))
             .map(|(_, rows)| rows.clone());
         let version = match self.kept.back() {
-            Some((version, last)) if *last == rows => *version,
+            Some((version, last)) if last == rows => *version,
             _ => {
                 let version = self.numbers.hash_one(self.next);
                 self.next += 1;
-                self.kept.push_back((version, rows));
+                self.kept.push_back((version, rows.clone()));
                 if self.kept.len() > KEPT_LISTINGS {
                     self.kept.pop_front();
                 }
@@ -87,7 +86,7 @@ impl Listings {
 fn listing(listings: &mut Listings, recordings: Vec<Value>, held: Option<u64>) -> Value {
     let hash = |row: &Value| {
         let mut hasher = std::hash::DefaultHasher::new();
-        row.to_string().hash(&mut hasher);
+        row.hash(&mut hasher);
         hasher.finish()
     };
     let keyed: Vec<_> = recordings
@@ -100,7 +99,7 @@ fn listing(listings: &mut Listings, recordings: Vec<Value>, held: Option<u64>) -
         })
         .collect();
     let rows: HashMap<_, _> = keyed.iter().cloned().collect();
-    let (version, held) = listings.version(rows.clone(), held);
+    let (version, held) = listings.version(&rows, held);
     let Some(held) = held else {
         return json!({"recordings": recordings, "limit": RECORDINGS, "version": version.to_string()});
     };
@@ -129,7 +128,7 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
         filter.query.as_deref().is_none_or(str::is_empty) && (since, before) == (None, None);
     let held = filter.version.filter(|_| whole);
     dashboard_call(async {
-        let mut daemon = connect().await?;
+        let mut daemon = connect_shared()?;
         let reply = daemon
             .list_store_commands(ListStoreCommandsRequest {
                 recordings_only: true,
@@ -150,7 +149,7 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
             .recordings
             .ok_or_else(|| anyhow::anyhow!("update ttxd to list retained sessions"))?;
         // The dashboard runs on the host it shows: its own account names serve.
-        let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let users = passwd_map();
         let recordings = listed
             .keys
             .into_iter()
@@ -169,7 +168,7 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
                     "held_by": facts.map(|facts| facts.held_by.as_slice()).filter(|by| !by.is_empty()),
                     "launcher": facts.map(|facts| facts.launcher.as_str()).filter(|l| !l.is_empty()),
                     "terminal": facts.map(|facts| facts.terminal.as_str()).filter(|t| !t.is_empty()),
-                    "by": facts.and_then(|facts| facts.uid).map(|uid| user(&users, uid)),
+                    "by": facts.and_then(|facts| facts.uid).map(|uid| user_name(&users, uid)),
                 }))
             })
             .collect::<Vec<_>>();
@@ -182,16 +181,51 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
     .await
 }
 
-/// A user's name from the host's account list, or the number where it has none.
-pub(super) fn user(passwd: &str, uid: u32) -> String {
-    passwd
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split(':');
-            let name = fields.next()?;
-            (fields.nth(1)?.parse() == Ok(uid)).then(|| name.to_owned())
-        })
-        .unwrap_or_else(|| uid.to_string())
+/// Cached `/etc/passwd` UID -> username map, reloaded only when mtime or length changes.
+pub(super) fn passwd_map() -> Arc<HashMap<u32, String>> {
+    type Stamp = (Option<SystemTime>, u64);
+    type PasswdEntry = (Stamp, Arc<HashMap<u32, String>>);
+    static CACHE: LazyLock<Mutex<Option<PasswdEntry>>> = LazyLock::new(|| Mutex::new(None));
+    let stamp = std::fs::metadata("/etc/passwd")
+        .ok()
+        .map(|meta| (meta.modified().ok(), meta.len()));
+    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let (Some(stamp), Some((cached, map))) = (&stamp, guard.as_ref())
+        && cached == stamp
+    {
+        return Arc::clone(map);
+    }
+    let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
+        return Arc::default();
+    };
+    let map = Arc::new(parse_passwd(&passwd));
+    if let Some(stamp) = stamp {
+        *guard = Some((stamp, Arc::clone(&map)));
+    }
+    map
+}
+
+fn parse_passwd(passwd: &str) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        if let Some(name) = fields.next()
+            && let Some(Ok(uid)) = fields.nth(1).map(str::parse::<u32>)
+        {
+            map.entry(uid).or_insert_with(|| name.to_owned());
+        }
+    }
+    map
+}
+
+/// A user's name from the cached account map, or the number where it has none.
+pub(super) fn user_name(users: &HashMap<u32, String>, uid: u32) -> String {
+    users.get(&uid).cloned().unwrap_or_else(|| uid.to_string())
+}
+
+#[cfg(test)]
+fn user(passwd: &str, uid: u32) -> String {
+    user_name(&parse_passwd(passwd), uid)
 }
 
 /// When a recording began, from the time its id was minted.
@@ -252,7 +286,7 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
     let started_before_unix_ns = find.before_ms.map(|ms| ms.saturating_mul(1_000_000));
     let windowed = started_since_unix_ns.is_some() || started_before_unix_ns.is_some();
     dashboard_call(async {
-        let mut daemon = connect().await?;
+        let mut daemon = connect_shared()?;
         let mut found = HashMap::<String, Found>::new();
         let mut page_before = start;
         let mut next = None;
@@ -470,7 +504,7 @@ pub(super) async fn commands(Query(filter): Query<History>) -> Reply {
     let page_before = filter.before.as_deref().map(position).transpose()?;
     let filters = filter.filters();
     dashboard_call(async {
-        let mut daemon = connect().await?;
+        let mut daemon = connect_shared()?;
         let reply = daemon
             .list_store_commands(ListStoreCommandsRequest {
                 recording: filter.recording.clone(),
@@ -548,7 +582,7 @@ pub(super) async fn search(Query(filter): Query<History>) -> Reply {
     let filters = filter.filters();
     let resumed = !cursor.is_empty();
     dashboard_call(async {
-        let mut daemon = connect().await?;
+        let mut daemon = connect_shared()?;
         let reply = daemon
             .search_store(SearchStoreRequest {
                 query: fts_query(&[filter.query.unwrap_or_default()]),
@@ -607,8 +641,7 @@ pub(super) async fn sizes(
     };
     authorized()?;
     let reply = dashboard_call(async {
-        let mut stream = connect()
-            .await?
+        let mut stream = connect_shared()?
             .export_store(ExportStoreRequest {
                 recording,
                 sizes: true,
@@ -665,7 +698,7 @@ pub(super) async fn replay(
     // Held while the cast streams, as the daemon holds its child.
     let slot = (slot, turn().await);
     let opened = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut daemon = connect().await?;
+        let mut daemon = connect_shared()?;
         let response = if let Some(command_id) = command {
             daemon
                 .export_command(ExportCommandRequest {

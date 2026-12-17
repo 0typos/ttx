@@ -15,7 +15,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::{MAGIC, Reader, crc32c};
+use crate::{MAGIC, crc32c};
 
 /// The version a sealed segment's header carries.
 pub(crate) const VERSION: u16 = 2;
@@ -51,12 +51,16 @@ struct Block {
 /// A sealed segment's bytes, read and sought as the segment it was.
 pub(crate) struct Blocks {
     file: File,
+    file_pos: u64,
     len: u64,
     block: u64,
     table: Vec<Block>,
     position: u64,
+    decoder: zstd::bulk::Decompressor<'static>,
+    packed: Vec<u8>,
+    decoded: Vec<u8>,
     /// The block last decoded, by its number.
-    held: Option<(usize, Vec<u8>)>,
+    held: Option<usize>,
 }
 
 impl Blocks {
@@ -78,7 +82,8 @@ impl Blocks {
         if u64::from(count) != len.div_ceil(u64::from(block)) {
             return Err(bad("sealed segment block count does not fit its length"));
         }
-        let mut at = FIXED + u64::from(count) * ENTRY;
+        let table_end = FIXED + u64::from(count) * ENTRY;
+        let mut at = table_end;
         if at > size {
             return Err(bad("sealed segment table cut short"));
         }
@@ -96,30 +101,51 @@ impl Blocks {
         }
         Ok(Blocks {
             file,
+            file_pos: table_end,
             len,
             block: u64::from(block),
             table,
             position: 0,
+            decoder: zstd::bulk::Decompressor::new()?,
+            packed: Vec::new(),
+            decoded: Vec::new(),
             held: None,
         })
     }
 
     /// Decode block `n`, which must come out at exactly the length its place gives it.
-    fn decode(&mut self, n: usize) -> io::Result<Vec<u8>> {
+    fn decode(&mut self, n: usize) -> io::Result<()> {
         let entry = &self.table[n];
         let want = (self.len - n as u64 * self.block).min(self.block) as usize;
-        let mut packed = vec![0u8; entry.len as usize];
-        self.file.seek(SeekFrom::Start(entry.at))?;
-        self.file.read_exact(&mut packed)?;
-        if crc32c(&packed) != entry.crc {
+        let packed_len = entry.len as usize;
+        self.packed.resize(packed_len, 0);
+        let need_seek = self.file_pos != entry.at;
+        // Invalidate before I/O so a partial read or error never leaves file_pos stale.
+        self.file_pos = u64::MAX;
+        if need_seek {
+            self.file.seek(SeekFrom::Start(entry.at))?;
+        }
+        self.file.read_exact(&mut self.packed)?;
+        self.file_pos = entry.at + u64::from(entry.len);
+        if crc32c(&self.packed) != entry.crc {
+            self.held = None;
             return Err(bad("sealed segment block failed its checksum"));
         }
-        let bytes = zstd::bulk::decompress(&packed, want)
-            .map_err(|_| bad("sealed segment block does not decode"))?;
-        if bytes.len() != want {
+        self.decoded.clear();
+        self.decoded.reserve(want);
+        let got = self
+            .decoder
+            .decompress_to_buffer(&self.packed, &mut self.decoded)
+            .map_err(|_| {
+                self.held = None;
+                bad("sealed segment block does not decode")
+            })?;
+        if got != want {
+            self.held = None;
             return Err(bad("sealed segment block decodes to the wrong length"));
         }
-        Ok(bytes)
+        self.held = Some(n);
+        Ok(())
     }
 }
 
@@ -129,13 +155,12 @@ impl Read for Blocks {
             return Ok(0);
         }
         let n = (self.position / self.block) as usize;
-        if self.held.as_ref().is_none_or(|(held, _)| *held != n) {
-            self.held = Some((n, self.decode(n)?));
+        if self.held != Some(n) {
+            self.decode(n)?;
         }
-        let (_, bytes) = self.held.as_ref().expect("decoded above");
         let from = (self.position % self.block) as usize;
-        let take = buf.len().min(bytes.len() - from);
-        buf[..take].copy_from_slice(&bytes[from..from + take]);
+        let take = buf.len().min(self.decoded.len() - from);
+        buf[..take].copy_from_slice(&self.decoded[from..from + take]);
         self.position += take as u64;
         Ok(take)
     }
@@ -169,7 +194,8 @@ pub fn logical_len(path: &Path) -> io::Result<u64> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(bad("not a regular segment"));
     }
     let mut head = [0u8; 32];
@@ -187,7 +213,7 @@ pub fn logical_len(path: &Path) -> io::Result<u64> {
     if filled == head.len() && is_sealed(&head) && claimed <= MAX_SEALED {
         return Ok(claimed);
     }
-    Ok(file.metadata()?.len())
+    Ok(meta.len())
 }
 
 /// A segment compressed beside the store and proven to read back the same, waiting to
@@ -231,15 +257,11 @@ impl Sealing {
             return Ok(None);
         }
         file.read_to_end(&mut bytes)?;
-        let mut file = file.into_inner();
+        drop(file);
 
-        // The same descriptor's bytes, read as any reader would: a torn or damaged
+        // Validate the exact bytes read, as any reader would: a torn or damaged
         // segment keeps its evidence as it lies.
-        file.seek(SeekFrom::Start(0))?;
-        let Ok(mut reader) = Reader::from_file(file, u64::MAX) else {
-            return Ok(None);
-        };
-        if reader.by_ref().any(|frame| frame.is_err()) || reader.offset() != bytes.len() as u64 {
+        if !valid_segment(&bytes) {
             return Ok(None);
         }
 
@@ -265,9 +287,20 @@ impl Sealing {
         out.write_all(&sealed)?;
 
         // Read back from the file itself before it may replace anything.
-        let mut back = Vec::with_capacity(bytes.len());
-        Blocks::open(out.try_clone()?)?.read_to_end(&mut back)?;
-        if back != bytes {
+        let mut back = Blocks::open(out.try_clone()?)?;
+        let mut chunk = vec![0u8; (BLOCK as usize).min(bytes.len().max(1))];
+        let mut checked = 0;
+        loop {
+            let n = back.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if checked + n > bytes.len() || chunk[..n] != bytes[checked..checked + n] {
+                return Err(bad("sealed segment does not read back as it was written"));
+            }
+            checked += n;
+        }
+        if checked != bytes.len() {
             return Err(bad("sealed segment does not read back as it was written"));
         }
         keep_identity(&out, &meta)?;
@@ -452,13 +485,40 @@ pub fn unseal(path: &Path, temp_dir: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Validate a whole v1 segment in memory, checking its header and every frame's length
+/// and CRC-32C with no per-frame allocations.
+fn valid_segment(bytes: &[u8]) -> bool {
+    let mut cursor = bytes;
+    if crate::read_header(&mut cursor).is_err() {
+        return false;
+    }
+    while !cursor.is_empty() {
+        let Some((prefix, rest)) = cursor.split_at_checked(crate::FRAME_PREFIX_LEN) else {
+            return false;
+        };
+        let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+        if len > crate::MAX_FRAME_LEN {
+            return false;
+        }
+        let expected = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
+        let Some((payload, tail)) = rest.split_at_checked(len as usize) else {
+            return false;
+        };
+        if crc32c(payload) != expected {
+            return false;
+        }
+        cursor = tail;
+    }
+    true
+}
+
 /// `bytes`, a whole segment, as a sealed segment's file.
 fn pack(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let blocks: Vec<Vec<u8>> = bytes
-        .chunks(BLOCK as usize)
-        .map(|block| zstd::bulk::compress(block, LEVEL))
-        .collect::<io::Result<_>>()?;
-    let mut sealed = Vec::new();
+    let block_size = BLOCK as usize;
+    let count = bytes.len().div_ceil(block_size);
+    let table_offset = FIXED as usize;
+    let data_offset = table_offset + count * ENTRY as usize;
+    let mut sealed = Vec::with_capacity(data_offset + bytes.len() / 2);
     sealed.extend_from_slice(MAGIC);
     sealed.extend_from_slice(&VERSION.to_le_bytes());
     sealed.extend_from_slice(
@@ -468,13 +528,18 @@ fn pack(bytes: &[u8]) -> io::Result<Vec<u8>> {
     );
     sealed.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     sealed.extend_from_slice(&BLOCK.to_le_bytes());
-    sealed.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
-    for block in &blocks {
-        sealed.extend_from_slice(&(block.len() as u32).to_le_bytes());
-        sealed.extend_from_slice(&crc32c(block).to_le_bytes());
-    }
-    for block in &blocks {
-        sealed.extend_from_slice(block);
+    sealed.extend_from_slice(&(count as u32).to_le_bytes());
+    sealed.resize(data_offset, 0);
+
+    let mut encoder = zstd::bulk::Compressor::new(LEVEL)?;
+    let mut scratch = Vec::with_capacity(zstd::zstd_safe::compress_bound(block_size));
+    for (idx, block) in bytes.chunks(block_size).enumerate() {
+        scratch.clear();
+        encoder.compress_to_buffer(block, &mut scratch)?;
+        let entry_at = table_offset + idx * ENTRY as usize;
+        sealed[entry_at..entry_at + 4].copy_from_slice(&(scratch.len() as u32).to_le_bytes());
+        sealed[entry_at + 4..entry_at + 8].copy_from_slice(&crc32c(&scratch).to_le_bytes());
+        sealed.extend_from_slice(&scratch);
     }
     Ok(sealed)
 }
@@ -510,6 +575,7 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Reader;
     use crate::{ReadError, Writer};
     use std::os::unix::fs::PermissionsExt;
     use ttx_id::Id;

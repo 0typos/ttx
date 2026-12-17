@@ -122,6 +122,7 @@ fn clock_ns(clock: libc::clockid_t) -> u64 {
 struct Segment {
     inner: Rotating,
     last: Option<v1::Time>,
+    encoded: Vec<u8>,
 }
 
 impl Segment {
@@ -129,6 +130,7 @@ impl Segment {
         Ok(Segment {
             inner: Rotating::open(dir)?,
             last: None,
+            encoded: Vec::new(),
         })
     }
 
@@ -143,7 +145,8 @@ impl Segment {
     fn append(&mut self, frame: &v1::Frame) -> io::Result<()> {
         injected()?;
         let key = frame.time.map(|t| t.unix_ns / 1_000_000);
-        self.inner.append(key, &ttx_frame::encode(frame))?;
+        ttx_frame::encode_into(frame, &mut self.encoded);
+        self.inner.append(key, &self.encoded)?;
         self.last = frame.time;
         Ok(())
     }
@@ -261,6 +264,8 @@ pub struct Store {
     /// The recordings that may still be written: open, or closed for
     /// idleness and resumable. Published for `ttx store delete`.
     open_ids: std::sync::Arc<std::sync::Mutex<HashSet<Id>>>,
+    /// Whether `terminals` or `known` changed since the last `publish_open`.
+    open_dirty: bool,
     /// Storage failing: since when, and how many records were dropped.
     /// Nothing is written meanwhile; the host's gap, synced, ends it.
     outage: Option<(v1::Time, u64, u64)>,
@@ -400,6 +405,7 @@ impl Store {
             // Resumed recordings saw execs this run did not.
             ownerless: known.keys().copied().collect(),
             open_ids: Default::default(),
+            open_dirty: true,
             observed: HashMap::new(),
             observed_drops: (0, 0),
             scratch: OutputScratch::default(),
@@ -484,6 +490,7 @@ impl Store {
                 let _ = t.segment.sync();
             }
             self.known.clear();
+            self.open_dirty = true;
             self.owners.clear();
             self.ownerless.clear();
             self.outage = Some((self.clock.current(), 0, 0));
@@ -500,8 +507,9 @@ impl Store {
         self.private.remove(&tty_ptr);
         self.owners.remove(&tty_ptr);
         self.ownerless.remove(&tty_ptr);
-        self.known.remove(&tty_ptr);
-        self.terminals.remove(&tty_ptr);
+        if self.known.remove(&tty_ptr).is_some() | self.terminals.remove(&tty_ptr).is_some() {
+            self.open_dirty = true;
+        }
     }
 
     pub fn in_outage(&self) -> bool {
@@ -839,6 +847,7 @@ impl Store {
     pub fn forget_all(&mut self) -> io::Result<()> {
         self.cut_all_observed("terminal identity was lost");
         self.known.clear();
+        self.open_dirty = true;
         for (_, mut terminal) in self.terminals.drain() {
             terminal.segment.sync()?;
         }
@@ -1344,6 +1353,9 @@ impl Store {
                 }
                 let known = self.known.remove(&ev.tty_ptr).map(|k| k.id);
                 let id = self.terminals.remove(&ev.tty_ptr).map(|t| t.id).or(known);
+                if id.is_some() {
+                    self.open_dirty = true;
+                }
                 if let Some(viewers) = id.and_then(|id| self.observed.get_mut(&id)) {
                     viewers.release();
                 }
@@ -1813,16 +1825,21 @@ impl Store {
 
     /// Bring the shared set of writable recordings up to date.
     pub fn publish_open(&mut self) {
-        let ids: HashSet<Id> = self
-            .terminals
-            .values()
-            .map(|t| t.id)
-            .chain(self.known.values().map(|k| k.id))
-            .collect();
-        *self
+        if !self.open_dirty {
+            return;
+        }
+        self.open_dirty = false;
+        let mut guard = self
             .open_ids
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = ids;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+        guard.extend(
+            self.terminals
+                .values()
+                .map(|t| t.id)
+                .chain(self.known.values().map(|k| k.id)),
+        );
     }
 
     /// Let readers see what has been captured, without waiting for the disk:
@@ -1858,17 +1875,20 @@ impl Store {
             .map(|(p, _)| *p)
             .collect();
         for p in gone {
-            if let Some(t) = self.terminals.remove(&p)
-                && let Some(viewers) = self.observed.remove(&t.id)
-            {
-                viewers.stop(Status::not_found("the recording was deleted"));
+            if let Some(t) = self.terminals.remove(&p) {
+                self.open_dirty = true;
+                if let Some(viewers) = self.observed.remove(&t.id) {
+                    viewers.stop(Status::not_found("the recording was deleted"));
+                }
             }
             self.ownerless.insert(p);
         }
+        let open_dirty = &mut self.open_dirty;
         self.known.retain(|_, k| {
             if !ttx_log::tombstone::is_tombstoned(&dir(k.id)) {
                 return true;
             }
+            *open_dirty = true;
             if let Some(viewers) = self.observed.remove(&k.id) {
                 viewers.stop(Status::not_found("the recording was deleted"));
             }
@@ -1961,6 +1981,7 @@ impl Store {
                 viewers.stop(Status::data_loss("the terminal was replaced"));
             }
             self.terminals.remove(&h.tty_ptr);
+            self.open_dirty = true;
         }
         let seen = self.pass_began;
         match self.terminals.entry(h.tty_ptr) {
@@ -2027,6 +2048,7 @@ impl Store {
                 }
                 self.known.remove(&h.tty_ptr);
                 self.fresh.push(h.tty_ptr);
+                self.open_dirty = true;
                 entry.insert(Terminal {
                     id,
                     index: h.tty_index,

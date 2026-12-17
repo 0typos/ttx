@@ -60,4 +60,6 @@ pub trait Render {
     /// blanks trimmed), or `None` on the alternate screen, where a line is
     /// not a command line.
     fn cursor_line(&self) -> Result<Option<String>, Error>;
+    /// Whether the alternate screen is currently active.
+    fn on_alternate(&self) -> Result<bool, Error>;
 }

@@ -53,10 +53,12 @@ const outputPanels = new Map();
 let refreshingOutputs = false;
 let forceOutputRefresh = false;
 let liveTerminals = new Map();
+let managedToLive = new Map();
 // The names given to sessions, by each key a session is kept under.
 const labels = new Map();
 let listedSessions = new Map();
 let recordingRows = [];
+let recordingByKey = new Map();
 // The version of the whole listing those rows are, which the server then sends by what changed.
 let listingVersion = null;
 let listingWindowed = false;
@@ -116,12 +118,15 @@ const limits = [
   ...kinds.map((k) => ({ input: byId(`${k}-age-input`), key: `${k}_max_age_secs`, read: optional(parseAge), show: none(age), none: true })),
 ];
 
+const sizeFmt0 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+const sizeFmt1 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+const SIZE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB"];
 function size(value) {
   if (value === null) return "Awaiting sample";
   const n = Number(value);
   let unit = 0;
   while (unit < 4 && n >= 1024 ** (unit + 1)) unit++;
-  return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: unit ? 1 : 0 }).format(n / 1024 ** unit)} ${["B", "KiB", "MiB", "GiB", "TiB"][unit]}`;
+  return `${(unit ? sizeFmt1 : sizeFmt0).format(n / 1024 ** unit)} ${SIZE_UNITS[unit]}`;
 }
 
 // Keep exact counts alongside rounded sizes for reconciliation and hex offsets.
@@ -140,10 +145,11 @@ function count(n, noun, plural = "s") {
   return `${n} ${noun}${n === 1 ? "" : plural}`;
 }
 
+const clockTodayFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" });
+const clockFullFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
 function clock(ms) {
   const date = new Date(ms);
-  return date.toDateString() === new Date().toDateString() ? date.toLocaleTimeString()
-    : date.toLocaleString(undefined, { dateStyle: "short", timeStyle: "medium" });
+  return date.toDateString() === new Date().toDateString() ? clockTodayFmt.format(date) : clockFullFmt.format(date);
 }
 
 // How loaded commands are ordered. They arrive newest started first, which every other order falls back on.
@@ -172,14 +178,25 @@ const processDepth = new WeakMap();
 function byProcess(commands) {
   const of = (item, pid) => pid == null ? null : `${item.recording}\n${pid}`;
   // A process number comes round again: a command's parent is the newest holder of the number started before it.
+  const ordered = commands.toSorted((a, b) => started(b, a));
   const made = new Map();
-  for (const item of commands.toSorted((a, b) => started(b, a))) if (item.pid != null) made.set(of(item, item.pid), [...made.get(of(item, item.pid)) ?? [], item]);
+  for (const item of ordered) {
+    if (item.pid != null) {
+      const k = of(item, item.pid);
+      let list = made.get(k);
+      if (!list) made.set(k, list = []);
+      list.push(item);
+    }
+  }
   const kids = new Map();
   const roots = [];
-  for (const item of commands.toSorted((a, b) => started(b, a))) {
+  for (const item of ordered) {
     const parent = made.get(of(item, item.ppid))?.findLast(other => other !== item && started(other, item) >= 0);
-    if (parent) kids.set(parent, [...kids.get(parent) ?? [], item]);
-    else roots.push(item);
+    if (parent) {
+      let list = kids.get(parent);
+      if (!list) kids.set(parent, list = []);
+      list.push(item);
+    } else roots.push(item);
   }
   const out = [];
   const walk = (item, depth) => {
@@ -1042,7 +1059,12 @@ function mergeTags(read) {
 // The Access page: who can reach what, as the daemon and this dashboard's own state list it.
 // Read-only but for moving a key's expiry, which a managing sign-in may do.
 let accessData = null;
-const dayOf = ms => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: new Date(ms).getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
+const dayCurYearFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const dayOtherYearFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+const dayOf = ms => {
+  const date = new Date(ms);
+  return (date.getFullYear() === new Date().getFullYear() ? dayCurYearFmt : dayOtherYearFmt).format(date);
+};
 // When something lapses, how long that leaves, and whether it is `soon` (inside a week) or `gone`.
 function expiry(ms, revoked = false, revokedMs = 0) {
   if (revoked) return { text: revokedMs ? `revoked ${dayOf(revokedMs)}` : "revoked", gone: true };
@@ -1597,7 +1619,7 @@ function renderMeta() {
     metaSnapshot = "";
     return;
   }
-  const listed = recordingRows.find(item => item.recording === metaId) ?? { recording: metaId };
+  const listed = recordingByKey.get(metaId) ?? { recording: metaId };
   const live = activeRecording(one);
   const run = openRuns.get(metaId);
   const going = Boolean(live || run);
@@ -2041,6 +2063,10 @@ function renderTerminals(sessions) {
   liveTerminals = new Map(sessions.filter(item => item.recording).map(item => [
     item.recording, { ...item, managed: item.managed ?? previous.get(item.recording)?.managed },
   ]));
+  managedToLive = new Map();
+  for (const item of liveTerminals.values()) {
+    if (item.managed) managedToLive.set(item.managed, item);
+  }
   // Those that just stopped count as seen live now: a report may come only when the set changes.
   sawLive([...previous.values(), ...liveTerminals.values()].flatMap(item => [item.recording, item.managed]));
   for (const item of liveTerminals.values()) {
@@ -2061,7 +2087,7 @@ function renderTerminals(sessions) {
 
 
 // A find lists matches instead of the session's command count, log size and start.
-const liveFacts = item => recordingFilter === null ? recordingRows.find(row => row.recording === item.recording || row.recording === item.managed) : undefined;
+const liveFacts = item => recordingFilter === null ? (recordingByKey.get(item.recording) ?? (item.managed ? recordingByKey.get(item.managed) : undefined)) : undefined;
 
 function liveRow(item) {
   const title = `pts${item.tty}`;
@@ -2096,7 +2122,7 @@ function renderFollowing() {
   const rows = sets.follow.map(terminal => {
     const live = activeRecording(terminal.id) ?? activeRecording(terminal.recording);
     return { terminal: [terminal.id, terminal.recording, terminal.title], live, named: labelOf(terminal.recording) ?? labelOf(terminal.id),
-      listed: recordingRows.find(item => item.recording === terminal.recording) };
+      listed: recordingByKey.get(terminal.recording) };
   });
   const snapshot = JSON.stringify(rows);
   if (list.dataset.snapshot === snapshot || naming?.isConnected) return;
@@ -2263,7 +2289,8 @@ function markRows() {
   for (const row of document.querySelectorAll(".session-row")) {
     const id = row.dataset.recording;
     // A live shell goes by its own key and by the daemon's copy of it.
-    const within = set => inSet(set, id) || [...liveTerminals.values()].some(item => item.recording === id && inSet(set, item.managed));
+    const managed = liveTerminals.get(id)?.managed;
+    const within = set => inSet(set, id) || (managed != null && inSet(set, managed));
     // Run on every report over every row: only what changed is written.
     if (!within("peek")) row.removeAttribute("aria-current");
     else if (row.getAttribute("aria-current") !== "true") row.setAttribute("aria-current", "true");
@@ -2279,18 +2306,18 @@ function markRows() {
 
 function activeRecording(key) {
   if (!key) return;
-  return liveTerminals.get(key) ?? [...liveTerminals.values()].find(item => item.managed === key);
+  return liveTerminals.get(key) ?? managedToLive.get(key);
 }
 
 // When a session ran: its start, and its end with the date left off where it is the start's.
+const ranTimeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const ranFullFmt = new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" });
 function ran(start, end) {
   if (start == null) return "";
   const [from, to] = [new Date(start), end ? new Date(end) : null];
-  const time = { hour: "numeric", minute: "2-digit" };
-  const full = { month: "numeric", day: "numeric", ...time };
-  const short = (date, form) => date.toLocaleString(undefined, form).replace(", ", " ");
-  if (!to) return short(from, full);
-  return `${short(from, full)} – ${short(to, to.toDateString() === from.toDateString() ? time : full)}`;
+  const short = (date, fmt) => fmt.format(date).replace(", ", " ");
+  if (!to) return short(from, ranFullFmt);
+  return `${short(from, ranFullFmt)} – ${short(to, to.toDateString() === from.toDateString() ? ranTimeFmt : ranFullFmt)}`;
 }
 
 // The cabinet's order: any column of its table, either way, by a click on the heading, and
@@ -2439,7 +2466,7 @@ function renderRecordings() {
   }
   list.dataset.snapshot = signature;
   const focused = document.activeElement;
-  const hour = ms => new Date(ms).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  const hour = ms => ranTimeFmt.format(new Date(ms));
   const row = item => {
     const made = rowFor(item);
     if (openRuns.has(item.recording)) made.querySelector(".session-row-state").setAttribute("data-live", "");
@@ -2547,6 +2574,7 @@ async function refreshRecordings(force = false) {
       recordingRows = [...rows.values()];
     } else recordingRows = data.recordings;
     listedSessions = new Map(recordingRows.map(item => [item.recording, item]));
+    recordingByKey = listedSessions;
     const owners = new Set(recordingRows.map(item => /^runs\/(\d+)\//.exec(item.recording)?.[1]).filter(Boolean));
     byId("compact-owners").replaceChildren(...[...owners].map(uid => new Option(uid, uid)));
     listingVersion = listingWindowed ? null : data.version ?? null;
@@ -2599,6 +2627,7 @@ async function moreSessions() {
         }
       }
       recordingRows = [...rows.values()].sort((a,b) => b.last_ms - a.last_ms || a.recording.localeCompare(b.recording));
+      recordingByKey = new Map(recordingRows.map(item => [item.recording, item]));
       renderRecordings();
     } catch (error) {
       if (signal.aborted) return;
@@ -2756,6 +2785,7 @@ function stopTail() {
   const ending = tail;
   tail = null;
   if (!ending) return;
+  if (ending.raf) cancelAnimationFrame(ending.raf);
   ending.panel.live = false;
   ending.socket.close();
 }
@@ -2784,22 +2814,36 @@ function follow(id, commands) {
   const socket = new WebSocket(`${location.origin.replace("http", "ws")}/api/live/${activeRecording(item.recording).recording}`);
   socket.binaryType = "arraybuffer";
   const decoder = new TextDecoder();
-  const mine = tail = { key: invocation(item), socket, panel, raw: "" };
+  const mine = tail = { key: invocation(item), socket, panel, raw: "", pending: "", raf: 0 };
   panel.live = true;
   const status = panel.element.querySelector(".command-status");
-  socket.addEventListener("open", () => socket.send(key));
-  socket.addEventListener("message", event => {
-    if (typeof event.data === "string" || tail !== mine) return;
-    // shortcut: output from before the command was noticed is not here, and only the last
-    // 256 KiB is kept; the whole output loads when the command ends.
-    mine.raw = clip(mine.raw + decoder.decode(event.data, { stream: true }), 256 << 10, true);
+  const flushTail = () => {
+    mine.raf = 0;
+    if (tail !== mine || !mine.pending) return;
+    mine.raw = clip(mine.raw + mine.pending, 256 << 10, true);
+    mine.pending = "";
     status.textContent = "Live output · from when it was followed. The whole output loads when the command ends.";
     panel.raw = mine.raw;
     showOutput(panel, plainText(mine.raw));
     const output = panel.element.querySelector(".command-output");
     output.scrollTop = output.scrollHeight;
+  };
+  socket.addEventListener("open", () => socket.send(key));
+  socket.addEventListener("message", event => {
+    if (typeof event.data === "string" || tail !== mine) return;
+    // shortcut: output from before the command was noticed is not here, and only the last
+    // 256 KiB is kept; the whole output loads when the command ends.
+    mine.pending += decoder.decode(event.data, { stream: true });
+    // Cap pending buffer even while the tab is backgrounded and rAF is suspended.
+    if (mine.pending.length > (512 << 10)) {
+      mine.raw = "";
+      mine.pending = clip(mine.pending, 256 << 10, true);
+    }
+    if (!mine.raf) mine.raf = requestAnimationFrame(flushTail);
   });
   socket.addEventListener("close", event => {
+    if (mine.raf) cancelAnimationFrame(mine.raf);
+    if (mine.pending && tail === mine) flushTail();
     if (tail === mine) tail = null;
     panel.live = false;
     if (event.reason && !panel.item.ended) status.textContent = `Live output ended. ${event.reason}`;
@@ -2847,7 +2891,7 @@ function openSession(recording, show = true, at = null, add = false) {
   }
   const live = activeRecording(recording);
   // A run goes by the program that launched its commands, where the list has said which.
-  const launcher = recordingRows.find(item => item.recording === recording)?.launcher;
+  const launcher = recordingByKey.get(recording)?.launcher;
   return openTerminal(live?.recording ?? recording, live ? `pts${live.tty}` : launcher ?? `Recorded …${recording.slice(-6)}`, Boolean(live), show, at, add);
 }
 
@@ -3358,7 +3402,7 @@ const searchFields = {
 // Where something found came from. What was found names its recording but not what launched it:
 // Missing launcher metadata cannot satisfy either specific origin.
 function foundOrigin(recording) {
-  const listed = recordingRows.find(row => row.recording === recording);
+  const listed = recordingByKey.get(recording);
   return originOf(listed ?? { recording });
 }
 
@@ -4386,11 +4430,13 @@ function lock(message = "") {
   sessionSearch?.abort.abort();
   sessionSearch = null;
   recordingRows = [];
+  recordingByKey = new Map();
   listingVersion = null;
   shownSessions = null;
   byId("recording-search").reset();
   setDrawer(false, false);
   liveTerminals.clear();
+  managedToLive.clear();
   labels.clear();
   listedSessions.clear();
   byId("sessions").replaceChildren();
@@ -5118,13 +5164,19 @@ function fitReplay() {
   const [besideW, besideH] = [pane.offsetWidth - frame.clientWidth, pane.offsetHeight - frame.clientHeight];
   const wide = room.clientWidth * (row ? share : 1) - besideW;
   const tall = room.clientHeight * (row ? 1 : share) - besideH;
-  const next = Math.max(SMALL, Math.min(READ, size * wide / terminal.offsetWidth, size * tall / terminal.offsetHeight));
-  if (Math.abs(next - size) > .05) box.style.fontSize = `${next}px`;
-  pane.style.inlineSize = row ? `${Math.min(room.clientWidth * share, terminal.offsetWidth + besideW + 1)}px` : "";
+  const termWidth = terminal.offsetWidth;
+  const termHeight = terminal.offsetHeight;
+  const next = Math.max(SMALL, Math.min(READ, size * wide / termWidth, size * tall / termHeight));
+  const scaledWidth = Math.abs(next - size) > .05 ? (box.style.fontSize = `${next}px`, termWidth * next / size) : termWidth;
+  pane.style.inlineSize = row ? `${Math.min(room.clientWidth * share, scaledWidth + besideW + 1)}px` : "";
 }
-const stretch = new ResizeObserver(fitReplay);
+let fitReplayRaf = 0;
+function scheduleFitReplay() {
+  if (!fitReplayRaf) fitReplayRaf = requestAnimationFrame(() => { fitReplayRaf = 0; fitReplay(); });
+}
+const stretch = new ResizeObserver(scheduleFitReplay);
 stretch.observe(document.querySelector(".session-body"));
-addEventListener("resize", fitReplay);
+addEventListener("resize", scheduleFitReplay);
 
 // The replay measures and draws with the page's own terminal font, so a prompt's glyphs match the outputs.
 const termFont = () => getComputedStyle(document.documentElement).getPropertyValue("--mono").trim();
@@ -5579,6 +5631,7 @@ function findSessions(filter) {
   recordingsEarly = 0;
   recordingFilter = filter;
   recordingRows = [];
+  recordingByKey = new Map();
   listingVersion = null;
   renderRecordings();
   label("recording-status", filter ? "Finding sessions…" : "Loading recorded sessions…");

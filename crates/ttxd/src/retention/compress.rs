@@ -5,7 +5,7 @@
 //! takes its segment's place under it: an expiry or a delete between the two would
 //! otherwise have its bytes put back.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -142,16 +142,21 @@ impl Compressor {
         open: &Mutex<HashSet<Id>>,
     ) -> Sealed {
         let mut sealed = Sealed::default();
+        let mut dir_finished: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
+        let text_root = data.join("text");
         for sealing in prepared {
             let segment = sealing.target().to_owned();
-            let still = segment
-                .parent()
-                .is_some_and(|dir| finished(dir, data, open).contains(&segment));
+            let still = segment.parent().is_some_and(|dir| {
+                dir_finished
+                    .entry(dir.to_path_buf())
+                    .or_insert_with(|| finished(dir, data, open).into_iter().collect())
+                    .contains(&segment)
+            });
             let (before, after) = (sealing.len(), sealing.sealed_len);
             if !still {
                 continue;
             }
-            let text = segment.starts_with(data.join("text"));
+            let text = segment.starts_with(&text_root);
             let placed = if text {
                 sealing.commit_unwritten()
             } else {

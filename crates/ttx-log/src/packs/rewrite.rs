@@ -56,7 +56,7 @@ struct Output {
 
 impl Output {
     /// Check sizes before decoding, including raw rows from a v1 pack.
-    fn read(db: &Connection, row: &Row<'_>) -> io::Result<Self> {
+    fn read(db: &Connection, row: &Row<'_>, decoder: &mut shared::Decoder) -> io::Result<Self> {
         let bytes: i64 = row.get(3).map_err(sql_error)?;
         if row.get_ref(8).map_err(sql_error)? == ValueRef::Integer(0) {
             return Err(defer("single output exceeds 64 MiB"));
@@ -70,7 +70,7 @@ impl Output {
             crc: row.get(5).map_err(sql_error)?,
             seen: row.get(6).map_err(sql_error)?,
             kind: row.get(7).map_err(sql_error)?,
-            records: shared::records(db, row)?,
+            records: shared::records(db, row, decoder)?,
         })
     }
 }
@@ -248,6 +248,7 @@ fn batches(
         .map_err(sql_error)?;
     let mut cursor: Option<([u8; 16], i64, u8)> = None;
     let mut total = 0;
+    let mut decoder = shared::Decoder::new()?;
     loop {
         let mut batch = Vec::new();
         let mut size = 0;
@@ -264,7 +265,7 @@ fn batches(
                 if let Scan::Measure(cost) = &mut scan {
                     cost.record(row)?;
                 }
-                let output = Output::read(db, row)?;
+                let output = Output::read(db, row, &mut decoder)?;
                 size += output.records.as_ref().map_or(0, Vec::len);
                 batch.push(output);
             }
@@ -559,6 +560,7 @@ fn verify(source: &Connection, version: i64, candidate: &Connection) -> io::Resu
         (Scan::All, Some(&mut before))
     };
     let (mut small, mut large) = (false, false);
+    let mut candidate_decoder = shared::Decoder::new()?;
     batches(source, version, scan, |batch, _| {
         for left in batch {
             if let (Some(cost), Some(bytes)) = (&mut raw, &left.records) {
@@ -575,7 +577,7 @@ fn verify(source: &Connection, version: i64, candidate: &Connection) -> io::Resu
                     small = true;
                 }
             }
-            if left != Output::read(candidate, right)? {
+            if left != Output::read(candidate, right, &mut candidate_decoder)? {
                 return Err(mismatch());
             }
         }

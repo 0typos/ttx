@@ -1,6 +1,6 @@
 //! Derive searchable text and command boundaries from one recording's frames.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -45,6 +45,8 @@ pub(crate) struct Session {
     run: bool,
     /// A run's commands whose output may be kept, waiting for its files to be finished.
     piped: Vec<Waiting>,
+    /// Fast membership set mirroring `piped` command IDs (avoids O(C^2) replay scan).
+    piped_cids: HashSet<u64>,
     /// How much each command wrote, as far as can be told.
     sizes: Sizes,
     /// What root's rules keep out of search here: a run's commands, as their argument frames
@@ -142,9 +144,9 @@ fn piped_text(p: &ttx_log::piped::Piped) -> Option<String> {
             run = &joined;
         }
         let text = String::from_utf8_lossy(run);
-        chars += text.chars().count();
-        bad += text.matches('\u{FFFD}').count();
-        out.push_str(&plain(&text));
+        let (c, b) = plain_into(&text, &mut out);
+        chars += c;
+        bad += b;
     }
     if after > 0 {
         out.push_str(&gap(after));
@@ -156,48 +158,87 @@ fn piped_text(p: &ttx_log::piped::Piped) -> Option<String> {
     Some(out)
 }
 
-/// Text with terminal escapes taken out (CSI, OSC and the like, and an escape's
-/// intermediates and final byte), a carriage return read as a line end, and other controls
-/// dropped.
-fn plain(text: &str) -> String {
+/// Append `text` with terminal escapes stripped, carriage returns normalized to line feeds,
+/// and other controls dropped, returning `(char_count, replacement_char_count)` in a single pass.
+fn plain_into(text: &str, out: &mut String) -> (usize, usize) {
     let Some(prefix_end) = text
         .bytes()
         .position(|b| !matches!(b, b'\t' | b'\n' | b' '..=b'~'))
     else {
-        return text.to_owned();
+        out.push_str(text);
+        return (text.len(), 0);
     };
-    // The prefix is ASCII, so its end is a UTF-8 character boundary.
+    // The prefix is ASCII, so its end is a UTF-8 character boundary and byte len == char len.
     let (prefix, rest) = text.split_at(prefix_end);
-    let mut out = String::with_capacity(text.len());
+    out.reserve(text.len());
     out.push_str(prefix);
-    let mut chars = rest.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut chars_count = prefix_end;
+    let mut bad = 0usize;
+    let mut iter = rest.chars().peekable();
+    while let Some(c) = iter.next() {
+        chars_count += 1;
+        if c == '\u{FFFD}' {
+            bad += 1;
+        }
         match c {
-            '\x1b' => match chars.next() {
-                // CSI: parameters and intermediates, then one final byte.
-                Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
-                // OSC and the like: up to BEL or ST.
-                Some(']' | 'P' | '_' | '^') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
-                            break;
+            '\x1b' => {
+                if let Some(n) = iter.next() {
+                    chars_count += 1;
+                    if n == '\u{FFFD}' {
+                        bad += 1;
+                    }
+                    match n {
+                        // CSI: parameters and intermediates, then one final byte.
+                        '[' => {
+                            for ch in iter.by_ref() {
+                                chars_count += 1;
+                                if ch == '\u{FFFD}' {
+                                    bad += 1;
+                                }
+                                if ('@'..='~').contains(&ch) {
+                                    break;
+                                }
+                            }
                         }
+                        // OSC and the like: up to BEL or ST.
+                        ']' | 'P' | '_' | '^' => {
+                            while let Some(ch) = iter.next() {
+                                chars_count += 1;
+                                if ch == '\u{FFFD}' {
+                                    bad += 1;
+                                }
+                                if ch == '\x07' {
+                                    break;
+                                }
+                                if ch == '\x1b' && iter.next_if_eq(&'\\').is_some() {
+                                    chars_count += 1;
+                                    break;
+                                }
+                            }
+                        }
+                        // Intermediates (`ESC ( B`), then a final byte.
+                        ' '..='/' => {
+                            while iter.next_if(|ch| (' '..='/').contains(ch)).is_some() {
+                                chars_count += 1;
+                            }
+                            if let Some(ch) = iter.next() {
+                                chars_count += 1;
+                                if ch == '\u{FFFD}' {
+                                    bad += 1;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                // Intermediates (`ESC ( B`), then a final byte.
-                Some(' '..='/') => {
-                    while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
-                    chars.next();
-                }
-                _ => {}
-            },
-            '\r' if chars.peek() == Some(&'\n') => {}
+            }
+            '\r' if iter.peek() == Some(&'\n') => {}
             '\r' => out.push('\n'),
             c if c.is_control() && c != '\n' && c != '\t' => {}
             c => out.push(c),
         }
     }
-    out
+    (chars_count, bad)
 }
 
 /// Where a run's command sent its output, in words: `stdout: file "/tmp/out" (appending) ·
@@ -255,6 +296,7 @@ impl Session {
             at: None,
             run: key.starts_with("runs/"),
             piped: Vec::new(),
+            piped_cids: HashSet::new(),
             sizes: Sizes::default(),
             unsearchable: Unsearchable::default(),
         })
@@ -283,6 +325,7 @@ impl Session {
         {
             self.evidence_gap();
         }
+        let mut payload = Vec::new();
         for seg in &segments[first..] {
             if fs::metadata(seg).is_ok_and(|m| m.len() == 0) {
                 // A live header may be buffered. An older empty file was abandoned.
@@ -313,12 +356,14 @@ impl Session {
             self.at = Some((seg.clone(), reader.offset()));
             loop {
                 let frame_at = reader.offset();
-                let Some(payload) = reader.next() else { break };
+                let Some(read) = reader.next_into(&mut payload) else {
+                    break;
+                };
                 // A torn tail (a writer still running, or a crash) ends this
                 // segment's usable frames, not the run; what follows starts
                 // with no marker half-read. The next feed retries it.
-                let payload = match payload {
-                    Ok(payload) => payload,
+                match read {
+                    Ok(()) => {}
                     Err(ttx_log::ReadError::Truncated { .. }) => {
                         self.torn = true;
                         break;
@@ -326,7 +371,7 @@ impl Session {
                     Err(error) => {
                         return Err(error).with_context(|| format!("read {}", seg.display()));
                     }
-                };
+                }
                 let (_, next_offset) = self.at.as_mut().expect("the segment cursor is set");
                 *next_offset = reader.offset();
                 let frame = ttx_frame::decode(&payload)
@@ -372,8 +417,14 @@ impl Session {
         self.unsearchable.merge_commands(Unsearchable::read(dir));
         let hidden = &self.unsearchable;
         // Its own kernel id, or the start of the command it is part of (an exec in place).
+        let piped_cids = &mut self.piped_cids;
         self.piped.retain(|w| {
-            !hidden.hides_command(w.cid) && !hidden.hides((Id::from_bytes(w.from.0), w.from.1))
+            let keep =
+                !hidden.hides_command(w.cid) && !hidden.hides((Id::from_bytes(w.from.0), w.from.1));
+            if !keep {
+                piped_cids.remove(&w.cid);
+            }
+            keep
         });
         let (chunks, sizes) = (&mut self.chunks, &mut self.sizes);
         // Read once for every command waiting: most ended with nothing kept, and are there.
@@ -382,7 +433,7 @@ impl Session {
             let still_waiting = now.saturating_sub(command.start_ns) < PIPED_WAIT_NS;
             let bytes = &mut command.bytes;
             command.slots.retain(|&slot| {
-                let output = match ends.find(dir, command.cid, slot) {
+                let output = match ends.find_finished(dir, command.cid, slot) {
                     Found::Piped(output) => output,
                     // Expired, or removed on purpose: nothing of it is indexed, and how much
                     // it wrote is not told from here.
@@ -429,10 +480,11 @@ impl Session {
                 }
                 false
             });
-            if command.slots.is_empty()
-                && let Some(bytes) = command.bytes
-            {
-                sizes.piped.insert(command.cid, bytes);
+            if command.slots.is_empty() {
+                if let Some(bytes) = command.bytes {
+                    sizes.piped.insert(command.cid, bytes);
+                }
+                piped_cids.remove(&command.cid);
             }
             !command.slots.is_empty()
         });
@@ -543,7 +595,7 @@ impl Session {
                         match &mark {
                             Mark::Executed { cmdline: Some(_) } => {
                                 let nested = screen_start.take().is_some();
-                                if !nested && r.cursor_line()?.is_some() {
+                                if !nested && !r.on_alternate()? {
                                     let before = r.peek(texts)?;
                                     chunks.rendered(texts, screen_start, at);
                                     *screen_start = Some(ScreenStart {
@@ -554,7 +606,7 @@ impl Session {
                                 }
                             }
                             Mark::Finished { .. } if screen_start.is_some() => {
-                                if r.cursor_line()?.is_some() {
+                                if !r.on_alternate()? {
                                     let after = r.peek(texts)?;
                                     chunks.rendered(texts, screen_start, at);
                                     if let Some(start) = screen_start.take() {
@@ -635,14 +687,13 @@ impl Session {
                     self.unsearchable
                         .commands
                         .push((a.cid, (start.segment, start.offset)));
-                    self.piped.retain(|w| w.cid != a.cid);
+                    if self.piped_cids.remove(&a.cid) {
+                        self.piped.retain(|w| w.cid != a.cid);
+                    }
                 } else if a.cid != 0 && slots.is_empty() && counted {
                     // Both destinations closed: it wrote nothing, and nothing is left to wait on.
                     self.sizes.piped.insert(a.cid, 0);
-                } else if a.cid != 0
-                    && !slots.is_empty()
-                    && !self.piped.iter().any(|w| w.cid == a.cid)
-                {
+                } else if a.cid != 0 && !slots.is_empty() && self.piped_cids.insert(a.cid) {
                     self.piped.push(Waiting {
                         cid: a.cid,
                         from: (segment.to_bytes(), offset),
@@ -668,7 +719,7 @@ impl Session {
                     // Inside a full-screen program a return is not a
                     // submission to the shell. A queued line names its
                     // principal on its own submission and nowhere else.
-                    if !i.withheld && r.cursor_line()?.is_some() {
+                    if !i.withheld && !r.on_alternate()? {
                         if queued {
                             deriver.queued(&i.principal);
                         }
@@ -704,7 +755,7 @@ impl Session {
                         let before = chunks.out.len();
                         r.finish(texts)?;
                         chunks.rendered(texts, screen_start, at);
-                        chunks.flush(chunks.lines.len());
+                        chunks.flush();
                         for (seen, _) in &mut chunks.out[before..] {
                             if seen.kind == "screen" {
                                 seen.kind = crate::textlog::PRE_HOLD.into();
@@ -716,7 +767,7 @@ impl Session {
                     self.unsearchable.close(tgid, (segment, offset), at);
                     if !self.unsearchable.is_open() {
                         chunks.hidden = true;
-                        chunks.flush(chunks.lines.len());
+                        chunks.flush();
                         texts.clear();
                         chunks.current = None;
                         chunks.from = None;
@@ -864,7 +915,8 @@ fn screen_lines(texts: &[Text]) -> impl Iterator<Item = &str> {
 struct Chunks {
     terminal: String,
     kind: Kind,
-    lines: Vec<String>,
+    buf: String,
+    line_count: usize,
     first: u64,
     last: u64,
     /// Where the next chunk's lines began: the first output frame after the
@@ -881,7 +933,8 @@ impl Chunks {
         Chunks {
             terminal: terminal.to_owned(),
             kind: Kind::Committed,
-            lines: Vec::new(),
+            buf: String::new(),
+            line_count: 0,
             first: 0,
             last: 0,
             from: None,
@@ -896,7 +949,8 @@ impl Chunks {
         Chunks {
             terminal: self.terminal.clone(),
             kind: self.kind,
-            lines: self.lines.clone(),
+            buf: self.buf.clone(),
+            line_count: self.line_count,
             first: self.first,
             last: self.last,
             from: self.from,
@@ -954,28 +1008,34 @@ impl Chunks {
 
     fn add(&mut self, t: &Text, at: u64) {
         if t.kind != self.kind {
-            self.flush(self.lines.len());
+            self.flush();
             self.kind = t.kind;
         }
         for line in t.text.lines() {
-            if self.lines.is_empty() {
+            if self.line_count == 0 {
                 self.first = at;
+            } else {
+                self.buf.push('\n');
             }
-            self.lines.push(line.to_owned());
+            self.buf.push_str(line);
+            self.line_count += 1;
             self.last = at;
-            if self.lines.len() == CHUNK_LINES {
-                self.flush(CHUNK_LINES);
+            if self.line_count == CHUNK_LINES {
+                self.flush();
             }
         }
         // A snapshot is a whole screen: it never shares a chunk.
         if t.kind != Kind::Committed {
-            self.flush(self.lines.len());
+            self.flush();
         }
     }
 
-    fn flush(&mut self, n: usize) {
-        let text = self.lines[..n].join("\n");
-        self.lines.drain(..n);
+    fn flush(&mut self) {
+        if self.line_count == 0 {
+            return;
+        }
+        self.line_count = 0;
+        let text = std::mem::take(&mut self.buf);
         if self.hidden {
             self.from = self.current;
             return;
@@ -1004,10 +1064,17 @@ impl Chunks {
     }
 
     fn finish(mut self) -> Vec<(Seen, String)> {
-        self.flush(self.lines.len());
+        self.flush();
         self.out
     }
 }
+#[cfg(test)]
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    plain_into(text, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

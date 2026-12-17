@@ -189,28 +189,54 @@ pub fn environment(raw: &[u8]) -> String {
 
 /// Whether a variable's or an option's name says its value is a secret.
 fn secret_name(name: &str) -> bool {
-    const SECRET: [&str; 15] = [
+    const SECRET: [&[u8]; 15] = [
         // `TTX_ISSUER`, whose value is an issuer's secret.
-        "ISSUER",
-        "TOKEN",
-        "SECRET",
-        "PASS",
-        "KEY",
-        "CREDENTIAL",
-        "PRIVATE",
-        "COOKIE",
-        "AUTH",
-        "SIGNATURE",
-        "GRANT",
-        "DSN",
-        "JWT",
-        "WEBHOOK",
-        "SESSION_ID",
+        b"ISSUER",
+        b"TOKEN",
+        b"SECRET",
+        b"PASS",
+        b"KEY",
+        b"CREDENTIAL",
+        b"PRIVATE",
+        b"COOKIE",
+        b"AUTH",
+        b"SIGNATURE",
+        b"GRANT",
+        b"DSN",
+        b"JWT",
+        b"WEBHOOK",
+        b"SESSION_ID",
     ];
-    let upper = name.to_ascii_uppercase().replace('-', "_");
-    SECRET.iter().any(|word| upper.contains(word))
-        || upper.ends_with("_PAT")
-        || upper.ends_with("_PWD")
+    let check = |upper: &[u8]| {
+        SECRET
+            .iter()
+            .any(|word| upper.windows(word.len()).any(|w| w == *word))
+            || upper.ends_with(b"_PAT")
+            || upper.ends_with(b"_PWD")
+    };
+    let mut stack = [0u8; 128];
+    if name.len() <= stack.len() {
+        for (dst, &b) in stack.iter_mut().zip(name.as_bytes()) {
+            *dst = if b == b'-' {
+                b'_'
+            } else {
+                b.to_ascii_uppercase()
+            };
+        }
+        check(&stack[..name.len()])
+    } else {
+        let upper: Vec<u8> = name
+            .bytes()
+            .map(|b| {
+                if b == b'-' {
+                    b'_'
+                } else {
+                    b.to_ascii_uppercase()
+                }
+            })
+            .collect();
+        check(&upper)
+    }
 }
 
 /// `user:password@` after any `://` in the value.
@@ -286,34 +312,41 @@ fn token(word: &str) -> bool {
 /// spacing is kept. Where the area was `cut`, the last word may be half of a secret and is
 /// hidden. All of it is a guess: a secret under a plain name in plain words is kept as typed.
 pub fn arguments(raw: &[u8], cut: bool) -> Vec<String> {
+    use std::borrow::Cow;
     const HIDDEN: &str = "(hidden)";
     let quote = |c: char| c == '"' || c == '\'';
+    let ends_with_author = |name: &str| {
+        let trimmed = name.trim_end_matches(['s', 'S']);
+        trimmed.len() >= 6
+            && trimmed.as_bytes()[trimmed.len() - 6..].eq_ignore_ascii_case(b"AUTHOR")
+    };
     // A name that says secret, less the ordinary options that only contain such a word.
     let secret = |name: &str, value: &str| {
-        secret_name(name)
-            && !name
-                .to_ascii_uppercase()
-                .trim_end_matches('S')
-                .ends_with("AUTHOR")
-            && !value.is_empty()
+        !value.is_empty()
             && !value.bytes().all(|b| b.is_ascii_digit())
+            && secret_name(name)
+            && !ends_with_author(name)
     };
     // The name a value is given under, read back from where the value starts.
-    let named = |before: &str| -> String {
+    fn named(before: &str) -> &str {
         before
             .trim_end_matches(['\\', '"', '\''])
             .rsplit(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c)))
             .next()
             .unwrap_or("")
             .trim_start_matches('-')
-            .to_owned()
-    };
+    }
     // Whatever stands before the `@` of a URL's host is a credential or may be one: it goes,
     // from every URL in the word, and where each points is kept. A host ends at its first
     // `/` and at nothing else, so a password holding `?` or `#` goes whole.
-    let userinfo = |word: &str| -> String {
-        let (mut clean, mut rest) = (String::with_capacity(word.len()), word);
-        while let Some(at) = rest.find("://") {
+    fn userinfo(word: &str) -> Cow<'_, str> {
+        let Some(first) = word.find("://") else {
+            return Cow::Borrowed(word);
+        };
+        let mut clean = String::with_capacity(word.len());
+        let mut rest = word;
+        let mut next = Some(first);
+        while let Some(at) = next {
             let (head, tail) = rest.split_at(at + 3);
             clean.push_str(head);
             let end = tail.find('/').unwrap_or(tail.len());
@@ -324,35 +357,53 @@ pub fn arguments(raw: &[u8], cut: bool) -> Vec<String> {
                 }
                 None => tail,
             };
+            next = rest.find("://");
         }
-        clean + rest
-    };
+        clean.push_str(rest);
+        Cow::Owned(clean)
+    }
     // One word standing alone: an assignment to a secret name is cut at its `=`, and a JSON
     // member's at its colon (`"password":"…"`, quoted either way, escaped or not).
-    let alone = |word: &str| -> String {
-        let word = &userinfo(word);
+    let push_alone = |word: &str, kept: &mut String| {
+        let word = userinfo(word);
+        let word = word.as_ref();
         for (at, sign) in word.match_indices(['=', ':']) {
             let json = sign == ":" && word[..at].ends_with(['"', '\'']);
-            if (sign == "=" || json) && secret(&named(&word[..at]), &word[at + 1..]) {
-                return format!("{}{sign}{HIDDEN}", &word[..at]);
+            if (sign == "=" || json) && secret(named(&word[..at]), &word[at + 1..]) {
+                kept.push_str(&word[..at]);
+                kept.push_str(sign);
+                kept.push_str(HIDDEN);
+                return;
             }
         }
         let bare = word.trim_matches(|c| quote(c) || ",;".contains(c));
         if random(bare) || bare.split(['=', ':', ',']).any(token) {
-            return HIDDEN.into();
+            kept.push_str(HIDDEN);
+            return;
         }
-        word.to_owned()
+        kept.push_str(word);
     };
     let mut out: Vec<String> = Vec::new();
     // Carried from one word to the next, and from an argument that was one word to the next
     // argument: the next is a secret option's value, or a header.
     let (mut value_next, mut header_next) = (false, false);
     for argument in raw.split(|byte| *byte == 0).take(256) {
-        let argument: String = String::from_utf8_lossy(argument)
-            .chars()
-            .filter(|c| !hidden(*c) || c.is_whitespace())
-            .take(4096)
-            .collect();
+        let clean_ascii = argument.len() <= 4096
+            && argument.iter().all(|&b| {
+                (0x20..0x7f).contains(&b) || matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r')
+            });
+        let argument_owned: String;
+        let argument: &str = if clean_ascii {
+            // SAFETY: every byte is < 0x7f (valid ASCII / UTF-8).
+            std::str::from_utf8(argument).expect("ascii is valid utf-8")
+        } else {
+            argument_owned = String::from_utf8_lossy(argument)
+                .chars()
+                .filter(|c| !hidden(*c) || c.is_whitespace())
+                .take(4096)
+                .collect();
+            &argument_owned
+        };
         let mut kept = String::with_capacity(argument.len());
         // Within a header whose name says secret: nothing more of it is kept, up to the
         // word that closes its quotes, or the argument's end.
@@ -408,13 +459,13 @@ pub fn arguments(raw: &[u8], cut: bool) -> Vec<String> {
             if value && !text.starts_with('-') {
                 kept.push_str(HIDDEN);
             } else {
-                kept.push_str(&alone(text));
+                push_alone(text, &mut kept);
                 // An option whose name says secret, or a JSON member's name with its value
                 // after a space.
                 value_next = (text.starts_with('-') && !text.contains('=') && secret(text, "x"))
                     || text
                         .strip_suffix(':')
-                        .is_some_and(|name| name.ends_with(quote) && secret(&named(name), "x"));
+                        .is_some_and(|name| name.ends_with(quote) && secret(named(name), "x"));
                 header_next = text == "-H" || text == "--header";
             }
             kept.push_str(space);
@@ -423,7 +474,9 @@ pub fn arguments(raw: &[u8], cut: bool) -> Vec<String> {
         if words != 1 {
             (value_next, header_next) = (false, false);
         }
-        out.push(kept.trim_end_matches(' ').to_owned());
+        let trimmed = kept.trim_end_matches(' ').len();
+        kept.truncate(trimmed);
+        out.push(kept);
     }
     // The area ends in a NUL: no argument follows the last.
     if out.last().is_some_and(String::is_empty) {

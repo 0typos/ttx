@@ -657,33 +657,85 @@ fn router(state: Arc<Dashboard>) -> Router {
         .with_state(state)
 }
 
+/// Whether `Accept-Encoding` advertises `zstd` with non-zero quality.
+fn accepts_zstd(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|list| {
+            list.split(',').any(|entry| {
+                let mut parts = entry.split(';');
+                let Some(coding) = parts.next().map(str::trim) else {
+                    return false;
+                };
+                if !coding.eq_ignore_ascii_case("zstd") {
+                    return false;
+                }
+                !parts.any(|param| {
+                    param
+                        .trim()
+                        .strip_prefix("q=")
+                        .or_else(|| param.trim().strip_prefix("Q="))
+                        .is_some_and(|q| q.trim().parse::<f32>().ok() == Some(0.0))
+                })
+            })
+        })
+}
+
 /// A file built into the dashboard. The browser keeps it and asks on each load whether it
 /// changed; the answer is by a hash of its text, so the same build answers the same.
 fn asset(kind: &'static str, body: &'static str) -> axum::routing::MethodRouter<Arc<Dashboard>> {
     let mut hasher = std::hash::DefaultHasher::new();
     body.hash(&mut hasher);
-    let tag = HeaderValue::from_str(&format!("\"{:016x}\"", hasher.finish()))
+    let digest = hasher.finish();
+    let tag = HeaderValue::from_str(&format!("\"{digest:016x}\""))
         .expect("a quoted hex hash is a header value");
+    let compressed = zstd::bulk::compress(body.as_bytes(), 9)
+        .ok()
+        .filter(|bytes| bytes.len() + 64 < body.len())
+        .map(|bytes| {
+            let ztag = HeaderValue::from_str(&format!("\"{digest:016x}-z\""))
+                .expect("a quoted hex hash is a header value");
+            (axum::body::Bytes::from(bytes), ztag)
+        });
     get(move |headers: HeaderMap| {
         let tag = tag.clone();
+        let compressed = compressed.clone();
         async move {
+            let use_zstd = compressed.is_some() && accepts_zstd(&headers);
+            let active_tag = match &compressed {
+                Some((_, ztag)) if use_zstd => ztag.clone(),
+                _ => tag,
+            };
             let held = headers
                 .get(header::IF_NONE_MATCH)
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|tags| {
                     tags.split(',').map(str::trim).any(|held| {
                         held == "*"
-                            || held.strip_prefix("W/").unwrap_or(held).as_bytes() == tag.as_bytes()
+                            || held.strip_prefix("W/").unwrap_or(held).as_bytes()
+                                == active_tag.as_bytes()
                     })
                 });
-            let headers = [
+            let common = [
                 (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-                (header::ETAG, tag),
+                (header::ETAG, active_tag),
+                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
             ];
             if held {
-                (StatusCode::NOT_MODIFIED, headers).into_response()
+                (StatusCode::NOT_MODIFIED, common).into_response()
+            } else if let Some((bytes, _)) = compressed.filter(|_| use_zstd) {
+                (
+                    common,
+                    [
+                        (header::CONTENT_TYPE, HeaderValue::from_static(kind)),
+                        (header::CONTENT_ENCODING, HeaderValue::from_static("zstd")),
+                    ],
+                    bytes,
+                )
+                    .into_response()
             } else {
-                (headers, [(header::CONTENT_TYPE, kind)], body).into_response()
+                (common, [(header::CONTENT_TYPE, kind)], body).into_response()
             }
         }
     })
@@ -780,25 +832,37 @@ async fn claim_login(State(state): State<Arc<Dashboard>>, Json(form): Json<Value
                 "that code was not accepted".to_owned(),
             )
         })?;
-    // Where sessions are kept on disk, this one begins there.
-    if let Some((_, store)) = &state.keys {
+    // Where sessions are kept on disk, this one begins there. Move file creation + fsync off
+    // the single-threaded reactor so live streams are not stalled.
+    let offer = if let Some((_, store)) = &state.keys {
+        let store = store.clone();
+        let secret_bytes = secret.as_bytes().to_vec();
         let how = approver.map_or_else(
             || "approved by root".to_owned(),
             |uid| format!("approved by login uid {uid}"),
         );
-        // The code is spent by now, so the browser needs another.
-        store.begin(secret.as_bytes(), scope, &how).map_err(|_| {
+        tokio::task::spawn_blocking(move || {
+            // The code is spent by now, so the browser needs another.
+            store.begin(&secret_bytes, scope, &how).map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the session could not be kept: run ttx dashboard code for a new code"
+                        .to_owned(),
+                )
+            })?;
+            // The first sign-in to a dashboard with no key yet is offered one for next time.
+            Ok(store.list().is_empty())
+        })
+        .await
+        .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "the session could not be kept: run ttx dashboard code for a new code".to_owned(),
+                "dashboard worker failed".to_owned(),
             )
-        })?;
-    }
-    // The first sign-in to a dashboard with no key yet is offered one for next time.
-    let offer = state
-        .keys
-        .as_ref()
-        .is_some_and(|(_, store)| store.list().is_empty());
+        })??
+    } else {
+        false
+    };
     let synced = state.keys.as_ref().is_some_and(|(site, _)| site.synced());
     Ok(Json(json!({
         "secret": secret, "manage": scope == login::Scope::Manage, "offer": offer,
@@ -1323,17 +1387,26 @@ impl Sent {
             if !report.contains_key(names[0]) {
                 continue;
             }
-            let now = Value::Array(
-                names
-                    .iter()
-                    .map(|name| report.get(*name).cloned().unwrap_or(Value::Null))
-                    .collect(),
+            let same = matches!(
+                self.sections.get(names[0]),
+                Some(Value::Array(prev))
+                    if prev.len() == names.len()
+                        && prev.iter().zip(names).all(|(old, name)| match report.get(*name) {
+                            Some(val) => old == val,
+                            None => old.is_null(),
+                        })
             );
-            if self.sections.get(names[0]) == Some(&now) {
+            if same {
                 for name in names {
                     report.remove(*name);
                 }
             } else {
+                let now = Value::Array(
+                    names
+                        .iter()
+                        .map(|name| report.get(*name).cloned().unwrap_or(Value::Null))
+                        .collect(),
+                );
                 self.sections.insert(names[0], now);
                 send = true;
             }
@@ -1511,7 +1584,7 @@ fn feed_runs(asked: &HashMap<String, String>) -> bool {
 /// commands, with or without those of runs.
 async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply {
     dashboard_call(async {
-        let mut daemon = crate::client::connect().await?;
+        let mut daemon = connect_shared()?;
         let mut sessions_client = daemon.clone();
         let mut history_client = daemon.clone();
         let mut runs_client = daemon.clone();
@@ -1652,7 +1725,7 @@ fn command_json(command: &StoreCommand) -> Value {
 async fn terminal(Path(id): Path<String>) -> Reply {
     let recording_id = parse_id(&id)?;
     dashboard_call(async {
-        let mut daemon = crate::client::connect().await?;
+        let mut daemon = connect_shared()?;
         let reply = daemon
             .list_terminals(ListTerminalsRequest {
                 recording_id: Some(recording_id.clone()),
@@ -1744,7 +1817,7 @@ async fn command(Path((id, recording)): Path<(String, String)>) -> Reply {
     let id = parse_id(&id)?;
     let _turn = history::turn().await;
     dashboard_call(async {
-        let mut daemon = crate::client::connect().await?;
+        let mut daemon = connect_shared()?;
         let row = daemon
             .list_store_commands(ListStoreCommandsRequest {
                 recording: Some(recording.clone()),
@@ -1796,12 +1869,31 @@ async fn dashboard_call(call: impl Future<Output = anyhow::Result<Value>>) -> Re
     }
 }
 
-/// Connect to the daemon, waiting at most three seconds.
+/// Reuse a lazy-reconnecting tonic client per Tokio runtime and daemon socket path so
+/// dashboard RPCs multiplex over a single HTTP/2 Unix socket without leaking dead worker
+/// tasks across runtime lifetimes.
+pub(super) fn connect_shared() -> anyhow::Result<TtxdClient<Channel>> {
+    type SharedClient = (tokio::runtime::Id, std::path::PathBuf, TtxdClient<Channel>);
+    static SHARED: Mutex<Option<SharedClient>> = Mutex::new(None);
+    let runtime = tokio::runtime::Handle::current().id();
+    let path = ttx_api::socket_path();
+    let mut guard = SHARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((cached_rt, cached_path, client)) = guard.as_ref()
+        && *cached_rt == runtime
+        && *cached_path == path
+    {
+        return Ok(client.clone());
+    }
+    let client = crate::client::connect_lazy()?;
+    *guard = Some((runtime, path, client.clone()));
+    Ok(client)
+}
+
+/// Connect to the daemon, reusing the shared multiplexed channel.
 async fn daemon() -> Result<TtxdClient<Channel>, (StatusCode, String)> {
-    tokio::time::timeout(Duration::from_secs(3), crate::client::connect())
-        .await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into()))?
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
+    connect_shared().map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
 }
 
 /// Only management sign-ins pass the POST middleware. A dashboard runs
@@ -2057,8 +2149,7 @@ async fn delete(
     };
     // Longer than other calls: a deletion the page gave up on would go on regardless.
     let reply = tokio::time::timeout(Duration::from_secs(60), async {
-        crate::client::connect()
-            .await
+        connect_shared()
             .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
             .delete_recording(request)
             .await
@@ -2093,8 +2184,7 @@ async fn delete(
 /// The daemon's configuration as it would start with now, beside what it runs with.
 async fn config() -> Reply {
     dashboard_call(async {
-        let reply = crate::client::connect()
-            .await?
+        let reply = connect_shared()?
             .get_config(ttx_api::v1::GetConfigRequest {})
             .await?
             .into_inner();
@@ -2153,8 +2243,7 @@ async fn apply_config(
     let count = set.len();
     let request = ttx_api::v1::ApplyConfigRequest { set, restart };
     tokio::time::timeout(Duration::from_secs(30), async {
-        crate::client::connect()
-            .await
+        connect_shared()
             .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
             .apply_config(request)
             .await
@@ -2227,8 +2316,7 @@ async fn reset(
         approver_login_uid: approver,
     };
     tokio::time::timeout(Duration::from_secs(30), async {
-        crate::client::connect()
-            .await
+        connect_shared()
             .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
             .reset_store(request)
             .await
@@ -2312,8 +2400,7 @@ async fn prune(
     // Long: a store's every recording is deleted a batch at a time. A page that gives up
     // stops it; what was deleted by then stays deleted.
     tokio::time::timeout(Duration::from_secs(600), async {
-        let mut events = crate::client::connect()
-            .await
+        let mut events = connect_shared()
             .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
             .prune_recordings(request)
             .await
@@ -2380,7 +2467,7 @@ async fn label(Json(form): Json<Value>) -> Reply {
         label: text("label")?,
     };
     dashboard_call(async {
-        crate::client::connect().await?.set_label(request).await?;
+        connect_shared()?.set_label(request).await?;
         Ok(json!({}))
     })
     .await
@@ -3588,15 +3675,17 @@ mod tests {
             lives: Arc::new(tokio::sync::Semaphore::new(1)),
             replays: Arc::new(tokio::sync::Semaphore::new(1)),
         }));
-        let ask = |uri: &str, held: Option<&str>| {
+        let encoded = |uri: &str, held: Option<&str>, encoding: &str| {
             let mut request = Request::builder()
                 .uri(uri)
+                .header(header::ACCEPT_ENCODING, encoding)
                 .header(header::HOST, "127.0.0.1:3000");
             if let Some(held) = held {
                 request = request.header(header::IF_NONE_MATCH, held);
             }
             app.clone().oneshot(request.body(Body::empty()).unwrap())
         };
+        let ask = |uri: &str, held: Option<&str>| encoded(uri, held, "identity");
         let first = ask("/dashboard.js", None).await.unwrap();
         assert_eq!(first.status(), StatusCode::OK);
         assert_eq!(first.headers()[header::CACHE_CONTROL], "no-cache");
@@ -3605,6 +3694,35 @@ mod tests {
             "text/javascript; charset=utf-8"
         );
         let tag = first.headers()[header::ETAG].to_str().unwrap().to_owned();
+        assert_eq!(first.headers()[header::VARY], "Accept-Encoding");
+        let compressed = encoded("/dashboard.js", Some(&tag), "gzip, Zstd;q=0.8")
+            .await
+            .unwrap();
+        assert_eq!(compressed.status(), StatusCode::OK);
+        assert_eq!(compressed.headers()[header::CONTENT_ENCODING], "zstd");
+        let compressed_tag = compressed.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(compressed_tag, tag);
+        let raw = axum::body::to_bytes(first.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(compressed.into_body(), raw.len())
+            .await
+            .unwrap();
+        assert_eq!(zstd::bulk::decompress(&bytes, raw.len()).unwrap(), raw);
+        let cached = encoded("/dashboard.js", Some(&compressed_tag), "zstd")
+            .await
+            .unwrap();
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(cached.headers()[header::VARY], "Accept-Encoding");
+        let declined = encoded("/dashboard.js", Some(&compressed_tag), "zstd;q=0, *")
+            .await
+            .unwrap();
+        assert_eq!(declined.status(), StatusCode::OK);
+        assert_eq!(declined.headers()[header::ETAG], tag);
+        assert!(!declined.headers().contains_key(header::CONTENT_ENCODING));
         for held in [tag.clone(), format!("\"other\", W/{tag}"), "*".into()] {
             let again = ask("/dashboard.js", Some(&held)).await.unwrap();
             assert_eq!(again.status(), StatusCode::NOT_MODIFIED, "{held}");

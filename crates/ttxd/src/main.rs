@@ -1688,7 +1688,9 @@ impl Daemon {
         // times a second.
         // A change wakes the loop once; the watch is then left out of the poll set until the
         // change is resolved, so a burst of them costs two passes.
-        self.rules_changed |= self.rules_watch.as_mut().is_some_and(changed);
+        if self.fds[3].revents & libc::POLLIN != 0 {
+            self.rules_changed |= self.rules_watch.as_mut().is_some_and(changed);
+        }
         let due = self.rules_resolved.elapsed();
         if due >= RULES_EVERY || (due >= RULES_SOONEST && self.rules_changed) {
             self.rules_changed = false;
@@ -2179,10 +2181,10 @@ fn write_items(
                 && !store.in_outage()
             {
                 // The first process event after this one must be applied before what follows.
+                let next_idx = live.held.partition_point(|ev| ev.ts_ns <= h.ts_ns);
                 let until = live
                     .held
-                    .iter()
-                    .find(|ev| ev.ts_ns > h.ts_ns)
+                    .get(next_idx)
                     .map_or(frontier, |ev| ev.ts_ns.min(frontier));
                 let mut at = receipts::ByteRing::after(pos, len);
                 while budget > 0
