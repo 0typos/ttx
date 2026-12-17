@@ -952,34 +952,54 @@ fn run_stamp(dir: &Path) -> Option<FileStamp> {
     (m.is_dir() && stamp.modified.elapsed().ok()? > STILL).then_some(stamp)
 }
 
-/// Only the names of closed, single-segment runs without loose output or
-/// expiry markers. Never cache a byte count, tombstone or eviction decision.
+/// Only closed runs with at most one raw segment or raw expiry marker and
+/// no loose output or output markers. Never cache counts or eviction decisions.
 #[derive(Default)]
-struct QuietRuns(HashMap<PathBuf, (FileStamp, Option<PathBuf>)>);
+struct QuietRuns(HashMap<PathBuf, QuietRun>);
+
+struct QuietRun {
+    stamp: FileStamp,
+    name: Option<PathBuf>,
+    visited: bool,
+}
 
 impl QuietRuns {
-    fn unchanged(&self, dir: &Path) -> Option<&[PathBuf]> {
-        let (stamp, seg) = self.0.get(dir)?;
-        (Some(*stamp) == run_stamp(dir)).then_some(seg.as_slice())
+    const LIMIT: usize = 65_536;
+
+    /// Keep one bounded table across passes. A failed walk may defer pruning
+    /// a name for one pass, but every use still checks the directory stamp.
+    fn finish(&mut self) {
+        self.0.retain(|_, run| std::mem::take(&mut run.visited));
+        if self.0.capacity() > 4 * self.0.len() {
+            self.0.shrink_to_fit();
+        }
     }
 
-    fn files(
-        &mut self,
-        previous: &Self,
-        dir: &Path,
-        kind: Kind,
-    ) -> std::io::Result<(Vec<PathBuf>, bool)> {
-        // Cap both the number of keys and the number of names per key.
-        const LIMIT: usize = 65_536;
-        let stamp = (kind == Kind::Pipes && self.0.len() < LIMIT)
-            .then(|| run_stamp(dir))
-            .flatten();
+    /// Compression needs the segment only. An expired tail still matters
+    /// to retention, which gets its name through `files`.
+    fn unchanged(&self, dir: &Path) -> Option<&[PathBuf]> {
+        let run = self.0.get(dir)?;
+        if Some(run.stamp) != run_stamp(dir) {
+            return None;
+        }
+        Some(match &run.name {
+            Some(p) if p.extension().is_some_and(|e| e == "seg") => std::slice::from_ref(p),
+            _ => &[],
+        })
+    }
+
+    fn files(&mut self, dir: &Path, kind: Kind) -> std::io::Result<(Vec<PathBuf>, bool)> {
+        // A full cache can still reuse its resident names.
+        let stamp = (kind == Kind::Pipes
+            && (self.0.len() < Self::LIMIT || self.0.contains_key(dir)))
+        .then(|| run_stamp(dir))
+        .flatten();
         if let Some(stamp) = stamp
-            && let Some((before, seg)) = previous.0.get(dir)
-            && *before == stamp
+            && let Some(run) = self.0.get_mut(dir)
+            && run.stamp == stamp
         {
-            self.0.insert(dir.to_owned(), (stamp, seg.clone()));
-            return Ok((seg.iter().cloned().collect(), true));
+            run.visited = true;
+            return Ok((run.name.iter().cloned().collect(), true));
         }
 
         // A run sealed during the walk may have added a final segment we missed.
@@ -988,18 +1008,26 @@ impl QuietRuns {
             .map(|e| e.map(|e| e.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
         if let Some(stamp) = stamp
-            && !names.iter().any(|p| {
-                p.extension()
-                    .is_some_and(|e| e == ttx_log::piped::EXT || e == "expired")
-            })
             && closed
+            && !names.iter().any(|p| {
+                p.extension().is_some_and(|e| {
+                    e == ttx_log::piped::EXT || (e == "expired" && ttx_log::segment_id(p).is_none())
+                })
+            })
         {
-            let mut segs = names
+            let mut raw = names
                 .iter()
-                .filter(|p| p.extension().is_some_and(|e| e == "seg"));
-            let first = segs.next();
-            if segs.next().is_none() {
-                self.0.insert(dir.to_owned(), (stamp, first.cloned()));
+                .filter(|p| p.extension().is_some_and(|e| e == "seg" || e == "expired"));
+            let first = raw.next();
+            if raw.next().is_none() {
+                self.0.insert(
+                    dir.to_owned(),
+                    QuietRun {
+                        stamp,
+                        name: first.cloned(),
+                        visited: true,
+                    },
+                );
             }
         }
         Ok((names, closed))
@@ -1251,7 +1279,6 @@ fn evict(
         })
         .collect();
     pass.deleted = deleted;
-    let previous = std::mem::take(&mut packed.quiet);
     let mut counts = ttx_log::packs::LiveCounts::default();
     let mut loose = HashSet::new();
     let mut expired_runs = HashMap::new();
@@ -1272,7 +1299,7 @@ fn evict(
             }
         }
         let kind = kind_of(&dir, &terminals, owners);
-        let (names, closed) = packed.quiet.files(&previous, &dir, kind)?;
+        let (names, closed) = packed.quiet.files(&dir, kind)?;
         let mut complete = closed;
         let mut segs: Vec<(PathBuf, fs::Metadata)> = names
             .iter()
@@ -1378,6 +1405,7 @@ fn evict(
             }
         }
     }
+    packed.quiet.finish();
     drop(counts);
 
     // A user's runs have a cap of their own, whatever the store holds: over it, that user's
@@ -3438,6 +3466,158 @@ mod tests {
     }
 
     #[test]
+    fn quiet_raw_expiry_keeps_the_marker_but_rechecks_rendering_and_late_output() {
+        use ttx_log::{packs, piped};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run = root.join("runs/1000").join(Id::from_u128(1).to_string());
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join(crate::runs::CLOSED), []).unwrap();
+        let marker = run.join(expired(2));
+        fs::write(&marker, b"expired").unwrap();
+        let (pack, id) = packs::place(&run).unwrap();
+        let mut records = Vec::new();
+        piped::encode_into(&mut records, 1, 0, piped::Kind::Data, b"kept");
+        piped::encode_into(&mut records, 2, 4, piped::Kind::End, &[]);
+        packs::insert(&packs::writer(&pack).unwrap(), &id, 5, 0, 2, &records).unwrap();
+        let mut packed = Packed::default();
+        packed.refresh(root).unwrap();
+        let policy = Policy {
+            raw_cap: 10_000,
+            kind_caps: [1, 0, 0],
+            ..Policy::default()
+        };
+        let scan = |packed: &mut Packed| {
+            evict(
+                root,
+                &policy,
+                100_000_000_000,
+                &Mutex::default(),
+                None,
+                None,
+                packed,
+            )
+            .unwrap()
+            .output
+        };
+        let settle = || {
+            fs::File::open(&run)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap()
+        };
+        settle();
+        logged(root, &run, 1);
+        assert_eq!(scan(&mut packed), records.len() as u64);
+        assert_eq!(
+            packed.quiet.unchanged(&run),
+            Some([].as_slice()),
+            "nothing to compress"
+        );
+        let (files, closed) = packed.quiet.files(&run, Kind::Pipes).unwrap();
+        assert!(closed);
+        assert_eq!(files, [marker]);
+        assert_eq!(scan(&mut packed), records.len() as u64);
+        logged(root, &run, 2);
+        assert_eq!(scan(&mut packed), 0);
+
+        // Refresh after expiry before testing a late write against a warm cache.
+        packed.refresh(root).unwrap();
+        settle();
+        assert_eq!(scan(&mut packed), 0);
+        assert!(packed.quiet.unchanged(&run).is_some());
+        let late = piped::path(&run, 5, 1);
+        fs::write(&late, &records).unwrap();
+        assert!(packed.quiet.unchanged(&run).is_none());
+        assert_eq!(
+            expire_kept_output(root, 0, 0, 7, &packed, &mut None)
+                .unwrap()
+                .2,
+            records.len() as u64
+        );
+    }
+
+    #[test]
+    fn a_full_quiet_cache_reuses_names_and_drops_stale_entries_after_interruption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = |n| {
+            let dir = tmp.path().join(Id::from_u128(n).to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(crate::runs::CLOSED), []).unwrap();
+            fs::write(dir.join(expired(1)), []).unwrap();
+            fs::File::open(&dir)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            dir
+        };
+        let a = run(1);
+        let b = run(2);
+        let mut quiet = QuietRuns::default();
+        quiet.files(&a, Kind::Pipes).unwrap();
+        quiet.files(&b, Kind::Pipes).unwrap();
+        quiet.finish();
+        let stamp = run_stamp(&b).unwrap();
+        for i in 2..QuietRuns::LIMIT {
+            quiet.0.insert(
+                PathBuf::from(i.to_string()),
+                QuietRun {
+                    stamp,
+                    name: None,
+                    visited: false,
+                },
+            );
+        }
+
+        let c = run(3);
+        quiet.files(&c, Kind::Pipes).unwrap();
+        assert!(quiet.unchanged(&c).is_none());
+        assert_eq!(quiet.0.len(), QuietRuns::LIMIT);
+
+        // Interrupt the pass after visiting A, then a late file arrives.
+        assert_eq!(
+            quiet.files(&a, Kind::Pipes).unwrap().0,
+            [a.join(expired(1))]
+        );
+        fs::write(ttx_log::piped::path(&a, 1, 0), b"late").unwrap();
+        assert!(quiet.unchanged(&a).is_none());
+
+        for _ in 0..2 {
+            assert_eq!(
+                quiet.files(&b, Kind::Pipes).unwrap().0,
+                [b.join(expired(1))]
+            );
+            quiet.finish();
+        }
+        assert_eq!(quiet.0.len(), 1);
+        assert!(quiet.unchanged(&b).is_some());
+    }
+
+    #[test]
+    fn quiet_runs_never_hide_output_markers_or_a_second_raw_name() {
+        for names in [
+            vec!["5-1.expired".to_string()],
+            vec!["invalid.expired".to_string()],
+            vec![expired(1), expired(2)],
+            vec![seg(1), expired(2)],
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            fs::write(dir.join(crate::runs::CLOSED), []).unwrap();
+            for name in &names {
+                fs::write(dir.join(name), []).unwrap();
+            }
+            fs::File::open(dir)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            let mut quiet = QuietRuns::default();
+            quiet.files(dir, Kind::Pipes).unwrap();
+            assert!(quiet.unchanged(dir).is_none(), "{names:?}");
+        }
+    }
+
+    #[test]
     fn quiet_runs_still_age_and_need_a_current_watermark() {
         let data = tempfile::tempdir().unwrap();
         let root = data.path();
@@ -3522,13 +3702,23 @@ mod tests {
     #[test]
     #[ignore = "measures a minute of quiet retention on 8,000 closed runs"]
     fn quiet_retention_cost() {
+        measure_quiet_runs(false);
+        measure_quiet_runs(true);
+    }
+
+    fn measure_quiet_runs(raw_expired: bool) {
         let data = tempfile::tempdir().unwrap();
         let root = data.path();
         for n in 0..8000 {
             let run = root
                 .join("runs/1000")
                 .join(Id::from_parts(n, 1).to_string());
-            segments(&run, &[1], 100, 1);
+            if raw_expired {
+                fs::create_dir_all(&run).unwrap();
+                fs::write(run.join(expired(1)), b"expired").unwrap();
+            } else {
+                segments(&run, &[1], 100, 1);
+            }
             fs::write(run.join(crate::runs::CLOSED), b"").unwrap();
             logged(root, &run, 1);
             fs::File::open(&run)
@@ -3552,14 +3742,14 @@ mod tests {
             );
             let packed_at = start.elapsed();
             let pass = evict(root, &policy, 7, &open, None, None, &mut packed).unwrap();
-            assert_eq!(pass.raw(), 800_000);
+            assert_eq!(pass.raw(), if raw_expired { 0 } else { 800_000 });
             let counted_at = start.elapsed();
             assert_eq!(
                 expire_kept_output(root, 100, 0, 7, &packed, &mut None).unwrap(),
                 (0, 0, 0)
             );
             eprintln!(
-                "packing {packed_at:?}, counting {:?}, total {:?}",
+                "raw_expired={raw_expired}, packing {packed_at:?}, counting {:?}, total {:?}",
                 counted_at - packed_at,
                 start.elapsed()
             );
