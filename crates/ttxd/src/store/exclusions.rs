@@ -94,6 +94,29 @@ impl Store {
         Ok(())
     }
 
+    /// At shells level the rule table follows PID reuse but no exec is
+    /// queued. An old receipt must still cover bytes before the pause.
+    /// Queue the current PTY at the resume boundary, even if this process
+    /// exits before the first drain or the daemon crashes again.
+    pub fn snapshot_resume_holds(&mut self, tasks: &[(u32, u32)], at: u64) -> io::Result<()> {
+        let mut starts = Vec::new();
+        for &(pid, bits) in tasks {
+            if bits & ttx_bpf_event::RULE_TERMINAL != 0
+                && let Some(index) = pts_of(pid)
+            {
+                if let Some(holds) = &mut self.pinned_holds {
+                    holds.remember(pid, at, index)?;
+                }
+                starts.push((at, pid, index));
+            }
+        }
+        if !starts.is_empty() {
+            self.held_starts.extend(starts);
+            self.held_starts.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        Ok(())
+    }
+
     fn inherit_index(&mut self, pid: u32, index: i32) {
         let previous = self.spans_by_index.entry(pid).or_insert(index);
         if *previous != index {
@@ -181,6 +204,25 @@ impl Store {
             && start <= through
         {
             self.held_starts.pop();
+
+            // An old pointer cannot identify a later process, even at
+            // the same pts number in a different devpts instance. Retire
+            // the earlier receipt only once its bytes have been handled.
+            if start != 0 {
+                let old = self.spans_by_index.get(&pid);
+                if index >= 0
+                    && (self.spans.contains_key(&pid)
+                        || old.is_some_and(|&old| old >= 0 && old != index))
+                {
+                    let closed = self.close_spans(pid, self.clock.time(start - 1), w);
+
+                    // Keep the replacement even if closing filled the disk.
+                    self.inherit_index(pid, index);
+                    closed?;
+                } else if let Some(holds) = &mut self.pinned_holds {
+                    holds.retire(pid, start - 1);
+                }
+            }
             if !self.spans.contains_key(&pid) {
                 self.inherit_index(pid, index);
                 self.mark_candidates(pid, self.clock.time(start), w)?;

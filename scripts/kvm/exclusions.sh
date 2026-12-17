@@ -59,6 +59,12 @@ for phase in first quiet clean replace crash; do
         hidden+=("TTXPROTECTEDPRE$phase")
         recorded "TTXPROTECTEDPRE$phase"
     fi
+    if [[ $phase == crash ]]; then
+        receipts=(/run/ttx/pins-*.exclusions/*)
+        [[ -f ${receipts[0]} ]] || fail "no held exec receipt after replacement"
+        generation=${receipts[0]##*/}
+        generation=${generation%%.*}
+    fi
     if [[ $phase == first || $phase == crash ]]; then
         kill -KILL "${daemon:?guest daemon}"
         wait "$daemon" || true
@@ -116,9 +122,18 @@ ttx capture level shells
 stop
 mkfifo /tmp/held.in /tmp/held.ack
 echo TTXORDINARYstartup >/tmp/ordinary
-script -qfc '/bin/watched /tmp/held.in; cat /tmp/ordinary; cat /tmp/held.ack' /dev/null </tmp/keyboard >/tmp/display 2>&1 &
+cat >/tmp/held.sh <<'HELD'
+echo "$$" >/tmp/held.pid
+exec /bin/watched /tmp/held.in
+HELD
+script -qfc 'bash /tmp/held.sh; cat /tmp/ordinary; cat /tmp/held.ack' /dev/null </tmp/keyboard >/tmp/display 2>&1 &
 launcher=$!
 exec 8>/tmp/held.in
+
+# Simulate a stale receipt for the same PID on another PTY while
+# shells was active. No need to wait for the guest's PIDs to wrap.
+dirs=(/run/ttx/pins-*.exclusions)
+: >"${dirs[0]}/${generation:?}.$(cat /tmp/held.pid).1.17"
 printf 'level ptys\ninput off\n' >"$data/settings"
 if [[ -e $data/drop-checkpoint ]]; then mv "$data/drop-checkpoint" /tmp/previous; fi
 mkfifo "$data/drop-checkpoint"

@@ -185,7 +185,9 @@ impl Loop {
             self.pauses.reset(&live.untracked);
         }
 
+        let boundary = monotonic_ns();
         arm_resume(&mut self.cap, |held| {
+            self.store.snapshot_resume_holds(held, boundary)?;
             self.store
                 .resume_spans(held, &mut self.totals)
                 .context("restore terminal exclusions before resuming recording")

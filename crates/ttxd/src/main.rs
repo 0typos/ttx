@@ -528,7 +528,9 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let resuming =
         !privacy_stopped && previous_level == Level::Shells && settings.level > previous_level;
     if resuming {
+        let boundary = monotonic_ns();
         privacy_stopped = !levels::arm_resume(&mut cap, |held| {
+            store.snapshot_resume_holds(held, boundary)?;
             restore_exclusions(&mut store, held, &mut totals)
                 .context("restore terminal exclusions before startup")
         })?;

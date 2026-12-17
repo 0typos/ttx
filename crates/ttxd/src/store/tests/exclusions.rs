@@ -306,6 +306,65 @@ fn inherited_exclusion_cannot_close_a_new_kernel_hold() {
 }
 
 #[test]
+fn a_resume_receipt_cannot_inherit_an_exact_pointer_before_the_first_write() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = opened(root.path());
+    let mut w = Written::default();
+    store
+        .meta(
+            &MetaEvent {
+                ret: i64::from(ttx_bpf_event::RULE_TERMINAL),
+                ts_ns: 10,
+                ..exec(7, 10, 3)
+            },
+            &mut w,
+        )
+        .unwrap();
+    assert!(store.spans.contains_key(&7));
+    store.held_starts.push((20, 7, 3));
+    let id = store
+        .bytes(&header(11, 3, PTY_TYPE_SLAVE, 30, 1), b"a", &mut w)
+        .unwrap()
+        .unwrap();
+    store.sync().unwrap();
+    assert_eq!(span_marks(root.path(), id).len(), 1);
+    assert!(!store.spans.contains_key(&7));
+}
+
+#[test]
+fn a_resume_receipt_replaces_the_old_pty_even_if_closing_its_marker_fails() {
+    for exact in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+        store
+            .bytes(&header(10, 3, PTY_TYPE_SLAVE, 10, 1), b"a", &mut w)
+            .unwrap();
+        if exact {
+            store
+                .meta(
+                    &MetaEvent {
+                        ret: i64::from(ttx_bpf_event::RULE_TERMINAL),
+                        ts_ns: 20,
+                        ..exec(7, 10, 3)
+                    },
+                    &mut w,
+                )
+                .unwrap();
+        } else {
+            store.hold_index(7, 3, &mut w).unwrap();
+        }
+        store.held_starts.push((40, 7, 5));
+        FAIL.set(true);
+        let result = store.advance_exclusions(40, &mut w);
+        FAIL.set(false);
+        assert!(result.is_err());
+        assert_eq!(store.spans_by_index.get(&7), Some(&5));
+        assert!(!store.spans.contains_key(&7));
+    }
+}
+
+#[test]
 fn inherited_exclusion_retires_all_missing_pids_on_a_write_failure() {
     let root = tempfile::tempdir().unwrap();
     let (_, mut store) = restart_during_exclusion(root.path());
