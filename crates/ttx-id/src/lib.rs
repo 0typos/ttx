@@ -20,6 +20,16 @@ pub const MIN_PREFIX: usize = 6;
 const TEXT_LEN: usize = 36;
 const HEX_LEN: usize = 32;
 const DASHES: [usize; 4] = [8, 13, 18, 23];
+const HEX: &[u8; 16] = b"0123456789abcdef";
+const NIBBLE: [u8; 256] = {
+    let mut table = [u8::MAX; 256];
+    let mut i = 0;
+    while i < HEX.len() {
+        table[HEX[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
 const TIME_SHIFT: u32 = 80;
 const VERSION: u128 = 0x7 << 76;
 const VARIANT: u128 = 0b10 << 62;
@@ -95,7 +105,27 @@ impl Id {
     /// Parse only the exact text [`Display`](fmt::Display) writes: what
     /// stored names and keys must be, so one id has one name.
     pub fn parse_canonical(s: &str) -> Option<Id> {
-        s.parse::<Id>().ok().filter(|id| id.to_string() == s)
+        if s.len() != TEXT_LEN {
+            return None;
+        }
+
+        // Directory scans validate every name. Decode in place, without
+        // constructing the flexible parser's digits or formatting a copy.
+        let mut value = 0_u128;
+        for (i, byte) in s.bytes().enumerate() {
+            if DASHES.contains(&i) {
+                if byte != b'-' {
+                    return None;
+                }
+            } else {
+                let digit = NIBBLE[byte as usize];
+                if digit == u8::MAX {
+                    return None;
+                }
+                value = (value << 4) | u128::from(digit);
+            }
+        }
+        Some(Id(value))
     }
 
     /// Whether `text` abbreviates this id: at least [`MIN_PREFIX`] hex digits,
@@ -149,16 +179,15 @@ impl Id {
 
 impl fmt::Display for Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let v = self.0;
-        write!(
-            f,
-            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-            v >> 96,
-            (v >> 80) & 0xffff,
-            (v >> 64) & 0xffff,
-            (v >> 48) & 0xffff,
-            v & 0xffff_ffff_ffff
-        )
+        let mut value = self.0;
+        let mut text = [b'-'; TEXT_LEN];
+        for (i, byte) in text.iter_mut().enumerate().rev() {
+            if !DASHES.contains(&i) {
+                *byte = HEX[(value & 0xf) as usize];
+                value >>= 4;
+            }
+        }
+        f.write_str(std::str::from_utf8(&text).expect("ASCII hex digits and dashes"))
     }
 }
 
@@ -231,6 +260,42 @@ mod tests {
     fn the_rfc_example_encodes_as_published() {
         assert_eq!(Id::from_parts(RFC_MILLIS, RFC_RANDOM).to_string(), RFC_TEXT);
         assert_eq!(RFC_TEXT.parse::<Id>().unwrap().unix_millis(), RFC_MILLIS);
+    }
+
+    #[test]
+    fn canonical_text_preserves_every_bit_including_legacy_ids() {
+        for bit in 0..128 {
+            for value in [1u128 << bit, !(1u128 << bit)] {
+                let id = Id::from_u128(value);
+                let mut expected = format!("{value:032x}");
+                for pos in [8, 13, 18, 23] {
+                    expected.insert(pos, '-');
+                }
+                assert_eq!(id.to_string(), expected);
+                assert_eq!(Id::parse_canonical(&expected), Some(id));
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_parser_accepts_only_the_display_spelling() {
+        for i in 0..RFC_TEXT.len() {
+            for byte in 0..=127 {
+                let mut spelling = RFC_TEXT.as_bytes().to_vec();
+                spelling[i] = byte;
+                let text = std::str::from_utf8(&spelling).unwrap();
+                let expected = text.parse::<Id>().ok().filter(|id| id.to_string() == text);
+                assert_eq!(Id::parse_canonical(text), expected, "{text:?}");
+            }
+        }
+        for invalid in [
+            "",
+            &RFC_TEXT[..35],
+            &format!("é{}", &RFC_TEXT[2..]),
+            &format!("{RFC_TEXT}0"),
+        ] {
+            assert_eq!(Id::parse_canonical(invalid), None);
+        }
     }
 
     #[test]
