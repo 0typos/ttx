@@ -84,6 +84,13 @@ pub(super) enum HistoryScope {
 }
 
 impl HistoryScope {
+    fn owner(&self) -> Option<u32> {
+        match self {
+            Self::Owner(uid) => Some(*uid),
+            _ => None,
+        }
+    }
+
     /// Explicit recording keys for a scoped request.
     pub(super) fn keys(self, data: &Path) -> Option<Vec<String>> {
         match self {
@@ -162,20 +169,36 @@ fn owner_key(recording: &str, uid: u32, observed: impl FnOnce() -> bool) -> Opti
     authorized.then_some(key)
 }
 
+/// Refresh once per check, and only when a page includes observed terminals.
+fn still_owned(data: &Path, uid: u32) -> impl Fn(&str) -> bool + '_ {
+    let owners = LazyLock::new(|| owners_cached(data));
+    move |key| {
+        owners
+            .get(key)
+            .is_some_and(|records| sole_owner(records, uid))
+    }
+}
+
 /// Check the worker's claims before reading even the recording's privacy notes.
-fn retain_owner_hits(
+/// A UID query names only observed terminals. An explicit list limits all
+/// kinds of recording, including the caller's own runs and owned terminals.
+fn retain_scoped_hits(
     data: &Path,
-    uid: u32,
-    observed: &HashSet<String>,
+    owner: Option<u32>,
+    by_owner: bool,
+    keys: &HashSet<String>,
     reply: &mut SearchStoreReply,
 ) {
-    let owners = LazyLock::new(|| owners_cached(data));
+    if !by_owner || owner.is_none() {
+        reply.hits.retain(|hit| keys.contains(&hit.recording));
+    }
+    let Some(uid) = owner else {
+        return;
+    };
+    let owns = still_owned(data, uid);
     reply.hits.retain(|hit| {
         owner_key(&hit.recording, uid, || {
-            observed.contains(&hit.recording)
-                && owners
-                    .get(&hit.recording)
-                    .is_some_and(|records| sole_owner(records, uid))
+            keys.contains(&hit.recording) && owns(&hit.recording)
         })
         .is_some_and(|key| recording_available(data, &key.dir(data)))
     });
@@ -184,17 +207,10 @@ fn retain_owner_hits(
 /// A revoked row can be a cursor or a command collected on a previous
 /// page. Dropping it would turn a full page into a false end of history.
 fn confirm_observed(data: &Path, uid: u32, observed: &HashSet<&str>) -> Result<(), Status> {
-    if !observed.is_empty() {
-        let owners = owners_cached(data);
-        if !observed.iter().all(|key| {
-            owners
-                .get(*key)
-                .is_some_and(|records| sole_owner(records, uid))
-        }) {
-            return Err(Status::aborted(
-                "terminal ownership changed, retry the command listing",
-            ));
-        }
+    if !observed.iter().copied().all(still_owned(data, uid)) {
+        return Err(Status::aborted(
+            "terminal ownership changed, retry the command listing",
+        ));
     }
     Ok(())
 }
@@ -287,6 +303,7 @@ pub(super) fn search_child(
     let requires_root = !matches!(scope, HistoryScope::All);
     let window = (started_since_unix_ns, started_before_unix_ns);
     let windowed = window != (None, None);
+    let owner = scope.owner();
     let (owner_uid, mut keys) = match scope {
         HistoryScope::Owner(uid)
             if recording.is_none() && !windowed && data.join("index/index.sqlite").is_file() =>
@@ -330,7 +347,7 @@ pub(super) fn search_child(
         ..Default::default()
     };
     fit_observed_keys(data, &mut request, super::HISTORY_INPUT);
-    let keys: Option<HashSet<_>> = (!all).then(|| request.keys.iter().cloned().collect());
+    let mut keys = None;
 
     // Measuring a recording can require opening its pack. Check only recordings
     // with authorized hits. A single recording was checked in full above.
@@ -372,10 +389,11 @@ pub(super) fn search_child(
             return Err(Status::failed_precondition("update ttx to page a search"));
         }
         reply.filters_applied = filtered || windowed;
-        if let (Some(uid), Some(observed)) = (owner_uid, &keys) {
-            retain_owner_hits(data, uid, observed, &mut reply);
-        } else if let Some(keys) = &keys {
-            reply.hits.retain(|h| keys.contains(&h.recording));
+        if !request.all {
+            // Oversized scopes fail at the worker boundary before allocating
+            // a duplicate set of keys for reply checks.
+            let keys = keys.get_or_insert_with(|| request.keys.iter().cloned().collect());
+            retain_scoped_hits(data, owner, request.owner_uid.is_some(), keys, &mut reply);
         }
         reply.hits.retain_mut(|hit| {
             !unsearchable.hides_hit(data, hit)
@@ -387,6 +405,15 @@ pub(super) fn search_child(
                         .or_insert_with(|| matches(&hit.recording))
                 })
         });
+
+        // Replay resolution and size filters can open many packs. Check the
+        // observed hits again after that work, before handing back the page.
+        if let Some(uid) = owner {
+            let owns = still_owned(data, uid);
+            reply
+                .hits
+                .retain(|h| h.recording.contains('/') || owns(&h.recording));
+        }
 
         // A page none of whose hits may be shown is not handed back empty while there is
         // time to look further: a caller would ask again for each such page. The time
@@ -400,40 +427,75 @@ pub(super) fn search_child(
         // Narrow the remaining search once we know that is possible. The
         // cursor is a position in time, independent of the recording list.
         request.search_cursor.clone_from(&reply.next_cursor);
-        if can_narrow
-            && checked.len() > before
-            && let Some(filters) = &request.filters
-        {
-            let mut compact = None;
-            if let Some(uid) = request.owner_uid.take() {
-                let mut explicit = HistoryScope::Owner(uid)
-                    .query_keys(data, None, Some(filters))?
-                    .expect("owner scope always has explicit keys");
-                retain_kinds(data, &mut explicit, &filters.kinds);
-                compact = Some((uid, std::mem::replace(&mut request.keys, explicit)));
-            } else if request.all {
-                request.keys = recording_keys(data, false);
-                retain_kinds(data, &mut request.keys, &filters.kinds);
-                request.all = false;
-            }
-            request.keys.retain(|key| checked.get(key) != Some(&false));
-            if request.keys.is_empty() {
+        if can_narrow && checked.len() > before {
+            can_narrow = narrow_search(
+                data,
+                &mut request,
+                &mut keys,
+                &checked,
+                super::HISTORY_INPUT,
+            )?;
+            if can_narrow && request.keys.is_empty() {
                 reply.next_cursor.clear();
                 return Ok(reply);
-            }
-
-            // A large owner scope may only fit as a UID. Keep advancing by
-            // cursor in that case, without rebuilding the list on every page.
-            if let Some((uid, observed)) = compact
-                && request.encoded_len() > super::HISTORY_INPUT
-            {
-                request.owner_uid = Some(uid);
-                request.keys = observed;
-                can_narrow = false;
             }
         }
         reached = Some(reply);
     }
+}
+
+/// Keep the worker's explicit keys and the daemon's reply checks in sync.
+/// If the list would not fit, keep the original scope for all later pages.
+fn narrow_search(
+    data: &Path,
+    request: &mut SearchChildRequest,
+    allowed: &mut Option<HashSet<String>>,
+    checked: &HashMap<String, bool>,
+    max_input: usize,
+) -> Result<bool, Status> {
+    let Some(filters) = &request.filters else {
+        return Ok(false);
+    };
+    if !request.all && request.owner_uid.is_none() {
+        request.keys.retain(|key| {
+            let keep = checked.get(key) != Some(&false);
+            if !keep && let Some(keys) = allowed {
+                keys.remove(key);
+            }
+            keep
+        });
+        return Ok(true);
+    }
+
+    let mut candidates = if let Some(uid) = request.owner_uid {
+        let mut keys = HistoryScope::Owner(uid)
+            .query_keys(data, None, Some(filters))?
+            .expect("owner scope always has explicit keys");
+
+        // A new owner fact must not add an observed terminal mid-search.
+        keys.retain(|key| {
+            key.contains('/') || allowed.as_ref().is_some_and(|set| set.contains(key))
+        });
+        keys
+    } else {
+        recording_keys(data, false)
+    };
+    retain_kinds(data, &mut candidates, &filters.kinds);
+    candidates.retain(|key| checked.get(key) != Some(&false));
+    let previous = std::mem::replace(&mut request.keys, candidates);
+    let owner_uid = request.owner_uid.take();
+    let all = std::mem::take(&mut request.all);
+    if request.encoded_len() > max_input {
+        request.keys = previous;
+        request.owner_uid = owner_uid;
+        request.all = all;
+        return Ok(false);
+    }
+    drop(previous);
+    let keys = allowed.get_or_insert_default();
+    keys.clear();
+    keys.extend(request.keys.iter().cloned());
+    Ok(true)
 }
 
 /// Query derived commands for eligible recordings and check that each still exists.
@@ -491,7 +553,8 @@ pub(super) fn commands_child(
         && !req.recordings_only
         && req.recording.is_none()
         && data.join("index/index.sqlite").is_file();
-    if indexed && let HistoryScope::Owner(uid) = scope {
+    let owner = scope.owner();
+    if indexed && let Some(uid) = owner {
         request.owner_uid = Some(uid);
         request.terminals_only = req.terminals_only || excludes_runs;
         request.keys = observed_keys(data, uid, req.filters.as_ref());
@@ -499,7 +562,7 @@ pub(super) fn commands_child(
             retain_kinds(data, &mut request.keys, &filters.kinds);
         }
         fit_observed_keys(data, &mut request, super::HISTORY_INPUT);
-        return command_pages(binary, data, req, request, None, refill_until);
+        return command_pages(binary, data, req, owner, request, None, refill_until);
     }
 
     // A caller that may read every recording, asking of them all: the worker reads the
@@ -507,10 +570,6 @@ pub(super) fn commands_child(
     // make. What it returns is still checked against the store below. An older worker
     // does not know the question and says so by leaving `all_applied` unset.
     // With no index yet there is nothing to ask: the listed path answers an empty store.
-    let owner = match scope {
-        HistoryScope::Owner(uid) => Some(uid),
-        _ => None,
-    };
     // A named run still wins over the terminal-only listing default.
     let terminals_only = req.terminals_only && req.recording.is_none();
     let keys = match scope {
@@ -531,7 +590,7 @@ pub(super) fn commands_child(
         .transpose()?
         .filter(|reply| reply.all_applied);
     if let Some(reply) = unlisted {
-        return command_pages(binary, data, req, request, Some(reply), refill_until);
+        return command_pages(binary, data, req, owner, request, Some(reply), refill_until);
     }
 
     // Restrict the worker to the authorized scope before inspecting candidates.
@@ -577,7 +636,7 @@ pub(super) fn commands_child(
             ..Default::default()
         });
     }
-    command_pages(binary, data, req, request, None, refill_until)
+    command_pages(binary, data, req, owner, request, None, refill_until)
 }
 
 /// Narrow an authorized list before sending it to the worker. A single
@@ -601,6 +660,7 @@ fn command_pages(
     binary: &Path,
     data: &Path,
     req: &ListStoreCommandsRequest,
+    owner: Option<u32>,
     mut request: SearchChildRequest,
     mut first: Option<ListStoreCommandsReply>,
     refill_until: Instant,
@@ -662,7 +722,10 @@ fn command_pages(
             row.id.len() == 16
                 && i64::try_from(row.start_ns).is_ok()
                 && req.command_id.as_ref().is_none_or(|id| *id == row.id)
-                && match request.owner_uid {
+                && match owner {
+                    Some(_) if request.owner_uid.is_none() && !keys.contains(&row.recording) => {
+                        false
+                    }
                     Some(uid) => owner_key(&row.recording, uid, || {
                         let Some(key) = keys.get(&row.recording) else {
                             return false;
@@ -685,7 +748,7 @@ fn command_pages(
                 })
         });
 
-        if let Some(uid) = request.owner_uid {
+        if let Some(uid) = owner {
             confirm_observed(data, uid, &observed)?;
         }
 
@@ -731,7 +794,7 @@ fn command_pages(
 
     // A slow recording check or a failed refill can leave earlier rows
     // waiting. Check the entire result again before handing it to the caller.
-    if let Some(uid) = request.owner_uid {
+    if let Some(uid) = owner {
         confirm_observed(data, uid, &observed)?;
     }
     if req.command_id.is_none() {
@@ -1736,9 +1799,125 @@ exec /bin/cat "$index/reply-next"
             .collect(),
             ..Default::default()
         };
-        retain_owner_hits(data, 10, &allowed, &mut reply);
+
+        // A named or windowed scope cannot expand to the owner's other
+        // recordings. The previously eligible ninth terminal is now shared.
+        let mut explicit = reply.clone();
+        let selected = HashSet::from([id(9), shell.clone()]);
+        retain_scoped_hits(data, Some(10), false, &selected, &mut explicit);
+        let visible: Vec<_> = explicit.hits.into_iter().map(|hit| hit.recording).collect();
+        assert_eq!(visible, std::slice::from_ref(&shell));
+
+        retain_scoped_hits(data, Some(10), true, &allowed, &mut reply);
         let visible: Vec<_> = reply.hits.into_iter().map(|hit| hit.recording).collect();
         assert_eq!(visible, [run, shell, id(7)]);
+    }
+
+    #[test]
+    fn narrowing_a_search_preserves_its_original_observed_scope_and_reply_checks() {
+        let store = tempfile::tempdir().unwrap();
+        let data = store.path();
+        let [first, later] = [1, 2].map(Id::from_u128);
+        let kept = format!("runs/10/{first}");
+        let skipped = format!("runs/10/{later}");
+        for run in [&kept, &skipped] {
+            std::fs::create_dir_all(data.join(run)).unwrap();
+        }
+        let host = data.join("host");
+        std::fs::create_dir(&host).unwrap();
+        for id in [first, later] {
+            std::fs::create_dir_all(data.join("terminals").join(id.to_string())).unwrap();
+            write_segment(
+                &host,
+                id,
+                Body::Owner(v1::Owner {
+                    id: id.to_bytes().to_vec(),
+                    uids: vec![10],
+                    ..Default::default()
+                }),
+            );
+        }
+        let checked = HashMap::from([(skipped.clone(), false)]);
+        let initial = SearchChildRequest {
+            owner_uid: Some(10),
+            keys: vec![first.to_string()],
+            filters: Some(CommandFilters {
+                smaller_than_bytes: Some(10),
+                ..Default::default()
+            }),
+            search_cursor: vec![1; 44],
+            ..Default::default()
+        };
+
+        // An all-recordings search may also outgrow the wire on expansion.
+        let root = SearchChildRequest {
+            owner_uid: None,
+            all: true,
+            keys: vec![],
+            ..initial.clone()
+        };
+        let mut request = root.clone();
+        let mut allowed = None;
+        assert!(
+            !narrow_search(
+                data,
+                &mut request,
+                &mut allowed,
+                &checked,
+                root.encoded_len()
+            )
+            .unwrap()
+        );
+        assert_eq!(request, root);
+        assert!(allowed.is_none());
+
+        let mut request = initial.clone();
+        let mut allowed = Some(HashSet::from([first.to_string()]));
+        assert!(
+            !narrow_search(
+                data,
+                &mut request,
+                &mut allowed,
+                &checked,
+                initial.encoded_len()
+            )
+            .unwrap()
+        );
+        assert_eq!(request, initial);
+        assert_eq!(allowed, Some(HashSet::from([first.to_string()])));
+
+        assert!(narrow_search(data, &mut request, &mut allowed, &checked, usize::MAX).unwrap());
+        assert_eq!(request.owner_uid, None);
+        let expected = HashSet::from([first.to_string(), kept.clone()]);
+        assert_eq!(
+            request.keys.iter().cloned().collect::<HashSet<_>>(),
+            expected
+        );
+        assert_eq!(allowed.as_ref(), Some(&expected));
+        let mut reply = SearchStoreReply {
+            hits: [skipped, later.to_string(), kept.clone(), first.to_string()]
+                .into_iter()
+                .map(|recording| StoreHit {
+                    recording,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        retain_scoped_hits(data, Some(10), false, allowed.as_ref().unwrap(), &mut reply);
+        assert_eq!(
+            reply
+                .hits
+                .iter()
+                .map(|h| h.recording.clone())
+                .collect::<Vec<_>>(),
+            [kept.clone(), first.to_string()]
+        );
+
+        let rejected = HashMap::from([(kept, false)]);
+        assert!(narrow_search(data, &mut request, &mut allowed, &rejected, usize::MAX).unwrap());
+        assert_eq!(request.keys, [first.to_string()]);
+        assert_eq!(allowed, Some(HashSet::from([first.to_string()])));
     }
 
     #[test]
@@ -2611,6 +2790,47 @@ exec /bin/cat "$index/reply-next"
     }
 
     #[test]
+    fn explicit_command_keys_never_expand_to_other_runs_of_the_same_owner() {
+        let store = tempfile::tempdir().unwrap();
+        let data = store.path();
+        let selected = format!("runs/10/{}", Id::from_u128(1));
+        let other = format!("runs/10/{}", Id::from_u128(2));
+        for key in [&selected, &other] {
+            std::fs::create_dir_all(data.join(key)).unwrap();
+        }
+        let request = SearchChildRequest {
+            keys: vec![selected.clone()],
+            limit: 3,
+            ..Default::default()
+        };
+        let first = ListStoreCommandsReply {
+            commands: [other, selected.clone()]
+                .into_iter()
+                .enumerate()
+                .map(|(i, recording)| StoreCommand {
+                    recording,
+                    id: vec![i as u8; 16],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let reply = command_pages(
+            &data.join("unused"),
+            data,
+            &ListStoreCommandsRequest::default(),
+            Some(10),
+            request,
+            Some(first),
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(reply.commands.len(), 1);
+        assert_eq!(reply.commands[0].recording, selected);
+        assert!(reply.next_page_before.is_none());
+    }
+
+    #[test]
     fn a_revoked_observed_command_cannot_end_a_page_or_supply_a_cursor() {
         let store = tempfile::tempdir().unwrap();
         let data = store.path();
@@ -2647,16 +2867,23 @@ exec /bin/cat "$index/reply-next"
             owner_applied: true,
             ..Default::default()
         };
-        let error = command_pages(
-            &data.join("unused"),
-            data,
-            &ListStoreCommandsRequest::default(),
-            request,
-            Some(first),
-            Instant::now(),
-        )
-        .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::Aborted);
+        for by_owner in [true, false] {
+            let mut request = request.clone();
+            if !by_owner {
+                request.owner_uid = None;
+            }
+            let error = command_pages(
+                &data.join("unused"),
+                data,
+                &ListStoreCommandsRequest::default(),
+                Some(10),
+                request,
+                Some(first.clone()),
+                Instant::now(),
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::Aborted);
+        }
     }
 
     #[test]

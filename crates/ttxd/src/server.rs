@@ -727,12 +727,12 @@ fn history_child<T: Message + Default>(
     if Instant::now() >= deadline {
         return Err(Status::deadline_exceeded("the history query took too long"));
     }
-    let encoded = request.encode_to_vec();
-    if encoded.len() > HISTORY_INPUT {
+    if request.encoded_len() > HISTORY_INPUT {
         return Err(Status::resource_exhausted(
             "too many recordings to query at once",
         ));
     }
+    let encoded = request.encode_to_vec();
     let mut command = crate::indexer::sandboxed(binary, data, false)
         .map_err(|e| Status::internal(e.to_string()))?;
     command
@@ -4792,21 +4792,31 @@ fn of_kind_age_size<'a>(
 /// Match recording kind, age and size at one cutoff for a search or listing.
 fn recording_filter<'a>(
     data: &'a Path,
-    filters: &'a ttx_api::v1::CommandFilters,
-) -> impl Fn(&str) -> bool + 'a {
+    filters: &ttx_api::v1::CommandFilters,
+) -> impl Fn(&str) -> bool + use<'a> {
     let now_ms = now_unix_ns() / 1_000_000;
     let cutoff_ms = filters.older_than_secs.map_or(u64::MAX, |secs| {
         now_ms.saturating_sub(secs.saturating_mul(1000))
     });
+
+    // Keep the original cutoff and predicates while a search narrows the
+    // worker request between pages.
+    let mut kinds = Vec::new();
+    for kind in &filters.kinds {
+        if !kinds.contains(kind) {
+            kinds.push(kind.clone());
+        }
+    }
+    let smaller_than = filters.smaller_than_bytes;
     let owners = LazyLock::new(|| owners_cached(data));
     move |key| {
         RecordingKey::parse(key).is_some_and(|parsed| {
             of_kind_age_size(
                 data,
                 &parsed.dir(data),
-                &filters.kinds,
+                &kinds,
                 cutoff_ms,
-                filters.smaller_than_bytes,
+                smaller_than,
                 || &owners,
             )
             .is_some()
