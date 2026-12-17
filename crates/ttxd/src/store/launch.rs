@@ -62,6 +62,15 @@ impl<'a> Queued<'a> {
             .filter(|ev| ev.tgid == tgid && ev.ts_ns < until)
     }
 
+    pub(crate) fn same_parent(&self, h: &ArgsHeader, first: u64) -> bool {
+        first <= h.ts_ns && self.exit(h.ppid, first, h.ts_ns).is_none()
+    }
+
+    /// Only a strictly intervening exit separates two muted lifetimes.
+    pub(crate) fn exited_between(&self, tgid: u32, after: u64, before: u64) -> bool {
+        self.exit(tgid, after.saturating_add(1), before).is_some()
+    }
+
     pub(super) fn launcher(&self, store: &Store, h: &ArgsHeader) -> Option<Known> {
         let ptr = h.parent_tty;
         let k = store.recorded(ptr)?;
@@ -172,14 +181,10 @@ impl Store {
                 bound.map(|k| k.id),
             )
         });
-        let inherit = self
-            .runs
-            .first_command(h.ppid)
-            .is_some_and(|first| first <= h.ts_ns && queued.exit(h.ppid, first, h.ts_ns).is_none());
         let time = self.clock.time(h.ts_ns);
         w.frames += self
             .runs
-            .record_args(time, h, area, fresh, launcher, inherit)?;
+            .record_args(time, h, area, fresh, launcher, queued)?;
         Ok(())
     }
 }

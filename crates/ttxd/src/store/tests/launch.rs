@@ -1,24 +1,29 @@
 use super::*;
 
+fn install_mute(store: &mut Store) -> (u32, u64) {
+    let launcher = u32::MAX;
+    let start = 1_000_000_000;
+    fs::write(
+        store.root.as_path().join("muted"),
+        format!(
+            "process boot {launcher} {} fixture\n",
+            crate::mute::ticks(start)
+        ),
+    )
+    .unwrap();
+    let mutes = crate::mute::Mutes::load(store.root.as_path(), "boot");
+    mutes.check_loaded().unwrap();
+    store.runs.mutes = Some(std::sync::Arc::new(std::sync::Mutex::new(mutes)));
+    (launcher, start)
+}
+
 #[test]
 fn an_older_exit_cannot_unmute_a_new_command_at_the_same_pid() {
     for private in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let mut store = opened(root.path());
         store.record_commands = true;
-        let launcher = u32::MAX;
-        let start = 1_000_000_000;
-        fs::write(
-            root.path().join("muted"),
-            format!(
-                "process boot {launcher} {} fixture\n",
-                crate::mute::ticks(start)
-            ),
-        )
-        .unwrap();
-        let mutes = crate::mute::Mutes::load(root.path(), "boot");
-        mutes.check_loaded().unwrap();
-        store.runs.mutes = Some(std::sync::Arc::new(std::sync::Mutex::new(mutes)));
+        let (launcher, start) = install_mute(&mut store);
         let mut w = Written::default();
         let launch = |pid, ppid, at| ttx_bpf_event::ArgsHeader {
             ts_ns: at,
@@ -454,4 +459,83 @@ fn an_already_private_launcher_never_links_to_an_earlier_public_recording() {
     store.set_private(50, true);
     let queued = Queued::ordered(&mut []);
     assert!(queued.launcher(&store, &command(8, 50)).is_none());
+}
+
+#[test]
+fn a_muted_command_stays_muted_after_reparenting_even_if_its_id_changes() {
+    for cid in [5, 12] {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = opened(root.path());
+        let (launcher, start) = install_mute(&mut store);
+        store.record_commands = true;
+        let mut w = Written::default();
+        let mut held = [MetaEvent {
+            ts_ns: 19,
+            ..exit(7)
+        }];
+        let queued = Queued::ordered(&mut held);
+        let mut next = launch(7, 1, 100, 12);
+        next.cid = cid;
+        for h in [launch(7, launcher, start, 5), next] {
+            store
+                .args_with_held(&h, b"true", false, &queued, &mut w)
+                .unwrap();
+            assert_eq!(w.frames, 0);
+            assert!(store.runs.first_command(7).is_none());
+        }
+
+        // No delayed automatic mark may darken a new holder of the PID.
+        assert!(
+            store
+                .runs
+                .mutes
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .darken
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn a_delayed_child_stays_muted_until_the_exit_is_applied() {
+    for private in [false, true] {
+        for recorded in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut store = opened(root.path());
+            let (launcher, start) = install_mute(&mut store);
+            store.record_commands = true;
+            let mut w = Written::default();
+            let old = MetaEvent {
+                ts_ns: 19,
+                ret: i64::from(private),
+                ..exit(7)
+            };
+            let mut events = [old];
+            let queued = Queued::ordered(&mut events);
+            let mut send = |s: &mut Store, h| {
+                wrote(s, &mut w, |s, w| {
+                    s.args_with_held(&h, b"true", false, &queued, w).unwrap()
+                })
+            };
+            if recorded {
+                assert!(send(&mut store, launch(7, 4, 200, 3)) > 0);
+            }
+            assert_eq!(send(&mut store, launch(7, launcher, start, 5)), 0);
+            assert!(send(&mut store, launch(7, 4, 200, 22)) > 0);
+            assert_eq!(store.runs.first_command(7), Some(22));
+            assert_eq!(send(&mut store, launch(8, 7, 300, 12)), 0);
+
+            store.meta(&old, &mut w).unwrap();
+            let h = launch(9, 7, 400, 23);
+            assert!(
+                wrote(&mut store, &mut w, |s, w| s
+                    .args(&h, b"true", false, w)
+                    .unwrap())
+                    > 0
+            );
+        }
+    }
 }

@@ -168,5 +168,37 @@ run bash -c 'echo TTX-RESTORED-RUN'
 settle 0.5
 grep -raqF --include='*.out' TTX-RESTORED-RUN "$data/runs" || fail 'no command after repair'
 stop
+
+# Pinned hooks can queue two images of the same command while the
+# daemon is down. Its original muted launcher exits between the two.
+mkfifo /tmp/parent /tmp/replace
+exec 4<>/tmp/parent 5<>/tmp/replace
+read -r boot </proc/sys/kernel/random/boot_id
+(
+    printf '%s\n' "$BASHPID" >"$session/cgroup.procs"
+    read -ra fields <"/proc/$BASHPID/stat"
+    printf 'process %s %s %s fixture\n' "$boot" "$BASHPID" "${fields[21]}" >"$data/muted"
+    setsid bash -c '
+        : TTX-ORIGINAL-IMAGE
+        echo "$PPID" >&4
+        read -r -t 6 go <&5 || exit 1
+        exec /bin/bash -c "echo TTX-REPLACED-IMAGE; echo \$PPID >&4"
+    ' >/tmp/replaced &
+    read -r -t 6 original <&4 || fail 'child did not start'
+    [[ "$original" == "$BASHPID" ]] || fail 'wrong initial parent'
+)
+echo go >&5
+read -r -t 6 adoptive <&4 || fail 'child did not exec'
+exec 4>&- 5>&-
+[[ "$adoptive" == 1 ]] || fail 'command was not reparented'
+grep -qF TTX-REPLACED-IMAGE /tmp/replaced || fail 'command did not exec'
+run bash -c 'echo TTX-QUEUED-CONTROL'
+start --config /etc/ttx/ttxd.toml --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+said 'taking over pinned programs'
+stop
+grep -raqF --include='*.seg' TTX-QUEUED-CONTROL "$data/runs" || fail 'queued command missing'
+! grep -raqF TTX-ORIGINAL-IMAGE "$data/runs" || fail 'launcher mute missed'
+! grep -raqF TTX-REPLACED-IMAGE "$data/runs" || fail 'mute lost after reparenting'
+
 echo TTX-CONTROL-OK
 exit 0

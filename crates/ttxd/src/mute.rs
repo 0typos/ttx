@@ -239,19 +239,37 @@ impl Mutes {
         Ok(())
     }
 
-    /// Whether the command `h` describes is not to be recorded: its launcher is muted, or it
-    /// was started by a command that was not recorded for that.
-    pub(crate) fn muted(&mut self, h: &ArgsHeader) -> bool {
+    #[cfg(test)]
+    fn muted(&mut self, h: &ArgsHeader) -> bool {
+        self.muted_with_exits(h, |_, _| false)
+    }
+
+    /// An exec can follow reparenting before the kernel receives a dark
+    /// mark. Keep the process muted across images, even if its CID changed.
+    pub(crate) fn muted_with_exits(
+        &mut self,
+        h: &ArgsHeader,
+        exited_between: impl Fn(u64, u64) -> bool,
+    ) -> bool {
         if self.unavailable {
             // Do not admit new commands or leave spurious marks on pinned
             // hooks. Terminal capture and already-open outputs can continue.
             return true;
         }
-        let muted = self.muted.contains_key(&h.ppid) || self.launcher_muted(h);
+        let muted = self.muted.contains_key(&h.ppid)
+            || self.launcher_muted(h)
+            || self
+                .muted
+                .get(&h.tgid)
+                .is_some_and(|&last| !exited_between(last, h.ts_ns));
         if muted {
             let latest = self.muted.entry(h.tgid).or_default();
             *latest = (*latest).max(h.ts_ns);
-            self.darken.push(h.tgid);
+
+            // A mark for a dead command could reach a reused PID.
+            if !exited_between(h.ts_ns, u64::MAX) {
+                self.darken.push(h.tgid);
+            }
         }
         muted
     }

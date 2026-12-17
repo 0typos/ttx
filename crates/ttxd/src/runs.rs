@@ -35,6 +35,7 @@ use ttx_log::{Rotating, tombstone};
 
 use crate::live::Image;
 use crate::server::run_activity::{Activity, Member, RunKey, Shared};
+use crate::store::Queued;
 
 /// The marker a sealed run carries: nothing more is written to it.
 pub(crate) const CLOSED: &str = ttx_log::tombstone::RUN_CLOSED;
@@ -357,7 +358,7 @@ impl Runs {
         fresh: bool,
         launcher: Launcher,
     ) -> io::Result<u64> {
-        self.record_args(time, h, area, fresh, launcher, true)
+        self.record_args(time, h, area, fresh, launcher, &Queued::default())
     }
 
     /// Record the command in its launcher's run. Only inherit a recorded
@@ -369,14 +370,16 @@ impl Runs {
         area: &[u8],
         fresh: bool,
         launcher: Launcher,
-        inherit: bool,
+        queued: &Queued<'_>,
     ) -> io::Result<u64> {
         self.settle()?;
         let muted = self.mutes.as_ref().is_some_and(|mutes| {
             mutes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .muted(h)
+                .muted_with_exits(h, |after, before| {
+                    queued.exited_between(h.tgid, after, before)
+                })
         });
         if muted && !self.commands.of.contains_key(&h.tgid) {
             return Ok(0);
@@ -400,7 +403,11 @@ impl Runs {
         // Started by a command that is itself on record (the shell an agent ran, starting
         // what its line says): one more command of that launcher's run, not a run of its own
         // per shell. The frame still names its parent.
-        if inherit && let Some(of) = self.commands.get(h.ppid).filter(|of| of.0 == uid) {
+        if self
+            .first_command(h.ppid)
+            .is_some_and(|first| queued.same_parent(h, first))
+            && let Some(of) = self.commands.get(h.ppid).filter(|of| of.0 == uid)
+        {
             key = *of;
         }
         // A launcher that cannot be told from another of its number, or one too many for
@@ -684,12 +691,6 @@ impl Runs {
         if let Some(piped) = self.piped.as_mut() {
             piped.exited(process.tgid);
         }
-        if let Some(mutes) = &self.mutes {
-            mutes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .exited(process.tgid, time.mono_ns);
-        }
         if let Some((key, id)) = self.commands.remove(process.tgid)
             && let Some(run) = self
                 .draining
@@ -721,12 +722,6 @@ impl Runs {
         self.commands.remove(tgid);
         if let Some(piped) = self.piped.as_mut() {
             piped.exited(tgid);
-        }
-        if let Some(mutes) = &self.mutes {
-            mutes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .exited(tgid, mono_ns);
         }
         self.seal_launchers(tgid, mono_ns)
     }

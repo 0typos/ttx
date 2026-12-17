@@ -1401,6 +1401,15 @@ impl Store {
             return Ok(());
         }
 
+        // A queued exit can close the previous command ahead of metadata.
+        // Retire its mute when applying the metadata, never at that early close.
+        if exit && let Some(mutes) = &self.runs.mutes {
+            mutes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .exited(ev.tgid, ev.ts_ns);
+        }
+
         // The old exit still belongs in the host timeline, never to a newer command.
         let old_exit = exit
             && self
