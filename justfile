@@ -32,11 +32,35 @@ check-dashboard:
     node --check crates/ttx/src/dashboard/dashboard.js
 
 # The eBPF crate is a detached workspace built for the BPF target by
-# ttx-capture's build.rs, so the root checks do not format it. The nightly BPF
+# ttx-bpf-object's build.rs, so the root checks do not format it. The nightly BPF
 # toolchain carries no clippy or rustfmt, so we format with the stable one
-# (rustfmt only parses) and rely on the ttx-capture build to surface warnings.
+# (rustfmt only parses) and rely on the ttx-bpf-object build to surface warnings.
 check-ebpf:
     cd crates/ttx-bpf/ebpf && cargo fmt --check
+
+# Build through aya in independent trees. A shared Cargo cache can hide path leaks.
+check-ebpf-repro:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ttx-ebpf.XXXXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    for tree in a longer-checkout; do
+        root="$work/$tree"
+        mkdir -p "$root"
+        cp -a --parents Cargo.toml Cargo.lock rust-toolchain.toml \
+            crates/ttx-bpf{,-object,-event}/{Cargo.toml,src} crates/ttx-bpf-object/build.rs \
+            crates/ttx-bpf/ebpf/{.cargo,Cargo.lock,Cargo.toml,src,ttx-bpf-event} "$root/"
+        (
+            cd "$root"
+            unset CARGO_BUILD_BUILD_DIR
+            export CARGO_TARGET_DIR="$root/target" CARGO_NET_OFFLINE=true
+            # Cargo prunes the host lockfile to this subset of workspace members.
+            out=$(cargo check -p ttx-bpf-object --message-format=json |
+                jq -er 'select(.reason == "build-script-executed" and (.package_id | contains("ttx-bpf-object"))) | .out_dir')
+            cp "$out/ttx-bpf-ebpf" "$work/$tree.elf"
+        )
+    done
+    cmp "$work/a.elf" "$work/longer-checkout.elf"
 
 # Spikes are separate workspaces; the root checks do not see them.
 check-spikes:

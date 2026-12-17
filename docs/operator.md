@@ -465,6 +465,11 @@ a handoff was available. The recorder preserves the same output offsets
 and retention budget. It cannot read back missed writes through a file
 descriptor held by the previous process.
 
+The recorder compares the complete eBPF object and the user slice it was
+loaded for. With the same toolchain and inputs, moving a checkout now
+preserves that object. The first upgrade from an older build can still
+replace the hooks. Schedule it when interrupting active commands is safe.
+
 A crash, replaced hooks, a reboot or `--no-pin` can leave partial output.
 Use `--no-pin` when stopping the daemon must also detach its hooks.
 See the [restart and saturation measurements](restart-reliability.md) for

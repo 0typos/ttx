@@ -99,6 +99,25 @@ discarded about 31 MiB in both builds. Increasing the single-write limit
 cannot fix that. Every burst trial matched recorded gaps to kernel
 counters across all 74 destinations.
 
+## Building in another directory
+
+The recorder fingerprints the complete eBPF ELF. A release built from a
+benchmark checkout changed that fingerprint even though the program
+instructions were identical. The restart replaced the maps and none of
+eight active commands resumed.
+
+The detached nightly build now trims paths in debug information and BTF.
+Its link to the shared event crate keeps Cargo's package path relative to
+the workspace. Trimming alone left different hashes in Rust symbol names.
+The loader still compares the entire object, including maps and relocations.
+Toolchain changes can still require replacement.
+
+Run `just check-ebpf-repro` with the dependencies cached. It builds the
+embedded object through Aya in two independent source and target directories
+and compares every byte. A shared target directory can mask the problem by
+returning the first object twice. Use `just kvm-acceptance restart control
+bench-restart` to check takeover, replacement and concurrent writers.
+
 ## Boundaries and decisions
 
 - A clean pinned handoff requires the same boot, kernel map generation,

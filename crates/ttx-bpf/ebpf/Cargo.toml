@@ -1,5 +1,5 @@
 # Detached workspace: this crate is built for bpfel-unknown-none with a
-# nightly toolchain by ttx-bpf's build.rs, so it is not a member of the main
+# nightly toolchain by ttx-bpf-object's build.rs, so it is not a member of the main
 # workspace.
 [workspace]
 
@@ -11,7 +11,9 @@ publish = false
 
 [dependencies]
 aya-ebpf = "0.2"
-ttx-bpf-event = { path = "../../ttx-bpf-event" }
+# The symlink keeps Cargo's package ID workspace-relative. A path outside
+# this workspace puts the checkout path into mangled symbols even with trim-paths.
+ttx-bpf-event = { path = "ttx-bpf-event" }
 
 [[bin]]
 name = "ttx-bpf-ebpf"

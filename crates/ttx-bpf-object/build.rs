@@ -11,10 +11,12 @@ use std::path::Path;
 
 fn main() -> aya_build::Result<()> {
     let ebpf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ttx-bpf/ebpf");
+    println!("cargo:rerun-if-changed=../ttx-bpf/ebpf/.cargo/config.toml");
     println!("cargo:rerun-if-changed=../ttx-bpf/ebpf/Cargo.lock");
-    // Watch the sources (paths are relative to this package's root).
     println!("cargo:rerun-if-changed=../ttx-bpf/ebpf/src");
     println!("cargo:rerun-if-changed=../ttx-bpf/ebpf/Cargo.toml");
+    println!("cargo:rerun-if-changed=../ttx-bpf/ebpf/ttx-bpf-event");
+    println!("cargo:rerun-if-changed=../ttx-bpf-event/Cargo.toml");
     println!("cargo:rerun-if-changed=../ttx-bpf-event/src");
     std::env::set_current_dir(&ebpf).expect("change into the eBPF crate directory");
 

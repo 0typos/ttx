@@ -1,0 +1,7 @@
+# The complete ELF identifies pinned programs. Keep BTF and debug info, but
+# keep the checkout, dependency and build directories out of their paths.
+[unstable]
+trim-paths = true
+
+[profile.release]
+trim-paths = "all"
