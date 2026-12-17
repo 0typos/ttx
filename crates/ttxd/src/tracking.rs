@@ -184,13 +184,12 @@ impl TrackingPlan {
 
     /// Compare fresh evidence to the route that was authorized. Pending
     /// releases and private claims may not have changed the live rows yet.
-    pub fn recheck(
+    fn check_route(
         &self,
         live: &Live,
         pauses: &Pauses,
         req: &TrackRequest,
         caller: (u32, u64),
-        sockets: Option<&Sockets>,
     ) -> Result<(), String> {
         if req.uid != 0 || req.hold || req.private {
             req.peer
@@ -203,6 +202,46 @@ impl TrackingPlan {
         {
             return Err("terminal identity changed during tracking authorization".into());
         }
+        Ok(())
+    }
+
+    /// Only before PAUSE. A master may first write during the socket
+    /// scan. Discard that scan and verify the original authorization
+    /// before trying again with the newly observed writers.
+    pub fn refresh_writers(
+        &mut self,
+        live: &Live,
+        pauses: &Pauses,
+        req: &TrackRequest,
+        caller: (u32, u64),
+    ) -> Result<bool, String> {
+        let Some(writers) = &mut self.writers else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        for (&(tty, _), old) in self.targets.iter().zip(writers) {
+            let current = live.master_writers(tty);
+            if old != current {
+                old.clear();
+                old.extend_from_slice(current);
+                changed = true;
+            }
+        }
+        if changed {
+            self.check_route(live, pauses, req, caller)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn recheck(
+        &self,
+        live: &Live,
+        pauses: &Pauses,
+        req: &TrackRequest,
+        caller: (u32, u64),
+        sockets: Option<&Sockets>,
+    ) -> Result<(), String> {
+        self.check_route(live, pauses, req, caller)?;
         if self.needs_sockets() {
             let sockets = sockets.ok_or("cannot verify socket relays without a fresh snapshot")?;
             let configured = |pid: u32| {

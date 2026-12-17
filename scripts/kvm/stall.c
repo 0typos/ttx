@@ -17,6 +17,18 @@ static void delay_ms(long ms) {
 // Delay pipe archive writes synchronously in the daemon's drain thread.
 ssize_t write(int fd, const void *buffer, size_t length) {
     int saved_errno = errno;
+    // script releases the first scan only once its first PTY write
+    // has reached the kernel, even on a slow guest.
+    if (fd > STDERR_FILENO && length == 1 && *(const char *)buffer == '\n' &&
+        access("/run/ttx/wait-for-writer", F_OK) == 0 && isatty(fd)) {
+        errno = saved_errno;
+        ssize_t written = syscall(SYS_write, fd, buffer, length);
+        if (written == 1) {
+            unlink("/run/ttx/wait-for-writer");
+            errno = saved_errno;
+        }
+        return written;
+    }
     // bench-stop queues one-byte records. Stall once in the second and
     // third drain passes, even if one write contains several records.
     if (fd > STDERR_FILENO && length >= 25 && ((const unsigned char *)buffer)[20] == 0) {
@@ -105,12 +117,20 @@ int fixture_poll(struct pollfd *fds, nfds_t count, int timeout) {
 // Simulate a failed kernel peer dump in the isolated privacy guest.
 int socket(int domain, int type, int protocol) {
     int saved_errno = errno;
-    if (domain == AF_NETLINK && protocol == NETLINK_SOCK_DIAG &&
-        access("/run/ttx/fail-peer-dump", F_OK) == 0) {
-        const char message[] = "TTX-GUEST-SOCK-DIAG-FAILED\n";
-        syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
-        errno = EPERM;
-        return -1;
+    if (domain == AF_NETLINK && protocol == NETLINK_SOCK_DIAG) {
+        if (access("/run/ttx/fail-peer-dump", F_OK) == 0) {
+            const char message[] = "TTX-GUEST-SOCK-DIAG-FAILED\n";
+            syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
+            errno = EPERM;
+            return -1;
+        }
+        if (access("/run/ttx/count-dumps", F_OK) == 0) {
+            const char message[] = "TTX-GUEST-SOCK-SCAN\n";
+            syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
+            for (int i = 0; i < 120 && access("/run/ttx/wait-for-writer", F_OK) == 0; i++) {
+                delay_ms(1);
+            }
+        }
     }
     errno = saved_errno;
     return syscall(SYS_socket, domain, type, protocol);

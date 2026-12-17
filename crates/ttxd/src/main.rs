@@ -2582,16 +2582,14 @@ impl Loop {
             (0, 0)
         };
 
-        let plan = {
+        let mut plan = {
             let live = lock(&self.live)?;
             match TrackingPlan::resolve(&live, &self.pauses, req) {
                 Ok(plan) => plan,
                 Err(why) => return Ok(Err(why)),
             }
         };
-        let targets = &plan.targets;
-        let seen = &plan.seen;
-        let index = targets[0].1;
+        let index = plan.targets[0].1;
         if req.uid != 0 {
             for &(proxy_pid, op, who, i) in &plan.attest {
                 if proxyctl::ask(proxy_pid, op, who) != Some(true) {
@@ -2606,25 +2604,16 @@ impl Loop {
             }
         }
 
-        // Only a fresh private or client hold needs socket evidence.
-        // Finish caller authorization before scanning the host, and
-        // keep the live model unlocked throughout the scan.
         let sockets = if plan.needs_sockets() {
-            let sockets = match sockets::Sockets::try_snapshot() {
-                Ok(s) => s,
-                Err(e) => {
-                    return Ok(Err(format!(
-                        "cannot verify socket relays: {e}; retry before starting a private session"
-                    )));
-                }
-            };
-            if let Err(why) = self.recheck_tracking(before, &plan, req, caller, Some(&sockets))? {
-                return Ok(Err(why));
+            match self.tracking_sockets(before, &mut plan, req, caller)? {
+                Ok(sockets) => Some(sockets),
+                Err(why) => return Ok(Err(why)),
             }
-            Some(sockets)
         } else {
             None
         };
+        let targets = &plan.targets;
+        let seen = &plan.seen;
         let Some(set) = &self.untracked else {
             return Ok(Err(
                 "no untracked map (the eBPF set predates untracking)".into()
@@ -2722,6 +2711,48 @@ impl Loop {
         Ok(Ok(targets.iter().map(|&(_, i)| i).collect()))
     }
 
+    /// Private and hold requests need a fresh snapshot after caller
+    /// authorization. Keep the live model unlocked during each scan.
+    /// A late writer gets at most one rescan within the same deadline.
+    fn tracking_sockets(
+        &mut self,
+        before: u64,
+        plan: &mut TrackingPlan,
+        req: &server::TrackRequest,
+        caller: (u32, u64),
+    ) -> anyhow::Result<Result<sockets::Sockets, String>> {
+        let deadline = Instant::now() + sockets::PRIVATE_BUDGET;
+        let mut refreshed = false;
+        loop {
+            let sockets = match sockets::Sockets::try_snapshot(deadline) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Ok(Err(format!(
+                        "cannot verify socket relays: {e}; retry before starting a private session"
+                    )));
+                }
+            };
+            if let Err(why) = self.drain_tracking(before)? {
+                return Ok(Err(why));
+            }
+            let live = lock(&self.live)?;
+            if !refreshed {
+                match plan.refresh_writers(&live, &self.pauses, req, caller) {
+                    Ok(true) => {
+                        refreshed = true;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(why) => return Ok(Err(why)),
+                }
+            }
+            if let Err(why) = plan.recheck(&live, &self.pauses, req, caller, Some(&sockets)) {
+                return Ok(Err(why));
+            }
+            return Ok(Ok(sockets));
+        }
+    }
+
     fn recheck_tracking(
         &mut self,
         before: u64,
@@ -2730,6 +2761,14 @@ impl Loop {
         caller: (u32, u64),
         sockets: Option<&sockets::Sockets>,
     ) -> anyhow::Result<Result<(), String>> {
+        if let Err(why) = self.drain_tracking(before)? {
+            return Ok(Err(why));
+        }
+        let live = lock(&self.live)?;
+        Ok(plan.recheck(&live, &self.pauses, req, caller, sockets))
+    }
+
+    fn drain_tracking(&mut self, before: u64) -> anyhow::Result<Result<(), String>> {
         let quiet = self.drain_quiet()?;
         if self.meta_drops != before {
             return Ok(Err(
@@ -2739,8 +2778,7 @@ impl Loop {
         if !quiet {
             return Ok(Err(BUSY.into()));
         }
-        let live = lock(&self.live)?;
-        Ok(plan.recheck(&live, &self.pauses, req, caller, sockets))
+        Ok(Ok(()))
     }
 
     fn resume_if_safe(
@@ -4150,11 +4188,17 @@ mod tests {
 
         // A new writer without a controlling tty can introduce a socket
         // relay after the scan, even when it owns no spool.
+        let mut retry = TrackingPlan::resolve(&live, &pauses, &req).unwrap();
+        assert!(!retry.refresh_writers(&live, &pauses, &req, caller).unwrap());
         let helper = me + 1;
         live.bytes(&byte(41, 3, PTY_TYPE_MASTER, 2, helper), 2, None);
         assert!(live.same_terminals(&first.targets, &first.seen));
         assert!(check(&first, &live, &req).is_err());
+        assert!(retry.refresh_writers(&live, &pauses, &req, caller).unwrap());
+        assert!(retry.recheck(&live, &pauses, &req, caller, None).is_err());
+        check(&retry, &live, &req).unwrap();
         live.meta(&event(ttx_bpf_event::KIND_EXIT, helper, 1, 0, "helper"));
+        assert!(check(&retry, &live, &req).is_err());
         check(&first, &live, &req).unwrap();
 
         // The controlling terminal is unchanged, but a spool would now
@@ -4167,6 +4211,7 @@ mod tests {
         live.bytes(&byte(41, 3, PTY_TYPE_MASTER, 2, proxy), 2, None);
         assert!(live.same_terminals(&first.targets, &first.seen));
         assert!(!first.same_spools(&live));
+        assert!(retry.refresh_writers(&live, &pauses, &req, caller).is_err());
         assert!(check(&first, &live, &req).is_err());
         let mut second = TrackingPlan::resolve(&live, &pauses, &req).unwrap();
         check(&second, &live, &req).unwrap();

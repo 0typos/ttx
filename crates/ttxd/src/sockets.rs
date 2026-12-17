@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 // Private requests run between drain passes. Keep a single deadline
 // across the descriptor walk and all parts of the socket dump.
-const PRIVATE_BUDGET: Duration = Duration::from_millis(250);
+pub(super) const PRIVATE_BUDGET: Duration = Duration::from_millis(250);
 const DISPLAY_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default)]
@@ -38,9 +38,11 @@ impl Sockets {
 
     /// A private request must never take an unreadable dump for an
     /// absence of relays. Never reuse the listing cache here.
-    pub fn try_snapshot() -> io::Result<Sockets> {
+    pub fn try_snapshot(deadline: Instant) -> io::Result<Sockets> {
         let mut sockets = Self::default();
-        sockets.populate(Instant::now() + PRIVATE_BUDGET)?;
+        remaining(deadline)?;
+        sockets.populate(deadline)?;
+        remaining(deadline)?;
         Ok(sockets)
     }
 
@@ -553,6 +555,8 @@ mod tests {
         let (tx, rx) = UnixDatagram::pair().unwrap();
         let rx = OwnedFd::from(rx);
         let mut buf = [0; 20];
+        let err = Sockets::try_snapshot(Instant::now()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         let err = receive(&rx, &mut buf, Instant::now()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         tx.send(&[0; 24]).unwrap();
