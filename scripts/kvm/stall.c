@@ -34,6 +34,24 @@ static void control_gate(const char *flag) {
 // Delay pipe archive writes synchronously in the daemon's drain thread.
 ssize_t write(int fd, const void *buffer, size_t length) {
     int saved_errno = errno;
+
+    // After attaching the replacement hooks and before reading their
+    // task table, let the guest finish a held program on the new ring.
+    if (fd > STDERR_FILENO && getenv("TTX_GATE_REPLACEMENT")) {
+        char link[64], path[512];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(link, path, sizeof(path) - 1);
+        if (n > 0) {
+            path[n] = '\0';
+            if (strcmp(path, "/var/lib/ttx/pinned-object-id") == 0) {
+                const char message[] = "TTX-GUEST-REPLACEMENT\n";
+                syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
+                for (int tick = 0; tick < 1200 && access("/run/ttx/hold-replacement", F_OK) == 0; ++tick)
+                    delay_ms(5);
+            }
+        }
+    }
+
     // script releases the first scan only once its first PTY write
     // has reached the kernel, even on a slow guest.
     if (fd > STDERR_FILENO && length == 1 && *(const char *)buffer == '\n' &&

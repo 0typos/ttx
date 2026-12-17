@@ -401,6 +401,19 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         .map(|dir| deploy::Plan::new(dir, &data_dir, level, opts.live_upgrades));
     if let Some(plan) = &mut plan {
         plan.prepare()?;
+        if matches!(plan.action, deploy::Pins::Reuse)
+            || (matches!(plan.action, deploy::Pins::Drain(_)) && keep_pinned_evidence)
+        {
+            if let Some(map) = Capture::pinned_rule_map_id(plan.dir)? {
+                let pins = _pins_lock.as_ref().expect("pin lock acquired");
+                store
+                    .pin_holds(pins.holds.with_extension("exclusions"), map)
+                    .context("recover held terminal programs")?;
+            }
+            store
+                .inherit_exclusions()
+                .context("read unfinished terminal exclusions")?;
+        }
     }
 
     // Consumed here and rewritten at a clean stop: a run that died may have
@@ -456,6 +469,14 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         keep_pinned_evidence,
         &rule_table,
     )?;
+    if !took_over
+        && let (Some(pins), Some(dir)) = (&_pins_lock, &opts.pin_dir)
+        && let Some(map) = Capture::pinned_rule_map_id(dir)?
+    {
+        store
+            .pin_holds(pins.holds.with_extension("exclusions"), map)
+            .context("prepare held terminal programs")?;
+    }
     drop(stage_lock);
 
     // A program replaced in the meantime is seen at once, the minute's pass the backstop.
@@ -695,6 +716,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     eprintln!("ttxd: {} terminals to resume", store.bindings());
     // Terminal rules' processes from before this start: their spans open again.
     let held = cap.rule_tasks()?;
+    store.expect_missing_exits(&held, monotonic_ns());
     restore_exclusions(&mut store, &held, &mut totals)
         .context("reopen the spans of held processes")?;
 
@@ -1883,7 +1905,16 @@ fn drain(
                 apply_meta(&ev, store, &mut live, totals)?;
             }
         }
+        if frontier >= store.exclusion_boundary() {
+            let result = store.advance_exclusions(frontier, totals);
+            storage_result(store, result).context("close inherited terminal exclusions")?;
+        }
     }
+    // write_bytes has published the whole pass, including bytes that
+    // preceded an exit processed after the last terminal write.
+    store
+        .publish_holds()
+        .context("retire held terminal programs")?;
     store.publish_open();
     deliver_observed(cap, store)?;
     let terminal_work_pending = bytes_pending || !live.held.is_empty();
@@ -1969,9 +2000,11 @@ fn account_meta_loss(
     if meta > *meta_drops {
         let through = monotonic_ns();
         live.lose_metadata(through);
+        store.lose_exclusion_bindings(through);
         stored(store, |s| s.meta_gap(meta - *meta_drops, through, totals))?;
         // A held program's exec may have been among what was lost.
         let held = cap.rule_tasks()?;
+        store.expect_missing_exits(&held, monotonic_ns());
         restore_exclusions(store, &held, totals)?;
         if let Some(set) = untracked {
             recover_pauses(live, store, set)?;
@@ -2018,6 +2051,12 @@ fn hold_meta(
             continue;
         };
         if ev.ts_ns > live.uncertain_through {
+            if let Err(error) = store.remember_held_exec(&ev) {
+                // Aya acknowledges this slot on drop. Leave it unread
+                // for the next daemon if the runtime directory failed.
+                std::mem::forget(item);
+                return Err(error).context("retain held terminal exec");
+            }
             live.held.push_back(ev);
         }
     }
@@ -2213,7 +2252,8 @@ fn write_items(
                 let until = live
                     .held
                     .get(next_idx)
-                    .map_or(frontier, |ev| ev.ts_ns.min(frontier));
+                    .map_or(frontier, |ev| ev.ts_ns.min(frontier))
+                    .min(store.exclusion_boundary());
                 let mut at = receipts::ByteRing::after(pos, len);
                 while budget > 0
                     && let Some(next_len) = ring.peek(at)
@@ -3445,6 +3485,8 @@ fn capture(
             if let Some(set) = &legacy_untracked {
                 store.reconcile_dark(set.all().context("read old untracked terminals")?);
             }
+            let held = old.rule_tasks()?;
+            restore_exclusions(store, &held, &mut totals)?;
             store.set_legacy_metadata(true);
             // The old programs stay attached and may keep producing: bounded, as a stop is.
             let drain_by = Instant::now() + STOP_DRAIN;

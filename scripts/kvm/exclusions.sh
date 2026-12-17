@@ -1,0 +1,133 @@
+# The watched program exits while the old daemon is away. Its last
+# output and the next command are queued together in the pinned rings.
+set -euo pipefail
+: "${data:?requires the guest prelude}"
+mkdir -p /etc/ttx
+cat /bin/cat >/bin/watched
+chmod 755 /bin/watched
+cat >/etc/ttx/ttxd.toml <<'CONFIG'
+[[rules]]
+on = "terminal"
+program = ["/bin/watched"]
+not_searchable = true
+CONFIG
+chmod 644 /etc/ttx/ttxd.toml
+options=(--config /etc/ttx/ttxd.toml --data-dir "$data" --level ptys --pin-dir /sys/fs/bpf/ttx)
+start "${options[@]}" --no-indexer
+
+# No keyboard input or prompt. The first held exec precedes the first
+# recording. A later exit has to close a marker on a quiet terminal.
+mkfifo /tmp/keyboard
+for phase in first quiet clean replace crash; do
+    mkfifo "/tmp/$phase.in" "/tmp/$phase.ack"
+    echo "TTXORDINARY$phase" >"/tmp/$phase.out"
+done
+cat >/tmp/phases.sh <<'PHASES'
+set -euo pipefail
+for phase in first quiet clean replace crash; do
+    /bin/watched "/tmp/$phase.in"
+    cat "/tmp/$phase.out"
+    cat "/tmp/$phase.ack"
+done
+PHASES
+script -qfc 'bash /tmp/phases.sh' /dev/null </tmp/keyboard >/tmp/display 2>&1 &
+launcher=$!
+exec 7>/tmp/keyboard
+
+recorded() {
+    for _ in {1..100}; do
+        if grep -raqF "$1" "$data/terminals" 2>/dev/null; then return; fi
+        settle 0.05
+    done
+    fail "not recorded: $1"
+}
+
+hidden=()
+visible=()
+for phase in first quiet clean replace crash; do
+    exec 8>"/tmp/$phase.in"
+    if [[ $phase == first ]]; then
+        # Kill only after the recorder has taken the exec off the ring.
+        for _ in {1..100}; do
+            receipts=(/run/ttx/pins-*.exclusions/*)
+            if [[ -f ${receipts[0]} ]]; then break; fi
+            settle 0.05
+        done
+        [[ -f ${receipts[0]} ]] || fail "no held exec receipt before the first write"
+    else
+        echo "TTXPROTECTEDPRE$phase" >&8
+        hidden+=("TTXPROTECTEDPRE$phase")
+        recorded "TTXPROTECTEDPRE$phase"
+    fi
+    if [[ $phase == first || $phase == crash ]]; then
+        kill -KILL "${daemon:?guest daemon}"
+        wait "$daemon" || true
+    else
+        stop
+    fi
+    if [[ $phase == replace ]]; then
+        echo 1 >"$data/pinned-object-id"
+        : >/run/ttx/hold-replacement
+        (
+            for _ in {1..400}; do
+                if grep -qF TTX-GUEST-REPLACEMENT /tmp/daemon.err; then break; fi
+                settle 0.01
+            done
+            grep -qF TTX-GUEST-REPLACEMENT /tmp/daemon.err || exit 1
+            echo "TTXPROTECTEDGAP$phase" >&8
+            exec 8>&-
+            # The shell has reaped the program when the next command runs.
+            for _ in {1..100}; do
+                if grep -qF "TTXORDINARY$phase" /tmp/display; then break; fi
+                settle 0.01
+            done
+            grep -qF "TTXORDINARY$phase" /tmp/display || exit 1
+            rm /run/ttx/hold-replacement
+        ) &
+        writer=$!
+        exec 8>&-
+        LD_PRELOAD=/lib64/libttx-stall.so TTX_GATE_REPLACEMENT=1 start "${options[@]}" --no-indexer
+        wait "$writer" || fail "missed the hook replacement"
+        said 'draining and replacing'
+        exec 9>"/tmp/$phase.ack"
+    else
+        if [[ $phase != quiet ]]; then echo "TTXPROTECTEDGAP$phase" >&8; fi
+        exec 8>&-
+        # Opening the writer confirms the held program exited and ordinary
+        # output reached the terminal before the new daemon started.
+        exec 9>"/tmp/$phase.ack"
+        start "${options[@]}" --no-indexer 9>&-
+    fi
+    if [[ $phase != quiet ]]; then hidden+=("TTXPROTECTEDGAP$phase"); fi
+    recorded "TTXORDINARY$phase"
+    echo "TTXRESUMED$phase" >&9
+    exec 9>&-
+    recorded "TTXRESUMED$phase"
+    visible+=("TTXORDINARY$phase" "TTXRESUMED$phase")
+done
+wait "$launcher"
+stop
+for phrase in "${hidden[@]}"; do kept "$phrase"; done
+for path in /run/ttx/pins-*.exclusions/*; do
+    [[ ! -e $path ]] || fail "held exec receipt outlived its exit"
+done
+start "${options[@]}"
+for _ in {1..100}; do
+    if [[ -e $data/index/index.sqlite ]] &&
+        ttx search --db "$data/index/index.sqlite" TTXRESUMEDcrash 2>/dev/null | grep -qF TTXRESUMEDcrash; then break; fi
+    settle 0.05
+done
+for mode in store db; do
+    search=(ttx search --store)
+    if [[ $mode == db ]]; then search=(ttx search --db "$data/index/index.sqlite"); fi
+    for phrase in "${visible[@]}"; do
+        "${search[@]}" "$phrase" >/tmp/hits
+        grep -qF "$phrase" /tmp/hits || fail "$mode hid $phrase"
+    done
+    for phrase in "${hidden[@]}"; do
+        "${search[@]}" "$phrase" >/tmp/hits
+        if grep -qF "$phrase" /tmp/hits; then fail "$mode exposed $phrase"; fi
+    done
+done
+stop
+echo TTX-CONTROL-OK

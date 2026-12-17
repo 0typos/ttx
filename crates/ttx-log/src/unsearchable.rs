@@ -10,8 +10,9 @@
 //! `close <tgid> <segment> <offset> <unix_ns>` for a span of an observed terminal while a
 //! matched program ran there. A span never closed runs to the recording's end.
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 
 use ttx_id::Id;
@@ -27,6 +28,58 @@ pub const MARK_CLOSE: &str = "searchable";
 pub type At = (Id, u64);
 /// A span: where and when it opened, and where and when it closed (`None`: still open).
 pub type Span = (At, u64, Option<(At, u64)>);
+
+/// The processes whose exclusions a replacement recorder must continue.
+/// Unlike a search, a takeover cannot simply ignore an unreadable recording.
+pub fn open_processes(dir: &Path) -> io::Result<Vec<u32>> {
+    let file = match fs::File::open(dir.join(FILE)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut open = HashSet::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if let Ok(line) = std::str::from_utf8(&line)
+            && let Some((begin, pid, _, _)) = span_line(line.lines().next().unwrap_or_default())
+        {
+            if begin {
+                open.insert(pid);
+            } else {
+                open.remove(&pid);
+            }
+        }
+    }
+    Ok(open.into_iter().collect())
+}
+
+// A segment named before UUIDs still counts. Dropping its line would
+// make what it hides searchable.
+fn position(segment: &str, offset: &str) -> Option<At> {
+    let segment = segment
+        .parse::<Id>()
+        .ok()
+        .or_else(|| Id::from_legacy(segment))?;
+    Some((segment, offset.parse().ok()?))
+}
+
+fn span_line(line: &str) -> Option<(bool, u32, At, u64)> {
+    let mut words = line.split(' ');
+    let open = match words.next()? {
+        "open" => true,
+        "close" => false,
+        _ => return None,
+    };
+    let pid = words.next()?.parse().ok()?;
+    let at = position(words.next()?, words.next()?)?;
+    let ns = words.next()?.parse().ok()?;
+    words.next().is_none().then_some((open, pid, at, ns))
+}
 
 /// What one recording keeps out of search.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -60,37 +113,19 @@ impl Unsearchable {
     fn parse(text: &str) -> Unsearchable {
         let mut u = Unsearchable::default();
         for line in text.lines().filter(|line| !line.is_empty()) {
-            let words: Vec<&str> = line.split(' ').collect();
-            // A segment named before the UUID ids still counts: dropping its
-            // line would make what it hides searchable.
-            let at = |segment: &str, offset: &str| -> Option<At> {
-                let segment = segment
-                    .parse::<Id>()
-                    .ok()
-                    .or_else(|| Id::from_legacy(segment))?;
-                Some((segment, offset.parse().ok()?))
-            };
-            match words.as_slice() {
-                ["command", cid, segment, offset] => {
-                    if let (Ok(cid), Some(at)) = (cid.parse(), at(segment, offset)) {
-                        u.commands.push((cid, at));
-                    }
+            if let Some(command) = line.strip_prefix("command ") {
+                if let Some((cid, rest)) = command.split_once(' ')
+                    && let Some((segment, offset)) = rest.split_once(' ')
+                    && let (Ok(cid), Some(at)) = (cid.parse(), position(segment, offset))
+                {
+                    u.commands.push((cid, at));
                 }
-                ["open", tgid, segment, offset, ns] => {
-                    if let (Ok(tgid), Some(at), Ok(ns)) =
-                        (tgid.parse(), at(segment, offset), ns.parse())
-                    {
-                        u.open(tgid, at, ns);
-                    }
+            } else if let Some((open, pid, at, ns)) = span_line(line) {
+                if open {
+                    u.open(pid, at, ns);
+                } else {
+                    u.close(pid, at, ns);
                 }
-                ["close", tgid, segment, offset, ns] => {
-                    if let (Ok(tgid), Some(at), Ok(ns)) =
-                        (tgid.parse(), at(segment, offset), ns.parse())
-                    {
-                        u.close(tgid, at, ns);
-                    }
-                }
-                _ => {}
             }
         }
         u
@@ -221,6 +256,32 @@ pub fn span(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takeover_and_search_agree_about_open_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(open_processes(dir.path()).unwrap().is_empty());
+        let segment = Id::from_u128(1);
+        let old = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let mut lines = format!(
+            "open 12 {segment} 1 10\nclose 12 {segment} 2 20\n\nopen 12 {segment} 3 30\r\n\
+             open 12 {segment} 3 30\nclose 12 {segment} 4 40 extra\nopen 22 {old} 5 50\n"
+        )
+        .into_bytes();
+        lines.extend_from_slice(b"close 12 \xff 6 60\nopen 33 invalid 7 70\n");
+        fs::write(dir.path().join(FILE), lines).unwrap();
+        let mut pending = open_processes(dir.path()).unwrap();
+        pending.sort_unstable();
+        assert_eq!(pending, [12, 22]);
+        assert_eq!(
+            pending,
+            Unsearchable::read(dir.path())
+                .open
+                .into_iter()
+                .map(|(pid, _)| pid)
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn an_interrupted_append_cannot_swallow_the_next_exclusion() {

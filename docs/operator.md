@@ -288,6 +288,20 @@ writes, nor to the terminal a relay shows it on: run inside `tmux` or
 `screen`, the held program's output is in the outer terminal's recording
 too, with no span there.
 
+With pinned capture, a protected program can finish while the recorder
+is stopped. The daemon saves a small, root-only record in
+`/run/ttx/pins-*.exclusions/` before acknowledging the program's start.
+It contains only the kernel rule table ID, process ID, start timestamp
+and terminal number. Leave this directory in place across restarts.
+If the daemon cannot save a start, it stops with the event still queued.
+Restore write access to the runtime directory before restarting it.
+The rings can fill during a prolonged stop.
+
+When the terminal number alone matches several terminals, searches
+temporarily exclude all possible matches. An ordered exit ends the
+exclusion. If a crash lost the exit, a complete kernel task snapshot
+lets the daemon end it after processing the earlier output.
+
 Not searchable is not unrecorded. The raw bytes stay in the recording, and
 replay, `ttx attach` and `ttx store export` still show them. Beside the
 indexer, the daemon checks each search hit and listed command against a

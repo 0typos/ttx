@@ -1068,6 +1068,21 @@ impl Capture {
         })
     }
 
+    /// This identity survives hook and ring replacement while the same
+    /// held processes are tracked. Older installations may have no table.
+    pub fn pinned_rule_map_id(pins: &Path) -> Result<Option<u32>, LoadError> {
+        let path = pins.join(RULE_TASKS_MAP);
+        if !path
+            .try_exists()
+            .map_err(|e| LoadError::PinDir(path.clone(), e))?
+        {
+            return Ok(None);
+        }
+        aya::maps::MapInfo::from_pin(path)
+            .map(|info| Some(info.id()))
+            .map_err(|e| LoadError::Map(RULE_TASKS_MAP, e))
+    }
+
     /// Identify the running byte ring without mapping it or claiming a reader.
     pub fn pinned_byte_map_id(pins: &Path) -> Result<u32, LoadError> {
         let Map::RingBuf(data) = pinned_map(pins, "BYTES")? else {
