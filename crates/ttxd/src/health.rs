@@ -267,7 +267,7 @@ impl Health {
     pub fn after(&self, seq: u64) -> (Vec<Notice>, u64) {
         let r = self.lock();
         let oldest = r.entries.front().map_or(r.next, |n| n.seq);
-        let lost = oldest.saturating_sub(seq + 1);
+        let lost = oldest.saturating_sub(seq.saturating_add(1));
         let out = r.entries.iter().filter(|n| n.seq > seq).cloned().collect();
         (out, lost)
     }
@@ -429,6 +429,15 @@ mod tests {
         assert_eq!(got.len(), KEEP);
         assert_eq!(lost, 300 - KEEP as u64);
         assert_eq!(got[0].seq, 300 - KEEP as u64 + 1);
+    }
+
+    #[test]
+    fn a_future_cursor_does_not_lose_or_replay_notices() {
+        let h = Health::new("run".into());
+        h.emit("indexer", 1, "offline");
+        let (got, lost) = h.after(u64::MAX);
+        assert!(got.is_empty());
+        assert_eq!(lost, 0);
     }
 
     #[test]

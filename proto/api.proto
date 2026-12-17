@@ -95,7 +95,7 @@ service Ttxd {
   // never a terminal or a uid, so open to every uid without a grant (an
   // exception to the API's grant rule, recorded in IMPLEMENTATION.md).
   // The notices after `after_seq` of run `run` (all of this run's on
-  // another run), then each as it comes.
+  // another run), then each as it comes unless snapshot_only is set.
   rpc WatchHealth(WatchHealthRequest) returns (stream HealthNotice);
   // Search the store's index for the caller's own recordings (owned ones
   // under their uid; observed ones every owner record names them alone);
@@ -1008,6 +1008,9 @@ message WatchHealthRequest {
   uint64 after_seq = 2;
   // Also follow preemption of this grant, if it is live and the caller holds it.
   string grant_token = 3;
+  // Return the current backlog and close without following later notices
+  // or grant preemption. Supporting servers confirm with ttx-health-snapshot: 1.
+  bool snapshot_only = 4;
 }
 
 message HealthNotice {

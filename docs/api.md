@@ -60,6 +60,14 @@ they happen; `WatchCommands` sends a cursor to resume from), `WatchLive` and
 `WatchObservedLive` (output as it arrives), and `ExportStore` and
 `ExportCommand` (chunks of one asciicast v2 stream by default).
 
+`WatchHealth(snapshot_only = true)` returns one reading of the notice ring,
+including any lost-count notice, then ends. It ignores `grant_token`. A
+supporting daemon sends `ttx-health-snapshot: 1` in the response headers.
+Wait for a clean end before treating that reading as complete. Older daemons
+ignore the flag and keep following events. Only for those daemons does
+`ttx status` infer the end of the backlog from 100 ms of silence. The whole
+health query has a 500 ms deadline.
+
 On either export RPC, `inspect_bytes = true` requests one JSON document
 across the chunks. Check `schema` for `ttx.bytes/1` before decoding because
 older daemons can ignore the flag. The standard base64 string `data` holds
@@ -324,6 +332,11 @@ share a pts number. Status uses `GetCallerTerminal` directly even with
 `terminal.error` explains why `seen` and `recording` are null. The other
 sections still report independently.
 
+`notices.past_hour` covers the current daemon run only. If a gap in
+the notice ring could overlap this hour, `notices.truncated` is true and
+the available entries are still included. A failed read leaves both
+fields null and sets `notices.error`.
+
 ```json
 {
   "schema": "ttx.status/1",
@@ -349,6 +362,7 @@ sections still report independently.
     "error": null
   },
   "notices": {
+    "truncated": false,
     "past_hour": [
       { "time": "2026-11-25T22:29:11.000000000Z", "kind": "indexer", "text": "the indexer exited (signal 9): search lags" }
     ],

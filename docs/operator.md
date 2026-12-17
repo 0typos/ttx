@@ -101,8 +101,11 @@ of the past hour, and whether the terminal you run it in is recorded, under
 which recording id. The store's usage is root's: root sees it, and `ttx
 status --storage` asks `sudo` for it. `--json` prints every section for
 scripts ([`ttx.status/1`](api.md#examples)), each with an `error` that is
-`null` when it was read. It exits 1, after the report, when the daemon does
-not answer.
+`null` when it was read. Notices cover the current daemon run. If the notice
+ring filled and a gap could fall within the last hour, the report marks the
+history incomplete. The JSON field `notices.truncated` is then `true`. It
+is `null` when the query failed. The command exits 1 after the report when
+the daemon does not answer.
 
 ### What runs on the host
 

@@ -1300,6 +1300,93 @@ impl Service {
     }
 }
 
+fn health_stream(
+    health: Arc<crate::health::Health>,
+    req: WatchHealthRequest,
+    place: crate::health::Stream,
+    watcher: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Response<ReceiverStream<Result<HealthNotice, Status>>> {
+    // Another run's cursor means nothing here: all of this run's.
+    let mut cursor = if req.run == health.run {
+        req.after_seq
+    } else {
+        0
+    };
+    let snapshot = req.snapshot_only;
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(async move {
+        let _place = place;
+        let mut watching = watcher.is_some();
+        let preempted = async move {
+            let Some(mut watcher) = watcher else {
+                return false;
+            };
+            watcher.wait_for(|&barred| barred).await.is_ok()
+        };
+        tokio::pin!(preempted);
+        let notice = |n: crate::health::Notice, run: &str| HealthNotice {
+            run: run.to_owned(),
+            seq: n.seq,
+            unix_ns: n.unix_ns,
+            kind: n.kind,
+            text: n.text,
+        };
+        loop {
+            // Armed before the ring is read: a notice in between wakes it.
+            let changed = health.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let (list, lost) = health.after(cursor);
+            if lost > 0 {
+                let n = crate::health::Notice {
+                    seq: cursor,
+                    unix_ns: crate::health::unix_ns(),
+                    kind: "lost".into(),
+                    text: format!("{lost} notices were missed"),
+                };
+                if tx.send(Ok(notice(n, &health.run))).await.is_err() {
+                    return;
+                }
+            }
+            for n in list {
+                cursor = n.seq;
+                if tx.send(Ok(notice(n, &health.run))).await.is_err() {
+                    return;
+                }
+            }
+            if snapshot {
+                return;
+            }
+            tokio::select! {
+                () = &mut changed => {}
+                () = tx.closed() => return,
+                barred = &mut preempted, if watching => {
+                    watching = false;
+                    if barred {
+                        let notice = HealthNotice {
+                            unix_ns: crate::health::unix_ns(),
+                            kind: "lock-preempted".into(),
+                            text: "Your token can no longer lock after preemption".into(),
+                            ..HealthNotice::default()
+                        };
+                        if tx.send(Ok(notice)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let mut response = Response::new(ReceiverStream::new(rx));
+    if snapshot {
+        response.metadata_mut().insert(
+            ttx_api::HEALTH_SNAPSHOT,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+    }
+    response
+}
+
 #[tonic::async_trait]
 impl Ttxd for Service {
     async fn get_storage(
@@ -2048,9 +2135,7 @@ impl Ttxd for Service {
         }))
     }
 
-    type WatchHealthStream = std::pin::Pin<
-        Box<dyn tokio_stream::Stream<Item = Result<HealthNotice, Status>> + Send + 'static>,
-    >;
+    type WatchHealthStream = ReceiverStream<Result<HealthNotice, Status>>;
 
     async fn watch_health(
         &self,
@@ -2067,7 +2152,7 @@ impl Ttxd for Service {
             .open_stream(uid)
             .ok_or_else(|| Status::resource_exhausted("too many health streams open"))?;
         let req = request.into_inner();
-        let watcher = if req.grant_token.is_empty() {
+        let watcher = if req.snapshot_only || req.grant_token.is_empty() {
             None
         } else {
             self.grants
@@ -2075,76 +2160,7 @@ impl Ttxd for Service {
                 .ok()
                 .and_then(|mut g| g.watch_preemption(&req.grant_token, uid, now_unix_ns()))
         };
-        // Another run's cursor means nothing here: all of this run's.
-        let mut cursor = if req.run == health.run {
-            req.after_seq
-        } else {
-            0
-        };
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        tokio::spawn(async move {
-            let _place = place;
-            let mut watching = watcher.is_some();
-            let preempted = async move {
-                let Some(mut watcher) = watcher else {
-                    return false;
-                };
-                watcher.wait_for(|&barred| barred).await.is_ok()
-            };
-            tokio::pin!(preempted);
-            let notice = |n: crate::health::Notice, run: &str| HealthNotice {
-                run: run.to_owned(),
-                seq: n.seq,
-                unix_ns: n.unix_ns,
-                kind: n.kind,
-                text: n.text,
-            };
-            loop {
-                // Armed before the ring is read: a notice in between wakes it.
-                let changed = health.changed.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                let (list, lost) = health.after(cursor);
-                if lost > 0 {
-                    let n = crate::health::Notice {
-                        seq: cursor,
-                        unix_ns: crate::health::unix_ns(),
-                        kind: "lost".into(),
-                        text: format!("{lost} notices were missed"),
-                    };
-                    if tx.send(Ok(notice(n, &health.run))).await.is_err() {
-                        return;
-                    }
-                }
-                for n in list {
-                    cursor = n.seq;
-                    if tx.send(Ok(notice(n, &health.run))).await.is_err() {
-                        return;
-                    }
-                }
-                tokio::select! {
-                    () = &mut changed => {}
-                    () = tx.closed() => return,
-                    barred = &mut preempted, if watching => {
-                        watching = false;
-                        if barred {
-                            let notice = HealthNotice {
-                                unix_ns: crate::health::unix_ns(),
-                                kind: "lock-preempted".into(),
-                                text: "Your token can no longer lock after preemption".into(),
-                                ..HealthNotice::default()
-                            };
-                            if tx.send(Ok(notice)).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        Ok(Response::new(Box::pin(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
-        )))
+        Ok(health_stream(health, req, place, watcher))
     }
 
     async fn search_store(
@@ -5125,6 +5141,49 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn health_snapshot_closes_after_one_backlog_and_followers_stay_live() {
+        let health = Arc::new(crate::health::Health::new("current".into()));
+        let subscribe = |snapshot_only, after_seq| {
+            health_stream(
+                Arc::clone(&health),
+                WatchHealthRequest {
+                    snapshot_only,
+                    run: health.run.clone(),
+                    after_seq,
+                    ..Default::default()
+                },
+                health.open_stream(1000).unwrap(),
+                None,
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let empty = subscribe(true, 0);
+            assert_eq!(empty.metadata().get(ttx_api::HEALTH_SNAPSHOT).unwrap(), "1");
+            assert!(empty.into_inner().next().await.is_none());
+
+            // Overflow the ring and the stream queue. A new notice while the
+            // queue drains belongs to the live follower only.
+            for i in 1..=300 {
+                health.emit(&format!("kind-{i}"), 1, "before");
+            }
+            let mut backlog = subscribe(true, 0).into_inner();
+            assert_eq!(backlog.next().await.unwrap().unwrap().kind, "lost");
+            let live = subscribe(false, 299);
+            assert!(live.metadata().get(ttx_api::HEALTH_SNAPSHOT).is_none());
+            let mut live = live.into_inner();
+            assert_eq!(live.next().await.unwrap().unwrap().seq, 300);
+            health.emit("later", 1, "after");
+            assert_eq!(live.next().await.unwrap().unwrap().seq, 301);
+            for seq in 45..=300 {
+                assert_eq!(backlog.next().await.unwrap().unwrap().seq, seq);
+            }
+            assert!(backlog.next().await.is_none());
+        })
+        .await
+        .expect("empty and full snapshots must reach EOF");
+    }
+
     #[test]
     fn only_distinct_tracking_modes_can_reach_the_capture_loop() {
         for index in [-2, -1, 0, 1] {

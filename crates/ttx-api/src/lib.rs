@@ -543,6 +543,9 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/ttx/ttxd.sock";
 /// user's `ttx` then asks again that way (POSITIONS P71).
 pub const PERSON: &str = "ttx-person";
 
+/// Initial response metadata set to `1` when WatchHealth will close after the backlog.
+pub const HEALTH_SNAPSHOT: &str = "ttx-health-snapshot";
+
 /// The relay target by which a user's `ttx` asks, through sudo, as that user: the daemon
 /// reads it in the relay's command line.
 pub const AS_USER: &str = "ttxd-as-user";

@@ -18,9 +18,8 @@ use crate::client::{clean, human, level_meaning};
 const PATIENCE: Duration = Duration::from_millis(500);
 /// How long reaching the daemon may take, when no sudo prompt is in the way.
 const CONNECT_PATIENCE: Duration = Duration::from_secs(2);
-/// The daemon sends the notices it holds at once, then waits for news: a pause this
-/// long means the backlog is read.
-const BACKLOG_PAUSE: Duration = Duration::from_millis(100);
+/// Older daemons ignore snapshot_only and wait for news after the backlog.
+const LEGACY_BACKLOG_PAUSE: Duration = Duration::from_millis(100);
 /// Older notices are history, not health.
 const RECENT_NS: u64 = 3600 * 1_000_000_000;
 /// Notices listed, newest last.
@@ -42,7 +41,7 @@ struct Report {
     /// `TTX_TERMINAL`: the owned recording of the ttx shell this runs in.
     shell: Option<String>,
     /// The past hour's notices, oldest first.
-    notices: Result<Vec<HealthNotice>, String>,
+    notices: Result<RecentNotices, String>,
     storage: Result<StorageStatus, String>,
     now_unix_ns: u64,
 }
@@ -134,10 +133,37 @@ fn gather(storage: bool) -> Report {
 async fn answer<T>(
     call: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
 ) -> Result<T, String> {
+    within_patience(call).await.map(tonic::Response::into_inner)
+}
+
+async fn within_patience<T>(
+    call: impl Future<Output = Result<T, tonic::Status>>,
+) -> Result<T, String> {
     match tokio::time::timeout(PATIENCE, call).await {
-        Ok(Ok(reply)) => Ok(reply.into_inner()),
+        Ok(Ok(reply)) => Ok(reply),
         Ok(Err(status)) => Err(status.message().to_owned()),
         Err(_) => Err(format!("no answer within {} ms", PATIENCE.as_millis())),
+    }
+}
+
+#[derive(Debug, Default)]
+struct RecentNotices {
+    entries: Vec<HealthNotice>,
+    /// A gap in the ring may overlap this hour.
+    truncated: bool,
+}
+
+impl RecentNotices {
+    fn keep(&mut self, n: HealthNotice, now: u64) {
+        if n.kind == "lost" {
+            self.truncated = true;
+        } else if n.unix_ns.saturating_add(RECENT_NS) >= now {
+            self.entries.push(n);
+        } else if self.entries.is_empty() {
+            // The ring still reaches back past the cutoff. A gap before
+            // this notice cannot affect the requested hour.
+            self.truncated = false;
+        }
     }
 }
 
@@ -145,15 +171,37 @@ async fn answer<T>(
 async fn recent_notices(
     mut client: ttx_api::v1::ttxd_client::TtxdClient<tonic::transport::Channel>,
     now: u64,
-) -> Result<Vec<HealthNotice>, String> {
-    let mut stream = answer(client.watch_health(WatchHealthRequest::default())).await?;
-    let mut recent = Vec::new();
-    while let Ok(Ok(Some(n))) = tokio::time::timeout(BACKLOG_PAUSE, stream.message()).await {
-        if n.kind != "lost" && n.unix_ns.saturating_add(RECENT_NS) >= now {
-            recent.push(n);
+) -> Result<RecentNotices, String> {
+    within_patience(async {
+        let reply = client
+            .watch_health(WatchHealthRequest {
+                snapshot_only: true,
+                ..Default::default()
+            })
+            .await?;
+        let snapshot = reply
+            .metadata()
+            .get(ttx_api::HEALTH_SNAPSHOT)
+            .is_some_and(|v| v == "1");
+        let mut stream = reply.into_inner();
+        let mut recent = RecentNotices::default();
+        loop {
+            // Only a clean end of a confirmed snapshot means the whole
+            // backlog arrived. A broken stream must not imply good health.
+            let next = if snapshot {
+                stream.message().await?
+            } else {
+                match tokio::time::timeout(LEGACY_BACKLOG_PAUSE, stream.message()).await {
+                    Ok(message) => message?,
+                    Err(_) => break,
+                }
+            };
+            let Some(n) = next else { break };
+            recent.keep(n, now);
         }
-    }
-    Ok(recent)
+        Ok(recent)
+    })
+    .await
 }
 
 /// A container can keep its parent's procfs mount. Use the PID in that
@@ -269,6 +317,19 @@ impl Report {
         text + &format!(", at {}", self.socket)
     }
 
+    fn notice_span(&self) -> &'static str {
+        match self.level.as_ref().map(|level| level.started_unix_ns) {
+            Ok(start) if start > 0 && start <= self.now_unix_ns => {
+                if self.now_unix_ns - start < RECENT_NS {
+                    "since daemon start"
+                } else {
+                    "in the past hour"
+                }
+            }
+            _ => "in available history",
+        }
+    }
+
     fn indexer(&self) -> String {
         let path = match &self.storage {
             Ok(s) => match &s.indexer {
@@ -281,17 +342,23 @@ impl Report {
             Ok(notices) => notices,
             Err(e) => return format!("{path}failures unknown: {e}"),
         };
-        let failures: Vec<&HealthNotice> = notices.iter().filter(|n| n.kind == "indexer").collect();
-        match failures.last() {
-            None => format!("{path}no failures in the past hour"),
-            Some(last) => format!(
-                "{path}{} failure notice{} in the past hour, the last {} ago: {}",
-                failures.len(),
-                if failures.len() == 1 { "" } else { "s" },
-                self.ago(last.unix_ns),
-                clean(&last.text)
-            ),
-        }
+        let mut failures = notices.entries.iter().filter(|n| n.kind == "indexer");
+        let Some(last) = failures.next_back() else {
+            return if notices.truncated {
+                format!("{path}no failure notices in available history")
+            } else {
+                format!("{path}no failure notices {}", self.notice_span())
+            };
+        };
+        let count = 1 + failures.count();
+        format!(
+            "{path}{}{count} failure notice{} {}, the last {} ago: {}",
+            if notices.truncated { "at least " } else { "" },
+            if count == 1 { "" } else { "s" },
+            self.notice_span(),
+            self.ago(last.unix_ns),
+            clean(&last.text)
+        )
     }
 
     /// This terminal, and the ttx shell it is, if it is one.
@@ -349,19 +416,31 @@ impl Report {
     }
 
     fn notices(&self) -> Vec<(&'static str, String)> {
-        let notices = match &self.notices {
-            Ok(notices) => notices,
+        let recent = match &self.notices {
+            Ok(recent) => recent,
             Err(e) => return vec![("notices", format!("unknown: {e}"))],
         };
+        let notices = &recent.entries;
         if notices.is_empty() {
-            return vec![("notices", "none in the past hour".to_owned())];
+            let summary = if recent.truncated {
+                "history incomplete".to_owned()
+            } else {
+                format!("none {}", self.notice_span())
+            };
+            return vec![("notices", summary)];
         }
         let shown = &notices[notices.len().saturating_sub(SHOWN)..];
         let mut lines = vec![(
             "notices",
             format!(
-                "{} in the past hour{}",
+                "{} {}{}{}",
                 notices.len(),
+                self.notice_span(),
+                if recent.truncated {
+                    " (history incomplete)"
+                } else {
+                    ""
+                },
                 if shown.len() < notices.len() {
                     format!(", the last {}", shown.len())
                 } else {
@@ -448,8 +527,9 @@ impl Report {
                     "error": error(self.terminal.as_ref().map(|_| ())),
                 },
                 "notices": {
+                    "truncated": self.notices.as_ref().ok().map(|notices| notices.truncated),
                     "past_hour": self.notices.as_ref().ok().map(|notices| {
-                        notices
+                        notices.entries
                             .iter()
                             .map(|n| json!({
                                 "time": crate::json::time(n.unix_ns),
@@ -506,13 +586,58 @@ mod tests {
                 ..Default::default()
             })),
             shell: None,
-            notices: Ok(vec![
-                notice(1500, "byte-drop", "3 bytes lost"),
-                notice(240, "indexer", "the indexer exited (signal 9): search lags"),
-            ]),
+            notices: Ok(RecentNotices {
+                entries: vec![
+                    notice(1500, "byte-drop", "3 bytes lost"),
+                    notice(240, "indexer", "the indexer exited (signal 9): search lags"),
+                ],
+                truncated: false,
+            }),
             storage: Err(STORAGE_HINT.into()),
             now_unix_ns: NOW,
         }
+    }
+
+    #[test]
+    fn missing_notices_only_qualify_the_hour_the_gap_could_reach() {
+        let event = |kind: &str, ago| HealthNotice {
+            kind: kind.into(),
+            unix_ns: NOW - ago,
+            ..Default::default()
+        };
+        let mut report = healthy();
+        let mut recent = RecentNotices::default();
+        recent.keep(event("lost", 0), NOW);
+        assert!(recent.truncated);
+        recent.keep(event("indexer", RECENT_NS + 1), NOW);
+        assert!(!recent.truncated);
+        assert!(recent.entries.is_empty());
+
+        recent.keep(event("lost", 0), NOW);
+        recent.keep(event("retention", RECENT_NS), NOW);
+        report.notices = Ok(recent);
+        assert!(report.indexer().contains("available history"));
+        assert!(report.text().contains("history incomplete"));
+        let notices = &report.json()["notices"];
+        assert_eq!(notices["truncated"], true);
+        assert_eq!(notices["past_hour"].as_array().unwrap().len(), 1);
+        report
+            .notices
+            .as_mut()
+            .unwrap()
+            .keep(event("indexer", SEC), NOW);
+        assert!(report.indexer().contains("at least 1 failure notice"));
+        report.notices = Err("unavailable".into());
+        assert!(report.json()["notices"]["truncated"].is_null());
+    }
+
+    #[test]
+    fn a_fresh_daemon_only_knows_about_notices_since_it_started() {
+        let mut report = healthy();
+        report.level.as_mut().unwrap().started_unix_ns = NOW - SEC;
+        report.notices = Ok(RecentNotices::default());
+        assert_eq!(report.indexer(), "no failure notices since daemon start");
+        assert_eq!(report.notices()[0].1, "none since daemon start");
     }
 
     #[test]
@@ -550,7 +675,7 @@ mod tests {
     fn root_sees_storage_and_an_untracked_ttx_shell_says_so() {
         let mut report = healthy();
         report.shell = Some("01a174cb-d9a3-7e92-8952-afbfc943d3fa".into());
-        report.notices = Ok(Vec::new());
+        report.notices = Ok(RecentNotices::default());
         if let Ok(Some(t)) = &mut report.terminal {
             t.untracked = true;
             t.id.clear();
@@ -568,7 +693,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "indexer   /usr/local/bin/ttx, no failures in the past hour",
+                "indexer   /usr/local/bin/ttx, no failure notices in the past hour",
                 "here      pts4, not recorded now (untracked or paused), no output recorded yet, owner uid 1000",
                 "          inside a ttx shell (TTX_TERMINAL), recorded as 01a174cb-d9a3-7e92-8952-afbfc943d3fa",
                 "notices   none in the past hour",

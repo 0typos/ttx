@@ -182,6 +182,7 @@ pub(crate) fn follow(
                     run: run.clone(),
                     after_seq: after,
                     grant_token: grant.clone(),
+                    snapshot_only: false,
                 }),
             )
             .await??;
