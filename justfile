@@ -168,10 +168,24 @@ root-smoke:
     setsid sh -c 'true SMOKE-RUN-42; sleep 1' </dev/null >/dev/null 2>&1
     sleep 3
     check "a command without a terminal is in your runs" "sudo grep -rqa SMOKE-RUN-42 '$run/store/runs/$(id -u)'"
-    SHELL=/bin/sh script -qec "'$bin/ttx' private setsid sh -c 'true SMOKE-PRIVATE-42; touch $run/private.ran; sleep 1'" /dev/null </dev/null >/dev/null 2>&1 || true
+    # Keep input open. EOF makes script write to the PTY while the daemon
+    # is checking its writers. The session leader makes setsid fork, so also
+    # wait for the detached child before letting the PTY close.
+    mkfifo "$run/private.in"
+    exec 9<>"$run/private.in"
+    private_rc=0
+    SHELL=/bin/sh script -qec \
+        "'$bin/ttx' private setsid --wait sh -c 'true SMOKE-PRIVATE-42; touch $run/private.ran; sleep 1'" \
+        /dev/null <&9 >/dev/null 2>&1 || private_rc=$?
+    exec 9>&-
     sleep 3
-    check "the private command ran" "[ -e '$run/private.ran' ]"
-    check "what a private terminal starts is in no run" "! sudo grep -rqa SMOKE-PRIVATE-42 '$run/store'"
+    check "the private command ran" "[ $private_rc -eq 0 ] && [ -e '$run/private.ran' ]"
+    private_absent() {
+        # Require grep's no-match status. A read error or a sudo failure
+        # provides no evidence that the private marker was absent.
+        sudo bash -c 'set -euo pipefail; rc=0; grep -rqa SMOKE-PRIVATE-42 "$1" || rc=$?; (( rc == 1 ))' bash "$run/store"
+    }
+    check "what a private terminal starts is in no run" private_absent
     setsid sh -c 'echo SMOKE-PIPED-42; true SMOKE-PIPE-CMD' </dev/null 2>/dev/null | cat >/dev/null
     sleep 5
     check "what a command wrote to a pipe is kept" "sudo grep -rqa --include='*.out' SMOKE-PIPED-42 '$run/store/runs/$(id -u)'"
@@ -224,11 +238,31 @@ root-smoke:
     check "a line sent with that token is typed in the session: $(TTX_TOKEN="$(cat "$run/root-token.txt" 2>/dev/null)" "$bin/ttx" send smoke-send "touch $run/token-sent" 2>&1 || true)" \
         "sleep 3; [ -e '$run/token-sent' ]"
     "$bin/ttx" shell stop smoke-send >/dev/null 2>&1 || true
-    echo "waiting 70 s for an index pass"
-    sleep 70
-    check "root index finds the observed text" "sudo '$bin/ttx' search --db '$run/store/index/index.sqlite' SMOKE-OBSERVED-42 | grep SMOKE"
-    check "store search (root, sandboxed child) finds it" "sudo env TTX_SOCKET='$TTX_SOCKET' '$bin/ttx' search --store SMOKE-OBSERVED-42 | grep SMOKE"
-    check "no daemon errors" "! grep -qi 'error\|panicked' '$run/ttxd.log'"
+
+    # A watched index can be ready already. Allow a full sweep on hosts
+    # without watches. A failed search must never count as an empty page.
+    observed_hit() {
+        jq -e --arg id "${observed_dir##*/}" 'any(.items[]; .metadata.store == $id and (.match.text | contains("SMOKE-OBSERVED-42")))'
+    }
+    observed_indexed() {
+        local deadline=$((SECONDS + 70)) db="$run/store/index/index.sqlite" reply
+        while (( SECONDS < deadline )); do
+            if sudo test -f "$db"; then
+                reply=$(sudo "$bin/ttx" search --db "$db" SMOKE-OBSERVED-42) || return 1
+                if observed_hit <<<"$reply"; then return 0; elif (( $? != 1 )); then return 1; fi
+            fi
+            sleep 2
+        done
+        return 1
+    }
+    no_daemon_errors() {
+        local rc=0
+        grep -qi 'error\|panicked' "$run/ttxd.log" || rc=$?
+        (( rc == 1 ))
+    }
+    check "root index finds the observed text" observed_indexed
+    check "store search (root, sandboxed child) finds it" "sudo env TTX_SOCKET='$TTX_SOCKET' '$bin/ttx' search --store SMOKE-OBSERVED-42 | observed_hit"
+    check "no daemon errors" no_daemon_errors
     grep -i 'notice' "$run/ttxd.log" | head -5 || true
     exit "$failed"
 
