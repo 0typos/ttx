@@ -190,6 +190,9 @@ struct Terminal {
     held: Option<v1::Held>,
     /// A password is being read and its marker frame is already written.
     withholding: bool,
+    /// An input request can encounter an I/O error during a reopen.
+    /// Retry missing exclusions before accepting any more bytes.
+    exclusions_pending: bool,
     /// Looks still to be taken for the environment its shell started in: none once it is
     /// recorded, for a resumed recording, or when it is given up on.
     environment_looks: u8,
@@ -250,8 +253,9 @@ pub struct Store {
     spans: HashMap<u32, (u64, Option<Id>)>,
     /// Recordings whose note of spans has lines not yet synced.
     noted: HashSet<PathBuf>,
-    /// Processes the kernel holds to a terminal rule whose exec this daemon did not see, by the
-    /// pts index /proc gives: a span opens on the first terminal of that index to speak.
+    /// Held processes whose exec was missed. A pts number from /proc
+    /// may name several terminals across devpts instances. Keep every
+    /// candidate covered until an exec identifies the object or the task exits.
     spans_by_index: HashMap<u32, i32>,
     /// While an index is ambiguous, each candidate must withhold its text.
     tentative: HashMap<(u32, u64), Id>,
@@ -495,6 +499,7 @@ impl Store {
             self.open_dirty = true;
             self.owners.clear();
             self.ownerless.clear();
+            self.tentative.clear();
             self.outage = Some((self.clock.current(), 0, 0));
             self.storage_boundary_written = false;
             // Receipts the syncs above could not write: their output waited behind them.
@@ -505,7 +510,7 @@ impl Store {
 
     /// A release whose record storage could not take: the tty's state in
     /// memory ends all the same.
-    pub fn released_unwritten(&mut self, tty_ptr: u64) {
+    fn released_unwritten(&mut self, tty_ptr: u64) {
         self.private.remove(&tty_ptr);
         self.owners.remove(&tty_ptr);
         self.ownerless.remove(&tty_ptr);
@@ -853,6 +858,7 @@ impl Store {
     /// next sighting of each gets a fresh id.
     pub fn forget_all(&mut self) -> io::Result<()> {
         self.cut_all_observed("terminal identity was lost");
+        self.tentative.clear();
         self.known.clear();
         self.open_dirty = true;
         for (_, mut terminal) in self.terminals.drain() {
@@ -893,25 +899,6 @@ impl Store {
         }
         let time = self.clock.time(h.ts_ns);
         self.ensure_terminal(h, &time, environment, w)?;
-        if !self.spans_by_index.is_empty() {
-            self.bind_waiters(None);
-            let due: Vec<_> = self
-                .spans_by_index
-                .iter()
-                .filter(|(_, index)| **index == h.tty_index)
-                .map(|(&pid, _)| pid)
-                .collect();
-            let id = self.terminals[&h.tty_ptr].id;
-            for pid in due {
-                if self.tentative.get(&(pid, h.tty_ptr)) != Some(&id) {
-                    self.mark_span(h.tty_ptr, pid, true, time, w)?;
-                    self.tentative.insert((pid, h.tty_ptr), id);
-                }
-            }
-        }
-        if !self.spans.is_empty() {
-            self.open_spans(h.tty_ptr, time, w)?;
-        }
         let terminal = self
             .terminals
             .get_mut(&h.tty_ptr)
@@ -1239,31 +1226,10 @@ impl Store {
         Ok(())
     }
 
-    /// Record one process event from the meta ring.
-    pub fn meta(&mut self, ev: &MetaEvent, w: &mut Written) -> io::Result<()> {
-        // The old exit still belongs in the host timeline, never to a newer command.
-        let old_exit = ev.kind == ttx_bpf_event::KIND_EXIT
-            && self
-                .runs
-                .first_command(ev.tgid)
-                .is_some_and(|cid| cid > ev.ts_ns);
-
-        // A release still ends the terminal; everything else about a
-        // private terminal's processes is not recorded.
-        if ev.kind == ttx_bpf_event::KIND_RELEASE {
-            // A reused address is another terminal.
-            self.private.remove(&ev.tty_ptr);
-        } else if self.legacy_metadata
-            || (ev.kind == ttx_bpf_event::KIND_EXIT && ev.ret == 1)
-            || self.private.contains(&ev.tty_ptr)
-        {
-            // Its exit is not recorded, and its number is no command's or launcher's now.
-            if ev.kind == ttx_bpf_event::KIND_EXIT && !old_exit {
-                self.runs.gone(ev.tgid)?;
-            }
-            w.skipped += 1;
-            return Ok(());
-        }
+    /// Update search exclusions even while recording is interrupted.
+    /// With no open terminals in an outage these transitions are in memory
+    /// only. The first write to a new recording opens any surviving spans.
+    fn update_exclusions(&mut self, ev: &MetaEvent, w: &mut Written) -> io::Result<()> {
         // Root's terminal rules: what the terminal shows while a held program runs is kept out
         // of search, from its exec to its exit.
         match ev.kind {
@@ -1277,8 +1243,16 @@ impl Store {
                         .get(&ev.tgid)
                         .is_none_or(|(tty, _)| *tty != ev.tty_ptr) =>
             {
-                self.spans.insert(ev.tgid, (ev.tty_ptr, None));
-                self.open_spans(ev.tty_ptr, self.clock.time(ev.ts_ns), w)?;
+                let time = self.clock.time(ev.ts_ns);
+                let opened = self.tentative.remove(&(ev.tgid, ev.tty_ptr));
+                self.spans.insert(ev.tgid, (ev.tty_ptr, opened));
+
+                // Keep the matching marker. Establish the new binding
+                // before any close can encounter a full disk.
+                if self.spans_by_index.remove(&ev.tgid).is_some() {
+                    self.close_candidates(ev.tgid, time, w)?;
+                }
+                self.open_bound(ev.tgid, ev.tty_ptr, time, w)?;
             }
             // Sent once the whole process has exited, by whichever thread was last.
             ttx_bpf_event::KIND_EXIT => {
@@ -1287,12 +1261,52 @@ impl Store {
             ttx_bpf_event::KIND_RELEASE => {
                 self.spans.retain(|_, (tty, _)| *tty != ev.tty_ptr);
                 self.tentative.retain(|(_, tty), _| *tty != ev.tty_ptr);
-                // One terminal fewer of its index: a wait may be told apart now. A wait is never
-                // dropped here, or a held process's own terminal would go unmarked.
-                self.bind_waiters(Some(ev.tty_ptr));
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Observe a process event and record it when storage is available.
+    pub fn meta(&mut self, ev: &MetaEvent, w: &mut Written) -> io::Result<()> {
+        let release = ev.kind == ttx_bpf_event::KIND_RELEASE;
+        let exit = ev.kind == ttx_bpf_event::KIND_EXIT;
+        let hidden = !release
+            && (self.legacy_metadata
+                || (exit && ev.ret == 1)
+                || self.private.contains(&ev.tty_ptr));
+        if release {
+            if self.in_outage() {
+                self.released_unwritten(ev.tty_ptr);
+            } else {
+                self.private.remove(&ev.tty_ptr);
+            }
+        }
+
+        // A process can go private after an ordinary held exec. Its exit
+        // still ends that exclusion without recording the private process.
+        if !hidden || (exit && !self.legacy_metadata) {
+            self.update_exclusions(ev, w)?;
+        }
+        if self.in_outage() {
+            self.lost_to_storage();
+            return Ok(());
+        }
+
+        // The old exit still belongs in the host timeline, never to a newer command.
+        let old_exit = exit
+            && self
+                .runs
+                .first_command(ev.tgid)
+                .is_some_and(|cid| cid > ev.ts_ns);
+        if hidden {
+            if exit && !old_exit {
+                self.runs.gone(ev.tgid)?;
+            }
+            w.skipped += 1;
+            return Ok(());
+        }
+
         // The session leader, on its own terminal: whose terminal it is.
         if ev.tty_ptr != 0 && ev.tgid == ev.sid {
             match ev.kind {
@@ -1462,15 +1476,23 @@ impl Store {
             let Some(index) = pts_of(tgid) else {
                 continue;
             };
-            match self.live_with_index(index, None)[..] {
-                [tty] => {
-                    self.spans.insert(tgid, (tty, None));
-                    self.open_spans(tty, self.clock.current(), w)?;
-                }
-                _ => {
-                    self.spans_by_index.insert(tgid, index);
-                }
-            }
+            self.hold_index(tgid, index, w)?;
+        }
+        Ok(())
+    }
+
+    fn hold_index(&mut self, pid: u32, index: i32, w: &mut Written) -> io::Result<()> {
+        self.spans_by_index.insert(pid, index);
+        let candidates: Vec<_> = self
+            .terminals
+            .iter()
+            .filter(|(_, terminal)| terminal.index < 0 || terminal.index == index)
+            .map(|(&tty, terminal)| (tty, terminal.id))
+            .collect();
+        let time = self.clock.current();
+        for (tty, id) in candidates {
+            self.mark_span(tty, pid, true, time, w)?;
+            self.tentative.insert((pid, tty), id);
         }
         Ok(())
     }
@@ -1498,12 +1520,18 @@ impl Store {
 
     /// Close only markers belonging to the same recording generation.
     fn close_spans(&mut self, pid: u32, time: v1::Time, w: &mut Written) -> io::Result<()> {
-        self.spans_by_index.remove(&pid);
+        if self.spans_by_index.remove(&pid).is_some() {
+            self.close_candidates(pid, time, w)?;
+        }
         if let Some((tty, Some(id))) = self.spans.remove(&pid)
             && self.terminals.get(&tty).is_some_and(|t| t.id == id)
         {
             self.mark_span(tty, pid, false, time, w)?;
         }
+        Ok(())
+    }
+
+    fn close_candidates(&mut self, pid: u32, time: v1::Time, w: &mut Written) -> io::Result<()> {
         if !self.tentative.is_empty() {
             let candidates: Vec<_> = self
                 .tentative
@@ -1520,64 +1548,51 @@ impl Store {
         Ok(())
     }
 
-    /// The terminals known to be live with pts index `index`, but `except`. A pts index names a
-    /// terminal only where one has it: two are another devpts's, or one released and not yet
-    /// drained.
-    fn live_with_index(&self, index: i32, except: Option<u64>) -> Vec<u64> {
-        let mut found: Vec<u64> = self
-            .terminals
-            .iter()
-            .filter(|(_, t)| t.index == index)
-            .map(|(ptr, _)| *ptr)
-            .chain(
-                self.known
-                    .iter()
-                    .filter(|(_, k)| k.index == index)
-                    .map(|(ptr, _)| *ptr),
-            )
-            .filter(|ptr| Some(*ptr) != except)
-            .collect();
-        found.sort_unstable();
-        found.dedup();
-        found
-    }
-
-    /// Bind each held process waiting for its terminal (`except` aside, as it goes) where one
-    /// live terminal alone has its index; the others wait on.
-    fn bind_waiters(&mut self, except: Option<u64>) {
-        let bound: Vec<(u32, u64)> = self
-            .spans_by_index
-            .iter()
-            .filter_map(
-                |(tgid, index)| match self.live_with_index(*index, except)[..] {
-                    [tty] => Some((*tgid, tty)),
-                    _ => None,
-                },
-            )
-            .collect();
-        for (tgid, tty) in bound {
-            self.spans_by_index.remove(&tgid);
-            let opened = self.tentative.remove(&(tgid, tty));
-            self.spans.entry(tgid).or_insert((tty, opened));
-        }
-    }
-
-    /// Open the span of each process a terminal rule holds on `tty` whose recording, open
-    /// now, has not had it opened: the rule's exec came before the terminal's first bytes, or
-    /// a new recording took over the terminal since.
+    /// A new recording may be the first sighting of a held terminal,
+    /// or a replacement for its previous segment after an outage.
     fn open_spans(&mut self, tty: u64, time: v1::Time, w: &mut Written) -> io::Result<()> {
-        let Some(id) = self.terminals.get(&tty).map(|t| t.id) else {
-            return Ok(());
-        };
-        let due: Vec<u32> = self
-            .spans
-            .iter()
-            .filter(|(_, (t, opened))| *t == tty && *opened != Some(id))
-            .map(|(tgid, _)| *tgid)
-            .collect();
-        for tgid in due {
-            self.mark_span(tty, tgid, true, time, w)?;
-            self.spans.insert(tgid, (tty, Some(id)));
+        if !self.spans_by_index.is_empty() {
+            let terminal = &self.terminals[&tty];
+            let id = terminal.id;
+            let due: Vec<_> = self
+                .spans_by_index
+                .iter()
+                .filter(|(_, index)| terminal.index < 0 || **index == terminal.index)
+                .map(|(&pid, _)| pid)
+                .collect();
+            for pid in due {
+                if self.tentative.get(&(pid, tty)) != Some(&id) {
+                    self.mark_span(tty, pid, true, time, w)?;
+                    self.tentative.insert((pid, tty), id);
+                }
+            }
+        }
+        if !self.spans.is_empty() {
+            let held: Vec<_> = self
+                .spans
+                .iter()
+                .filter(|(_, (bound, _))| *bound == tty)
+                .map(|(&pid, _)| pid)
+                .collect();
+            for pid in held {
+                self.open_bound(pid, tty, time, w)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn open_bound(
+        &mut self,
+        pid: u32,
+        tty: u64,
+        time: v1::Time,
+        w: &mut Written,
+    ) -> io::Result<()> {
+        if let Some(id) = self.terminals.get(&tty).map(|t| t.id)
+            && self.spans[&pid].1 != Some(id)
+        {
+            self.mark_span(tty, pid, true, time, w)?;
+            self.spans.insert(pid, (tty, Some(id)));
         }
         Ok(())
     }
@@ -1970,10 +1985,13 @@ impl Store {
         environment: Option<&str>,
         w: &mut Written,
     ) -> io::Result<()> {
-        let reused = self
-            .terminals
-            .get(&h.tty_ptr)
-            .is_some_and(|t| t.index != h.tty_index);
+        // A failed index read reports -1. It cannot prove that the
+        // kernel object was replaced or invalidate a known pts number.
+        let reused = h.tty_index >= 0
+            && self
+                .terminals
+                .get(&h.tty_ptr)
+                .is_some_and(|t| t.index != h.tty_index);
         if reused && let Some(old) = self.terminals.get_mut(&h.tty_ptr) {
             old.segment.sync()?;
             if let Some(viewers) = self.observed.remove(&old.id) {
@@ -1985,22 +2003,25 @@ impl Store {
         let seen = self.pass_began;
         match self.terminals.entry(h.tty_ptr) {
             Entry::Occupied(entry) => {
-                entry.into_mut().last_seen = seen;
-                Ok(())
+                let terminal = entry.into_mut();
+                terminal.last_seen = seen;
+                if !terminal.exclusions_pending {
+                    return Ok(());
+                }
             }
             Entry::Vacant(entry) => {
-                let (id, resumed) = match self.known.get(&h.tty_ptr) {
-                    Some(known) if known.index == h.tty_index => {
+                let (id, index, resumed) = match self.known.get(&h.tty_ptr) {
+                    Some(known) if h.tty_index < 0 || known.index == h.tty_index => {
                         w.terminals_resumed += 1;
-                        (known.id, true)
+                        (known.id, known.index, true)
                     }
                     Some(known) => {
                         if let Some(viewers) = self.observed.remove(&known.id) {
                             viewers.stop(Status::data_loss("the terminal was replaced"));
                         }
-                        (Id::try_now()?, false)
+                        (Id::try_now()?, h.tty_index, false)
                     }
-                    None => (Id::try_now()?, false),
+                    None => (Id::try_now()?, h.tty_index, false),
                 };
                 // Retention must see the id as writable before the directory appears.
                 self.open_ids
@@ -2016,7 +2037,7 @@ impl Store {
                         boot_id: self.boot_id.clone(),
                         tty: Some(v1::TtyRef {
                             tty_ptr: h.tty_ptr,
-                            index: h.tty_index,
+                            index,
                         }),
                         subtype: u32::from(h.subtype),
                         proxy_pid: 0,
@@ -2050,12 +2071,13 @@ impl Store {
                 self.open_dirty = true;
                 entry.insert(Terminal {
                     id,
-                    index: h.tty_index,
+                    index,
                     segment,
                     last_seen: Instant::now(),
                     state: None,
                     held: None,
                     withholding: false,
+                    exclusions_pending: true,
                     environment_looks: if resumed || environment.is_some() {
                         0
                     } else {
@@ -2065,9 +2087,14 @@ impl Store {
                     // first prompt come a moment apart.
                     environment_due: Instant::now(),
                 });
-                Ok(())
             }
         }
+        self.open_spans(h.tty_ptr, *time, w)?;
+        self.terminals
+            .get_mut(&h.tty_ptr)
+            .expect("terminal opened")
+            .exclusions_pending = false;
+        Ok(())
     }
 }
 
@@ -3521,6 +3548,146 @@ mod tests {
     }
 
     #[test]
+    fn the_first_writer_after_recovery_cannot_claim_a_shared_pts_number() {
+        use ttx_log::unsearchable::{MARK_CLOSE, MARK_OPEN};
+        let root = tempfile::tempdir().unwrap();
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+
+        // A recovered snapshot only knows the pts number. The unrelated
+        // terminal in another devpts instance happens to speak first.
+        store.hold_index(7, 3, &mut w).unwrap();
+        let mut speak = |tty, ts| {
+            store
+                .bytes(&header(tty, 3, PTY_TYPE_SLAVE, ts, 1), b"x", &mut w)
+                .unwrap()
+                .unwrap()
+        };
+        let other = speak(0xa, 1);
+        let held = speak(0xb, 2);
+        assert_eq!(speak(0xa, 3), other);
+        store.sync().unwrap();
+        for id in [other, held] {
+            assert_eq!(span_marks(root.path(), id), [format!("{MARK_OPEN} 7")]);
+        }
+
+        // Only the exec event identifies the exact kernel object.
+        store
+            .meta(
+                &MetaEvent {
+                    ret: i64::from(ttx_bpf_event::RULE_TERMINAL),
+                    ts_ns: 4,
+                    ..exec(7, 0xb, 3)
+                },
+                &mut w,
+            )
+            .unwrap();
+        store.sync().unwrap();
+        let closed = [format!("{MARK_OPEN} 7"), format!("{MARK_CLOSE} 7")];
+        assert_eq!(span_marks(root.path(), other), closed);
+        assert_eq!(span_marks(root.path(), held), [format!("{MARK_OPEN} 7")]);
+        store
+            .meta(
+                &MetaEvent {
+                    kind: ttx_bpf_event::KIND_EXIT,
+                    ts_ns: 5,
+                    ..exec(7, 0xb, 3)
+                },
+                &mut w,
+            )
+            .unwrap();
+        store.sync().unwrap();
+        assert_eq!(span_marks(root.path(), held), closed);
+    }
+
+    #[test]
+    fn an_incomplete_exclusion_on_reopen_is_retried_before_accepting_output() {
+        use ttx_log::unsearchable::{FILE, Unsearchable};
+        let root = tempfile::tempdir().unwrap();
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+        let h = header(10, 3, PTY_TYPE_SLAVE, 1, 1);
+        let id = store.bytes(&h, b"a", &mut w).unwrap().unwrap();
+        store.terminals.get_mut(&10).unwrap().last_seen = Instant::now() - IDLE_CLOSE;
+        store.sync().unwrap();
+        store.hold_index(7, 3, &mut w).unwrap();
+
+        // A failed typing request leaves the daemon running. Repair
+        // the note path before the terminal's next real write.
+        let dir = root.path().join("terminals").join(id.to_string());
+        fs::create_dir(dir.join(FILE)).unwrap();
+        assert!(store.may_type(10, id, None, &mut w).is_err());
+        fs::remove_dir(dir.join(FILE)).unwrap();
+        let h = header(10, 3, PTY_TYPE_SLAVE, 3, 1);
+        assert_eq!(store.bytes(&h, b"b", &mut w).unwrap(), Some(id));
+        store.sync().unwrap();
+        assert!(Unsearchable::read(&dir).hides_time(store.time(3).unix_ns));
+    }
+
+    #[test]
+    fn a_missing_pts_index_is_not_evidence_against_a_search_exclusion() {
+        use ttx_log::unsearchable::MARK_OPEN;
+        let root = tempfile::tempdir().unwrap();
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+        let write = |store: &mut Store, ptr, index, ts| {
+            store
+                .bytes(
+                    &header(ptr, index, PTY_TYPE_SLAVE, ts, 1),
+                    b"x",
+                    &mut Written::default(),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let known = write(&mut store, 10, 3, 1);
+        let unknown = write(&mut store, 11, -1, 2);
+        store.hold_index(7, 3, &mut w).unwrap();
+        assert_eq!(write(&mut store, 10, -1, 3), known);
+        let late = write(&mut store, 12, -1, 4);
+        let unrelated = write(&mut store, 13, 4, 5);
+        store.sync().unwrap();
+        for id in [known, unknown, late] {
+            assert_eq!(span_marks(root.path(), id), [format!("{MARK_OPEN} 7")]);
+        }
+        assert!(span_marks(root.path(), unrelated).is_empty());
+    }
+
+    #[test]
+    fn a_failed_candidate_close_cannot_lose_the_confirmed_binding() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+        store.hold_index(7, 3, &mut w).unwrap();
+        for tty in [0xa, 0xb] {
+            store
+                .bytes(&header(tty, 3, PTY_TYPE_SLAVE, 2, 1), b"a", &mut w)
+                .unwrap();
+        }
+        FAIL.set(true);
+        let result = store.meta(
+            &MetaEvent {
+                ret: i64::from(ttx_bpf_event::RULE_TERMINAL),
+                ts_ns: 3,
+                ..exec(7, 0xb, 3)
+            },
+            &mut w,
+        );
+        FAIL.set(false);
+        assert!(storage_trouble(&result.unwrap_err()));
+        store.enter_outage();
+        store.try_recover(&mut w).unwrap().unwrap();
+        for tty in [0xa, 0xb, 0xc] {
+            let id = store
+                .bytes(&header(tty, 3, PTY_TYPE_SLAVE, 4, 1), b"z", &mut w)
+                .unwrap()
+                .unwrap();
+            store.sync().unwrap();
+            assert_eq!(span_marks(root.path(), id).len(), usize::from(tty == 0xb));
+        }
+    }
+
+    #[test]
     fn a_held_process_waits_for_its_pts_while_two_terminals_have_it_and_is_never_let_go() {
         use ttx_log::unsearchable::MARK_OPEN;
         let root = tempfile::tempdir().expect("tempdir");
@@ -3536,7 +3703,7 @@ mod tests {
             .expect("bytes")
             .expect("new");
         // Held on pts 3, its exec unseen: which terminal cannot be told.
-        store.spans_by_index.insert(7, 3);
+        store.hold_index(7, 3, &mut w).unwrap();
         store
             .bytes(&header(0xa, 3, PTY_TYPE_SLAVE, 2, 1), b"o", &mut w)
             .expect("bytes");
@@ -3544,9 +3711,9 @@ mod tests {
             store.spans_by_index.contains_key(&7),
             "an ambiguous index waits"
         );
-        // The old one is released: the wait is not dropped, and binds to the one left.
+        // Seeing one candidate released cannot identify the other.
         store.meta(&release(0xa, 3), &mut w).expect("release");
-        assert!(store.spans_by_index.is_empty());
+        assert_eq!(store.spans_by_index.get(&7), Some(&3));
         store
             .bytes(&header(0xb, 3, PTY_TYPE_SLAVE, 3, 1), b"s", &mut w)
             .expect("bytes");
@@ -3573,16 +3740,16 @@ mod tests {
             .bytes(&header(0xa, 4, PTY_TYPE_SLAVE, 1, 1), b"o", &mut w)
             .expect("bytes");
         // Waiting for pts 5, which no terminal has yet: pts 4's release lets nothing go.
-        store.spans_by_index.insert(9, 5);
+        store.hold_index(9, 5, &mut w).unwrap();
         store.meta(&release(0xa, 4), &mut w).expect("release");
         assert_eq!(store.spans_by_index.get(&9), Some(&5));
-        // pts 5 speaks, alone: bound, and its span opens before the bytes.
+        // The first known pts 5 is covered before its first byte.
         let id = store
             .bytes(&header(0xc, 5, PTY_TYPE_SLAVE, 2, 1), b"x", &mut w)
             .expect("bytes")
             .expect("recorded");
         store.sync().expect("sync");
-        assert!(store.spans_by_index.is_empty());
+        assert_eq!(store.spans_by_index.get(&9), Some(&5));
         assert_eq!(span_marks(root.path(), id).len(), 1);
         // Its exit closes it.
         let exit = MetaEvent {

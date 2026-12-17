@@ -437,8 +437,13 @@ impl Live {
     }
 
     fn terminal(&mut self, tty_ptr: u64, index: i32, seen_ns: u64) -> &mut Terminal {
-        let t = self.terminals.entry(tty_ptr).or_default();
-        t.index = index;
+        let t = self.terminals.entry(tty_ptr).or_insert_with(|| Terminal {
+            index,
+            ..Terminal::default()
+        });
+        if index >= 0 {
+            t.index = index;
+        }
         if t.first_seen_ns == 0 || (seen_ns != 0 && seen_ns < t.first_seen_ns) {
             t.first_seen_ns = seen_ns;
         }
@@ -1492,6 +1497,14 @@ mod tests {
         assert_eq!(live.owner_proxy(41), None);
         live.meta(&meta(KIND_EXIT, 200, 1, 200, 200, 0, -1));
         assert_eq!(live.recording_owner(41), Some(90));
+    }
+
+    #[test]
+    fn a_failed_index_read_preserves_an_existing_pts_number() {
+        let mut live = Live::default();
+        assert_eq!(live.terminal(1, -1, 1).index, -1);
+        assert_eq!(live.terminal(1, 3, 2).index, 3);
+        assert_eq!(live.terminal(1, -1, 3).index, 3);
     }
 
     #[test]

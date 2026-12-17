@@ -695,7 +695,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     eprintln!("ttxd: {} terminals to resume", store.bindings());
     // Terminal rules' processes from before this start: their spans open again.
     let held = cap.rule_tasks()?;
-    stored(&mut store, |s| s.reopen_spans(&held, &mut totals))
+    restore_exclusions(&mut store, &held, &mut totals)
         .context("reopen the spans of held processes")?;
 
     // Report only once the replacement can drain events. The old marker is
@@ -1921,6 +1921,20 @@ fn command_counters(cap: &Capture) -> anyhow::Result<[u64; 3]> {
     ])
 }
 
+/// Do not lose the kernel snapshot if a span marker fills the disk.
+/// Revisit only unbound processes, now with no open files to mark.
+fn restore_exclusions(
+    store: &mut Store,
+    held: &[(u32, u32)],
+    totals: &mut Written,
+) -> anyhow::Result<()> {
+    if let Err(error) = store.reopen_spans(held, totals) {
+        storage_result(store, Err(error))?;
+        store.reopen_spans(held, totals)?;
+    }
+    Ok(())
+}
+
 /// Recover both the display mask and the store's exclusions from the
 /// same kernel evidence, without publishing a partial walk.
 fn recover_pauses(
@@ -1958,7 +1972,7 @@ fn account_meta_loss(
         stored(store, |s| s.meta_gap(meta - *meta_drops, through, totals))?;
         // A held program's exec may have been among what was lost.
         let held = cap.rule_tasks()?;
-        stored(store, |s| s.reopen_spans(&held, totals))?;
+        restore_exclusions(store, &held, totals)?;
         if let Some(set) = untracked {
             recover_pauses(live, store, set)?;
         }
@@ -2538,16 +2552,17 @@ fn apply_meta(
     if ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 {
         store.set_private(ev.tty_ptr, true);
     }
-    // In an outage the record is lost, but what a release ends in memory
-    // must still end, or the address's next tty inherits it.
-    if store.in_outage() && ev.kind == ttx_bpf_event::KIND_RELEASE {
-        store.released_unwritten(ev.tty_ptr);
-    } else if ev.kind == ttx_bpf_event::KIND_RELEASE
+    if ev.kind == ttx_bpf_event::KIND_RELEASE
+        && !store.in_outage()
         && let Some(proxy) = live.owner_proxy(ev.tty_ptr)
     {
         store.note_proxy(ev.tty_ptr, proxy);
     }
-    stored(store, |s| s.meta(ev, totals)).context("write process frame")?;
+
+    // A full store still needs the lifetimes of private terminals and
+    // search exclusions. Store::meta counts the unwritten events.
+    let result = store.meta(ev, totals);
+    storage_result(store, result).context("write process frame")?;
     live.meta(ev);
     Ok(())
 }
@@ -3273,7 +3288,12 @@ fn stored(
         store.lost_to_storage();
         return Ok(());
     }
-    match f(store) {
+    let result = f(store);
+    storage_result(store, result)
+}
+
+fn storage_result(store: &mut Store, result: std::io::Result<()>) -> anyhow::Result<()> {
+    match result {
         Err(e) if store::storage_trouble(&e) => {
             store.enter_outage();
             store.lost_to_storage();
@@ -4093,11 +4113,11 @@ mod tests {
             .expect("outage");
         }
 
-        fn recover(&mut self) {
+        fn recover(&mut self) -> u64 {
             let deleter = delete::Deleter::new(self.root.path().to_path_buf());
             recover_store(&mut self.store, &mut self.totals, &deleter)
                 .expect("recover")
-                .expect("recovered");
+                .expect("recovered")
         }
 
         /// The synced frames of the host log, or of the only terminal recording on `tty`.
@@ -4611,6 +4631,163 @@ mod tests {
         assert!(matches!(&host[0].body, Some(Body::Exec(_))), "{host:?}");
         assert!(matches!(&host[1].body, Some(Body::Terminal(_))), "{host:?}");
         assert_eq!(host.len(), 2);
+    }
+
+    fn held_exec() -> MetaEvent {
+        MetaEvent {
+            ret: i64::from(ttx_bpf_event::RULE_TERMINAL),
+            ..event(KIND_EXEC, 7, 1, 41, "held")
+        }
+    }
+
+    fn span_terminal(f: &mut Fixture, ts: u64, data: &[u8; 1]) -> PathBuf {
+        let id = f
+            .store
+            .bytes(&byte(41, 3, PTY_TYPE_SLAVE, ts, 7), data, &mut f.totals)
+            .unwrap()
+            .unwrap();
+        f.root.path().join("terminals").join(id.to_string())
+    }
+
+    #[test]
+    fn an_exclusion_started_during_an_outage_covers_the_first_recovered_output() {
+        use ttx_log::unsearchable::{MARK_CLOSE, MARK_OPEN, Unsearchable};
+
+        let mut f = Fixture::new();
+        f.fail_storage();
+        f.apply(&held_exec());
+        assert_eq!(f.recover(), 2);
+        let dir = span_terminal(&mut f, 2, b"x");
+        f.apply(&MetaEvent {
+            ts_ns: 3,
+            ..event(ttx_bpf_event::KIND_EXIT, 7, 1, 41, "held")
+        });
+        assert_eq!(span_terminal(&mut f, 4, b"y"), dir);
+        let frames = f.frames(&dir);
+        let kinds: Vec<_> = frames
+            .iter()
+            .filter_map(|frame| match &frame.body {
+                Some(Body::Marker(m)) => Some(m.kind.as_str()),
+                Some(Body::Output(o)) => Some(std::str::from_utf8(&o.data).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, [MARK_OPEN, "x", MARK_CLOSE, "y"]);
+        let note = Unsearchable::read(&dir);
+        assert!(note.hides_time(f.store.time(2).unix_ns));
+        assert!(!note.hides_time(f.store.time(4).unix_ns));
+    }
+
+    #[test]
+    fn an_exit_or_release_during_an_outage_ends_the_old_exclusion() {
+        for kind in [ttx_bpf_event::KIND_EXIT, KIND_RELEASE] {
+            let mut f = Fixture::new();
+            f.apply(&held_exec());
+            span_terminal(&mut f, 2, b"x");
+            f.fail_storage();
+            f.apply(&MetaEvent {
+                ts_ns: 3,
+                ..event(kind, 7, 1, 41, "held")
+            });
+            assert_eq!(f.recover(), 2);
+            let dir = span_terminal(&mut f, 4, b"y");
+            f.store.sync().unwrap();
+            assert!(
+                !ttx_log::unsearchable::Unsearchable::read(&dir)
+                    .hides_time(f.store.time(4).unix_ns),
+                "kind {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_transition_that_fills_the_disk_still_controls_the_next_recording() {
+        for opening in [true, false] {
+            let mut f = Fixture::new();
+            if !opening {
+                f.apply(&held_exec());
+            }
+            span_terminal(&mut f, 2, b"x");
+            let transition = if opening {
+                held_exec()
+            } else {
+                event(ttx_bpf_event::KIND_EXIT, 7, 1, 41, "held")
+            };
+            store::FAIL.set(true);
+            f.apply(&MetaEvent {
+                ts_ns: 3,
+                ..transition
+            });
+            store::FAIL.set(false);
+            assert!(f.store.in_outage());
+            assert_eq!(f.recover(), 1);
+            let dir = span_terminal(&mut f, 4, b"y");
+            f.store.sync().unwrap();
+            assert_eq!(
+                ttx_log::unsearchable::Unsearchable::read(&dir).hides_time(f.store.time(4).unix_ns),
+                opening
+            );
+        }
+    }
+
+    #[test]
+    fn a_private_exit_ends_an_exclusion_without_recording_the_process() {
+        let mut f = Fixture::new();
+        f.apply(&held_exec());
+        let dir = span_terminal(&mut f, 2, b"x");
+        f.apply(&MetaEvent {
+            ts_ns: 3,
+            ret: 1,
+            ..event(ttx_bpf_event::KIND_EXIT, 7, 1, 0, "")
+        });
+        assert_eq!(span_terminal(&mut f, 4, b"y"), dir);
+        assert!(
+            !f.host()
+                .iter()
+                .any(|f| matches!(f.body, Some(Body::Exit(_))))
+        );
+        let note = ttx_log::unsearchable::Unsearchable::read(&dir);
+        assert!(note.hides_time(f.store.time(2).unix_ns));
+        assert!(!note.hides_time(f.store.time(4).unix_ns));
+    }
+
+    #[test]
+    fn an_outage_during_a_rule_snapshot_keeps_every_held_terminal() {
+        let mut terminals = [shell(), shell()];
+        for already_failing in [true, false] {
+            let mut f = Fixture::new();
+            let held = terminals
+                .each_ref()
+                .map(|(_, pid, _, _)| (*pid, ttx_bpf_event::RULE_TERMINAL));
+            for (_, pid, _, index) in &terminals {
+                f.write(
+                    &byte(u64::from(*pid), *index, PTY_TYPE_SLAVE, 1, *pid),
+                    b"x",
+                );
+            }
+            if already_failing {
+                f.fail_storage();
+            }
+            store::FAIL.set(true);
+            let result = restore_exclusions(&mut f.store, &held, &mut f.totals);
+            store::FAIL.set(false);
+            result.unwrap();
+            assert_eq!(f.recover(), 1);
+            for (_, pid, _, index) in &terminals {
+                let h = byte(u64::from(*pid), *index, PTY_TYPE_SLAVE, 2, *pid);
+                let id = f.store.bytes(&h, b"y", &mut f.totals).unwrap().unwrap();
+                f.store.sync().unwrap();
+                let dir = f.root.path().join("terminals").join(id.to_string());
+                assert!(
+                    ttx_log::unsearchable::Unsearchable::read(&dir)
+                        .hides_time(f.store.time(2).unix_ns)
+                );
+            }
+        }
+        for (child, ..) in &mut terminals {
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        }
     }
 
     #[test]

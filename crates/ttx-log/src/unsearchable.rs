@@ -59,7 +59,7 @@ impl Unsearchable {
 
     fn parse(text: &str) -> Unsearchable {
         let mut u = Unsearchable::default();
-        for line in text.lines() {
+        for line in text.lines().filter(|line| !line.is_empty()) {
             let words: Vec<&str> = line.split(' ').collect();
             // A segment named before the UUID ids still counts: dropping its
             // line would make what it hides searchable.
@@ -179,12 +179,14 @@ impl Unsearchable {
 
 /// Add a line to the file in `dir`. Not synced here: the writer syncs it with the segment
 /// whose frames it names ([`sync`]), not once a held exec.
-fn note(dir: &Path, line: &str) -> io::Result<()> {
+fn note(dir: &Path, line: std::fmt::Arguments<'_>) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join(FILE))?;
-    file.write_all(format!("{line}\n").as_bytes())
+    // An interrupted append may have left the previous line unfinished.
+    // A separator on both sides also keeps older readers and writers usable.
+    file.write_all(format!("\n{line}\n").as_bytes())
 }
 
 /// Make the file in `dir` durable.
@@ -198,7 +200,7 @@ pub fn sync(dir: &Path) -> io::Result<()> {
 
 /// A run's command `cid`, whose argument frame is at `at`, is not searchable.
 pub fn command(dir: &Path, cid: u64, (segment, offset): At) -> io::Result<()> {
-    note(dir, &format!("command {cid} {segment} {offset}"))
+    note(dir, format_args!("command {cid} {segment} {offset}"))
 }
 
 /// A span opens (`open`) or closes for process `tgid` at `at`, `unix_ns`.
@@ -210,12 +212,28 @@ pub fn span(
     unix_ns: u64,
 ) -> io::Result<()> {
     let word = if open { "open" } else { "close" };
-    note(dir, &format!("{word} {tgid} {segment} {offset} {unix_ns}"))
+    note(
+        dir,
+        format_args!("{word} {tgid} {segment} {offset} {unix_ns}"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interrupted_append_cannot_swallow_the_next_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let segment = Id::from_u128(1);
+        let interrupted = format!("command 7 {segment} 40\n");
+        for end in 1..interrupted.len() {
+            fs::write(dir.path().join(FILE), &interrupted.as_bytes()[..end]).unwrap();
+            span(dir.path(), true, 9, (segment, 100), 1_000).unwrap();
+            let note = Unsearchable::read(dir.path());
+            assert!(note.hides_time(1_000), "interrupted at {end}");
+        }
+    }
 
     #[test]
     fn commands_and_spans_read_back_and_an_unclosed_span_runs_to_the_end() {
