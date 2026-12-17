@@ -76,8 +76,8 @@ mod owner_cache;
 pub(crate) mod run_activity;
 
 use history::{
-    HistoryScope, commands_child, live_recording_keys, recording_available, recording_ids,
-    restrict_recording, search_child, started_within,
+    HistoryScope, commands_child, live_recording_keys, recording_available, restrict_recording,
+    search_child, started_within, user_recording_keys,
 };
 use ttx_api::v1::{PruneEvent, PruneRecordingsRequest, PruneSummary, PrunedRecording, prune_event};
 
@@ -501,9 +501,7 @@ fn read_owners(
 
 /// A user's runs are its own by where they are kept: the daemon alone files them.
 fn run_keys(data: &Path, uid: u32) -> impl Iterator<Item = String> {
-    recording_ids(data, &data.join("runs").join(uid.to_string()))
-        .into_iter()
-        .map(move |id| format!("runs/{uid}/{id}"))
+    user_recording_keys(data, "runs", uid, true)
 }
 
 /// Only a complete, unanimous set of owner records grants observed access.
@@ -511,15 +509,16 @@ fn sole_owner(records: &[frame::Owner], uid: u32) -> bool {
     !records.is_empty() && records.iter().all(|o| crate::delete::sole(o, uid))
 }
 
-/// The recordings `uid` may search: its owned ones, and the observed ones
-/// every owner record names it alone in; only those still in the store.
 fn allowed_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<String> {
-    let owned_dir = crate::owned::store_dir(data, uid);
-    let mut keys: Vec<String> = recording_ids(data, &owned_dir)
-        .into_iter()
-        .map(|id| format!("owned/{uid}/{id}"))
-        .collect();
+    let mut keys = allowed_terminal_keys(data, uid, owners);
     keys.extend(run_keys(data, uid));
+    keys
+}
+
+/// The terminals `uid` may search: its owned ones, and the observed ones
+/// every owner record names it alone in; only those still in the store.
+fn allowed_terminal_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<String> {
+    let mut keys: Vec<_> = user_recording_keys(data, "owned", uid, true).collect();
     keys.extend(
         owners
             .iter()

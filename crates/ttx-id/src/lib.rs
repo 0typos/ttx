@@ -17,7 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// The fewest hex digits that address an id by its start or end.
 pub const MIN_PREFIX: usize = 6;
 
-const TEXT_LEN: usize = 36;
+/// Number of bytes in a canonical recording ID, including the four dashes.
+pub const TEXT_LEN: usize = 36;
 const HEX_LEN: usize = 32;
 const DASHES: [usize; 4] = [8, 13, 18, 23];
 const HEX: &[u8; 16] = b"0123456789abcdef";

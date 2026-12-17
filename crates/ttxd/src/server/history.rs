@@ -19,8 +19,8 @@ use ttx_log::unsearchable::Unsearchable;
 use crate::labels::Labels;
 
 use super::{
-    RecordingKey, allowed_keys, canonical_uid, history_child, matches_kind, owners_cached,
-    recording_filter, resolve_store_hit, run_keys, sole_owner,
+    RecordingKey, allowed_keys, allowed_terminal_keys, canonical_uid, history_child, matches_kind,
+    owners_cached, recording_filter, resolve_store_hit, run_keys, sole_owner,
 };
 
 /// What root's rules keep out of search in each recording a reply names, read once a reply:
@@ -511,7 +511,16 @@ pub(super) fn commands_child(
         HistoryScope::Owner(uid) => Some(uid),
         _ => None,
     };
-    let keys = scope.query_keys(data, req.recording.clone(), req.filters.as_ref())?;
+    // A named run still wins over the terminal-only listing default.
+    let terminals_only = req.terminals_only && req.recording.is_none();
+    let keys = match scope {
+        HistoryScope::Owner(uid) if terminals_only => Some(if pipes_only(req.filters.as_ref()) {
+            Vec::new()
+        } else {
+            allowed_terminal_keys(data, uid, &owners_cached(data))
+        }),
+        _ => scope.query_keys(data, req.recording.clone(), req.filters.as_ref())?,
+    };
     let everything = keys.is_none() && indexed;
     request.all = everything;
     request.terminals_only = everything && (req.terminals_only || excludes_runs);
@@ -529,10 +538,14 @@ pub(super) fn commands_child(
     request.all = false;
     request.terminals_only = false;
     let every = keys.is_none();
-    let mut keys = keys.unwrap_or_else(|| recording_keys(data, !req.recordings_only && !windowed));
-    if req.terminals_only && req.recording.is_none() {
-        keys.retain(|key| !key.starts_with("runs/"));
-    }
+    let mut keys = keys.unwrap_or_else(|| {
+        let live = !req.recordings_only && !windowed;
+        if terminals_only {
+            terminal_keys(data, live)
+        } else {
+            recording_keys(data, live)
+        }
+    });
     if windowed {
         retain_window(data, &mut keys, window, !req.recordings_only);
     }
@@ -980,8 +993,9 @@ fn retain_window(
 /// Sort all recording key forms by their shared time-ordered ID suffix.
 fn newest_recordings_first(keys: &mut [String]) {
     keys.sort_unstable_by(|left, right| {
-        fn id(key: &str) -> &str {
-            key.rsplit('/').next().unwrap_or(key)
+        fn id(key: &str) -> &[u8] {
+            // Every accepted key ends in a canonical, fixed-width ID.
+            &key.as_bytes()[key.len().saturating_sub(ttx_id::TEXT_LEN)..]
         }
         id(right).cmp(id(left)).then_with(|| left.cmp(right))
     });
@@ -995,49 +1009,55 @@ pub(super) fn live_recording_keys(data: &Path) -> Vec<String> {
 /// Every recording directory by its key: with `live`, only those not deleted, which costs a
 /// look into each. Without it the caller checks the ones it goes on to use.
 fn recording_keys(data: &Path, live: bool) -> Vec<String> {
-    let mut keys: Vec<_> = recording_ids_where(data, &data.join("terminals"), live)
-        .into_iter()
-        .map(|id| id.to_string())
-        .collect();
-    for (kind, root) in [("owned", data.join("owned")), ("runs", data.join("runs"))] {
-        if !no_links(data, &root) {
-            continue;
-        }
-        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let Some(uid) = name.to_str().and_then(canonical_uid) else {
-                continue;
-            };
-            keys.extend(
-                recording_ids_where(data, &entry.path(), live)
-                    .into_iter()
-                    .map(|id| format!("{kind}/{uid}/{id}")),
-            );
-        }
-    }
+    let mut keys = terminal_keys(data, live);
+    append_user_keys(data, "runs", live, &mut keys);
     keys
 }
 
-/// Enumerate real recording directories that have not been deleted.
-pub(super) fn recording_ids(data: &Path, parent: &Path) -> Vec<Id> {
-    recording_ids_where(data, parent, true)
+fn terminal_keys(data: &Path, live: bool) -> Vec<String> {
+    let mut keys = recording_names(data, &data.join("terminals"), live).collect();
+    append_user_keys(data, "owned", live, &mut keys);
+    keys
 }
 
-/// The recording directories under `parent` by id: with `live`, only those not deleted.
-fn recording_ids_where(data: &Path, parent: &Path, live: bool) -> Vec<Id> {
-    if !no_links(data, parent) {
-        return Vec::new();
+fn append_user_keys(data: &Path, kind: &str, live: bool, keys: &mut Vec<String>) {
+    let root = data.join(kind);
+    if !no_links(data, &root) {
+        return;
     }
-    std::fs::read_dir(parent)
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if let Some(uid) = entry.file_name().to_str().and_then(canonical_uid) {
+            keys.extend(user_recording_keys(data, kind, uid, live));
+        }
+    }
+}
+
+pub(super) fn user_recording_keys(
+    data: &Path,
+    kind: &str,
+    uid: u32,
+    live: bool,
+) -> impl Iterator<Item = String> + use<> {
+    let prefix = format!("{kind}/{uid}/");
+    recording_names(data, &data.join(&prefix), live).map(move |id| [prefix.as_str(), &id].concat())
+}
+
+/// Validate each directory name once and reuse its exact canonical text.
+fn recording_names(data: &Path, parent: &Path, live: bool) -> impl Iterator<Item = String> + use<> {
+    let entries = no_links(data, parent).then(|| std::fs::read_dir(parent));
+    entries
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| {
-            entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && !(live && is_tombstoned(&entry.path()))
+        .filter_map(move |entry| {
+            let entry = entry.ok()?;
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            Id::parse_canonical(&name)?;
+            (!live || !is_tombstoned(&entry.path())).then_some(name)
         })
-        .filter_map(|entry| Id::parse_canonical(entry.file_name().to_str()?))
-        .collect()
 }
 
 const SINGLE_PROBE: usize = super::HISTORY_OUTPUT / 64;
@@ -2077,6 +2097,19 @@ exec /bin/cat "$index/reply-next"
             [run.as_str()]
         );
         assert_eq!(
+            list(HistoryScope::Owner(1000), None, "", true).keys,
+            [own.as_str()]
+        );
+        assert_eq!(
+            list(HistoryScope::Owner(1000), Some(run.clone()), "", true).keys,
+            [run.as_str()]
+        );
+        assert!(
+            list(HistoryScope::Owner(1001), None, "", true)
+                .keys
+                .is_empty()
+        );
+        assert_eq!(
             list(HistoryScope::All, None, "build", false).keys,
             [observed.as_str()]
         );
@@ -3068,6 +3101,33 @@ exec /bin/cat "$index/reply-next"
     }
 
     #[test]
+    fn names_from_the_filesystem_must_be_real_canonical_recordings() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let parent = data.join("runs/42");
+        let id = Id::from_u128(u128::MAX).to_string();
+        let valid = parent.join(&id);
+        std::fs::create_dir_all(&valid).unwrap();
+        for invalid in [id.to_uppercase(), id.replace('-', ""), format!("{id}0")] {
+            std::fs::create_dir(parent.join(invalid)).unwrap();
+        }
+        let mut bytes = id.as_bytes().to_vec();
+        bytes[0] = 0xff;
+        std::fs::create_dir(parent.join(std::ffi::OsStr::from_bytes(&bytes))).unwrap();
+        std::fs::write(parent.join(Id::from_u128(2).to_string()), []).unwrap();
+        std::os::unix::fs::symlink(&valid, parent.join(Id::from_u128(3).to_string())).unwrap();
+        std::os::unix::fs::symlink(&parent, data.join("runs/43")).unwrap();
+        std::fs::create_dir_all(data.join("runs/042").join(&id)).unwrap();
+        let expected = [format!("runs/42/{id}")];
+        assert_eq!(live_recording_keys(data), expected);
+        ttx_log::tombstone::bury(&valid, "deleted").unwrap();
+        assert!(live_recording_keys(data).is_empty());
+        assert_eq!(recording_keys(data, false), expected);
+    }
+
+    #[test]
     fn recording_size_counts_regular_segments() {
         let dir = tempfile::tempdir().expect("recording");
         let segment = dir.path().join("evidence.seg");
@@ -3476,5 +3536,23 @@ exec /bin/cat "$index/reply-next"
         let mut keys = vec![format!("owned/1000/{a}"), c.clone(), format!("runs/0/{b}")];
         newest_recordings_first(&mut keys);
         assert_eq!(keys, [c, format!("runs/0/{b}"), format!("owned/1000/{a}")]);
+
+        // Equal IDs use the full key in ascending order, including the UID.
+        let mut tied = vec![
+            format!("runs/0/{a}"),
+            format!("owned/2/{a}"),
+            format!("owned/10/{a}"),
+            a.clone(),
+        ];
+        newest_recordings_first(&mut tied);
+        assert_eq!(
+            tied,
+            [
+                a.clone(),
+                format!("owned/10/{a}"),
+                format!("owned/2/{a}"),
+                format!("runs/0/{a}")
+            ]
+        );
     }
 }
