@@ -234,6 +234,8 @@ fn publish_commands(idx: &Index, db: &Path, head: &mut Option<String>) {
 /// What a watched directory holds.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
+    /// The store root also holds the compressor's transient scratch.
+    Root,
     /// The store's shape: a change here calls for a look at everything.
     Top,
     /// Recordings, each a directory.
@@ -289,7 +291,8 @@ impl Watch {
         let owned = data.join("owned");
         let runs = data.join("runs");
         let host = data.join("host");
-        let mut covered = [data, &host, &owned, &runs]
+        let mut covered = self.add(data, Kind::Root);
+        covered &= [&host, &owned, &runs]
             .into_iter()
             .all(|dir| self.add(dir, Kind::Top));
         covered &= self.add(&data.join("terminals"), Kind::Parent);
@@ -323,12 +326,12 @@ impl Watch {
         };
         let shape = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_MOVED_FROM;
         // The daemon rewrites its own journals in the store root every second,
-        // so only segments are watched for writes.
+        // so only segments and their parents' ledgers need write events.
         let mask = match kind {
             // A recording's own stamp moved (the daemon, at `ttx index recheck`) is reported
             // as a write to it too.
-            Kind::Recording | Kind::Host => shape | libc::IN_MODIFY,
-            Kind::Top | Kind::Parent => shape,
+            Kind::Recording | Kind::Host | Kind::Parent => shape | libc::IN_MODIFY,
+            Kind::Root | Kind::Top => shape,
         };
         // SAFETY: `path` is a NUL-terminated string that outlives the call.
         let added = unsafe {
@@ -439,9 +442,20 @@ impl Watch {
                     continue;
                 }
                 match self.watched.get(&watch) {
+                    // Retention clears and recreates its scratch at startup.
+                    // It never contains a recording that we need to watch.
+                    Some((_, Kind::Root))
+                        if name == b"sealing"
+                            && mask & libc::IN_ISDIR != 0
+                            && mask & (libc::IN_CREATE | libc::IN_DELETE) != 0 => {}
                     Some((dir, Kind::Recording)) => {
                         dirs.insert(dir.clone());
                     }
+                    // The follower reads all new ledger entries on the next
+                    // pass. The ledger itself is never a recording to watch.
+                    Some((_, Kind::Parent))
+                        if mask & libc::IN_MODIFY != 0
+                            || (made && name == ttx_log::removals::LEDGER.as_bytes()) => {}
                     Some((dir, Kind::Parent)) if made && !name.is_empty() => {
                         dirs.insert(dir.join(std::ffi::OsStr::from_bytes(name)));
                     }
@@ -1827,6 +1841,42 @@ mod tests {
     }
 
     #[test]
+    fn resetting_sealing_scratch_during_startup_preserves_live_arrivals_without_a_rescan() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let terminals = data.join("terminals");
+        let scratch = data.join("sealing");
+        let host = data.join("host");
+        for dir in [&terminals, &scratch, &host] {
+            fs::create_dir(dir).unwrap();
+        }
+        let mut watch = Watch::new().unwrap();
+        assert!(watch.cover(data));
+
+        // Retention clears the previous compressor's scratch and creates its own.
+        fs::remove_dir(&scratch).unwrap();
+        fs::create_dir(&scratch).unwrap();
+        let dir = terminals.join(Id::now().to_string());
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(watch.changes(data), Some(HashSet::from([dir.clone()])));
+        assert_eq!(watch.wait(Duration::ZERO), None);
+        segment(&dir, 7, "liveword");
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Changed::Some(HashSet::from([dir])))
+        );
+
+        // The name alone is insufficient. A new host subtree needs coverage.
+        fs::create_dir(host.join("sealing")).unwrap();
+        assert_eq!(watch.wait(Duration::ZERO), Some(Changed::All));
+
+        // Scratch churn must never absorb an explicit recheck in the same burst.
+        fs::remove_dir(&scratch).unwrap();
+        fs::write(data.join("recheck"), []).unwrap();
+        assert_eq!(watch.wait(Duration::ZERO), Some(Changed::All));
+    }
+
+    #[test]
     fn repeated_recovery_waits_but_named_recordings_are_delivered() {
         let root = tempfile::tempdir().unwrap();
         let terminals = root.path().join("terminals");
@@ -1969,7 +2019,7 @@ mod tests {
             fs::create_dir_all(dir).expect("store directory");
         }
         segment(&quiet, 9, "quiet");
-        // The daemon makes these before the indexer starts.
+        // These names already exist on a routine restart.
         fs::create_dir_all(data.path().join("index")).expect("index directory");
         fs::create_dir_all(data.path().join("text")).expect("text directory");
         let receipts = data.path().join("output-receipts-boot");
@@ -2082,6 +2132,38 @@ mod tests {
         assert!(watch.add(&data.path().join("not-created"), Kind::Recording));
         std::os::unix::fs::symlink("host", data.path().join("host")).expect("unwatchable host");
         assert!(!watch.cover(data.path()));
+    }
+
+    #[test]
+    fn each_ledger_append_wakes_the_follower_without_a_recording_event() {
+        use ttx_log::removals::{self, Follower, Removal};
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let owner = data.join("runs/1000");
+        let terminals = data.join("terminals");
+        for parent in [&owner, &terminals] {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut follower = Follower::default();
+        let mut watch = Watch::new().unwrap();
+        assert!(watch.cover(data));
+        for parent in [&owner, &terminals] {
+            for _ in 0..2 {
+                let id = Id::now().to_string();
+                let removal = Removal::recording(&id, 7, 9);
+                removals::append(parent, &[removal], true).unwrap();
+                assert_eq!(
+                    watch.wait(Duration::ZERO),
+                    Some(Changed::Some(HashSet::new()))
+                );
+                assert_eq!(
+                    removed(data, &mut follower),
+                    HashSet::from([parent.join(id)])
+                );
+                assert_eq!(watch.wait(Duration::ZERO), None);
+            }
+        }
     }
 
     #[test]
