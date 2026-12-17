@@ -1816,7 +1816,8 @@ pub(crate) struct HostReader {
     /// Each segment replayed: path, next frame offset, logical length, and last seen file
     /// identity `(dev, ino, file_len)` so unchanged historical segments skip `logical_len()`.
     read: Vec<HostSegmentState>,
-    bound: HashMap<u64, String>,
+    /// Kernel tty address to terminal id and monotonic time of binding in this boot.
+    bound: HashMap<u64, (String, u64)>,
     /// Facts about a tty not yet bound: the daemon writes a terminal frame
     /// at the terminal's first byte, after the session leader's exec and
     /// ctty facts, so those wait here for the binding (and are dropped by a
@@ -1960,7 +1961,11 @@ impl HostReader {
                 let Ok(frame) = ttx_frame::decode(&payload) else {
                     continue;
                 };
-                let at = frame.time.map_or(0, |t| t.unix_ns);
+                let (at, mono) = frame.time.map_or((0, 0), |t| (t.unix_ns, t.mono_ns));
+
+                // The byte and metadata rings can reach disk out of order.
+                // Legacy frames without a kernel timestamp keep file order.
+                let predates = |since: u64| mono != 0 && mono < since;
                 let tty = |t: Option<&v1::TtyRef>| t.map_or(0, |t| t.tty_ptr);
                 let exec = |p: &v1::Process| Fact::Exec {
                     pid: p.tgid,
@@ -1979,13 +1984,17 @@ impl HostReader {
                             if let Some(early) = orphans.remove(&ptr) {
                                 out.entry(id.clone()).or_default().extend(early);
                             }
-                            bound.insert(ptr, id);
+                            released.remove(&id);
+                            bound.insert(ptr, (id, mono));
                         }
                         continue;
                     }
                     Some(Body::Release(r)) => {
                         let ptr = tty(r.tty.as_ref());
-                        if let Some(id) = bound.remove(&ptr) {
+                        if bound.get(&ptr).is_some_and(|&(_, since)| predates(since)) {
+                            continue;
+                        }
+                        if let Some((id, _)) = bound.remove(&ptr) {
                             touched.insert(id.clone());
                             released.insert(id);
                         }
@@ -2015,21 +2024,32 @@ impl HostReader {
                     Some(Body::Gap(g)) if g.reason == ttx_frame::OUTPUT_DISCARD_REASON => continue,
                     // Lost process events concern every bound terminal.
                     Some(Body::Gap(g)) => {
-                        for terminal in bound.values() {
+                        // A crash or storage reset is a physical boundary, even
+                        // when pinned events on either side have older stamps.
+                        let ordered =
+                            g.reason == "process events lost" && g.crash_window.is_empty();
+                        let reset = ordered
+                            || !g.crash_window.is_empty()
+                            || matches!(
+                                g.reason.as_str(),
+                                "storage unavailable"
+                                    | "unclean daemon stop (loss count unknown)"
+                                    | "unclean daemon stop (measured output loss)"
+                            );
+                        bound.retain(|_, (terminal, since)| {
+                            if ordered && predates(*since) {
+                                return true;
+                            }
                             touched.insert(terminal.clone());
                             out.entry(terminal.clone())
                                 .or_default()
                                 .push((at, Fact::Gap));
-                        }
-                        if !g.crash_window.is_empty()
-                            || matches!(
-                                g.reason.as_str(),
-                                "process events lost"
-                                    | "storage unavailable"
-                                    | "unclean daemon stop (loss count unknown)"
-                            )
-                        {
-                            released.extend(bound.drain().map(|(_, id)| id));
+                            if reset {
+                                released.insert(terminal.clone());
+                            }
+                            !reset
+                        });
+                        if reset {
                             orphans.clear();
                         }
                         continue;
@@ -2042,7 +2062,7 @@ impl HostReader {
                     ),
                     _ => continue,
                 };
-                if let Some(terminal) = bound.get(&ptr) {
+                if let Some((terminal, _)) = bound.get(&ptr) {
                     if !touched.contains(terminal) {
                         touched.insert(terminal.clone());
                     }
@@ -3200,6 +3220,121 @@ mod tests {
             said(&host_facts(host.path()))
         );
         assert!(!reader.host.facts.contains_key(&one.to_string()));
+    }
+
+    #[test]
+    fn late_release_or_process_gap_cannot_end_a_newer_terminal_binding() {
+        // The byte and metadata rings need not reach disk in kernel timestamp order.
+        // Keep wall time deliberately misleading to catch comparisons across clocks.
+        let tty = |tty_ptr| Some(v1::TtyRef { tty_ptr, index: 3 });
+        let terminal = |id: Id, ptr| {
+            Body::Terminal(v1::Terminal {
+                id: id.to_bytes().to_vec(),
+                tty: tty(ptr),
+                ..Default::default()
+            })
+        };
+        let release = || Body::Release(v1::Release { tty: tty(17) });
+        let gap = |reason: &str| {
+            Body::Gap(v1::Gap {
+                reason: reason.into(),
+                ..Default::default()
+            })
+        };
+        let (old, new) = (Id::from_u128(1), Id::from_u128(2));
+        for (name, time, boundary, ends_old, ends_new) in [
+            ("release", 25, release(), false, false),
+            ("process gap", 25, gap("process events lost"), true, false),
+            ("storage", 25, gap("storage unavailable"), true, true),
+            (
+                "crash",
+                25,
+                gap("unclean daemon stop (measured output loss)"),
+                true,
+                true,
+            ),
+            ("legacy", 0, release(), false, true),
+            ("same tick", 30, release(), false, true),
+        ] {
+            let host = tempfile::tempdir().unwrap();
+            let id = Id::from_u128(3);
+            let path = host.path().join(format!("{id}.seg"));
+            let mut writer = ttx_log::Writer::create(&path, id).unwrap();
+            let mut append = |mono_ns, unix_ns, body| {
+                writer
+                    .append(&ttx_frame::encode(&v1::Frame {
+                        time: Some(v1::Time { mono_ns, unix_ns }),
+                        body: Some(body),
+                    }))
+                    .unwrap();
+                writer.sync().unwrap();
+            };
+            append(10, 100, terminal(old, 18));
+            append(15, 150, terminal(Id::from_u128(4), 17));
+            append(30, 200, terminal(new, 17));
+            let mut reader = HostReader::default();
+            let _ = reader.read(host.path());
+
+            append(time, 300, boundary);
+            append(
+                40,
+                400,
+                Body::Handoff(v1::Handoff {
+                    tty: tty(17),
+                    target_pgrp: 51,
+                    ..Default::default()
+                }),
+            );
+            let replay = host_facts(host.path());
+            for state in [reader.read(host.path()).0, &replay] {
+                assert_eq!(
+                    state.released.contains(&old.to_string()),
+                    ends_old,
+                    "{name}"
+                );
+                assert_eq!(
+                    state.released.contains(&new.to_string()),
+                    ends_new,
+                    "{name}"
+                );
+                if ends_new {
+                    continue;
+                }
+                assert!(
+                    matches!(
+                        state.facts[&new.to_string()].as_slice(),
+                        [(400, Fact::Handoff { pgrp: 51 })]
+                    ),
+                    "{name} must leave the newer terminal's process history intact"
+                );
+            }
+
+            // A real release after this binding still ends it, even after a clock step.
+            append(50, 150, release());
+            assert!(
+                reader
+                    .read(host.path())
+                    .0
+                    .released
+                    .contains(&new.to_string()),
+                "{name}"
+            );
+
+            // A resumed terminal binds again with its original recording id.
+            append(60, 160, terminal(new, 17));
+            assert!(
+                !reader
+                    .read(host.path())
+                    .0
+                    .released
+                    .contains(&new.to_string()),
+                "{name}"
+            );
+            assert!(
+                !host_facts(host.path()).released.contains(&new.to_string()),
+                "{name}"
+            );
+        }
     }
 
     #[test]
