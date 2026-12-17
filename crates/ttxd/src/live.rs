@@ -196,6 +196,9 @@ pub struct Terminal {
     pub id: Option<Id>,
     recording_proxy: Option<crate::grants::Proxy>,
     pub index: i32,
+    /// A restart hint can contradict a new index, never supply a live one.
+    /// Keep the number even if a private claim clears the display hint.
+    prior_index: Option<i32>,
     pub foreground_pgrp: u32,
     pub last_output_unix_ns: u64,
     /// Earliest kernel observation for this live row.
@@ -205,6 +208,47 @@ pub struct Terminal {
     /// (session leader, pid) sorted so leader lookups skip other jobs.
     /// Only kernel evidence can associate a process with this object.
     members: BTreeSet<(bool, u32)>,
+}
+
+impl Terminal {
+    /// Retire affiliations without resuming any relay or lifting a
+    /// privacy pause. Only a real release can do that.
+    #[cold]
+    fn reset(
+        &mut self,
+        ptr: u64,
+        processes: &mut HashMap<u32, Process>,
+        written_by: &mut HashMap<u32, AddrMap<()>>,
+        paused: bool,
+    ) {
+        let old = std::mem::take(self);
+        for writer in old.master_writers {
+            if let Some(written) = written_by.get_mut(&writer) {
+                written.remove(&ptr);
+                if written.is_empty() {
+                    written_by.remove(&writer);
+                }
+            }
+        }
+
+        // A surviving process can have relinquished its
+        // terminal. It must never own the address's next use.
+        for (_, pid) in old.members {
+            if let Some(p) = processes.get_mut(&pid)
+                && p.tty_ptr == ptr
+            {
+                p.tty_ptr = 0;
+                p.tty_index = -1;
+                p.tpgid = 0;
+
+                // Detaching from an untracked pointer must not make this
+                // image eligible for a live run join again.
+                if paused {
+                    p.image = Image::Unknown;
+                }
+            }
+        }
+    }
 }
 
 /// The process snapshot and its generation travel together while the
@@ -438,8 +482,8 @@ impl Live {
             // A ctty event describes its caller the way an exec does, with
             // the tty it has just taken.
             ttx_bpf_event::KIND_EXEC | ttx_bpf_event::KIND_CTTY => {
-                if ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 && ev.tty_ptr != 0 {
-                    self.resumable_ids.remove(&ev.tty_ptr);
+                let private = ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 && ev.tty_ptr != 0;
+                if private {
                     self.untracked.insert(ev.tty_ptr);
                     self.pause_status
                         .insert(ev.tty_ptr, PauseStatus::new(PauseReason::Private));
@@ -493,6 +537,10 @@ impl Live {
                     },
                     ev.ts_ns,
                 );
+                if private {
+                    // The saved index was needed to detect a replacement.
+                    self.resumable_ids.remove(&ev.tty_ptr);
+                }
             }
             ttx_bpf_event::KIND_EXIT => {
                 if let Some(process) = self.processes.remove(&ev.pid) {
@@ -521,27 +569,8 @@ impl Live {
                 {
                     self.recovered.clear();
                 }
-                if let Some(terminal) = self.terminals.remove(&ev.tty_ptr) {
-                    for writer in terminal.master_writers {
-                        if let Some(written) = self.written_by.get_mut(&writer) {
-                            written.remove(&ev.tty_ptr);
-                            if written.is_empty() {
-                                self.written_by.remove(&writer);
-                            }
-                        }
-                    }
-
-                    // A surviving process can have relinquished its
-                    // terminal. It must never own the address's next use.
-                    for (_, pid) in terminal.members {
-                        if let Some(p) = self.processes.get_mut(&pid)
-                            && p.tty_ptr == ev.tty_ptr
-                        {
-                            p.tty_ptr = 0;
-                            p.tty_index = -1;
-                            p.tpgid = 0;
-                        }
-                    }
+                if let Some(mut old) = self.terminals.remove(&ev.tty_ptr) {
+                    old.reset(ev.tty_ptr, &mut self.processes, &mut self.written_by, false);
                 }
                 self.released.push(ev.tty_ptr);
             }
@@ -570,12 +599,29 @@ impl Live {
         }
     }
 
+    // Keep the common case to one address lookup per event. The cold
+    // reset also runs on the first evidence of a missed release.
+    #[inline(always)]
     fn terminal(&mut self, tty_ptr: u64, index: i32, seen_ns: u64) -> &mut Terminal {
         let t = self.terminals.entry(tty_ptr).or_insert_with(|| Terminal {
-            index,
+            index: -1,
+            prior_index: self
+                .resumable_ids
+                .get(&tty_ptr)
+                .map(|&(index, _)| index)
+                .filter(|&i| i >= 0),
             ..Terminal::default()
         });
-        if index >= 0 {
+        if index >= 0 && index != t.index {
+            if t.index >= 0 || t.prior_index.take().is_some_and(|prior| prior != index) {
+                t.reset(
+                    tty_ptr,
+                    &mut self.processes,
+                    &mut self.written_by,
+                    self.untracked.contains(&tty_ptr),
+                );
+                self.resumable_ids.remove(&tty_ptr);
+            }
             t.index = index;
         }
         if t.first_seen_ns == 0 || (seen_ns != 0 && seen_ns < t.first_seen_ns) {
@@ -1935,6 +1981,111 @@ mod tests {
         assert_eq!(live.owner_proxy(41), None);
         live.meta(&meta(KIND_EXIT, 200, 1, 200, 200, 0, -1));
         assert_eq!(live.recording_owner(41), Some(90));
+    }
+
+    #[test]
+    fn changing_pts_number_detaches_members_and_writers_but_preserves_pauses() {
+        let mut live = Live::default();
+        live.meta(&meta(KIND_EXEC, 10, 1, 10, 10, 40, 3));
+        live.bytes(
+            &bytes(40, 3, PTY_TYPE_MASTER, 90),
+            2,
+            Some(Id::from_u128(1)),
+        );
+        live.bytes(&bytes(40, 3, PTY_TYPE_SLAVE, 10), 3, None);
+        live.bytes(&bytes(41, 4, PTY_TYPE_MASTER, 90), 2, None);
+        live.note_recording_proxy(40, 90, 100);
+        live.resumable_ids.insert(40, (3, Id::from_u128(1)));
+        live.untracked.insert(40);
+        live.pause_status
+            .insert(40, PauseStatus::new(PauseReason::Private));
+        assert!(!live.matches_image(10, Image::Exec(1)));
+        live.meta(&MetaEvent {
+            ts_ns: 20,
+            ..meta(ttx_bpf_event::KIND_CTTY, 11, 1, 11, 11, 40, 0)
+        });
+        assert_eq!(live.on_terminal(40), Some((0, vec![11])));
+        assert_eq!(live.ctty_of(10), None);
+        assert!(!live.matches_image(10, Image::Exec(1)));
+        assert_eq!(live.first_seen(40), 20);
+        assert_eq!(live.terminals[&40].id, None);
+        assert_eq!(live.terminals[&40].last_output_unix_ns, 0);
+        assert!(live.recording_proxy(40).is_none());
+        assert!(live.master_writers(40).is_empty());
+        assert!(!live.written_by[&90].contains_key(&40));
+        assert_eq!(live.master_writers(41), &[90]);
+        assert!(live.written_by[&90].contains_key(&41));
+        assert!(!live.resumable_ids.contains_key(&40));
+        assert!(live.untracked.contains(&40));
+        assert_eq!(live.pause_status[&40].reason(), PauseReason::Private);
+        assert!(live.take_released().is_empty());
+    }
+
+    #[test]
+    fn a_byte_or_handoff_can_be_the_first_evidence_of_replacement() {
+        let mut live = Live::default();
+        live.resumable_ids.insert(40, (3, Id::from_u128(1)));
+        live.bytes(&bytes(40, 0, PTY_TYPE_MASTER, 8), 1, None);
+        assert!(!live.resumable_ids.contains_key(&40));
+        live.meta(&MetaEvent {
+            ts_ns: 5,
+            target_pgrp: 60,
+            ..meta(ttx_bpf_event::KIND_HANDOFF, 60, 1, 60, 60, 40, 9)
+        });
+        assert_eq!(live.terminals[&40].foreground_pgrp, 60);
+        assert!(!live.written_by.contains_key(&8));
+        assert_eq!(live.first_seen(40), 5);
+        let mut h = bytes(40, 3, PTY_TYPE_SLAVE, 9);
+        h.ts_ns = 8;
+        live.bytes(&h, 100, Some(Id::from_u128(3)));
+        assert_eq!(live.first_seen(40), 8);
+        assert_eq!(live.terminals[&40].foreground_pgrp, 0);
+        assert!(live.take_released().is_empty());
+    }
+
+    #[test]
+    fn a_resumed_recording_with_no_live_index_still_checks_the_saved_one() {
+        for kind in [ttx_bpf_event::KIND_CTTY, ttx_bpf_event::KIND_HANDOFF] {
+            let mut live = Live::default();
+            let id = Id::from_u128(1);
+            live.resumable_ids.insert(40, (3, id));
+            live.bytes(&bytes(40, -1, PTY_TYPE_MASTER, 8), 1, Some(id));
+            live.note_recording_proxy(40, 8, 100);
+            assert_eq!(live.terminals[&40].id, Some(id));
+            live.meta(&MetaEvent {
+                ts_ns: 8,
+                ret: i64::from(kind == ttx_bpf_event::KIND_CTTY),
+                ..meta(kind, 60, 1, 60, 60, 40, 9)
+            });
+            assert_eq!(live.terminals[&40].id, None);
+            assert!(live.recording_proxy(40).is_none());
+            assert!(!live.written_by.contains_key(&8));
+            assert_eq!(live.first_seen(40), 8);
+            assert!(!live.resumable_ids.contains_key(&40));
+        }
+    }
+
+    #[test]
+    fn a_private_claim_with_an_unknown_index_keeps_only_the_comparison_evidence() {
+        let mut live = Live::default();
+        let id = Id::from_u128(1);
+        live.resumable_ids.insert(40, (3, id));
+        live.bytes(&bytes(40, -1, PTY_TYPE_MASTER, 8), 1, Some(id));
+        live.meta(&MetaEvent {
+            ts_ns: 4,
+            ret: 1,
+            ..meta(ttx_bpf_event::KIND_CTTY, 60, 1, 60, 60, 40, -1)
+        });
+        assert_eq!(live.index_of(40), Some(-1));
+        assert!(!live.resumable_ids.contains_key(&40));
+        live.meta(&MetaEvent {
+            ts_ns: 8,
+            ..meta(ttx_bpf_event::KIND_HANDOFF, 61, 1, 61, 61, 40, 9)
+        });
+        assert_eq!(live.terminals[&40].id, None);
+        assert!(!live.written_by.contains_key(&8));
+        assert_eq!(live.first_seen(40), 8);
+        assert!(live.untracked.contains(&40));
     }
 
     #[test]
