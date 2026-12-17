@@ -503,10 +503,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     // And in a taken-over set's, before anything is drained.
     let mut rules_applied = Err("not yet given to the kernel".to_owned());
     let rules_warnings = apply_rules(&mut cap, &rules, &mut rules_applied)?;
-    let privacy_stopped = cap.privacy_stopped().context("read kernel privacy stop")?;
-    if privacy_stopped {
-        stop_recording_for_privacy(&mut settings, &mut store, &health);
-    }
+
     // The drain loop alone changes the untracked set, so a change is
     // ordered against the bytes around it; the server sees a mirror.
     let untracked = cap.take_untracked();
@@ -520,16 +517,36 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         .context("let a stop signal ring the capture loop's bell")?;
     let (type_tx, typings) =
         std::sync::mpsc::sync_channel::<server::TypeRequest>(server::CONTROL_QUEUE);
+
+    // A held task started at shells may exit before the first drain.
+    // Restore its exclusion before enabling bytes. Old queues may still
+    // need earlier holds, so only the later snapshot can retire those.
+    let mut totals = Written::default();
+    let previous_level = cap.configured_level()?;
+    let mut privacy_stopped = cap.privacy_stopped().context("read kernel privacy stop")?;
+    let resuming =
+        !privacy_stopped && previous_level == Level::Shells && settings.level > previous_level;
+    if resuming {
+        privacy_stopped = !levels::arm_resume(&mut cap, |held| {
+            restore_exclusions(&mut store, held, &mut totals)
+                .context("restore terminal exclusions before startup")
+        })?;
+    } else {
+        // A previous daemon may have stopped partway through resuming.
+        cap.arm_resume(false)?;
+    }
+    if privacy_stopped {
+        stop_recording_for_privacy(&mut settings, &mut store, &health);
+    }
+    let restored = cap.set_level(settings.level);
+    if resuming && !privacy_stopped {
+        cap.arm_resume(false)?;
+    }
     if settings.input && probe.is_none() {
         eprintln!(
             "ttxd: typing into terminals needs CAP_SYS_ADMIN and the kernel tty identity probe: it is off"
         );
     }
-    // Programs taken over from an earlier start were loaded at another level, perhaps.
-    // A previous daemon may have stopped partway through resuming.
-    let previous_level = cap.configured_level()?;
-    cap.arm_resume(false)?;
-    let restored = cap.set_level(settings.level);
     let can_continue = took_over
         && restored.is_ok()
         && !privacy_stopped
@@ -717,7 +734,6 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             revents: 0,
         },
     ];
-    let mut totals = Written::default();
     let bad_version = 0u64;
     // Pinned counters outlive the daemon, so a takeover continues from what
     // the last run had accounted for (its clean stop, else its last drop

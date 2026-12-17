@@ -3,13 +3,30 @@
 use std::path::Path;
 
 use anyhow::Context;
-use ttx_bpf::Level;
+use ttx_bpf::{Capture, Level};
 
 use super::{
     Daemon, Drain, Loop, health, lock, monotonic_ns, recover_pauses, restore_exclusions, server,
 };
 
 const STOPPED: &str = "host capture is stopped after a privacy mark failed";
+
+/// Queue exec and exit events across the snapshot and hook attachment.
+/// Only a successful preparation leaves the flag armed for set_level.
+pub(super) fn arm_resume(
+    cap: &mut Capture,
+    prepare: impl FnOnce(&[(u32, u32)]) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    cap.arm_resume(true)?;
+    let prepared = (|| -> anyhow::Result<bool> {
+        prepare(&cap.rule_tasks()?)?;
+        Ok(!cap.privacy_stopped()?)
+    })();
+    if !matches!(prepared, Ok(true)) {
+        cap.arm_resume(false)?;
+    }
+    prepared
+}
 
 impl Daemon {
     /// Drain at most one queue's worth. Any refill since we answered
@@ -46,6 +63,7 @@ impl Daemon {
                 .transpose();
             if resuming {
                 self.run.cap.arm_resume(false)?;
+
                 // A missing task may still have bytes queued before its exit.
                 // Open any new spans now, but let the ordered exit close them.
                 let held = self.run.cap.rule_tasks()?;
@@ -167,18 +185,10 @@ impl Loop {
             self.pauses.reset(&live.untracked);
         }
 
-        // An exec during the snapshot or hook attachment must be queued.
-        self.cap.arm_resume(true)?;
-        let prepared = (|| -> anyhow::Result<bool> {
-            let held = self.cap.rule_tasks()?;
+        arm_resume(&mut self.cap, |held| {
             self.store
-                .resume_spans(&held, &mut self.totals)
-                .context("restore terminal exclusions before resuming recording")?;
-            Ok(!self.cap.privacy_stopped()?)
-        })();
-        if !matches!(prepared, Ok(true)) {
-            self.cap.arm_resume(false)?;
-        }
-        prepared
+                .resume_spans(held, &mut self.totals)
+                .context("restore terminal exclusions before resuming recording")
+        })
     }
 }

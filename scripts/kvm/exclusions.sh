@@ -107,6 +107,36 @@ for phase in first quiet clean replace crash; do
 done
 wait "$launcher"
 stop
+
+# A held exec at shells produces no metadata. Allow it to exit between
+# restoring the saved level on a takeover and the first drain. Reading
+# the checkpoint FIFO blocks startup at exactly that point.
+start "${options[@]}" --no-indexer
+ttx capture level shells
+stop
+mkfifo /tmp/held.in /tmp/held.ack
+echo TTXORDINARYstartup >/tmp/ordinary
+script -qfc '/bin/watched /tmp/held.in; cat /tmp/ordinary; cat /tmp/held.ack' /dev/null </tmp/keyboard >/tmp/display 2>&1 &
+launcher=$!
+exec 8>/tmp/held.in
+printf 'level ptys\ninput off\n' >"$data/settings"
+if [[ -e $data/drop-checkpoint ]]; then mv "$data/drop-checkpoint" /tmp/previous; fi
+mkfifo "$data/drop-checkpoint"
+start "${options[@]}" --no-indexer 8>&-
+exec 9>"$data/drop-checkpoint"
+echo TTXPROTECTEDstartup >&8
+exec 8>&-
+exec 6>/tmp/held.ack
+mv "$data/drop-checkpoint" /tmp/checkpoint-fifo
+exec 9>&-
+echo TTXRESUMEDstartup >&6
+exec 6>&-
+wait "$launcher"
+recorded TTXRESUMEDstartup
+stop
+hidden+=(TTXPROTECTEDstartup)
+visible+=(TTXORDINARYstartup TTXRESUMEDstartup)
+
 for phrase in "${hidden[@]}"; do kept "$phrase"; done
 for path in /run/ttx/pins-*.exclusions/*; do
     [[ ! -e $path ]] || fail "held exec receipt outlived its exit"
@@ -114,7 +144,7 @@ done
 start "${options[@]}"
 for _ in {1..100}; do
     if [[ -e $data/index/index.sqlite ]] &&
-        ttx search --db "$data/index/index.sqlite" TTXRESUMEDcrash 2>/dev/null | grep -qF TTXRESUMEDcrash; then break; fi
+        ttx search --db "$data/index/index.sqlite" TTXRESUMEDstartup 2>/dev/null | grep -qF TTXRESUMEDstartup; then break; fi
     settle 0.05
 done
 for mode in store db; do
