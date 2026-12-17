@@ -32,7 +32,10 @@ for _ in {1..50}; do
 done
 grep -qF READY /tmp/existing.out || fail 'session did not start before the daemon'
 
-LD_PRELOAD=/lib64/libttx-stall.so start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+start_privacy() {
+    LD_PRELOAD=/lib64/libttx-stall.so start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+}
+start_privacy
 await_display() {
     for _ in {1..60}; do
         if grep -qF "$1" /tmp/existing.out && ttx list --json | jq -e "$2" >/dev/null; then
@@ -181,7 +184,7 @@ kept AFTER-PRIVATE
 a '(while [[ ! -d /tmp/resumed ]]; do sleep 0.1; done; exec sleep 40) &'
 open_private takeover
 stop
-LD_PRELOAD=/lib64/libttx-stall.so start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+start_privacy
 mkdir /tmp/resumed
 settle 0.4
 ask 1 'private' ttx capture track pts0 || fail "lost private hold on restart"
@@ -190,6 +193,54 @@ a 'exit' 0.6
 ask 0 'pts0 tracked again' ttx capture track pts0
 a 'echo AFTER-RESTART'
 kept AFTER-RESTART
+
+# Private output can still be in script's buffers after the private
+# command exits and the inner terminal resumes. Keep that relay alive
+# through a clean takeover and a crash. A fresh exec identifies the
+# outer terminal to each new daemon without typing into the relay.
+exec 9<>/tmp/relay.in
+for cycle in clean crash; do
+    a "(while [[ ! -d /tmp/refresh-$cycle ]]; do sleep 0.05; done; exec sleep 40) &"
+done
+a "script -qefc 'ttx private bash /tmp/private-output && mkdir /tmp/relay-ready && read -r _' /dev/null </tmp/relay.in && mkdir /tmp/relay-closed"
+for _ in {1..60}; do
+    if [[ -d /tmp/relay-ready ]] && grep -qF PRESTART-FINAL-OUTPUT /tmp/a.out && ttx list --json | jq -e \
+        'any(.items[]; .tty == "pts1" and (.untracked | not))' >/dev/null; then break; fi
+    settle 0.05
+done
+[[ -d /tmp/relay-ready ]] || fail "nested private command did not finish"
+grep -qF PRESTART-FINAL-OUTPUT /tmp/a.out || fail "nested private output missing"
+ttx list --json | jq -e 'any(.items[]; .tty == "pts1" and (.untracked | not))' >/dev/null || fail "inner terminal still paused"
+ask 1 'private' ttx capture track pts0 || fail "lost private relay before restart"
+for cycle in clean crash; do
+    if [[ $cycle == clean ]]; then
+        stop
+    else
+        stop KILL || true
+        [[ ${stopped:-} == 137 ]] || fail "the previous daemon was not killed"
+    fi
+    start_privacy
+    mkdir "/tmp/refresh-$cycle"
+    for _ in {1..60}; do
+        if ttx list --json | jq -e 'any(.items[]; .tty == "pts0" and .untracked)' >/dev/null; then break; fi
+        settle 0.05
+    done
+    ask 1 'private' ttx capture track pts0 || fail "lost private relay after $cycle"
+    ask 1 'private' ttx capture resume pts0 || fail "resumed a private relay after $cycle"
+done
+printf '\n' >&9
+for _ in {1..60}; do
+    [[ ! -d /tmp/relay-closed ]] || break
+    settle 0.05
+done
+exec 9>&-
+[[ -d /tmp/relay-closed ]] || fail "relay did not close"
+ttx list --json | jq -e 'any(.items[]; .tty == "pts0" and .untracked)' >/dev/null || fail "recovered relay automatically resumed"
+ask 0 'pts0 tracked again' ttx capture track pts0
+a 'echo AFTER-RELAY-RESTART'
+kept AFTER-RELAY-RESTART
+dark PRESTART-PRIVATE-OUTPUT
+dark PRESTART-FINAL-OUTPUT
 
 # An attached client keeps displaying a paused session through hook
 # changes and daemon restarts. The original acknowledgement still holds.

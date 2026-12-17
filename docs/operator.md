@@ -1083,13 +1083,15 @@ the shell's pty and records it whether or not a terminal is attached, so:
   to save the recording with nobody to tell; `kill -INT` its proxy (the
   `proxy_pid` in `ttx shell list --json`) to discard what is unsaved.
 
-With pinned capture, the daemon keeps attached clients' terminal identities,
-pids and process start times in a root-only file in `/run/ttx`. After a
-restart or a gap in terminal events, these identities can only keep a
-terminal paused. When the client has detached or exited, use
-`ttx capture track ptsN` to record it again. If the daemon recovered a
-private shell, it cannot tell which already-paused terminals displayed it.
-Those terminals must wait until all recovered private shells exit.
+With pinned capture, the daemon keeps terminal identities, PIDs and process
+start times for attached clients and private relays in a root-only file in
+`/run/ttx`. After a restart or a gap in terminal events, these identities can
+only keep a terminal paused. A relay such as `script` can still block
+recording on the outer terminal after the private command exits. Close the
+relay or detach the client, then use `ttx capture track ptsN` to record the
+outer terminal again. If the daemon recovered a private shell, it cannot
+tell which already-paused terminals displayed it. Those terminals must wait
+until all recovered private shells exit.
 
 Root can type into a running `ttx shell` through the daemon:
 `sudo ttx send --keys pts7 'make test\r'` (or a terminal id; `\r` is return,

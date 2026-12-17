@@ -1,5 +1,5 @@
 //! Pause ownership lives for a terminal, a client process or a private shell.
-//! The kernel only knows whether to capture. A recovered client can prevent
+//! The kernel only knows whether to capture. A recovered hold can prevent
 //! recording but can never authorize automatically resuming a display.
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use anyhow::Context;
 
-use crate::{live, server::TrackRequest};
+use crate::{grants::Proxy, live, server::TrackRequest};
 
 #[derive(Default)]
 pub(super) struct Pauses {
@@ -22,11 +22,15 @@ pub(super) struct Pauses {
     path: Option<PathBuf>,
 }
 
+/// Older readers see a relay as another client that can only block
+/// tracking. Existing client rows have no source PTY.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct ClientHold {
+struct SavedHold {
     tty: u64,
     pid: u32,
     start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay: Option<u64>,
 }
 
 impl Pauses {
@@ -43,11 +47,23 @@ impl Pauses {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(pauses),
             Err(e) => return Err(e).context("read attached display holds"),
         };
-        let saved: Vec<ClientHold> =
+        let saved: Vec<SavedHold> =
             serde_json::from_slice(&bytes).context("decode attached display holds")?;
-        for ClientHold { tty, pid, start } in saved {
+        for SavedHold {
+            tty,
+            pid,
+            start,
+            relay,
+        } in saved
+        {
             let hold = pauses.holds.entry(tty).or_default();
-            if !hold.holders.contains(&(pid, start)) {
+            if let Some(source) = relay {
+                hold.protect(Private::Relay {
+                    source,
+                    writer: Proxy { pid, start },
+                    recovered: true,
+                });
+            } else if !hold.holders.contains(&(pid, start)) {
                 hold.holders.push((pid, start));
             }
         }
@@ -62,15 +78,32 @@ impl Pauses {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let rows: Vec<_> = self
-            .holds
-            .iter()
-            .flat_map(|(&tty, h)| {
-                h.holders
-                    .iter()
-                    .map(move |&(pid, start)| ClientHold { tty, pid, start })
-            })
-            .collect();
+        let mut rows = Vec::new();
+        for (&tty, h) in &self.holds {
+            for &(pid, start) in &h.holders {
+                rows.push(SavedHold {
+                    tty,
+                    pid,
+                    start,
+                    relay: None,
+                });
+            }
+            for &child in &h.private {
+                if let Private::Relay {
+                    source,
+                    writer: Proxy { pid, start },
+                    ..
+                } = child
+                {
+                    rows.push(SavedHold {
+                        tty,
+                        pid,
+                        start,
+                        relay: Some(source),
+                    });
+                }
+            }
+        }
         let next = path.with_extension("holds.next");
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -84,14 +117,21 @@ impl Pauses {
         Ok(())
     }
 
-    /// Keep only client vetoes supported by surviving pins and lifetimes.
+    /// Only the display needs a surviving pin. Its source can already
+    /// be recording again. The kernel separately protects private shells.
     /// A gap loses the evidence needed to restore any display automatically.
     pub(super) fn reset(&mut self, dark: &HashSet<u64>) {
         self.timed.clear();
         self.groups.clear();
         self.holds.retain(|ptr, hold| {
-            hold.private.clear();
             hold.restore = false;
+            hold.private.retain_mut(|child| match child {
+                Private::Shell(_) => false,
+                Private::Relay { recovered, .. } => {
+                    *recovered = true;
+                    true
+                }
+            });
             dark.contains(ptr) && hold.live()
         });
     }
@@ -149,23 +189,71 @@ impl Pauses {
         Ok(())
     }
 
-    /// The outer display is already held for the private command. Keep
-    /// it dark until the intermediate PTY has finished forwarding too.
-    pub(super) fn hold_relay(&mut self, display: u64, relay: u64) {
-        if let Some(h) = self.holds.get_mut(&display)
-            && !h.private.contains(&relay)
-        {
-            h.private.push(relay);
+    /// Publish all forwarding lifetimes together before the private
+    /// command can run. A failed write leaves the previous roster intact.
+    pub(super) fn hold_relays(&mut self, relays: &[(u64, u64, Proxy)]) -> anyhow::Result<()> {
+        for &(display, _, writer) in relays {
+            anyhow::ensure!(
+                self.holds.contains_key(&display),
+                "missing private display hold"
+            );
+            anyhow::ensure!(
+                live::start_ticks(writer.pid) == Some(writer.start),
+                "private relay changed while pausing capture"
+            );
         }
+
+        // A failed admission must not strand an unused relay or erase a
+        // hold from an earlier private command on the same display.
+        let mut added = Vec::new();
+        for &(display, source, writer) in relays {
+            let child = Private::Relay {
+                source,
+                writer,
+                recovered: false,
+            };
+            if self.holds.entry(display).or_default().protect(child) {
+                added.push((display, child));
+            }
+        }
+        if !added.is_empty()
+            && let Err(error) = self.publish()
+        {
+            for (display, child) in added {
+                if let Some(h) = self.holds.get_mut(&display) {
+                    h.private.retain(|&p| p != child);
+                }
+            }
+            return Err(error).context("preserve private relays across restart");
+        }
+        Ok(())
     }
 
     pub(super) fn retire(&mut self, released: Vec<u64>) -> Vec<u64> {
-        retired_displays(&mut self.holds, &mut self.groups, &mut self.timed, released)
+        let (ready, changed) =
+            retired_displays(&mut self.holds, &mut self.groups, &mut self.timed, released);
+        if changed && let Err(error) = self.publish() {
+            // A stale veto can only keep a display paused on a later restart.
+            eprintln!("ttxd: could not retire saved private relay: {error:#}");
+        }
+        ready
     }
 
     pub(super) fn supersede(&mut self, targets: &[(u64, i32)]) {
         supersede(&mut self.timed, &mut self.groups, targets);
     }
+}
+
+/// Both holds end on PTY release. Only external relays need a process
+/// lifetime to distinguish a missed close from a still-buffering relay.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Private {
+    Shell(u64),
+    Relay {
+        source: u64,
+        writer: Proxy,
+        recovered: bool,
+    },
 }
 
 /// No request may track a display until its last private shell or client
@@ -176,7 +264,7 @@ struct Hold {
     holders: Vec<(u32, u64)>,
     /// Private shells and buffering relays by kernel object. These end
     /// at release, even if the initial shell has already exited.
-    private: Vec<u64>,
+    private: Vec<Private>,
     /// Losing the last client without a release cancels automatic
     /// restoration, including a timer or relay that predated the hold.
     abandoned: bool,
@@ -336,9 +424,7 @@ fn hold_done(
                 });
                 if *step == HoldStep::Private {
                     h.live();
-                    if !h.private.contains(&targets[0].0) {
-                        h.private.push(targets[0].0);
-                    }
+                    h.protect(Private::Shell(targets[0].0));
                 } else if !h.holders.contains(&caller) {
                     h.holders.push(caller);
                 }
@@ -354,8 +440,27 @@ fn hold_done(
 }
 
 impl Hold {
+    /// Register a new veto once, even if another command shares its relay.
+    fn protect(&mut self, child: Private) -> bool {
+        if self.private.contains(&child) {
+            return false;
+        }
+        self.private.push(child);
+        true
+    }
+
     /// Whether a holder still runs.
     fn live(&mut self) -> bool {
+        // A missed close can precede the writer's exit. Keep unknown
+        // lifetimes and never shorten a fresh hold on this evidence.
+        self.private.retain(|child| match child {
+            Private::Relay {
+                writer,
+                recovered: true,
+                ..
+            } => !matches!(live::lifetime_ended(writer.pid, writer.start), Ok(true)),
+            _ => true,
+        });
         let had_clients = !self.holders.is_empty();
         self.holders
             .retain(|&(pid, start)| !matches!(live::lifetime_ended(pid, start), Ok(true)));
@@ -392,15 +497,18 @@ fn retired_displays(
     groups: &mut HashMap<u64, Vec<(u64, i32)>>,
     timed: &mut Vec<TimedPause>,
     released: Vec<u64>,
-) -> Vec<u64> {
+) -> (Vec<u64>, bool) {
     let gone: HashSet<_> = released.iter().copied().collect();
     timed.retain(|t| !gone.contains(&t.tty));
     for partners in groups.values_mut() {
         partners.retain(|(p, _)| !gone.contains(p));
     }
     let mut ready = Vec::new();
+    let mut changed = false;
     for ptr in released {
-        holds.remove(&ptr);
+        if let Some(h) = holds.remove(&ptr) {
+            changed |= h.private.iter().any(|p| matches!(p, Private::Relay { .. }));
+        }
         for (p, _) in groups.remove(&ptr).unwrap_or_default() {
             if let Some(hold) = holds.get_mut(&p) {
                 if hold.live() && !hold.abandoned {
@@ -416,7 +524,14 @@ fn retired_displays(
         if h.private.is_empty() {
             return h.abandoned || !h.holders.is_empty();
         }
-        h.private.retain(|child| !gone.contains(child));
+        h.private.retain(|child| match child {
+            Private::Shell(tty) => !gone.contains(tty),
+            Private::Relay { source, .. } => {
+                let closed = gone.contains(source);
+                changed |= closed;
+                !closed
+            }
+        });
         if !h.private.is_empty() || h.live() || h.abandoned {
             return true;
         }
@@ -426,7 +541,7 @@ fn retired_displays(
         }
         false
     });
-    ready
+    (ready, changed)
 }
 
 /// A timed pause: the terminal paused (by kernel object), when it resumes, and who paused it.
@@ -491,6 +606,117 @@ mod tests {
         );
         fs::write(&path, b"[{").unwrap();
         assert!(Pauses::open(Some(path), &dark).is_err());
+    }
+
+    #[test]
+    fn a_recovered_relay_waits_for_its_source_even_after_client_release_and_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins.holds");
+        let screen = [(10, 1)];
+        let dark = HashSet::from([10]);
+        let (pid, start) = me();
+        let mut state = Pauses::open(Some(path.clone()), &dark).unwrap();
+        state
+            .commit(&HoldStep::Take, me(), &screen, &[true])
+            .unwrap();
+        state
+            .hold_relays(&[(10, 20, Proxy { pid, start })])
+            .unwrap();
+
+        // An attach client and a writer can have the same identity.
+        // Letting go of the client cannot withdraw the relay's hold.
+        let mut state = Pauses::open(Some(path.clone()), &dark).unwrap();
+        assert!(state.release_restored(me()).unwrap());
+        let track =
+            |s: &mut Pauses| hold_step(&mut s.holds, false, true, false, (0, 0), &screen, true);
+        state.reset(&dark);
+        assert!(matches!(track(&mut state), HoldStep::Refused(why) if why.contains("private")));
+        let mut state = Pauses::open(Some(path.clone()), &dark).unwrap();
+        assert!(!state.release_restored(me()).unwrap());
+        assert!(matches!(track(&mut state), HoldStep::Refused(why) if why.contains("private")));
+
+        // The writer still exists. Closing the PTY ends the veto without
+        // automatically resuming capture or reviving the veto on restart.
+        assert!(state.retire(vec![20]).is_empty());
+        assert_eq!(track(&mut state), HoldStep::Proceed);
+        let mut state = Pauses::open(Some(path), &dark).unwrap();
+        assert_eq!(track(&mut state), HoldStep::Proceed);
+    }
+
+    #[test]
+    fn a_reused_writer_pid_or_an_absent_display_cannot_recover_a_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins.holds");
+        let (pid, start) = me();
+        let saved = serde_json::json!([
+            {"tty":10, "relay":20, "pid":pid, "start":start + 1},
+            {"tty":11, "relay":21, "pid":pid, "start":start},
+            {"tty":12, "pid":pid, "start":start}
+        ]);
+        fs::write(&path, saved.to_string()).unwrap();
+        let mut state = Pauses::open(Some(path), &HashSet::from([10, 12])).unwrap();
+        assert_eq!(
+            hold_step(
+                &mut state.holds,
+                false,
+                true,
+                false,
+                (0, 0),
+                &[(10, 1), (11, 2)],
+                true
+            ),
+            HoldStep::Proceed
+        );
+        assert!(state.release_restored(me()).unwrap(), "legacy client row");
+    }
+
+    #[test]
+    fn a_missed_close_can_be_resolved_by_the_recovered_writer_exiting() {
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = live::start_ticks(pid).unwrap();
+        let mut state = Pauses::default();
+        let screen = [(10, 1)];
+        state
+            .commit(&HoldStep::Private, (0, 0), &[(30, 3), (10, 1)], &[false; 2])
+            .unwrap();
+        state
+            .hold_relays(&[(10, 20, Proxy { pid, start })])
+            .unwrap();
+        state.reset(&HashSet::from([10]));
+        let track =
+            |s: &mut Pauses| hold_step(&mut s.holds, false, true, false, (0, 0), &screen, true);
+        assert!(matches!(track(&mut state), HoldStep::Refused(_)));
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert_eq!(track(&mut state), HoldStep::Proceed);
+    }
+
+    #[test]
+    fn a_failed_relay_save_keeps_only_the_already_acknowledged_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins.holds");
+        let (pid, start) = me();
+        let writer = Proxy { pid, start };
+        let mut state = Pauses::open(Some(path.clone()), &HashSet::new()).unwrap();
+        state
+            .commit(&HoldStep::Private, (0, 0), &[(30, 3), (10, 1)], &[false; 2])
+            .unwrap();
+        state.hold_relays(&[(10, 20, writer)]).unwrap();
+        let saved = fs::read(&path).unwrap();
+        fs::create_dir(path.with_extension("holds.next")).unwrap();
+        assert!(
+            state
+                .hold_relays(&[(10, 20, writer), (10, 21, writer)])
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), saved);
+        fs::remove_dir(dir.path().join("pins.holds.next")).unwrap();
+        assert!(state.retire(vec![30]).is_empty());
+        assert_eq!(state.retire(vec![20]), [10]);
     }
 
     #[test]
@@ -583,9 +809,15 @@ mod tests {
                     &[false, false, paused],
                 )
                 .unwrap();
-            state.hold_relay(10, 20);
+            let (pid, start) = me();
+            state
+                .hold_relays(&[(10, 20, Proxy { pid, start })])
+                .unwrap();
             assert_eq!(state.retire(vec![30]), [20]);
-            assert!(state.holds[&10].private.contains(&20));
+            assert!(matches!(
+                hold_step(&mut state.holds, false, true, false, (0, 0), &[(10, 1)], true),
+                HoldStep::Refused(reason) if reason.contains("private")
+            ));
             let ready = state.retire(vec![20]);
             if paused {
                 assert!(ready.is_empty());
@@ -638,7 +870,7 @@ mod tests {
                 &[false, true],
             );
             let release = |h: &mut HashMap<_, _>| {
-                super::retired_displays(h, &mut HashMap::new(), &mut Vec::new(), vec![20])
+                super::retired_displays(h, &mut HashMap::new(), &mut Vec::new(), vec![20]).0
             };
             if client_first {
                 let step = hold_step(&mut holds, true, true, false, who, &display, true);
@@ -683,9 +915,10 @@ mod tests {
             // pass. Never include it in the restoration, even if reused.
             assert!(
                 super::retired_displays(&mut holds, &mut groups, &mut timed, vec![1, 11])
+                    .0
                     .is_empty()
             );
-            let ready = super::retired_displays(&mut holds, &mut groups, &mut timed, vec![20]);
+            let (ready, _) = super::retired_displays(&mut holds, &mut groups, &mut timed, vec![20]);
             assert_eq!(ready, if manual { vec![] } else { vec![10] });
             assert!(groups.is_empty() && holds.is_empty());
         }
@@ -703,8 +936,9 @@ mod tests {
                 &[false, p == 30],
             );
         }
-        let mut release =
-            |p| super::retired_displays(&mut holds, &mut HashMap::new(), &mut Vec::new(), vec![p]);
+        let mut release = |p| {
+            super::retired_displays(&mut holds, &mut HashMap::new(), &mut Vec::new(), vec![p]).0
+        };
         assert!(release(20).is_empty());
         assert_eq!(release(30), [10]);
         assert!(release(30).is_empty());

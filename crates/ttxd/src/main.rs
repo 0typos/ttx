@@ -2713,6 +2713,19 @@ impl Loop {
             return Ok(Err("the new private terminal is already paused".into()));
         }
 
+        // Capture each writer's lifetime before pausing any spool. A
+        // resumed inner PTY will no longer be in the kernel pause set.
+        let mut relays = Vec::with_capacity(plan.route.relays.len());
+        if !plan.route.relays.is_empty() {
+            let live = lock(&self.live)?;
+            for &(display, source, pid) in &plan.route.relays {
+                let Some(start) = live.relay_start(pid) else {
+                    return Ok(Err("cannot verify the lifetime of a private relay".into()));
+                };
+                relays.push((display, source, grants::Proxy { pid, start }));
+            }
+        }
+
         let step = self.pauses.step(req, caller, targets, was_dark[0]);
         match &step {
             HoldStep::Refused(why) => return Ok(Err(why.clone())),
@@ -2762,9 +2775,7 @@ impl Loop {
             return Ok(Err(why));
         }
         self.pauses.commit(&step, caller, targets, &was_dark)?;
-        for &(display, relay) in &plan.route.relays {
-            self.pauses.hold_relay(display, relay);
-        }
+        self.pauses.hold_relays(&relays)?;
 
         // Keep the exact object from authorization. Looking it up by
         // pts number again could select a different devpts namespace.
@@ -4372,7 +4383,7 @@ mod tests {
         assert!(check(&plan, &live, Some(&sockets)).is_err());
         assert!(plan.refresh_writers(&live, &pauses, &req, (0, 0)).unwrap());
         assert_eq!(plan.targets, [(10, 4), (20, 3), (30, 5)]);
-        assert_eq!(plan.route.relays, [(30, 20)]);
+        assert_eq!(plan.route.relays, [(30, 20, script)]);
         assert!(check(&plan, &live, None).is_err());
         check(&plan, &live, Some(&sockets)).unwrap();
 

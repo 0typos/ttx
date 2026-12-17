@@ -159,9 +159,9 @@ impl Process {
 pub(super) struct PrivateRoute {
     /// Each outward terminal and the process bridging it, once.
     pub hops: Vec<(u64, u32)>,
-    /// (Display, source PTY) for every external relay that can buffer
-    /// the last private bytes, even if several share the same display.
-    pub relays: Vec<(u64, u64)>,
+    /// (Display, source PTY, forwarding PID). Several writers can
+    /// forward the same PTY to the same display.
+    pub relays: Vec<(u64, u64, u32)>,
 }
 
 /// A private route can depend on an existing session's leader and parent
@@ -1287,8 +1287,8 @@ impl Live {
                 if o == ptr {
                     continue;
                 }
-                if proxy != Some(by) && !relays.contains(&(o, t)) {
-                    relays.push((o, t));
+                if proxy != Some(by) && !relays.contains(&(o, t, by)) {
+                    relays.push((o, t, by));
                 }
                 if !hops.iter().any(|(h, _)| *h == o) {
                     hops.push((o, by));
@@ -1296,6 +1296,13 @@ impl Live {
             }
         }
         Ok(PrivateRoute { hops, relays })
+    }
+
+    /// Only a process that still owns the observed lifetime may stand
+    /// in for a missed PTY release during recovery.
+    pub(super) fn relay_start(&self, pid: u32) -> Option<u64> {
+        let start = start_ticks(pid)?;
+        crate::container::same_lifetime(self.processes.get(&pid)?.image, start).then_some(start)
     }
 
     /// A private request must account for background clients and
@@ -2804,13 +2811,20 @@ mod tests {
         let displays = vec![(0xb, 300), (0xa, 200)];
         let route = live.private_route(0xc).unwrap();
         assert_eq!(route.hops, displays);
-        assert_eq!(route.relays, [(0xa, 0xb)]);
+        assert_eq!(route.relays, [(0xa, 0xb, 200)]);
         assert!(live.relay_partners(0xb).is_empty());
         assert!(live.outer_relays(0xb).is_empty());
         live.bytes(&bytes(0xb, 4, PTY_TYPE_MASTER, 200), 2, None);
         let route = live.private_route(0xc).unwrap();
         assert_eq!(route.hops, displays);
-        assert_eq!(route.relays, [(0xa, 0xb)]);
+        assert_eq!(route.relays, [(0xa, 0xb, 200)]);
+
+        // Only one display to pause, but either process can still write.
+        live.meta(&meta(KIND_EXEC, 202, 100, 202, 100, 0xa, 3));
+        live.bytes(&bytes(0xb, 4, PTY_TYPE_MASTER, 202), 3, None);
+        let route = live.private_route(0xc).unwrap();
+        assert_eq!(route.hops, displays);
+        assert_eq!(route.relays, [(0xa, 0xb, 200), (0xa, 0xb, 202)]);
 
         // An additional writer with the same pts number may be on a
         // completely different terminal in a different devpts instance.
