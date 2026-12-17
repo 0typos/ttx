@@ -199,6 +199,26 @@ fn confirm_observed(data: &Path, uid: u32, observed: &HashSet<&str>) -> Result<(
     Ok(())
 }
 
+/// A selected row may have disappeared or lost its sole owner while a later
+/// page or the exact command counts were being read.
+fn confirm_recordings(data: &Path, owner: Option<u32>, keys: &[String]) -> Result<(), Status> {
+    let mut observed = HashSet::new();
+    for key in keys {
+        let Some(parsed) =
+            RecordingKey::parse(key).filter(|parsed| recording_available(data, &parsed.dir(data)))
+        else {
+            return Err(Status::aborted("recording changed, retry the listing"));
+        };
+        if owner.is_some() && matches!(parsed, RecordingKey::Observed(_)) {
+            observed.insert(key.as_str());
+        }
+    }
+    if let Some(uid) = owner {
+        confirm_observed(data, uid, &observed)?;
+    }
+    Ok(())
+}
+
 /// Intersect a request's recording with its already authorized scope.
 pub(super) fn restrict_recording(
     data: &Path,
@@ -521,27 +541,13 @@ pub(super) fn commands_child(
             binary,
             data,
             req,
-            (keys, every && !windowed),
+            (keys, every && !windowed && !req.terminals_only),
             limit as usize,
             labels,
+            refill_until,
         )?;
 
-        // The worker can take time to count. Never use cached container
-        // labels after deletion or an ownership change during that call.
-        let mut attributed = HashSet::new();
-        for (key, facts) in &recordings.facts {
-            if facts.container.is_some() {
-                let available = RecordingKey::parse(key)
-                    .is_some_and(|parsed| recording_available(data, &parsed.dir(data)));
-                if !available {
-                    return Err(Status::aborted("recording changed, retry the listing"));
-                }
-                attributed.insert(key.as_str());
-            }
-        }
-        if let Some(uid) = owner {
-            confirm_observed(data, uid, &attributed)?;
-        }
+        confirm_recordings(data, owner, &recordings.keys)?;
         return Ok(ListStoreCommandsReply {
             recordings: Some(recordings),
             filters_applied: windowed,
@@ -742,6 +748,7 @@ fn list_recordings(
     (mut keys, every): (Vec<String>, bool),
     limit: usize,
     labels: &Mutex<Labels>,
+    refill_until: Instant,
 ) -> Result<StoreRecordings, Status> {
     let query = req.query.to_uppercase();
     // A copy, so the lock is not held while the store is walked.
@@ -771,6 +778,12 @@ fn list_recordings(
     });
     // All key forms end in a time-ordered ID.
     newest_recordings_first(&mut keys);
+
+    // A single presence reply is faster when every run has commands.
+    // Reserve 64 bytes per canonical key, including the presence flag.
+    let paged = req.facts && keys.len() > SINGLE_PROBE;
+    let deadline = paged.then_some(refill_until);
+
     // The index counts each one's commands. A list is still a list without them: the
     // index may not be built yet, or the installed ttx may predate the question.
     let count = |keys: Vec<String>, all: bool, presence: bool| {
@@ -781,7 +794,7 @@ fn list_recordings(
             limit: u32::from(presence),
             ..Default::default()
         };
-        history_child::<RecordingCountsReply>(binary, data, "__commands", &request, None)
+        history_child::<RecordingCountsReply>(binary, data, "__commands", &request, deadline)
             .inspect_err(|status| {
                 if let Some(message) = count_failure_message(status) {
                     eprintln!("ttxd: counting commands: {message}");
@@ -794,11 +807,12 @@ fn list_recordings(
     // not know it and leaves the listed question to ask; a listing narrowed to a few asks
     // that one outright, as does a store with no index yet.
     let unnarrowed = every && query.is_empty() && data.join("index/index.sqlite").is_file();
+
     // Beyond two quotas per kind, probe for presence first. Only recordings
     // selected below need an exact count, which can visit millions of commands.
     let runs = keys.iter().filter(|key| key.starts_with("runs/")).count();
     let presence = runs.max(keys.len() - runs) > limit * 2;
-    let mut counted = (req.facts && !keys.is_empty())
+    let mut counted = (req.facts && !paged && !keys.is_empty())
         .then(|| {
             unnarrowed
                 .then(|| count(Vec::new(), true, presence))
@@ -819,11 +833,30 @@ fn list_recordings(
         }
         available
     };
-    // Runs and terminals are cut to their newest apart: neither crowds out the other.
+
+    // Runs and terminals have independent quotas.
     let (mut runs, mut terminals): (Vec<_>, Vec<_>) =
         keys.into_iter().partition(|key| key.starts_with("runs/"));
-    newest_of_each(&mut terminals, counted.as_ref(), limit, &mut available);
-    newest_of_each(&mut runs, counted.as_ref(), limit, &mut available);
+    let mut select = |keys: &[String]| {
+        newest_in_pages(keys, limit, &mut available, |page| {
+            Some(count(page.to_vec(), false, true)?.recordings?.facts)
+        })
+    };
+    let selected = if paged {
+        select(&terminals).and_then(|terms| select(&runs).map(|runs| (terms, runs)))
+    } else {
+        None
+    };
+    let recount = selected.is_some() || (presence && counted.is_some());
+    if let Some((t, r)) = selected {
+        terminals = t;
+        runs = r;
+    } else {
+        // A failed page must not turn unexamined recordings into zero counts.
+        newest_of_each(&mut terminals, counted.as_ref(), limit, &mut available);
+        newest_of_each(&mut runs, counted.as_ref(), limit, &mut available);
+    }
+
     // Put back only newly discovered tombstones so concurrent listings never lose the cache.
     if deleted.len() > deleted_before
         && let Ok(mut all) = DELETED.lock()
@@ -837,7 +870,7 @@ fn list_recordings(
     keys.append(&mut runs);
     // One list again, newest first, as its readers take it.
     newest_recordings_first(&mut keys);
-    if presence && counted.is_some() && !keys.is_empty() {
+    if recount && !keys.is_empty() {
         // A failed recount means unknown. A presence flag is never a displayed count.
         counted = count(keys.clone(), false, false).and_then(|reply| Some(reply.recordings?.facts));
     }
@@ -1007,30 +1040,88 @@ fn recording_ids_where(data: &Path, parent: &Path, live: bool) -> Vec<Id> {
         .collect()
 }
 
+const SINGLE_PROBE: usize = super::HISTORY_OUTPUT / 64;
+
+// Even the largest canonical key and an older worker's full uint64 count
+// fit comfortably under the 4 MiB reply limit at 32,768 rows.
+const COUNT_PAGE: usize = 32_768;
+type Counts = HashMap<String, Count>;
+
+/// Availability checks only belong to rows that can still win a place.
+struct RecordingQuota {
+    busy: usize,
+    quiet: usize,
+}
+
+impl RecordingQuota {
+    fn take(
+        &mut self,
+        key: &str,
+        counts: Option<&Counts>,
+        available: &mut dyn FnMut(&str) -> bool,
+    ) -> bool {
+        let left = if counts.is_none_or(|c| c.get(key).and_then(|v| v.commands).unwrap_or(0) != 0) {
+            &mut self.busy
+        } else {
+            &mut self.quiet
+        };
+        if *left == 0 || !available(key) {
+            return false;
+        }
+        *left -= 1;
+        true
+    }
+}
+
+/// Keep only the winners of each page. Leave the caller's full list intact
+/// for the uncounted fallback if any worker fails.
+fn newest_in_pages(
+    mut keys: &[String],
+    limit: usize,
+    available: &mut dyn FnMut(&str) -> bool,
+    mut probe: impl FnMut(&[String]) -> Option<Counts>,
+) -> Option<Vec<String>> {
+    let mut places = RecordingQuota {
+        busy: limit,
+        quiet: limit,
+    };
+    let mut kept = Vec::new();
+
+    // Mixed histories often fill both quotas immediately. Grow the page
+    // when a rare or absent category forces a longer walk.
+    let mut size = 4096;
+    while !keys.is_empty() {
+        let (page, rest) = keys.split_at(size.min(keys.len()));
+        let counts = probe(page)?;
+        for key in page {
+            if places.take(key, Some(&counts), available) {
+                kept.push(key.clone());
+                if places.busy == 0 && places.quiet == 0 {
+                    return Some(kept);
+                }
+            }
+        }
+        keys = rest;
+        size = (size * 4).min(COUNT_PAGE);
+    }
+    Some(kept)
+}
+
 /// Cut a newest-first list to the newest `limit` that are `available`, which is asked only
 /// of one about to be kept. Where the commands were counted, to the newest `limit` that have
 /// any and the newest `limit` that have none: most terminals are opened by programs for
 /// themselves, and would crowd out the ones somebody worked in.
 pub(super) fn newest_of_each(
     keys: &mut Vec<String>,
-    counted: Option<&HashMap<String, Count>>,
+    counted: Option<&Counts>,
     limit: usize,
     available: &mut dyn FnMut(&str) -> bool,
 ) {
-    let (mut busy, mut quiet) = (0, 0);
-    keys.retain(|key| {
-        let commands = counted.and_then(|counted| counted.get(key)?.commands);
-        let seen = if counted.is_none() || commands.unwrap_or(0) > 0 {
-            &mut busy
-        } else {
-            &mut quiet
-        };
-        if *seen >= limit || !available(key) {
-            return false;
-        }
-        *seen += 1;
-        true
-    });
+    let mut places = RecordingQuota {
+        busy: limit,
+        quiet: limit,
+    };
+    keys.retain(|key| places.take(key, counted, available));
 }
 
 /// The first regular segment in the recording's filename order.
@@ -1865,6 +1956,81 @@ exec /bin/cat "$index/reply-next"
     }
 
     #[test]
+    fn presence_pages_fit_the_worker_reply_limit() {
+        use ttx_api::v1::recording_counts_reply::Recordings;
+        let key = format!("owned/{}/{}", u32::MAX, Id::from_u128(u128::MAX));
+        let row_bytes = |commands| {
+            Recordings {
+                facts: [(
+                    key.clone(),
+                    Count {
+                        commands: Some(commands),
+                    },
+                )]
+                .into(),
+            }
+            .encoded_len()
+        };
+
+        // Allow for the outer recordings message and the all-applied field.
+        assert!(row_bytes(1) * SINGLE_PROBE + 16 <= super::super::HISTORY_OUTPUT);
+        assert!(row_bytes(u64::MAX) * COUNT_PAGE + 16 <= super::super::HISTORY_OUTPUT);
+    }
+
+    #[test]
+    fn recording_pages_fill_both_quotas_only_from_available_rows() {
+        let keys = (0..(COUNT_PAGE * 2))
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>();
+        let mut seen = Vec::new();
+        let mut asked = Vec::new();
+        let result = newest_in_pages(
+            &keys,
+            2,
+            &mut |key| {
+                asked.push(key.to_owned());
+                !matches!(key, "0" | "4096")
+            },
+            |page| {
+                seen.push(page.len());
+                // A successful empty page means no commands. Old workers can give the full count.
+                Some(match page[0].as_str() {
+                    "0" => Counts::new(),
+                    "4096" => page
+                        .iter()
+                        .take(3)
+                        .map(|key| (key.clone(), Count { commands: Some(7) }))
+                        .collect(),
+                    _ => panic!("both quotas were already full"),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(result, ["1", "2", "4097", "4098"]);
+        assert_eq!(seen, [4096, 16_384]);
+        assert_eq!(asked, ["0", "1", "2", "4096", "4097", "4098"]);
+    }
+
+    #[test]
+    fn a_failed_presence_page_leaves_the_whole_list_for_an_uncounted_cut() {
+        let mut keys = (0..(COUNT_PAGE * 2))
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>();
+        let mut seen = Vec::new();
+        let partial = newest_in_pages(&keys, 2, &mut |_| true, |page| {
+            seen.push(page.len());
+            if seen.len() == 3 {
+                return None;
+            }
+            Some(Counts::new())
+        });
+        assert!(partial.is_none());
+        assert_eq!(seen, [4096, 16_384, COUNT_PAGE]);
+        newest_of_each(&mut keys, None, 2, &mut |k| k != "0");
+        assert_eq!(keys, ["1", "2"]);
+    }
+
+    #[test]
     fn recording_list_matches_names_and_keys_and_respects_terminal_scope() {
         let store = tempfile::tempdir().expect("store");
         let data = store.path();
@@ -2054,6 +2220,75 @@ exec /bin/cat "$index/reply-next"
             count_failure_message(&Status::internal("could not decode counts")),
             Some("could not decode counts")
         );
+    }
+
+    #[test]
+    #[ignore = "runs the production history sandbox inside a disposable user namespace"]
+    fn sandboxed_oversized_recording_list_probes_in_order_and_recounts_only_winners() {
+        with_history_runtime(|| {
+            let store = tempfile::tempdir().unwrap();
+            let data = store.path();
+            let keys = (0..=SINGLE_PROBE)
+                .rev()
+                .map(|n| format!("runs/1000/{}", Id::from_u128(n as u128)))
+                .collect::<Vec<_>>();
+            for key in &keys[..2] {
+                std::fs::create_dir_all(data.join(key)).unwrap();
+            }
+            let request = |slice: &[String], limit| SearchChildRequest {
+                counts: true,
+                keys: slice.to_owned(),
+                limit,
+                ..Default::default()
+            };
+            let reply = |cmd| ListStoreCommandsReply {
+                recordings: Some(StoreRecordings {
+                    facts: [(
+                        keys[0].clone(),
+                        RecordingFacts {
+                            commands: Some(cmd),
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let worker = history_worker(data, "__commands", &request(&keys[..4096], 1), &reply(1));
+            let labels = Mutex::new(Labels::load(data));
+            let list = || {
+                list_recordings(
+                    &worker,
+                    data,
+                    &ListStoreCommandsRequest {
+                        facts: true,
+                        recordings_only: true,
+                        limit: 1,
+                        ..Default::default()
+                    },
+                    (keys.clone(), false),
+                    1,
+                    &labels,
+                    Instant::now() + REFILL_BUDGET,
+                )
+                .unwrap()
+            };
+            let unknown = list();
+            assert_eq!(unknown.keys, keys[..2]);
+            assert_eq!(unknown.facts[&keys[0]].commands, None);
+            assert_eq!(unknown.facts[&keys[1]].commands, None);
+            std::fs::write(
+                data.join("index/expected-next"),
+                request(&keys[..2], 0).encode_to_vec(),
+            )
+            .unwrap();
+            std::fs::write(data.join("index/reply-next"), reply(23).encode_to_vec()).unwrap();
+            let exact = list();
+            assert_eq!(exact.keys, keys[..2]);
+            assert_eq!(exact.facts[&keys[0]].commands, Some(23));
+            assert_eq!(exact.facts[&keys[1]].commands, Some(0));
+        });
     }
 
     #[test]
@@ -2946,6 +3181,48 @@ exec /bin/cat "$index/reply-next"
                 later
             );
         }
+    }
+
+    #[test]
+    fn a_selected_terminal_needs_current_ownership_even_without_container_facts() {
+        let store = tempfile::tempdir().unwrap();
+        let data = store.path();
+        let id = Id::from_u128(1);
+        let observed = data.join("terminals").join(id.to_string());
+        let own = format!("owned/1000/{id}");
+        let host = data.join("host/boot");
+        for dir in [&observed, &data.join(&own), &host] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let add = |n, uid| {
+            write_segment(
+                &host,
+                Id::from_u128(n),
+                Body::Owner(v1::Owner {
+                    id: id.to_bytes().to_vec(),
+                    uids: vec![uid],
+                    ..Default::default()
+                }),
+            )
+        };
+        add(1, 1000);
+        let selected = [id.to_string(), own.clone()];
+        confirm_recordings(data, Some(1000), &selected).unwrap();
+        add(2, 2000);
+        assert_eq!(
+            confirm_recordings(data, Some(1000), &selected)
+                .unwrap_err()
+                .code(),
+            tonic::Code::Aborted
+        );
+        confirm_recordings(data, None, &selected).unwrap();
+        ttx_log::tombstone::mark(&data.join(own), "removed").unwrap();
+        assert_eq!(
+            confirm_recordings(data, None, &selected)
+                .unwrap_err()
+                .code(),
+            tonic::Code::Aborted
+        );
     }
 
     #[test]
