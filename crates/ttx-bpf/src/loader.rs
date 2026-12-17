@@ -20,7 +20,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use aya::maps::{Array, HashMap, Map, MapData, MapError, PerCpuArray, RingBuf};
+use aya::maps::{Array, HashMap, Map, MapData, MapError, MapInfo, PerCpuArray, RingBuf};
 use aya::programs::links::{FdLink, PinnedLink};
 use aya::programs::{Program, ProgramError, TracePoint};
 use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
@@ -48,6 +48,8 @@ pub enum LoadError {
     MissingMap(&'static str),
     #[error("map {0} has an unexpected type")]
     WrongMapType(&'static str),
+    #[error("the pin for {0} refers to a map with a different name")]
+    WrongMapName(&'static str),
     #[error("invalid capture level in the kernel: {0}")]
     InvalidLevel(u64),
     #[error("map {0}")]
@@ -513,6 +515,43 @@ const PINNED_MAPS: [&str; 15] = [
     PRIVACY_STOP_MAP,
 ];
 
+/// Verify this build's map layout without mapping rings, consuming records
+/// or clearing probe requests. Use only for a matching object fingerprint.
+pub fn check_pinned_maps(dir: &Path, object: &[u8], dispatch: bool) -> Result<(), LoadError> {
+    let mut elf = aya_obj::Object::parse(object).map_err(|_| LoadError::Live("invalid ELF"))?;
+    let extra = dispatch.then_some(live::EXTRA_MAPS).into_iter().flatten();
+    for name in PINNED_MAPS.into_iter().chain(extra) {
+        checked_map(dir, name, &mut elf)?;
+    }
+    Ok(())
+}
+
+fn checked_map(
+    dir: &Path,
+    name: &'static str,
+    elf: &mut aya_obj::Object,
+) -> Result<MapInfo, LoadError> {
+    let spec = elf.maps.remove(name).ok_or(LoadError::MissingMap(name))?;
+    let info = MapInfo::from_pin(dir.join(name)).map_err(|e| LoadError::Map(name, e))?;
+    if info.name() != name.as_bytes() {
+        return Err(LoadError::WrongMapName(name));
+    }
+
+    // Task tables survive even cold replacement. Only new tables are
+    // sized from the kernel task limits in effect at startup.
+    let dynamic = matches!(name, PRIVATE_TASKS_MAP | DARK_TASKS_MAP | RULE_TASKS_MAP);
+    let kind = info.map_type().map_err(|e| LoadError::Map(name, e))?;
+    if kind as u32 != spec.map_type()
+        || info.key_size() != spec.key_size()
+        || info.value_size() != spec.value_size()
+        || info.map_flags() != spec.map_flags()
+        || (!dynamic && info.max_entries() != spec.max_entries())
+    {
+        return Err(LoadError::WrongMapType(name));
+    }
+    Ok(info)
+}
+
 /// Relocation and map binding only. Staging a replacement must never write
 /// settings, refresh rules, consume rings or attach a second copy of a hook.
 struct Loaded {
@@ -958,35 +997,31 @@ impl Capture {
     /// Takes over the maps of a set pinned by [`attach`](Self::attach). The
     /// programs stay attached through their pinned links; nothing is loaded.
     pub fn open(pins: &Path) -> Result<Capture, LoadError> {
+        Self::open_pins(pins, true)
+    }
+
+    /// A legacy drain can lack newer rings and task maps. Do not open
+    /// build-specific control tables (e.g. the old rule-file layout).
+    pub fn open_for_drain(pins: &Path) -> Result<Capture, LoadError> {
+        Self::open_pins(pins, false)
+    }
+
+    fn open_pins(pins: &Path, takeover: bool) -> Result<Capture, LoadError> {
         let (bytes, byte_map_id, byte_ring_size) = byte_ring(pinned_map(pins, "BYTES")?)?;
-        let meta = pinned_ring(pins, "META")?;
-        let stats = PerCpuArray::try_from(pinned_map(pins, "STATS")?)
-            .map_err(|e| LoadError::Map("STATS", e))?;
+        let meta = typed_pin(pins, "META")?;
+        let stats = typed_pin(pins, "STATS")?;
+        let untracked = if takeover {
+            Some(Untracked(typed_pin(pins, UNTRACKED_MAP)?))
+        } else {
+            Self::pinned_untracked(pins)?
+        };
         Ok(Capture {
-            out_live: if pins.join(LIVE_MAP).exists() {
-                Some(
-                    Array::try_from(pinned_map(pins, LIVE_MAP)?)
-                        .map_err(|e| LoadError::Map(LIVE_MAP, e))?,
-                )
-            } else {
-                None
-            },
+            out_live: added_pin(pins, LIVE_MAP, takeover)?,
             draining_writes: false,
-            settings: pinned_map(pins, SETTINGS_MAP)
-                .ok()
-                .and_then(|map| Array::try_from(map).ok()),
-            privacy_stop: if pins
-                .join(PRIVACY_STOP_MAP)
-                .try_exists()
-                .map_err(|error| LoadError::PinDir(pins.join(PRIVACY_STOP_MAP), error))?
-            {
-                Some(
-                    Array::try_from(pinned_map(pins, PRIVACY_STOP_MAP)?)
-                        .map_err(|error| LoadError::Map(PRIVACY_STOP_MAP, error))?,
-                )
-            } else {
-                None
-            },
+            settings: takeover
+                .then(|| typed_pin(pins, SETTINGS_MAP))
+                .transpose()?,
+            privacy_stop: added_pin(pins, PRIVACY_STOP_MAP, takeover)?,
             links: hooks::Links::new(Some(pins)),
             spliced: Vec::new(),
             detached: false,
@@ -996,44 +1031,38 @@ impl Capture {
             byte_map_id,
             byte_ring_size,
             meta,
-            args: pinned_ring(pins, ARGS_MAP).ok(),
-            out: pinned_ring(pins, OUT_MAP).ok(),
-            dark: pinned_map(pins, DARK_TASKS_MAP)
-                .ok()
-                .and_then(|map| HashMap::try_from(map).ok()),
-            rules: pinned_map(pins, RULE_FILES_MAP)
-                .ok()
-                .and_then(|map| HashMap::try_from(map).ok()),
-            rule_tasks: if pins
-                .join(RULE_TASKS_MAP)
-                .try_exists()
-                .map_err(|error| LoadError::PinDir(pins.join(RULE_TASKS_MAP), error))?
-            {
-                Some(
-                    HashMap::try_from(pinned_map(pins, RULE_TASKS_MAP)?)
-                        .map_err(|error| LoadError::Map(RULE_TASKS_MAP, error))?,
-                )
+            args: added_pin(pins, ARGS_MAP, takeover)?,
+            out: added_pin(pins, OUT_MAP, takeover)?,
+            dark: added_pin(pins, DARK_TASKS_MAP, takeover)?,
+            rules: takeover
+                .then(|| typed_pin(pins, RULE_FILES_MAP))
+                .transpose()?,
+            rule_tasks: added_pin(pins, RULE_TASKS_MAP, takeover)?,
+            stats,
+            untracked,
+            owners: (takeover && link_pin(pins, OWNER_HOOK.0).exists())
+                .then(|| typed_pin(pins, OWNERS_MAP).map(PtyOwners))
+                .transpose()?,
+
+            // Only this daemon holds the pin lock. Discard requests left by a
+            // killed daemon before serving any probe under a reused thread id.
+            probe: if takeover {
+                let mut probe = Probe(typed_pin(pins, PROBE_MAP)?);
+                let stale = probe
+                    .0
+                    .keys()
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| LoadError::Map(PROBE_MAP, e))?;
+                for key in stale {
+                    probe
+                        .0
+                        .remove(&key)
+                        .map_err(|e| LoadError::Map(PROBE_MAP, e))?;
+                }
+                Some(probe)
             } else {
                 None
             },
-            stats,
-            untracked: Capture::pinned_untracked(pins)?,
-            owners: link_pin(pins, OWNER_HOOK.0)
-                .exists()
-                .then(|| pinned_map(pins, OWNERS_MAP).ok())
-                .flatten()
-                .and_then(|m| HashMap::try_from(m).ok())
-                .map(PtyOwners),
-            // Only this daemon holds the pin lock. Discard requests left by a
-            // killed daemon before serving any probe under a reused thread id.
-            probe: pinned_map(pins, PROBE_MAP).ok().and_then(|map| {
-                let mut probe = Probe(HashMap::try_from(map).ok()?);
-                let stale = probe.0.keys().collect::<Result<Vec<_>, _>>().ok()?;
-                for key in stale {
-                    probe.0.remove(&key).ok()?;
-                }
-                Some(probe)
-            }),
         })
     }
 
@@ -1094,11 +1123,14 @@ impl Capture {
 
     /// Whether the core pins are complete enough to drain, including legacy builds.
     pub fn pins_complete(pins: &Path) -> bool {
-        MAPS.iter().all(|m| pins.join(m).exists())
-            && programs().all(|p| {
-                link_pin(pins, p).exists()
-                    || (WRITES.contains(&p) && write_program(pins, p).exists())
-            })
+        MAPS.iter().all(|m| pins.join(m).exists()) && Self::programs_pinned(pins)
+    }
+
+    /// An installed set can still be running with a missing map pin.
+    pub fn programs_pinned(pins: &Path) -> bool {
+        programs().all(|p| {
+            link_pin(pins, p).exists() || (WRITES.contains(&p) && write_program(pins, p).exists())
+        })
     }
 
     /// Pins added after the core set, with optional splice hooks installed in pairs.
@@ -1283,6 +1315,12 @@ impl Capture {
     /// The ring of what recorded commands write; none on a set pinned before there was one.
     pub fn out(&mut self) -> Option<&mut RingBuf<MapData>> {
         self.out.as_mut()
+    }
+
+    /// A legacy drain can predate process mutes. Leave its pending marks for
+    /// the new programs when there is no map to carry them over.
+    pub fn supports_mutes(&self) -> bool {
+        self.dark.is_some()
     }
 
     /// Mark a process dark, as one begun under a dark terminal is: nothing it or what it goes on
@@ -1501,8 +1539,25 @@ fn pinned_map(pins: &Path, name: &'static str) -> Result<Map, LoadError> {
         .map_err(|error| LoadError::Map(name, error))
 }
 
-fn pinned_ring(pins: &Path, name: &'static str) -> Result<RingBuf<MapData>, LoadError> {
-    RingBuf::try_from(pinned_map(pins, name)?).map_err(|e| LoadError::Map(name, e))
+fn typed_pin<T: TryFrom<Map, Error = MapError>>(
+    pins: &Path,
+    name: &'static str,
+) -> Result<T, LoadError> {
+    T::try_from(pinned_map(pins, name)?).map_err(|e| LoadError::Map(name, e))
+}
+
+/// Only absence on a legacy set is optional. Never report a successful
+/// handoff after a failed map open or ring mapping.
+fn added_pin<T: TryFrom<Map, Error = MapError>>(
+    pins: &Path,
+    name: &'static str,
+    required: bool,
+) -> Result<Option<T>, LoadError> {
+    let path = pins.join(name);
+    if !required && !path.try_exists().map_err(|e| LoadError::PinDir(path, e))? {
+        return Ok(None);
+    }
+    typed_pin(pins, name).map(Some)
 }
 
 #[cfg(test)]

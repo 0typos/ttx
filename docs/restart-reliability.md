@@ -196,6 +196,29 @@ and compares every byte. A shared target directory can mask the problem by
 returning the first object twice. Use `just kvm-acceptance restart control
 bench-restart` to check takeover, replacement and concurrent writers.
 
+## Retrying a failed takeover
+
+Deployment preflight checks the names and layouts of the installed maps
+when the program identity matches. With live upgrades it also verifies the
+active program tables. Preflight leaves the queues and typing probes alone.
+At startup the recorder opens the maps and maps the rings before consuming
+the clean-stop marker. It reuses those handles for receipt recovery and
+the first drain. Older captures can lack newer rings and use an earlier
+rule-file layout.
+
+If opening an installed map fails, keep the pins and handoff in place.
+Check the reported map, mount, permissions or address-space limit and
+retry after repair. A newly created map with the same name cannot restore
+the old contents. While the recorder is stopped, buffering remains bounded
+by the kernel rings. A failure after draining starts still requires normal
+crash recovery.
+
+The restart guest tests exchanged argument and output rings, exchanged
+task maps with identical layouts, missing pins and a failed ring mapping
+under a 96 MiB address-space limit. Each repaired restart uses the original
+files. The live-upgrade guest also checks a temporary loss of the selector
+and the exec target table.
+
 ## Deployments that replace hooks
 
 The restart guest exercises two commands with three output destinations.

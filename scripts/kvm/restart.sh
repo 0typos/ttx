@@ -70,6 +70,38 @@ grep -qF during /tmp/stdout || fail 'writer did not run while stopped'
 final=$(capture_plan "$running" ttxd "${options[@]}")
 jq -e '.handoff_pending and .defer == false' <<<"$final" >/dev/null
 deferred "$(capture_plan "$running" "${limited[@]}")"
+
+# Refusing a malformed or unavailable map must leave the same clean
+# handoff for a repair. Check both preflight and the actual recorder.
+pins=/sys/fs/bpf/ttx
+swap_pins() {
+    mv "$pins/$1" "$pins/parked"
+    mv "$pins/$2" "$pins/$1"
+    mv "$pins/parked" "$pins/$2"
+}
+refuse_bad_pin() {
+    local flag
+    for flag in --check-deploy ''; do
+        if ttxd "${options[@]}" ${flag:+"$flag"} >/tmp/error 2>&1; then fail "accepted $1"; fi
+        grep -qF "$1" /tmp/error || { cat /tmp/error; fail "wrong error for $1"; }
+    done
+}
+for name in BYTES OUT; do
+    mv "$pins/$name" "$pins/parked"
+    refuse_bad_pin "$name"
+    mv "$pins/parked" "$pins/$name"
+done
+swap_pins OUT ARGS
+refuse_bad_pin ARGS
+swap_pins OUT ARGS
+swap_pins PRIVATE_TASKS DARK_TASKS
+refuse_bad_pin PRIVATE_TASKS
+swap_pins PRIVATE_TASKS DARK_TASKS
+
+# Valid maps, but too little virtual address space for the double mapping.
+if (ulimit -v 98304; exec ttxd "${options[@]}") >/tmp/error 2>&1; then fail 'mapped with 96 MiB'; fi
+grep -qF 'mmap' /tmp/error || { cat /tmp/error; fail 'wrong mapping failure'; }
+[[ -f $data/clean-stop && -f $data/command-handoff-v1 ]] || fail 'lost pending restart'
 start "${options[@]}"
 said 'taking over pinned programs'
 said 'Resumed output for 2 of 2 active commands.'

@@ -399,12 +399,33 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let mut plan = opts
         .pin_dir
         .as_deref()
-        .map(|dir| deploy::Plan::new(dir, &data_dir, level, opts.live_upgrades));
+        .map(|dir| deploy::Plan::new(dir, &data_dir, level, opts.live_upgrades))
+        .transpose()?;
+    let clean_file = data_dir.join(CLEAN_STOP);
+    let clean = read_counters(&clean_file);
+    let receipt_file = data_dir.join(format!("output-receipts-{boot_id}"));
+    let mut installed = None;
     if let Some(plan) = &mut plan {
         plan.prepare()?;
-        if matches!(plan.action, deploy::Pins::Reuse)
-            || (matches!(plan.action, deploy::Pins::Drain(_)) && keep_pinned_evidence)
-        {
+
+        // Open once under the pin lock, while a failed open can still
+        // be retried with the previous recorder's clean handoff intact.
+        installed = match plan.action {
+            deploy::Pins::Reuse => {
+                let cap = Capture::open(plan.dir).context("open pinned maps")?;
+                cap.configured_level()?;
+                cap.privacy_stopped()?;
+                Some(cap)
+            }
+            deploy::Pins::Drain(_)
+                if keep_pinned_evidence
+                    || (clean.is_none() && had_store && receipt_file.try_exists()?) =>
+            {
+                Some(Capture::open_for_drain(plan.dir).context("open old pinned maps")?)
+            }
+            _ => None,
+        };
+        if installed.is_some() && keep_pinned_evidence {
             if let Some(map) = Capture::pinned_rule_map_id(plan.dir)? {
                 let pins = _pins_lock.as_ref().expect("pin lock acquired");
                 store
@@ -419,8 +440,6 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
 
     // Consumed here and rewritten at a clean stop: a run that died may have
     // taken a release off the ring without its frame reaching the disk.
-    let clean_file = data_dir.join(CLEAN_STOP);
-    let clean = read_counters(&clean_file);
     let heartbeat = data_dir.join("recorder-alive");
     let previous = if clean.is_some() {
         &clean_file
@@ -439,15 +458,10 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         }
         _ => {}
     }
-    let receipt_file = data_dir.join(format!("output-receipts-{boot_id}"));
     let mut recovered_kernel = None;
     if clean.is_none() && had_store {
-        recovered_kernel = end_unclean_run(
-            opts.pin_dir.as_deref(),
-            &receipt_file,
-            &data_dir,
-            &mut store,
-        )?;
+        recovered_kernel =
+            end_unclean_run(installed.as_mut(), &receipt_file, &data_dir, &mut store)?;
     }
     program::set_ttx(opts.indexer.clone().or_else(indexer::default_binary));
     live::set_interactive(opts.interactive_programs);
@@ -467,7 +481,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         &mut store,
         &live,
         &receipt_file,
-        keep_pinned_evidence,
+        installed.filter(|_| keep_pinned_evidence),
         &rule_table,
     )?;
     if !took_over
@@ -983,12 +997,12 @@ fn raise_fd_limit() {
 
 /// Close recordings after a crash. Return the pinned byte map's id and the loss counted against it.
 fn end_unclean_run(
-    pin_dir: Option<&Path>,
+    cap: Option<&mut Capture>,
     receipt_file: &Path,
     data_dir: &Path,
     store: &mut Store,
 ) -> anyhow::Result<Option<(u32, u64)>> {
-    let mut loss = recover_receipts(pin_dir, receipt_file, data_dir)?;
+    let mut loss = recover_receipts(cap, receipt_file, data_dir)?;
     // Written and on record, not acknowledged: the drain passes over them.
     store.replay(&mut loss);
     let map_id = loss.kernel.map(|k| k.0);
@@ -1886,7 +1900,9 @@ fn drain(
         .stat(ttx_bpf_event::STAT_OUT_DROP)
         .context("read output drop counter")?;
     let args_caught_up = read_args(cap, store, &live, totals, bad_version)?;
-    darken_muted(cap, store)?;
+    if cap.supports_mutes() {
+        darken_muted(cap, store)?;
+    }
     let bytes_pending = write_bytes(cap, store, &mut live, totals, bad_version, frontier)?;
     // The byte ring is empty up to the frontier: the events held are
     // before every byte still to come.
@@ -3414,14 +3430,16 @@ const DROP_CHECKPOINT: &str = "drop-checkpoint";
 /// Reconcile the last daemon's receipts before anything drains or unloads
 /// its byte ring.
 fn recover_receipts(
-    pins: Option<&Path>,
+    cap: Option<&mut Capture>,
     path: &Path,
     data_dir: &Path,
 ) -> anyhow::Result<receipts::Loss> {
-    let Some(pins) = pins.filter(|p| path.exists() && Capture::pins_complete(p)) else {
+    let Some(cap) = cap else {
         return Ok(receipts::Loss::default());
     };
-    let mut cap = Capture::open(pins).context("open pinned ring for receipt recovery")?;
+    if !path.try_exists()? {
+        return Ok(receipts::Loss::default());
+    }
     let cursor =
         receipts::Cursor::map(cap.bytes().as_raw_fd()).context("map old byte ring cursor")?;
     let map_id = cap.byte_map_id();
@@ -3459,7 +3477,7 @@ fn capture(
     store: &mut Store,
     live: &SharedLive,
     receipt_file: &Path,
-    keep_pinned_evidence: bool,
+    installed: Option<Capture>,
     rules: &[ttx_bpf::loader::RuleFile],
 ) -> anyhow::Result<(Capture, bool)> {
     let object = ttx_bpf_object::object();
@@ -3474,20 +3492,19 @@ fn capture(
         return Ok((cap, false));
     };
     let id_file = data_dir.join(PINNED_OBJECT_ID);
-    match action {
-        deploy::Pins::KeepMode | deploy::Pins::Upgrade(_) => {
+    match (action, installed) {
+        (deploy::Pins::KeepMode | deploy::Pins::Upgrade(_), _) | (deploy::Pins::Reuse, None) => {
             anyhow::bail!("capture startup was not prepared")
         }
-        deploy::Pins::Reuse => {
+        (deploy::Pins::Reuse, Some(cap)) => {
             eprintln!("ttxd: taking over pinned programs under {}", dir.display());
-            return Ok((Capture::open(dir).context("open pinned maps")?, true));
+            return Ok((cap, true));
         }
-        deploy::Pins::Drain(_) if keep_pinned_evidence => {
+        (deploy::Pins::Drain(_), Some(mut old)) => {
             eprintln!(
                 "ttxd: pinned programs are from another build or another setting; draining and \
                  replacing"
             );
-            let mut old = Capture::open(dir).context("open old pinned maps")?;
             let mut totals = Written::default();
             if store.in_outage() {
                 store

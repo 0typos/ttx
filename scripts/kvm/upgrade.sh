@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Real, different objects. Write continuously through verification, clean
 # shutdown, live switch and rollback. Compare each original stream to its file.
 set -euo pipefail
@@ -23,7 +24,22 @@ program = ["/bin/heldsh"]
 no_output = true
 CONFIG
 echo TTX-HELD-ACROSS-INSTALL >/tmp/private
+
+# A mute for an already-running launcher has to survive the old drain
+# and the switch. Losing its map here would stop all host recording.
+cat /bin/bash >/bin/quiet
+chmod 755 /bin/quiet
+mkfifo /tmp/quiet /tmp/began
+exec 9<>/tmp/quiet 6<>/tmp/began
+(
+    printf '%s\n' "$BASHPID" >"$session/cgroup.procs"
+    exec setsid /bin/quiet -c 'echo ready >&6; read -r _ <&9; setsid cat /tmp/muted; echo done' >/tmp/quiet.out
+) &
+quiet=$!
+IFS= read -r -t 5 ready <&6 && [[ $ready == ready ]] || fail 'launcher not ready'
+echo TTX-MUTED-ACROSS-INSTALL >/tmp/muted
 start "${options[@]}"
+ttx capture mute --program /bin/quiet
 stop
 mkfifo /tmp/continue
 exec 8<>/tmp/continue
@@ -41,6 +57,11 @@ start "${options[@]}" --live-upgrades
 echo go >&8
 wait "$held" || fail 'missed cold replacement interval'
 cmp /tmp/private /tmp/actual-private
+echo go >&9
+wait "$quiet"
+grep -qF TTX-MUTED-ACROSS-INSTALL /tmp/quiet.out || fail 'muted child did not run'
+unsaid 'mark muted process'
+unsaid 'privacy-stop'
 echo 131072 >/proc/sys/kernel/pid_max
 echo 131072 >/proc/sys/kernel/threads-max
 mkfifo /tmp/end
@@ -80,11 +101,21 @@ cold=$(capture_plan "$running" ttxd "${options[@]}")
 jq -e '.defer and .mode_deferred and .replacement == null' <<<"$cold" >/dev/null
 # A late deferral restarts the old daemon with the new file settings.
 stop
+for name in ACTIVE targets-on_exec; do
+    mv "$pins/$name" "$pins/saved"
+    if plan ttxd >/tmp/bad-selector 2>&1; then fail "preflight accepted missing $name"; fi
+    if ttxd "${options[@]}" >/tmp/bad-selector 2>&1; then fail "started without $name"; fi
+    grep -qF 'verify installed capture selector' /tmp/bad-selector || fail "wrong error for $name"
+    [[ -f $data/clean-stop && -f $data/command-handoff-v1 ]] || fail "lost handoff without $name"
+    mv "$pins/saved" "$pins/$name"
+done
 start "${options[@]}"
 said 'keeping the current hooks'
 said 'Resumed output for 64 of 64'
 running=$(ttx store status --json)
 mv "$pins/CMD_OF" "$pins/saved"
+if plan ttxd >/tmp/bad-map 2>&1; then fail 'accepted the missing command map'; fi
+grep -qF CMD_OF /tmp/bad-map || { cat /tmp/bad-map; fail 'wrong command map error'; }
 incomplete=$(plan ttxd-other)
 mv "$pins/saved" "$pins/CMD_OF"
 jq -e '.defer and .replacement != null' <<<"$incomplete" >/dev/null
@@ -115,7 +146,7 @@ for rep in {1..5}; do
     fi
     before=${EPOCHREALTIME/./}
     stop
-    [[ $stopped == 0 ]] || fail "recorder exited $stopped"
+    [[ ${stopped:?guest exit status} == 0 ]] || fail "recorder exited $stopped"
     stopped_at=${EPOCHREALTIME/./}
     guest_ttxd=$next
     ready_interval=0.005 start "${options[@]}"
@@ -139,6 +170,7 @@ done
 ((i < 100)) || fail 'lost exec target did not latch the privacy stop'
 stop
 if grep -raqF TTX-HELD-ACROSS-INSTALL "$data/runs"; then fail 'captured a held descendant'; fi
+if grep -raqF TTX-MUTED-ACROSS-INSTALL "$data/runs"; then fail 'captured a muted descendant'; fi
 gaps=$(gapcheck "${paths[@]}") && fail "$gaps"
 [[ $gaps == *'bytes=0 destinations=64 clean_ends=64' ]] || fail "$gaps"
 for n in {1..64}; do

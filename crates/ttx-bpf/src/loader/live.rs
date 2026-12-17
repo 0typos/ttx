@@ -3,7 +3,7 @@
 //! two complete sets of targets. Entries 1 and 2 hold their object IDs,
 //! entries 3 and 4 fingerprint the corresponding kernel program IDs.
 
-use aya::maps::{MapInfo, ProgramArray};
+use aya::maps::ProgramArray;
 use aya_obj::{EbpfSectionKind, Object, ProgramSection};
 
 use super::*;
@@ -155,21 +155,7 @@ pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<Strin
         bytes.push(0);
     }
     for name in PINNED_MAPS.into_iter().chain(EXTRA_MAPS) {
-        let spec = elf.maps.remove(name).ok_or(LoadError::MissingMap(name))?;
-
-        // Privacy tables survive even a cold replacement. Kernel task
-        // limits size new tables only, and can change after installation.
-        let dynamic = matches!(name, PRIVATE_TASKS_MAP | DARK_TASKS_MAP | RULE_TASKS_MAP);
-        let info = MapInfo::from_pin(dir.join(name)).map_err(|e| LoadError::Map(name, e))?;
-        let kind = info.map_type().map_err(|e| LoadError::Map(name, e))?;
-        if kind as u32 != spec.map_type()
-            || info.key_size() != spec.key_size()
-            || info.value_size() != spec.value_size()
-            || info.map_flags() != spec.map_flags()
-            || (!dynamic && info.max_entries() != spec.max_entries())
-        {
-            return Err(LoadError::WrongMapType(name));
-        }
+        let info = checked_map(dir, name, &mut elf)?;
         bytes.extend(name.as_bytes());
         bytes.extend(info.id().to_le_bytes());
         bytes.extend(info.max_entries().to_le_bytes());
