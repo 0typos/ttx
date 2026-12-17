@@ -28,6 +28,7 @@ use ttx_model::{Assert, Coord, Deriver, Fact};
 
 use crate::client::clean;
 
+mod bindings;
 mod proxy;
 mod session;
 pub(crate) mod stamp;
@@ -1773,13 +1774,7 @@ pub(crate) struct HostReader {
     /// Each segment replayed: path, next frame offset, logical length, and last seen file
     /// identity `(dev, ino, file_len)` so unchanged historical segments skip `logical_len()`.
     read: Vec<HostSegmentState>,
-    /// Kernel tty address to terminal id and monotonic time of binding in this boot.
-    bound: HashMap<u64, (String, u64)>,
-    /// Facts about a tty not yet bound: the daemon writes a terminal frame
-    /// at the terminal's first byte, after the session leader's exec and
-    /// ctty facts, so those wait here for the binding (and are dropped by a
-    /// release first).
-    orphans: HashMap<u64, Vec<(u64, Fact)>>,
+    bindings: bindings::Bindings,
     boot_dir: Option<PathBuf>,
     /// Where the ledgers of removals were read to: a deleted run or observed recording
     /// has no directory to visit, and is forgotten by its ledger line.
@@ -1877,12 +1872,6 @@ impl HostReader {
                 .skip(known)
                 .map(|seg| (seg, 0, 0, None)),
         );
-        let Host {
-            facts: out,
-            boots,
-            released,
-        } = &mut self.host;
-        let (bound, orphans) = (&mut self.bound, &mut self.orphans);
         let mut payload = Vec::new();
         let mut frames = 0;
         for (seg, from, len, stamp) in &mut self.read[resume..] {
@@ -1894,8 +1883,7 @@ impl HostReader {
             // A tty object's address means nothing across a reboot.
             let dir = seg.parent().map(Path::to_path_buf);
             if dir != self.boot_dir {
-                bound.clear();
-                orphans.clear();
+                self.bindings.clear();
                 self.boot_dir = dir;
             }
             let Ok(mut reader) = Reader::open_at(seg, *from) else {
@@ -1914,129 +1902,17 @@ impl HostReader {
 
                 // Host replay uses process events only for terminal attribution.
                 // A legacy binding at zero still sees events with a missing tty.
-                if process_without_tty(&payload) && !bound.contains_key(&0) {
+                if process_without_tty(&payload) && !self.bindings.has_legacy_zero() {
                     continue;
                 }
                 let Ok(frame) = ttx_frame::decode(&payload) else {
                     continue;
                 };
-                let (at, mono) = frame.time.map_or((0, 0), |t| (t.unix_ns, t.mono_ns));
-
-                // The byte and metadata rings can reach disk out of order.
-                // Legacy frames without a kernel timestamp keep file order.
-                let predates = |since: u64| mono != 0 && mono < since;
-                let tty = |t: Option<&v1::TtyRef>| t.map_or(0, |t| t.tty_ptr);
-                let exec = |p: &v1::Process| Fact::Exec {
-                    pid: p.tgid,
-                    ppid: p.ppid,
-                    pgid: p.pgid,
-                    sid: p.sid,
-                    comm: p.comm.clone(),
-                };
-                let (ptr, fact) = match frame.body {
-                    Some(Body::Terminal(t)) => {
-                        if let Ok(id) = <[u8; 16]>::try_from(t.id.as_slice()) {
-                            let ptr = tty(t.tty.as_ref());
-                            let id = Id::from_bytes(id).to_string();
-                            boots.insert(id.clone(), t.boot_id.clone());
-                            touched.insert(id.clone());
-                            if let Some(early) = orphans.remove(&ptr) {
-                                out.entry(id.clone()).or_default().extend(early);
-                            }
-                            released.remove(&id);
-                            bound.insert(ptr, (id, mono));
-                        }
-                        continue;
-                    }
-                    Some(Body::Release(r)) => {
-                        let ptr = tty(r.tty.as_ref());
-                        if bound.get(&ptr).is_some_and(|&(_, since)| predates(since)) {
-                            continue;
-                        }
-                        if let Some((id, _)) = bound.remove(&ptr) {
-                            touched.insert(id.clone());
-                            released.insert(id);
-                        }
-                        orphans.remove(&ptr);
-                        continue;
-                    }
-                    Some(Body::Exec(e)) => match &e.process {
-                        Some(p) => (tty(e.ctty.as_ref()), exec(p)),
-                        None => continue,
-                    },
-                    Some(Body::Ctty(c)) => match &c.process {
-                        Some(p) => (tty(c.tty.as_ref()), exec(p)),
-                        None => continue,
-                    },
-                    Some(Body::Exit(e)) => match &e.process {
-                        Some(p) => (
-                            tty(e.ctty.as_ref()),
-                            Fact::Exit {
-                                pid: p.tgid,
-                                status: e.exit_code,
-                            },
-                        ),
-                        None => continue,
-                    },
-                    // The counted discard summary follows its own earlier
-                    // boundary and must not affect new commands.
-                    Some(Body::Gap(g)) if g.reason == ttx_frame::OUTPUT_DISCARD_REASON => continue,
-                    // Lost process events concern every bound terminal.
-                    Some(Body::Gap(g)) => {
-                        // A crash or storage reset is a physical boundary, even
-                        // when pinned events on either side have older stamps.
-                        let ordered =
-                            g.reason == "process events lost" && g.crash_window.is_empty();
-                        let reset = ordered
-                            || !g.crash_window.is_empty()
-                            || matches!(
-                                g.reason.as_str(),
-                                "storage unavailable"
-                                    | "unclean daemon stop (loss count unknown)"
-                                    | "unclean daemon stop (measured output loss)"
-                            );
-                        bound.retain(|_, (terminal, since)| {
-                            if ordered && predates(*since) {
-                                return true;
-                            }
-                            touched.insert(terminal.clone());
-                            out.entry(terminal.clone())
-                                .or_default()
-                                .push((at, Fact::Gap));
-                            if reset {
-                                released.insert(terminal.clone());
-                            }
-                            !reset
-                        });
-                        if reset {
-                            orphans.clear();
-                        }
-                        continue;
-                    }
-                    Some(Body::Handoff(h)) if h.ret == 0 && h.target_pgrp > 0 => (
-                        tty(h.tty.as_ref()),
-                        Fact::Handoff {
-                            pgrp: h.target_pgrp.unsigned_abs(),
-                        },
-                    ),
-                    _ => continue,
-                };
-                if let Some((terminal, _)) = bound.get(&ptr) {
-                    if !touched.contains(terminal) {
-                        touched.insert(terminal.clone());
-                    }
-                    if let Some(facts) = out.get_mut(terminal) {
-                        facts.push((at, fact));
-                    } else {
-                        out.insert(terminal.clone(), vec![(at, fact)]);
-                    }
-                } else if ptr != 0 {
-                    orphans.entry(ptr).or_default().push((at, fact));
-                }
+                self.bindings.apply(frame, &mut self.host, &mut touched);
             }
         }
         for terminal in &touched {
-            if let Some(facts) = out.get_mut(terminal)
+            if let Some(facts) = self.host.facts.get_mut(terminal)
                 && !facts.is_sorted_by_key(|(t, _)| *t)
             {
                 facts.sort_by_key(|(t, _)| *t);
