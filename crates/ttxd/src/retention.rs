@@ -953,7 +953,12 @@ impl QuietRuns {
         (Some(*stamp) == run_stamp(dir)).then_some(seg.as_slice())
     }
 
-    fn files(&mut self, previous: &Self, dir: &Path, kind: Kind) -> std::io::Result<Vec<PathBuf>> {
+    fn files(
+        &mut self,
+        previous: &Self,
+        dir: &Path,
+        kind: Kind,
+    ) -> std::io::Result<(Vec<PathBuf>, bool)> {
         // Cap both the number of keys and the number of names per key.
         const LIMIT: usize = 65_536;
         let stamp = (kind == Kind::Pipes && self.0.len() < LIMIT)
@@ -964,8 +969,11 @@ impl QuietRuns {
             && *before == stamp
         {
             self.0.insert(dir.to_owned(), (stamp, seg.clone()));
-            return Ok(seg.iter().cloned().collect());
+            return Ok((seg.iter().cloned().collect(), true));
         }
+
+        // A run sealed during the walk may have added a final segment we missed.
+        let closed = kind == Kind::Pipes && dir.join(crate::runs::CLOSED).is_file();
         let names = fs::read_dir(dir)?
             .map(|e| e.map(|e| e.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -974,7 +982,7 @@ impl QuietRuns {
                 p.extension()
                     .is_some_and(|e| e == ttx_log::piped::EXT || e == "expired")
             })
-            && dir.join(crate::runs::CLOSED).is_file()
+            && closed
         {
             let mut segs = names
                 .iter()
@@ -984,7 +992,7 @@ impl QuietRuns {
                 self.0.insert(dir.to_owned(), (stamp, first.cloned()));
             }
         }
-        Ok(names)
+        Ok((names, closed))
     }
 }
 
@@ -1173,35 +1181,27 @@ fn owned_recordings(data: &Path) -> Vec<PathBuf> {
 
 /// Read a recording's current watermark only when an eviction is possible.
 /// Candidates are still grouped by recording and in segment order here.
-fn check_rendered(data: &Path, candidates: &mut [Candidate]) {
+fn check_rendered(data: &Path, candidates: &mut [Candidate], expired_runs: &HashMap<PathBuf, Id>) {
+    // The configured store can live below a symlink. Resolve only that trusted
+    // prefix once, never the text directory controlled by the indexer.
+    let text = fs::canonicalize(data).ok().map(|root| root.join("text"));
     for group in candidates.chunk_by_mut(|a, b| a.dir() == b.dir()) {
         let dir = group[0].dir();
-        // Observed copies of an owned recording have no watermark.
-        let text = dir
-            .strip_prefix(data)
-            .map(|rel| data.join("text").join(rel))
-            .unwrap_or_default();
-        // Written by the sandboxed indexer: only a plain file under plain
-        // directories is believed (a FIFO would block, a link lead off).
-        let rendered = text.join(tombstone::RENDERED);
-        let plain = tombstone::no_links(data, &rendered)
-            && fs::symlink_metadata(&rendered).is_ok_and(|m| m.file_type().is_file());
-        let watermark = plain
-            .then(|| fs::read_to_string(&rendered).ok())
-            .flatten()
-            .map(|w| std::ffi::OsString::from(w.trim()));
+        let watermark = text
+            .as_ref()
+            .and_then(|text| tombstone::rendered(dir, &text.join(dir.strip_prefix(data).ok()?)));
         let covered = |seg: &Path| {
-            watermark
-                .as_ref()
-                .is_some_and(|w| seg.file_name().is_some_and(|n| n <= w.as_os_str()))
+            watermark.is_some_and(|end| ttx_log::segment_id(seg).is_some_and(|id| id <= end))
         };
-        // The indexer logs a run's kept output once the run is sealed, with its last segment.
+
+        // Only sealed runs contribute output candidates. Even if a hard cap has
+        // taken their last raw segment, its earlier siblings cannot vouch for it.
         let output_logged = group[0].kind == Kind::Pipes
-            && dir.join(crate::runs::CLOSED).is_file()
+            && watermark.is_some_and(|id| expired_runs.get(dir).is_none_or(|last| *last <= id))
             && group
                 .iter()
                 .rfind(|c| !c.output)
-                .map_or(watermark.is_some(), |c| covered(&c.seg));
+                .is_none_or(|c| covered(&c.seg));
         for c in group {
             c.rendered = if c.output {
                 output_logged
@@ -1241,6 +1241,7 @@ fn evict(
     let previous = std::mem::take(&mut packed.quiet);
     let mut counts = ttx_log::packs::LiveCounts::default();
     let mut loose = HashSet::new();
+    let mut expired_runs = HashMap::new();
     for dir in dirs {
         if dir.parent() != Some(terminals.as_path())
             && run_owner(&dir).is_none()
@@ -1258,11 +1259,19 @@ fn evict(
             }
         }
         let kind = kind_of(&dir, &terminals, owners);
-        let names = packed.quiet.files(&previous, &dir, kind)?;
+        let (names, closed) = packed.quiet.files(&previous, &dir, kind)?;
+        let mut complete = closed;
         let mut segs: Vec<(PathBuf, fs::Metadata)> = names
             .iter()
             .filter(|p| p.extension().is_some_and(|e| e == "seg"))
-            .filter_map(|p| fs::metadata(p).ok().map(|m| (p.clone(), m)))
+            .filter_map(|p| match fs::metadata(p) {
+                Ok(m) => Some((p.clone(), m)),
+                Err(_) => {
+                    // A missing stat must not turn the preceding raw into the last.
+                    complete = false;
+                    None
+                }
+            })
             .collect();
         segs.sort_by(|a, b| a.0.cmp(&b.0));
         let newest = segs.len().saturating_sub(1);
@@ -1297,16 +1306,25 @@ fn evict(
                 }
             });
 
-            // Logged with its run (`output_logged`), and never before it is finished (`may_go`).
-            for path in names
-                .into_iter()
-                .filter(|p| p.extension().is_some_and(|x| x == ttx_log::piped::EXT))
-            {
+            // Count open output too, but only consider it for expiry once sealed.
+            let before_output = candidates.len();
+            let mut expired_tail = None;
+            for path in names {
+                let ext = path.extension();
+                if ext.is_some_and(|e| e == "expired") {
+                    expired_tail = expired_tail.max(ttx_log::segment_id(&path));
+                }
+                if ext.is_none_or(|x| x != ttx_log::piped::EXT) {
+                    continue;
+                }
                 let Ok(m) = fs::symlink_metadata(&path) else {
                     continue;
                 };
                 if m.is_file() {
                     pass.output += m.len();
+                    if !complete {
+                        continue;
+                    }
                     candidates.push(Candidate {
                         seg: path,
                         mtime: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
@@ -1324,6 +1342,9 @@ fn evict(
             // What the run has in its pack goes together: it ended, and is logged with its run.
             if let Some((bytes, ended_ns)) = visible {
                 pass.output += bytes;
+                if !complete {
+                    continue;
+                }
                 candidates.push(Candidate {
                     seg: dir.clone(),
                     mtime: SystemTime::UNIX_EPOCH + Duration::from_nanos(ended_ns),
@@ -1336,6 +1357,11 @@ fn evict(
                     packed: true,
                     taken: false,
                 });
+            }
+            if candidates.len() > before_output
+                && let Some(last) = expired_tail
+            {
+                expired_runs.insert(dir, last);
             }
         }
     }
@@ -1375,7 +1401,7 @@ fn evict(
     {
         return Ok(pass);
     }
-    check_rendered(data, &mut candidates);
+    check_rendered(data, &mut candidates, &expired_runs);
     candidates.sort_by_key(|c| c.mtime);
     let mut kept = Vec::with_capacity(candidates.len());
     for c in candidates {
@@ -1789,12 +1815,20 @@ mod tests {
         Ok((pass.gone.into_iter().map(|(s, r, _)| (s, r)).collect(), raw))
     }
 
+    fn seg(n: u128) -> String {
+        format!("{}.seg", Id::from_u128(n))
+    }
+
+    fn expired(n: u128) -> String {
+        format!("{}.expired", Id::from_u128(n))
+    }
+
     /// A recording with segments of `len` bytes, oldest first by mtime.
-    fn recording(data: &Path, id: &str, segs: &[&str], len: usize) -> PathBuf {
+    fn recording(data: &Path, id: &str, segs: &[u128], len: usize) -> PathBuf {
         let d = data.join("terminals").join(id);
         fs::create_dir_all(&d).expect("mkdir");
         for (i, s) in segs.iter().enumerate() {
-            let p = d.join(format!("{s}.seg"));
+            let p = d.join(seg(*s));
             fs::write(&p, vec![0u8; len]).expect("write");
             let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + i as u64);
             fs::File::options()
@@ -1807,10 +1841,10 @@ mod tests {
         d
     }
 
-    fn rendered(data: &Path, id: &str, upto: &str) {
+    fn rendered(data: &Path, id: &str, upto: u128) {
         let t = data.join("text").join("terminals").join(id);
         fs::create_dir_all(&t).expect("mkdir");
-        fs::write(t.join(tombstone::RENDERED), format!("{upto}.seg")).expect("watermark");
+        fs::write(t.join(tombstone::RENDERED), seg(upto)).expect("watermark");
     }
 
     #[test]
@@ -1836,20 +1870,29 @@ mod tests {
     }
 
     #[test]
+    fn a_store_below_a_linked_ancestor_can_still_archive_raw() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alias = tmp.path().join("current");
+        std::os::unix::fs::symlink(".", &alias).unwrap();
+        let store = alias.join("store");
+        let dir = recording(&store, "A", &[1, 2, 3], 100);
+        rendered(&store, "A", 1);
+        let (gone, _) = evict_raw(&store, 250, 7, &Mutex::default(), None, None).unwrap();
+        assert_eq!(gone, vec![(dir.join(seg(1)), true)]);
+    }
+
+    #[test]
     fn the_oldest_rendered_go_first_and_never_a_newest_segment() {
         let data = tempfile::tempdir().expect("tempdir");
-        let a = recording(data.path(), "A", &["a1", "a2", "a3"], 100);
-        let b = recording(data.path(), "B", &["b1"], 100);
-        rendered(data.path(), "A", "a2");
-        // 400 held, cap 250: a1 and a2 go (rendered), a3 and b1 are newest.
+        let a = recording(data.path(), "A", &[1, 2, 3], 100);
+        let b = recording(data.path(), "B", &[1], 100);
+        rendered(data.path(), "A", 2);
+        // 400 held, cap 250: A's first two go. The newest in each stay.
         let open = Mutex::default();
         let (gone, _) = evict_raw(data.path(), 250, 7, &open, None, None).expect("evict");
-        assert_eq!(
-            gone,
-            vec![(a.join("a1.seg"), true), (a.join("a2.seg"), true)]
-        );
-        assert!(a.join("a1.expired").exists() && !a.join("a1.seg").exists());
-        assert!(a.join("a3.seg").exists() && b.join("b1.seg").exists());
+        assert_eq!(gone, vec![(a.join(seg(1)), true), (a.join(seg(2)), true)]);
+        assert!(a.join(expired(1)).exists() && !a.join(seg(1)).exists());
+        assert!(a.join(seg(3)).exists() && b.join(seg(1)).exists());
         // Under the cap: nothing more.
         assert!(
             evict_raw(data.path(), 250, 8, &open, None, None)
@@ -1860,9 +1903,115 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_watermark_does_not_make_unlogged_raw_eligible_for_soft_eviction() {
+        for value in ["zzzz".to_owned(), seg(99), seg(0)] {
+            let data = tempfile::tempdir().unwrap();
+            let root = data.path();
+            let dir = recording(root, "A", &[1, 2, 3], 100);
+            fs::write(dir.join(expired(0)), b"evicted").unwrap();
+            let text = root.join("text/terminals/A");
+            fs::create_dir_all(&text).unwrap();
+            fs::write(text.join(tombstone::RENDERED), &value).unwrap();
+
+            // Between the soft and hard limits only logged text can go.
+            let (gone, held) = evict_raw(root, 250, 7, &Mutex::default(), None, None).unwrap();
+            assert!(gone.is_empty(), "watermark {value:?} cost a raw segment");
+            assert_eq!(held, 300);
+        }
+    }
+
+    #[test]
+    fn kept_output_needs_the_final_watermark_even_after_all_raw_expires() {
+        use ttx_log::{packs, piped};
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let dir = root.join("runs/1000").join(Id::from_u128(1).to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let mut records = Vec::new();
+        piped::encode_into(&mut records, 1, 0, piped::Kind::Data, b"kept");
+        piped::encode_into(&mut records, 2, 4, piped::Kind::End, &[]);
+        fs::write(piped::path(&dir, 5, 0), &records).unwrap();
+        let (pack, id) = packs::place(&dir).unwrap();
+        packs::insert(&packs::writer(&pack).unwrap(), &id, 5, 1, 2, &records).unwrap();
+        let mut packed = Packed::default();
+        packed.refresh(root).unwrap();
+        let policy = Policy {
+            raw_cap: 10_000,
+            kind_caps: [1, 0, 0],
+            ..Policy::default()
+        };
+        let mut held = || {
+            let pass = evict(
+                root,
+                &policy,
+                100_000_000_000,
+                &Mutex::default(),
+                None,
+                None,
+                &mut packed,
+            )
+            .unwrap();
+            assert!(pass.pack_failed.is_none(), "{pass:?}");
+            pass.output
+        };
+        let both = 2 * records.len() as u64;
+        logged(root, &dir, 1);
+        fs::write(dir.join(expired(1)), b"retention").unwrap();
+        assert_eq!(held(), both, "the run is open");
+
+        // A hard limit took the last segment before it was rendered.
+        fs::write(dir.join(expired(2)), b"retention").unwrap();
+        fs::write(dir.join(crate::runs::CLOSED), []).unwrap();
+        assert_eq!(held(), both, "only the earlier segment was rendered");
+        logged(root, &dir, 2);
+
+        // Simulate a directory entry whose metadata cannot be read.
+        std::os::unix::fs::symlink("missing", dir.join(seg(3))).unwrap();
+        assert_eq!(held(), both, "the final segment could not be checked");
+        fs::remove_file(dir.join(seg(3))).unwrap();
+        assert_eq!(held(), 0);
+    }
+
+    #[test]
+    fn output_after_raw_expiry_needs_a_real_watermark() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let dir = root.join("runs/1000").join(Id::now().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(crate::runs::CLOSED), []).unwrap();
+        let mut output = [false, true].map(|packed| Candidate {
+            seg: if packed {
+                dir.clone()
+            } else {
+                dir.join("1-1.out")
+            },
+            mtime: SystemTime::UNIX_EPOCH,
+            bytes: 100,
+            rendered: false,
+            newest: false,
+            copy: false,
+            kind: Kind::Pipes,
+            output: true,
+            packed,
+            taken: false,
+        });
+        let text = root.join("text").join(dir.strip_prefix(root).unwrap());
+        fs::create_dir_all(&text).unwrap();
+        let marker = text.join(tombstone::RENDERED);
+        for value in [String::new(), "zzzz".to_owned(), seg(1)] {
+            fs::write(&marker, &value).unwrap();
+            check_rendered(root, &mut output, &HashMap::new());
+            assert!(output.iter().all(|c| !c.rendered), "unwitnessed {value:?}");
+        }
+        fs::write(dir.join(expired(1)), b"retention").unwrap();
+        check_rendered(root, &mut output, &HashMap::new());
+        assert!(output.iter().all(|c| c.rendered));
+    }
+
+    #[test]
     fn unrendered_raw_waits_until_the_hard_limit() {
         let data = tempfile::tempdir().expect("tempdir");
-        let a = recording(data.path(), "A", &["a1", "a2", "a3"], 100);
+        let a = recording(data.path(), "A", &[1, 2, 3], 100);
         let open = Mutex::default();
         // No watermark: 300 held, cap 250, hard 312: nothing goes.
         assert!(
@@ -1876,9 +2025,9 @@ mod tests {
             evict_raw(data.path(), 200, 7, &open, None, None)
                 .expect("evict")
                 .0,
-            vec![(a.join("a1.seg"), false)]
+            vec![(a.join(seg(1)), false)]
         );
-        let why = fs::read_to_string(a.join("a1.expired")).expect("marker");
+        let why = fs::read_to_string(a.join(expired(1))).expect("marker");
         assert!(why.contains("before its text was logged"), "{why}");
     }
 
@@ -1887,26 +2036,26 @@ mod tests {
         let data = tempfile::tempdir().expect("tempdir");
         let closed_id = Id::from_u128(1).to_string();
         let active_id = Id::from_u128(2);
-        let closed = recording(data.path(), &closed_id, &["only"], 100);
-        let active = recording(data.path(), &active_id.to_string(), &["only"], 100);
-        rendered(data.path(), &closed_id, "only");
-        rendered(data.path(), &active_id.to_string(), "only");
+        let closed = recording(data.path(), &closed_id, &[1], 100);
+        let active = recording(data.path(), &active_id.to_string(), &[1], 100);
+        rendered(data.path(), &closed_id, 1);
+        rendered(data.path(), &active_id.to_string(), 1);
         let owned = data
             .path()
             .join("owned/1000")
             .join(Id::from_u128(3).to_string());
         fs::create_dir_all(&owned).expect("owned recording");
-        fs::write(owned.join("only.seg"), [0; 100]).expect("owned segment");
+        fs::write(owned.join(seg(1)), [0; 100]).expect("owned segment");
         let open = Mutex::new(HashSet::from([active_id]));
 
         let (gone, held) = evict_raw(data.path(), 100, 7, &open, None, None).expect("evict");
-        assert_eq!(gone, [(closed.join("only.seg"), true)]);
+        assert_eq!(gone, [(closed.join(seg(1)), true)]);
         assert_eq!(
             held, 200,
             "the remaining protected bytes explain the overage"
         );
-        assert!(active.join("only.seg").exists());
-        assert!(owned.join("only.seg").exists());
+        assert!(active.join(seg(1)).exists());
+        assert!(owned.join(seg(1)).exists());
     }
 
     #[test]
@@ -1924,13 +2073,13 @@ mod tests {
             let data = tempfile::tempdir().expect("tempdir");
             let root = data.path();
             let (older, twin) = (Id::from_u128(1), Id::from_u128(2));
-            let once = recording(root, &older.to_string(), &["only"], 100);
-            rendered(root, &older.to_string(), "only");
+            let once = recording(root, &older.to_string(), &[1], 100);
+            rendered(root, &older.to_string(), 1);
             // Newer than what is held once, and never indexed: it would be the last to go.
-            let copy = recording(root, &twin.to_string(), &["zero", "only"], 50);
+            let copy = recording(root, &twin.to_string(), &[0, 1], 50);
             let spool = root.join("owned/1000").join(Id::from_u128(3).to_string());
             fs::create_dir_all(&spool).expect("owned recording");
-            fs::write(spool.join("only.seg"), [0; 100]).expect("owned segment");
+            fs::write(spool.join(seg(1)), [0; 100]).expect("owned segment");
             fs::write(spool.join(".private-owner"), "boot-1 4242 77\n").expect("binding");
             fs::write(spool.join(tombstone::PRIVATE_CLOSED), closure).expect("closure");
             // The daemon's own record of whose proxy the copy's terminal belonged to.
@@ -1953,18 +2102,18 @@ mod tests {
 
             let (gone, _) = evict_raw(root, 250, 7, &open, None, Some(&owners)).expect("evict");
             let want = if copy_goes {
-                copy.join("zero.seg")
+                copy.join(seg(0))
             } else {
-                once.join("only.seg")
+                once.join(seg(1))
             };
             assert_eq!(
                 gone,
                 [(want, true)],
                 "{closure:?} uid {uid} start {start} live {live}"
             );
-            assert!(spool.join("only.seg").exists());
+            assert!(spool.join(seg(1)).exists());
             if copy_goes {
-                let why = fs::read_to_string(copy.join("zero.expired")).expect("marker");
+                let why = fs::read_to_string(copy.join(expired(0))).expect("marker");
                 assert!(why.contains("saved these bytes too"), "{why}");
             }
         }
@@ -1977,7 +2126,7 @@ mod tests {
         let run = |id: u128, sealed: bool| {
             let dir = root.join("runs/1000").join(Id::from_u128(id).to_string());
             fs::create_dir_all(&dir).expect("run");
-            fs::write(dir.join("only.seg"), [0; 100]).expect("segment");
+            fs::write(dir.join(seg(1)), [0; 100]).expect("segment");
             if sealed {
                 fs::write(dir.join(crate::runs::CLOSED), b"").expect("closed");
             }
@@ -1996,9 +2145,9 @@ mod tests {
         // (unlogged, as the indexer has not been here), and the one still written to stays
         // however far over the store is.
         let (gone, held) = evict_raw(root, 50, 8, &open, None, None).expect("evict");
-        assert_eq!(gone, [(sealed.join("only.seg"), false)]);
+        assert_eq!(gone, [(sealed.join(seg(1)), false)]);
         assert_eq!(held, 100);
-        assert!(sealed.join("only.expired").is_file() && open_run.join("only.seg").is_file());
+        assert!(sealed.join(expired(1)).is_file() && open_run.join(seg(1)).is_file());
         assert_eq!(run_owner(&sealed), Some(1000));
         assert_eq!(run_owner(&root.join("owned/1000/x")), None);
         assert_eq!(run_owner(&root.join("terminals/x")), None);
@@ -2015,7 +2164,7 @@ mod tests {
                 .join(uid.to_string())
                 .join(Id::from_u128(id).to_string());
             fs::create_dir_all(&dir).expect("run");
-            let segment = fs::File::create(dir.join("only.seg")).expect("segment");
+            let segment = fs::File::create(dir.join(seg(1))).expect("segment");
             segment.set_len(RUN_CAP / 3 + 1).expect("length");
             segment
                 .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + id as u64))
@@ -2045,17 +2194,17 @@ mod tests {
             &mut Packed::default(),
         )
         .expect("evict");
-        assert!(oldest.join("only.seg").is_file());
+        assert!(oldest.join(seg(1)).is_file());
         let (gone, held) =
             evict_raw(root, u64::MAX, 7, &Mutex::default(), None, None).expect("evict");
         // Not counted as taken by the raw cap, which the store is nowhere near.
         assert!(gone.is_empty());
         assert_eq!(held, before - (RUN_CAP / 3 + 1));
-        let why = fs::read_to_string(oldest.join("only.expired")).expect("marker");
+        let why = fs::read_to_string(oldest.join(expired(1))).expect("marker");
         assert!(why.contains("a user's cap for runs"), "{why}");
         // Two of that user's are left, which is under the cap; the other user's is untouched.
         for kept in [&newer, &open_run, &other] {
-            assert!(kept.join("only.seg").is_file(), "{}", kept.display());
+            assert!(kept.join(seg(1)).is_file(), "{}", kept.display());
         }
     }
 
@@ -2070,7 +2219,7 @@ mod tests {
         let start = crate::live::start_ticks(pid).expect("test process start");
         for (dir, producer_start) in [(&closed, start + 1), (&active, start)] {
             fs::create_dir_all(dir).expect("recording directory");
-            fs::write(dir.join("only.seg"), [0; 100]).expect("owned segment");
+            fs::write(dir.join(seg(1)), [0; 100]).expect("owned segment");
             fs::write(
                 dir.join(".private-owner"),
                 format!("{} {pid} {producer_start}\n", boot.trim()),
@@ -2092,20 +2241,20 @@ mod tests {
                 .join("text")
                 .join(dir.strip_prefix(root).expect("owned path"));
             fs::create_dir_all(&text).expect("text directory");
-            fs::write(text.join(tombstone::RENDERED), "only.seg").expect("watermark");
+            fs::write(text.join(tombstone::RENDERED), seg(1)).expect("watermark");
         }
         let (gone, held) = evict_raw(root, 170, 8, &open, None, None).expect("evict");
-        assert_eq!(gone, [(closed.join("only.seg"), true)]);
+        assert_eq!(gone, [(closed.join(seg(1)), true)]);
         assert_eq!(held, 100);
-        assert!(closed.join("only.expired").is_file());
-        assert!(active.join("only.seg").is_file());
+        assert!(closed.join(expired(1)).is_file());
+        assert!(active.join(seg(1)).is_file());
     }
 
     /// Segments of `len` bytes in `dir`, last written `at` seconds after the epoch and on.
-    fn segments(dir: &Path, segs: &[&str], len: usize, at: u64) {
+    fn segments(dir: &Path, segs: &[u128], len: usize, at: u64) {
         fs::create_dir_all(dir).expect("mkdir");
         for (i, s) in segs.iter().enumerate() {
-            let f = fs::File::create(dir.join(format!("{s}.seg"))).expect("segment");
+            let f = fs::File::create(dir.join(seg(*s))).expect("segment");
             f.set_len(len as u64).expect("length");
             f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(at + i as u64))
                 .expect("mtime");
@@ -2113,12 +2262,12 @@ mod tests {
     }
 
     /// The indexer's watermark for the recording `dir`, through `upto`.
-    fn logged(data: &Path, dir: &Path, upto: &str) {
+    fn logged(data: &Path, dir: &Path, upto: u128) {
         let t = data
             .join("text")
             .join(dir.strip_prefix(data).expect("in the store"));
         fs::create_dir_all(&t).expect("mkdir");
-        fs::write(t.join(tombstone::RENDERED), format!("{upto}.seg")).expect("watermark");
+        fs::write(t.join(tombstone::RENDERED), seg(upto)).expect("watermark");
     }
 
     /// A closed recording of each kind, its one segment logged, written `at` seconds in.
@@ -2127,8 +2276,8 @@ mod tests {
         let pty = data.join("terminals").join(Id::from_u128(2).to_string());
         let shell = data.join("owned/1000").join(Id::from_u128(3).to_string());
         for (dir, at) in [&run, &pty, &shell].into_iter().zip(at) {
-            segments(dir, &["only"], 100, at);
-            logged(data, dir, "only");
+            segments(dir, &[1], 100, at);
+            logged(data, dir, 1);
         }
         fs::write(run.join(crate::runs::CLOSED), b"").expect("sealed");
         fs::write(shell.join(tombstone::PRIVATE_CLOSED), b"").expect("closed");
@@ -2168,8 +2317,8 @@ mod tests {
         let root = data.path();
         let [_, _, shell] = one_of_each(root, [500, 600, 100]);
         let pty = root.join("terminals").join(Id::from_u128(9).to_string());
-        segments(&pty, &["t1", "t2"], 100, 1_000);
-        logged(root, &pty, "t2");
+        segments(&pty, &[1, 2], 100, 1_000);
+        logged(root, &pty, 2);
         let policy = Policy {
             raw_cap: 10_000,
             kind_caps: [0, 150, 0],
@@ -2190,14 +2339,14 @@ mod tests {
         assert_eq!(
             pass.gone,
             [
-                (first.join("only.seg"), true, Kind::Ptys),
-                (pty.join("t1.seg"), true, Kind::Ptys)
+                (first.join(seg(1)), true, Kind::Ptys),
+                (pty.join(seg(1)), true, Kind::Ptys)
             ]
         );
         assert_eq!(pass.held, [100, 100, 100]);
-        let why = fs::read_to_string(pty.join("t1.expired")).expect("marker");
+        let why = fs::read_to_string(pty.join(expired(1))).expect("marker");
         assert!(why.contains("over the ptys cap of 150 bytes"), "{why}");
-        assert!(shell.join("only.seg").is_file());
+        assert!(shell.join(seg(1)).is_file());
     }
 
     #[test]
@@ -2219,7 +2368,7 @@ mod tests {
                 &mut Packed::default(),
             )
             .expect("evict");
-            let kept = dirs.map(|dir| dir.join("only.seg").is_file());
+            let kept = dirs.map(|dir| dir.join(seg(1)).is_file());
             assert_eq!(kept, left, "cap {cap}: {:?}", pass.gone);
         }
     }
@@ -2230,17 +2379,17 @@ mod tests {
         let root = data.path();
         let live = Id::from_u128(5);
         let open_pty = root.join("terminals").join(live.to_string());
-        segments(&open_pty, &["o1", "o2"], 100, 1_000);
-        logged(root, &open_pty, "o2");
+        segments(&open_pty, &[1, 2], 100, 1_000);
+        logged(root, &open_pty, 2);
         let unlogged = root.join("terminals").join(Id::from_u128(6).to_string());
-        segments(&unlogged, &["u1", "u2"], 100, 2_000);
+        segments(&unlogged, &[1, 2], 100, 2_000);
         // A run still written to, and a shell whose proxy has not closed it.
         let run = root.join("runs/1000").join(Id::from_u128(7).to_string());
-        segments(&run, &["only"], 100, 500);
-        logged(root, &run, "only");
+        segments(&run, &[1], 100, 500);
+        logged(root, &run, 1);
         let shell = root.join("owned/1000").join(Id::from_u128(8).to_string());
-        segments(&shell, &["only"], 100, 500);
-        logged(root, &shell, "only");
+        segments(&shell, &[1], 100, 500);
+        logged(root, &shell, 1);
         let open = Mutex::new(HashSet::from([live]));
         let policy = Policy {
             raw_cap: 10_000,
@@ -2253,13 +2402,13 @@ mod tests {
         // being written.
         let pass =
             evict(root, &policy, 7, &open, None, None, &mut Packed::default()).expect("evict");
-        assert_eq!(pass.gone, [(open_pty.join("o1.seg"), true, Kind::Ptys)]);
+        assert_eq!(pass.gone, [(open_pty.join(seg(1)), true, Kind::Ptys)]);
         for kept in [
-            open_pty.join("o2.seg"),
-            unlogged.join("u1.seg"),
-            unlogged.join("u2.seg"),
-            run.join("only.seg"),
-            shell.join("only.seg"),
+            open_pty.join(seg(2)),
+            unlogged.join(seg(1)),
+            unlogged.join(seg(2)),
+            run.join(seg(1)),
+            shell.join(seg(1)),
         ] {
             assert!(kept.is_file(), "{}", kept.display());
         }
@@ -2274,23 +2423,23 @@ mod tests {
         // An open terminal: its old segment goes, its newest stays however old.
         let live = Id::from_u128(5);
         let open_pty = root.join("terminals").join(live.to_string());
-        segments(&open_pty, &["o1", "o2"], 100, day);
-        logged(root, &open_pty, "o2");
+        segments(&open_pty, &[1, 2], 100, day);
+        logged(root, &open_pty, 2);
         // A long-lived closed one: only what is past the age goes.
         let long = root.join("terminals").join(Id::from_u128(6).to_string());
-        segments(&long, &["l1"], 100, day);
-        segments(&long, &["l2"], 100, now - 60);
-        logged(root, &long, "l2");
+        segments(&long, &[1], 100, day);
+        segments(&long, &[2], 100, now - 60);
+        logged(root, &long, 2);
         // Old, but its text not logged.
         let unlogged = root.join("terminals").join(Id::from_u128(7).to_string());
-        segments(&unlogged, &["u1"], 100, day);
+        segments(&unlogged, &[1], 100, day);
         // A run still written to, and a shell whose proxy has not closed it.
         let run = root.join("runs/1000").join(Id::from_u128(8).to_string());
-        segments(&run, &["only"], 100, day);
-        logged(root, &run, "only");
+        segments(&run, &[1], 100, day);
+        logged(root, &run, 1);
         let shell = root.join("owned/1000").join(Id::from_u128(9).to_string());
-        segments(&shell, &["only"], 100, day);
-        logged(root, &shell, "only");
+        segments(&shell, &[1], 100, day);
+        logged(root, &shell, 1);
         let policy = Policy {
             raw_cap: 10_000,
             kind_max_ages: [day, 30 * day, day],
@@ -2309,18 +2458,18 @@ mod tests {
         )
         .expect("evict");
         assert_eq!((pass.aged, pass.gone.len()), (2, 0));
-        let why = fs::read_to_string(long.join("l1.expired")).expect("marker");
+        let why = fs::read_to_string(long.join(expired(1))).expect("marker");
         assert!(
             why.contains("older than the ptys maximum age of 2592000 seconds"),
             "{why}"
         );
-        assert!(open_pty.join("o1.expired").is_file());
+        assert!(open_pty.join(expired(1)).is_file());
         for kept in [
-            open_pty.join("o2.seg"),
-            long.join("l2.seg"),
-            unlogged.join("u1.seg"),
-            run.join("only.seg"),
-            shell.join("only.seg"),
+            open_pty.join(seg(2)),
+            long.join(seg(2)),
+            unlogged.join(seg(1)),
+            run.join(seg(1)),
+            shell.join(seg(1)),
         ] {
             assert!(kept.is_file(), "{}", kept.display());
         }
@@ -2369,7 +2518,7 @@ mod tests {
         };
         // The oldest is still being written: the finished one after it goes instead.
         let (writing, finished) = (output(1, false, now - 300), output(2, true, now - 200));
-        segments(&run, &["only"], 100, now - 100);
+        segments(&run, &[1], 100, now - 100);
         let policy = Policy {
             raw_cap: 10_000,
             kind_caps: [400, 0, 0],
@@ -2378,7 +2527,7 @@ mod tests {
         };
         // Its text is logged with the run's once that is sealed: until then neither cap nor
         // age takes it.
-        logged(root, &run, "only");
+        logged(root, &run, 1);
         let now_ns = u128::from(now) * 1_000_000_000;
         let pass = evict(
             root,
@@ -2408,7 +2557,7 @@ mod tests {
         .expect("evict");
         assert_eq!(pass.gone, [(finished.clone(), true, Kind::Pipes)]);
         assert_eq!(piped::find(&run, 2, 0), piped::Found::Expired);
-        assert!(writing.is_file() && run.join("only.seg").is_file());
+        assert!(writing.is_file() && run.join(seg(1)).is_file());
         // Not raw: the raw cap neither counts it nor takes it.
         assert_eq!(pass.held, [100, 0, 0]);
         assert!(pass.output > 0);
@@ -2417,11 +2566,11 @@ mod tests {
     #[test]
     fn an_interrupted_eviction_is_finished() {
         let data = tempfile::tempdir().expect("tempdir");
-        let a = recording(data.path(), "A", &["a1", "a2"], 10);
-        fs::write(a.join("a1.expired"), "retention").expect("marker");
+        let a = recording(data.path(), "A", &[1, 2], 10);
+        fs::write(a.join(expired(1)), "retention").expect("marker");
         finish(data.path());
-        assert!(!a.join("a1.seg").exists());
-        assert!(a.join("a2.seg").exists());
+        assert!(!a.join(seg(1)).exists());
+        assert!(a.join(seg(2)).exists());
     }
 
     #[test]
@@ -2761,8 +2910,8 @@ mod tests {
         let root = data.path();
         let run = |n| {
             let dir = root.join("runs/1000").join(Id::from_u128(n).to_string());
-            segments(&dir, &["only"], 100, 95);
-            logged(root, &dir, "only");
+            segments(&dir, &[1], 100, 95);
+            logged(root, &dir, 1);
             fs::write(dir.join(crate::runs::CLOSED), b"").unwrap();
             dir
         };
@@ -2901,7 +3050,7 @@ mod tests {
         );
 
         // The pipes' cap counts it, and takes it once its run is sealed and logged.
-        segments(&new, &["only"], 100, 50);
+        segments(&new, &[1], 100, 50);
         let policy = Policy {
             raw_cap: 10_000,
             kind_caps: [150, 0, 0],
@@ -2912,7 +3061,7 @@ mod tests {
         };
         let pass = evict(&mut packed);
         assert!(pass.gone.is_empty() && pass.output == bytes, "{pass:?}");
-        logged(root, &new, "only");
+        logged(root, &new, 1);
         fs::write(new.join(crate::runs::CLOSED), b"").expect("sealed");
         let pass = evict(&mut packed);
         assert_eq!(pass.gone, [(new.clone(), true, Kind::Pipes)]);
@@ -2924,8 +3073,8 @@ mod tests {
         let (aged, _) = run(3 * 3_600_000);
         let (stuck, _) = run(4 * 3_600_000);
         for dir in [&aged, &stuck] {
-            segments(dir, &["only"], 10, 50);
-            logged(root, dir, "only");
+            segments(dir, &[1], 10, 50);
+            logged(root, dir, 1);
             fs::write(dir.join(crate::runs::CLOSED), b"").expect("sealed");
         }
         packed.refresh(root).expect("count");
@@ -3211,7 +3360,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let root = data.path();
         let run = root.join("runs/1000").join(Id::now().to_string());
-        segments(&run, &["only"], 100, 1);
+        segments(&run, &[1], 100, 1);
         fs::write(run.join(crate::runs::CLOSED), b"").unwrap();
         fs::File::open(&run)
             .unwrap()
@@ -3238,7 +3387,7 @@ mod tests {
         assert_eq!(scan(&mut packed, 10).raw(), 100);
         assert!(packed.quiet.unchanged(&run).is_some());
         assert_eq!(scan(&mut packed, 61).aged, 0);
-        logged(root, &run, "only");
+        logged(root, &run, 1);
         assert_eq!(scan(&mut packed, 62).aged, 1);
         assert!(packed.quiet.unchanged(&run).is_none());
         assert_eq!(scan(&mut packed, 63).raw(), 0);
@@ -3249,7 +3398,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let root = data.path();
         let run = root.join("runs/1000").join(Id::now().to_string());
-        segments(&run, &["only"], 100, 1);
+        segments(&run, &[1], 100, 1);
         let settle = || {
             fs::File::open(&run)
                 .unwrap()
@@ -3297,9 +3446,9 @@ mod tests {
             let run = root
                 .join("runs/1000")
                 .join(Id::from_parts(n, 1).to_string());
-            segments(&run, &["only"], 100, 1);
+            segments(&run, &[1], 100, 1);
             fs::write(run.join(crate::runs::CLOSED), b"").unwrap();
-            logged(root, &run, "only");
+            logged(root, &run, 1);
             fs::File::open(&run)
                 .unwrap()
                 .set_modified(SystemTime::UNIX_EPOCH)

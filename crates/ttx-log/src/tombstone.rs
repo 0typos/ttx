@@ -5,8 +5,9 @@
 //! whether or not the directory is there.
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
+use ttx_id::Id;
 
 pub const TOMBSTONE: &str = "TOMBSTONE";
 
@@ -44,6 +45,10 @@ pub fn expiry(segment: &Path) -> Option<String> {
 /// done by name under the descriptor stays in the directory that was named, whatever
 /// the indexer, which can write `<data>/text/`, swaps in meanwhile.
 pub fn open_unfollowed(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
+    open_read_only(dir, libc::O_DIRECTORY)
+}
+
+fn open_read_only(path: &Path, flags: i32) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
     // struct open_how (linux/openat2.h): no link anywhere on the path.
@@ -54,18 +59,18 @@ pub fn open_unfollowed(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
         resolve: u64,
     }
     let how = OpenHow {
-        flags: (libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_RDONLY) as u64,
+        flags: (flags | libc::O_CLOEXEC | libc::O_RDONLY) as u64,
         mode: 0,
         resolve: libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
     };
-    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
     // SAFETY: openat2 with a NUL-terminated path and an open_how of the
     // stated size; the descriptor is owned below.
     let fd = unsafe {
         libc::syscall(
             libc::SYS_openat2,
             libc::AT_FDCWD,
-            dir.as_ptr(),
+            path.as_ptr(),
             &raw const how,
             size_of::<OpenHow>(),
         )
@@ -75,6 +80,26 @@ pub fn open_unfollowed(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
     };
     // SAFETY: open returned a fresh descriptor.
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// The last archived segment must belong to this recording. Once
+/// retention removes its raw, the synced expiry marker is its witness.
+/// A malformed or unreadable watermark never authorizes eviction.
+pub fn rendered(recording: &Path, text: &Path) -> Option<Id> {
+    let fd = open_read_only(&text.join(RENDERED), libc::O_NONBLOCK | libc::O_NOCTTY).ok()?;
+    let mut file = File::from(fd);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut bytes = [0; 64];
+    let bytes = bytes.get_mut(..usize::try_from(meta.len()).ok()?)?;
+    file.read_exact(bytes).ok()?;
+    let name = std::str::from_utf8(bytes).ok()?.trim();
+    let id = Id::parse_canonical(name.strip_suffix(".seg")?)?;
+    let raw = recording.join(name);
+    let regular = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    (regular(&raw) || regular(&expired_marker(&raw))).then_some(id)
 }
 
 /// Whether no component of `path` below `data` is a symbolic link: the
@@ -150,6 +175,64 @@ pub fn finish(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watermark_names_a_segment_or_its_expiry_in_the_same_recording() {
+        let root = tempfile::tempdir().unwrap();
+        let raw = root.path().join("raw");
+        let text = root.path().join("text");
+        fs::create_dir(&raw).unwrap();
+        fs::create_dir(&text).unwrap();
+        let id = Id::from_u128(0xabcd);
+        let segment = raw.join(format!("{id}.seg"));
+        let marker = text.join(RENDERED);
+        let read = || rendered(&raw, &text);
+        fs::write(&marker, format!("{id}.seg")).unwrap();
+        assert_eq!(read(), None);
+        fs::write(&segment, []).unwrap();
+        assert_eq!(read(), Some(id));
+        for invalid in [
+            id.to_string(),
+            format!("{id}.expired"),
+            format!("{id}.seg/extra"),
+            format!("other/{id}.seg"),
+            format!("{id}.seg{}", " ".repeat(64)),
+            format!("{}.seg", id.to_string().to_uppercase()),
+        ] {
+            fs::write(&marker, invalid).unwrap();
+            assert_eq!(read(), None);
+        }
+        fs::write(&marker, format!("{id}.seg\n")).unwrap();
+        fs::rename(&segment, expired_marker(&segment)).unwrap();
+        assert_eq!(read(), Some(id));
+    }
+
+    #[test]
+    fn a_link_or_pipe_is_never_a_watermark() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let raw = root.path();
+        let text = raw.join("text");
+        fs::create_dir(&text).unwrap();
+        let file = format!("{}.seg", Id::from_u128(1));
+        fs::write(raw.join(&file), []).unwrap();
+        let marker = text.join(RENDERED);
+        fs::write(&marker, &file).unwrap();
+        let alias = raw.join("alias");
+        symlink(&text, &alias).unwrap();
+        assert_eq!(rendered(raw, &alias), None);
+        fs::rename(&marker, raw.join("other")).unwrap();
+        symlink(raw.join("other"), &marker).unwrap();
+        assert_eq!(rendered(raw, &text), None);
+        fs::remove_file(&marker).unwrap();
+        let name = std::ffi::CString::new(marker.as_os_str().as_bytes()).unwrap();
+
+        // SAFETY: mkfifo receives a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(rendered(raw, &text), None);
+    }
 
     #[test]
     fn a_buried_recording_keeps_only_its_tombstone() {

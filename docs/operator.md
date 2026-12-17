@@ -653,6 +653,15 @@ ages take only observed copies a `ttx shell` also saved; the daemon warns
 at start. Retention's order applies to `ttx store prune --kind` too: a
 closed shell's observed copy is pruned with shells.
 
+The indexer records the last archived segment in a file named `rendered`
+under the recording's text directory. Retention accepts the marker only
+when it names a segment in that recording or its saved expiry marker.
+For the pipes cap, a closed run's kept output requires confirmation
+through its final segment, even if that segment has already expired.
+An unreadable or invalid marker leaves the recording subject to the
+unindexed limits above. Check indexer progress and storage health before
+lowering a cap to force space reclamation.
+
 A `ttx shell` is held twice: its own recording and the daemon's observed
 copy of the same terminal. Once the shell has exited and the daemon has its
 final upload, the observed copy is the first raw to expire when the store is
@@ -667,7 +676,10 @@ increasing either target. Larger raw limits retain more asciinema replay.
 Larger text limits retain more searchable history after raw data expires.
 
 The SQLite search index stores each identical rendered text chunk once,
-with a reference for every occurrence. The raw recording segments and
+with a reference for every occurrence. On replay, an intact recording
+reuses the matching prefix of its confirmed text archive. Earlier expiry
+can shift where chunks end, so the archive may retain overlapping lines
+at that boundary. The raw recording segments and
 derived-text archive are uncompressed unless `retention.compress` is set.
 Finished pipe output can also share identical chunks on request.
 
