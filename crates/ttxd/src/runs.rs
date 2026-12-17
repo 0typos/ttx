@@ -1417,13 +1417,14 @@ mod tests {
             let mut live = crate::live::Live::default();
             let line =
                 format!("{pid} ({name}) S 1 7 7 34817 -1 0 0 0 0 0 0 0 0 0 0 0 0 88 {start} 111");
-            live.learn(pid, &line);
+            live.learn(pid, line.as_bytes());
             live
         };
-        for (hidden, current, expected) in [
-            (false, "old", Image::Census(start)),
-            (false, "other", Image::Unknown),
-            (true, "old", Image::Unknown),
+        for (hidden, previous, current, expected) in [
+            (false, "old", "old", Image::Census(start)),
+            (false, "old", "other", Image::Unknown),
+            (true, "old", "old", Image::Unknown),
+            (false, "old\u{fffd}", "old\u{fffd}", Image::Unknown),
         ] {
             let root = tempfile::tempdir().unwrap();
             let new = || {
@@ -1437,7 +1438,7 @@ mod tests {
             if !hidden {
                 runs.commands.shared().members.get_mut(&pid).unwrap().image = Image::Census(start);
             }
-            let live = std::sync::Arc::new(std::sync::Mutex::new(census("old")));
+            let live = std::sync::Arc::new(std::sync::Mutex::new(census(previous)));
             runs.pause(Some((11, 7)), &live).unwrap();
             runs.sync().unwrap();
             drop(runs);

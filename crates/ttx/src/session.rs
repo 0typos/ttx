@@ -388,12 +388,9 @@ fn read_entry(path: &Path) -> Option<Live> {
 fn alive(entry: &Entry, owner: u32) -> bool {
     let pid = entry.proxy_pid.to_string();
     crate::shell::start_ticks(&pid) == Some(entry.proxy_start)
-        && fs::read_to_string(format!("/proc/{pid}/status"))
+        && fs::read(format!("/proc/{pid}/status"))
             .ok()
-            .and_then(|s| {
-                let uid = s.lines().find_map(|l| l.strip_prefix("Uid:"))?;
-                uid.split_whitespace().next()?.parse::<u32>().ok()
-            })
+            .and_then(|s| ttx_api::procfs::real_uid(&s))
             == Some(owner)
 }
 

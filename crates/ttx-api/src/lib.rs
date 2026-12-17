@@ -25,6 +25,7 @@ pub fn rfc3339(unix_ns: u64) -> String {
 }
 
 pub mod caps;
+pub mod procfs;
 
 pub mod v1 {
     tonic::include_proto!("ttx.api.v1");

@@ -497,8 +497,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let untracked = cap.take_untracked();
     // Typing into a terminal needs the kernel's word on which terminal a
     // descriptor is, and the operator's leave.
-    let able = std::fs::read_to_string("/proc/self/status")
-        .is_ok_and(|status| server::holds_admin(&status));
+    let able = std::fs::read("/proc/self/status").is_ok_and(|status| server::holds_admin(&status));
     let probe = cap.take_probe().filter(|_| able);
     // What the server queues for the loop rings its bell, as a stop signal does.
     let bell = bell::Bell::new().context("create the capture loop's bell")?;
@@ -2530,7 +2529,7 @@ fn write_byte(
         // A holder that forked and never exec'd (sshd's child for a login, a multiplexer's
         // server) raised no event: taken from /proc, as those the daemon found running were.
         if !live.knows(h.tgid)
-            && let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", h.tgid))
+            && let Ok(stat) = std::fs::read(format!("/proc/{}/stat", h.tgid))
         {
             live.learn(h.tgid, &stat);
         }

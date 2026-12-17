@@ -56,6 +56,10 @@ fn display_digest(live: &Live, pid: u32, image: Image) -> Option<[u8; 32]> {
         return None;
     }
     let p = live.process(pid)?;
+    // Distinct raw names can share the same lossy display string.
+    if p.comm.contains(char::REPLACEMENT_CHARACTER) {
+        return None;
+    }
     let mut hash = blake3::Hasher::new();
     for field in [p.pid, p.ppid, p.pgid, p.sid] {
         hash.update(&field.to_le_bytes());
@@ -284,8 +288,8 @@ impl Runs {
             // process already occupying this pid cannot inherit the command.
             let mut image = Image::Unknown;
             let same = live.is_some()
-                && match fs::read_to_string(format!("/proc/{tgid}/stat")) {
-                    Ok(stat) => crate::live::start_ticks_in(&stat).is_some_and(|start| {
+                && match fs::read(format!("/proc/{tgid}/stat")) {
+                    Ok(stat) => ttx_api::procfs::start_ticks(&stat).is_some_and(|start| {
                         image = Image::Census(start);
                         Some(start) == member.start_ticks
                     }),

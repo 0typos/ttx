@@ -21,6 +21,7 @@ finisher=$!
 (
     printf '%s\n' "$BASHPID" >"$session/cgroup.procs"
     setsid bash -c '
+        printf "held)\377p" >/proc/self/comm || exit 1
         printf "before\n"
         read -r step <&7
         printf "during TTX%s%s\n" RESTART OUTPUT

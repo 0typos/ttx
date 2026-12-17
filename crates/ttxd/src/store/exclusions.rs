@@ -461,19 +461,7 @@ impl Store {
 /// The pts process `tgid` has as its terminal, from `/proc/<tgid>/stat` (pty slaves are
 /// majors 136 to 143).
 fn pts_of(tgid: u32) -> Option<i32> {
-    let stat = fs::read_to_string(format!("/proc/{tgid}/stat")).ok()?;
-    // After the name, which may hold anything: state, ppid, pgrp, session, tty_nr.
-    let tty: u32 = stat
-        .rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(4)?
-        .parse()
-        .ok()?;
-    let major = (tty >> 8) & 0xfff;
-    let minor = (tty & 0xff) | ((tty >> 12) & 0xfff00);
-    (136..=143)
-        .contains(&major)
-        .then(|| i32::try_from((major - 136) * 256 + minor).ok())
-        .flatten()
+    let stat = fs::read(format!("/proc/{tgid}/stat")).ok()?;
+    let (_, mut fields) = ttx_api::procfs::stat_parts(&stat)?;
+    crate::live::pts_index(fields.nth(4)?.parse().ok()?)
 }

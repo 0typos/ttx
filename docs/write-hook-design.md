@@ -77,8 +77,10 @@ service started then can keep that from happening for its whole life.
   nothing counted. Those states come from a crash between two unpins, or a failed unpin.
 - A crash between the two halves of a splice pair fails `current_pins`, and the next start then
   replaces instead of taking over.
-- Re-attaching a pinned program soon after unpinning its link may fail with `EBUSY` while the
-  kernel frees the old link from a workqueue. This is unverified.
+- Re-attaching a pinned program soon after unpinning its link can fail with `EBUSY`.
+  In a Linux 7.3.8 guest, queuing both level changes before waking the capture loop
+  reproduced the failure in 21 of 22 transitions from `pipes` to `ptys` and back.
+  Running the two requests sequentially missed it in 200 trials.
 - For a taking-over daemon to read `OUT_BUDGET` it must look the map up by id, which needs
   `CAP_SYS_ADMIN`. A daemon without it is documented as supported, and its hooks would then
   never detach.
@@ -120,6 +122,13 @@ is 0.45% of one CPU. B's gain is also only at `ptys`, and lost after any time at
 partial states, re-attach timing and `CAP_SYS_ADMIN` dependency are where the risk is.
 
 ## As built
+
+The loader now also removes idle write links below `pipes`. Both return hooks must be
+attached before the kernel admits new pipe captures. The loader retries a busy attachment
+within one 150 ms budget for the pair. Other errors return immediately. With this change,
+all 90 queued pairs completed in the guest, with a median of 19.5 ms from releasing the
+capture loop to receiving both replies. The guest also keeps a second link busy past the
+deadline to check that the lower level remains in force and a later retry records output.
 
 - **Count exact.** A budget is inserted with `BPF_NOEXIST`, so a second command started in the
   same nanosecond is refused, counted as unfollowed, rather than taking the first one's budget.

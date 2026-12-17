@@ -331,16 +331,12 @@ const CAP_KILL: u32 = 5;
 /// while its socket is open, so a reused pid would need the peer to have
 /// exited and handed its socket on; SO_PEERPIDFD closes that if it matters.
 fn can_kill(pid: i32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| holds_cap_kill(&s))
+    std::fs::read(format!("/proc/{pid}/status")).is_ok_and(|s| holds_cap_kill(&s))
 }
 
 /// Whether a `/proc/<pid>/status` text shows CAP_KILL in the effective set.
-fn holds_cap_kill(status: &str) -> bool {
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("CapEff:"))
-        .and_then(|caps| u64::from_str_radix(caps.trim(), 16).ok())
-        .is_some_and(|caps| caps & (1 << CAP_KILL) != 0)
+fn holds_cap_kill(status: &[u8]) -> bool {
+    ttx_api::procfs::effective_caps(status).is_some_and(|caps| caps & (1 << CAP_KILL) != 0)
 }
 
 /// Whether the peer is the daemon itself. Uid 0 alone is not: a contained
@@ -381,29 +377,24 @@ pub fn peer(s: &UnixStream) -> Option<libc::ucred> {
 
 /// Whether `pid` runs in the foreground group `fg` of the terminal.
 pub fn in_group(pid: u32, fg: i32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+    let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
         return false;
     };
-    // `pid (comm) state ppid pgrp ...`: the comm may hold spaces.
-    let Some(rest) = stat.rfind(')').and_then(|i| stat.get(i + 2..)) else {
-        return false;
-    };
-    rest.split_whitespace()
-        .nth(2)
-        .and_then(|g| g.parse::<i32>().ok())
-        .is_some_and(|g| g == fg && fg > 0)
+    ttx_api::procfs::stat_parts(&stat)
+        .and_then(|(_, mut fields)| fields.nth(2)?.parse::<i32>().ok())
+        .is_some_and(|group| group == fg && fg > 0)
 }
 
 /// What /proc says of `pid`: its parent, its process group, and when it
 /// started, in nanoseconds since boot (CLOCK_BOOTTIME).
 pub fn stat_of(pid: u32) -> Option<(u32, i32, u64)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = stat.get(stat.rfind(')')? + 2..)?;
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    // After the comm: state(0) ppid(1) pgrp(2) ... starttime(19).
-    let ppid = f.get(1)?.parse().ok()?;
-    let pgrp = f.get(2)?.parse().ok()?;
-    let ticks: u64 = f.get(19)?.parse().ok()?;
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let (_, mut fields) = ttx_api::procfs::stat_parts(&stat)?;
+
+    // After the name, parent and process group are fields 1 and 2.
+    let ppid = fields.nth(1)?.parse().ok()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    let ticks: u64 = fields.nth(16)?.parse().ok()?;
     // SAFETY: sysconf has no preconditions.
     let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
     Some((ppid, pgrp, ticks.checked_mul(1_000_000_000)? / hz.max(1)))
@@ -480,13 +471,14 @@ mod tests {
 
     #[test]
     fn only_an_effective_cap_kill_counts() {
-        let status =
-            |eff: &str| format!("Uid:\t0\t0\t0\t0\nCapPrm:\t000001ffffffffff\nCapEff:\t{eff}\n");
+        let status = |eff: &str| {
+            format!("Uid:\t0\t0\t0\t0\nCapPrm:\t000001ffffffffff\nCapEff:\t{eff}\n").into_bytes()
+        };
         assert!(holds_cap_kill(&status("000001ffffffffff")));
         assert!(holds_cap_kill(&status("0000000000000020")));
         assert!(!holds_cap_kill(&status("0000000000000000")));
         assert!(!holds_cap_kill(&status("00000000000000df")));
-        assert!(!holds_cap_kill("Uid:\t0\n"));
+        assert!(!holds_cap_kill(b"Uid:\t0\n"));
     }
 
     fn watch_control(test: &str) -> Control {

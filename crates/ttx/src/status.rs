@@ -180,28 +180,19 @@ pub(crate) fn here(terminals: Vec<Terminal>, tty: Option<i32>) -> Option<Termina
 /// the topmost of the `sudo` processes above this one holds the person's.
 pub(crate) fn controlling_pts(proc: &Path) -> Option<i32> {
     let (_, mut ppid, mut tty) = stat(&proc.join("self/stat"))?;
-    while let Some((comm, parent, parent_tty)) = stat(&proc.join(ppid.to_string()).join("stat"))
-        && comm == "sudo"
-    {
+    while let Some((true, parent, parent_tty)) = stat(&proc.join(ppid.to_string()).join("stat")) {
         (ppid, tty) = (parent, parent_tty);
     }
     pts_index(tty)
 }
 
-/// A `stat` file's command name, parent pid and controlling terminal.
-fn stat(path: &Path) -> Option<(String, u32, u32)> {
-    let stat = std::fs::read_to_string(path).ok()?;
-    let comm = stat.get(stat.find('(')? + 1..stat.rfind(')')?)?.to_owned();
-    // After the name: state, ppid, pgrp, session, tty_nr.
-    let fields: Vec<&str> = stat
-        .get(stat.rfind(')')? + 2..)?
-        .split_whitespace()
-        .collect();
-    Some((
-        comm,
-        fields.get(1)?.parse().ok()?,
-        fields.get(4)?.parse().ok()?,
-    ))
+/// Whether this is sudo, its parent PID and its controlling terminal.
+fn stat(path: &Path) -> Option<(bool, u32, u32)> {
+    let stat = std::fs::read(path).ok()?;
+    let (name, mut fields) = ttx_api::procfs::stat_parts(&stat)?;
+    let parent = fields.nth(1)?.parse().ok()?;
+    let tty = fields.nth(2)?.parse().ok()?;
+    Some((name == b"sudo", parent, tty))
 }
 
 /// A device number's pts index: pty slaves are major 136, with a 20-bit minor.

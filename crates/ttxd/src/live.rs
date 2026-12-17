@@ -267,7 +267,7 @@ impl Live {
             };
             let proc_entry = format!("/proc/self/fd/{}", dir.as_raw_fd());
             let proc_entry = Path::new(&proc_entry);
-            let Ok(stat) = fs::read_to_string(proc_entry.join("stat")) else {
+            let Ok(stat) = fs::read(proc_entry.join("stat")) else {
                 continue;
             };
             if let Some(mut p) = parse_stat(pid, &stat) {
@@ -896,7 +896,7 @@ impl Live {
 
     /// Take `pid` from its `/proc/<pid>/stat` line, as the census does, where the model has
     /// not seen it: what holds a terminal is asked of it ([`Live::held_by`]).
-    pub fn learn(&mut self, pid: u32, stat: &str) {
+    pub fn learn(&mut self, pid: u32, stat: &[u8]) {
         if let Some(process) = parse_stat(pid, stat) {
             self.processes.entry(pid).or_insert(process);
         }
@@ -961,7 +961,12 @@ impl Live {
         let p = self.processes.get(&pid)?;
         let dir = fs::File::open(format!("/proc/{pid}")).ok()?;
         let root = format!("/proc/self/fd/{}", dir.as_raw_fd());
-        let stat = fs::read_to_string(format!("{root}/stat")).ok()?;
+        // A replacement character in a display name cannot distinguish
+        // literal text from a different byte sequence decoded lossily.
+        if p.comm.contains(char::REPLACEMENT_CHARACTER) {
+            return None;
+        }
+        let stat = fs::read(format!("{root}/stat")).ok()?;
         let current = parse_stat(pid, &stat)?;
         (current.sid == pid
             && current.tty_index == p.tty_index
@@ -1174,7 +1179,7 @@ fn to_api(p: &Process) -> api::Process {
 /// Whether `pid` runs in the foreground process group of its controlling
 /// terminal.
 pub fn in_foreground(pid: u32) -> bool {
-    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+    let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
         return false;
     };
     parse_stat(pid, &stat).is_some_and(|p| p.tpgid != 0 && p.tpgid == p.pgid)
@@ -1188,14 +1193,14 @@ pub fn start_ticks(pid: u32) -> Option<u64> {
 
 /// Read the process lifetime from a proc status path.
 pub(crate) fn read_start_ticks(path: &Path) -> Option<u64> {
-    start_ticks_in(&fs::read_to_string(path).ok()?)
+    ttx_api::procfs::start_ticks(&fs::read(path).ok()?)
 }
 
 /// Prove that a same-boot process lifetime has ended. An unreadable or
 /// malformed entry leaves the lifetime unknown.
 pub(crate) fn lifetime_ended(pid: u32, start: u64) -> io::Result<bool> {
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => start_ticks_in(&stat)
+    match fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => ttx_api::procfs::start_ticks(&stat)
             .map(|actual| actual != start)
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "missing process start time")
@@ -1205,12 +1210,6 @@ pub(crate) fn lifetime_ended(pid: u32, start: u64) -> io::Result<bool> {
     }
 }
 
-/// Extract the start time following the parenthesized process name.
-pub(crate) fn start_ticks_in(stat: &str) -> Option<u64> {
-    let rest = stat.get(stat.rfind(')')? + 2..)?;
-    rest.split_whitespace().nth(19)?.parse().ok()
-}
-
 /// The real uid of `pid`.
 pub fn uid_of(pid: u32) -> Option<u32> {
     read_uid(Path::new(&format!("/proc/{pid}/status")))
@@ -1218,25 +1217,25 @@ pub fn uid_of(pid: u32) -> Option<u32> {
 
 /// Read real UID evidence from a proc status file.
 pub(crate) fn read_uid(path: &Path) -> Option<u32> {
-    let status = fs::read_to_string(path).ok()?;
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
+    ttx_api::procfs::real_uid(&fs::read(path).ok()?)
+}
+
+/// A pts device number encodes the minor across two fields.
+pub(crate) fn pts_index(tty_nr: u32) -> Option<i32> {
+    let major = (tty_nr >> 8) & 0xfff;
+    if !(136..=143).contains(&major) {
+        return None;
+    }
+    let minor = (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00);
+    i32::try_from((major - 136) * 256 + minor).ok()
 }
 
 /// `/proc/<pid>/stat`: `pid (comm) state ppid pgrp session tty_nr ...`.
 /// The comm may contain spaces and parentheses, so split after the last
 /// `)`. `tty_nr` encodes major and minor; devpts is major 136..143 and the
 /// index is the minor spread across those majors.
-fn parse_stat(pid: u32, stat: &str) -> Option<Process> {
-    let open = stat.find('(')?;
-    let close = stat.rfind(')')?;
-    let comm = stat.get(open + 1..close)?;
-    let mut fields = stat.get(close + 2..)?.split_whitespace();
+fn parse_stat(pid: u32, stat: &[u8]) -> Option<Process> {
+    let (comm, mut fields) = ttx_api::procfs::stat_parts(stat)?;
 
     // rest[0] = state, [1] = ppid, [2] = pgrp, [3] = session, [4] = tty_nr,
     // [5] = tpgid (-1 without a tty)
@@ -1249,13 +1248,7 @@ fn parse_stat(pid: u32, stat: &str) -> Option<Process> {
         .and_then(|g| g.parse::<i64>().ok())
         .and_then(|g| u32::try_from(g).ok())
         .unwrap_or(0);
-    let major = (tty_nr >> 8) & 0xfff;
-    let minor = (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00);
-    let tty_index = if (136..=143).contains(&major) {
-        i32::try_from((major - 136) * 256 + minor).unwrap_or(-1)
-    } else {
-        -1
-    };
+    let tty_index = pts_index(tty_nr).unwrap_or(-1);
     Some(Process {
         // Start time is field 22, thirteen fields after tpgid to skip.
         image: fields
@@ -1266,7 +1259,7 @@ fn parse_stat(pid: u32, stat: &str) -> Option<Process> {
         ppid,
         pgid,
         sid,
-        comm: comm.to_owned(),
+        comm: String::from_utf8_lossy(comm).into_owned(),
         uid: None,
         tty_ptr: 0,
         tty_index,
@@ -1306,7 +1299,7 @@ pub fn not_for_a_shell(
         .flatten()
         .filter_map(|entry| {
             let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
-            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            let stat = std::fs::read(entry.path().join("stat")).ok()?;
             Some((pid, parse_stat(pid, &stat)?))
         })
         .collect();
@@ -1334,9 +1327,16 @@ pub fn not_for_a_shell(
     {
         return Some("a ttx shell is involved with that terminal: send to the shell itself".into());
     }
-    let Some(foreground) = all.values().find(|p| here(p)).map(|p| p.tpgid) else {
+    let mut groups = all.values().filter(|p| here(p)).map(|p| p.tpgid);
+    let Some(foreground) = groups.next() else {
         return Some("no process has that terminal: nothing would read the keys".into());
     };
+
+    // A handoff during the scan or two devpts instances can produce
+    // conflicting readings. Never pick a recipient by hash table order.
+    if foreground == 0 || groups.any(|group| group != foreground) {
+        return Some("cannot confirm which program would receive the keys".into());
+    }
     let mut front = all
         .values()
         .filter(|p| here(p) && p.pgid == foreground)
@@ -1347,7 +1347,11 @@ pub fn not_for_a_shell(
         );
     }
     front.find(|p| !SHELLS.contains(&p.comm.as_str())).map(|p| {
-        let name: String = p.comm.chars().filter(char::is_ascii_graphic).collect();
+        let name = if !p.comm.is_empty() && p.comm.bytes().all(|b| b.is_ascii_graphic()) {
+            p.comm.clone()
+        } else {
+            format!("PID {}", p.pid)
+        };
         format!(
             "the terminal's foreground is {name}, not a shell: the keys would go to that program, or wherever it sends them"
         )
@@ -1602,22 +1606,76 @@ mod tests {
     }
 
     #[test]
+    fn shell_input_requires_one_positive_foreground_group() {
+        let bash = (100, "bash", 1, 100, 7, 100);
+        let check = |list: &[(u32, &str, u32, u32, i32, u32)]| {
+            super::not_for_a_shell(procs(list).path(), 7, &|_| false)
+        };
+        assert_eq!(check(&[bash, (200, "sleep", 100, 200, 7, 100)]), None);
+        assert!(check(&[bash, (200, "fish", 1, 200, 7, 200)]).is_some());
+        assert!(check(&[(100, "bash", 1, 0, 7, 0)]).is_some());
+        assert!(check(&[bash, (200, "sleep", 100, 200, 7, 0)]).is_some());
+    }
+
+    #[test]
+    fn invalid_comm_cannot_hide_a_foreground_helper_from_a_shell_check() {
+        let root = procs(&[(100, "bash", 1, 100, 7, 100)]);
+        assert_eq!(not_for_a_shell(root.path(), 7, &|_| false), None);
+        let helper = root.path().join("101");
+        fs::create_dir(&helper).unwrap();
+        fs::write(
+            helper.join("stat"),
+            b"101 (bash\xff) S 100 100 100 34823 100\n",
+        )
+        .unwrap();
+        let reason = not_for_a_shell(root.path(), 7, &|_| false).unwrap();
+        assert!(reason.contains("PID 101"));
+        assert!(!reason.contains("bash"));
+    }
+
+    #[test]
+    fn invalid_comm_preserves_census_membership_and_lifetime() {
+        let root = tempfile::tempdir().unwrap();
+        let process = root.path().join("91");
+        fs::create_dir(&process).unwrap();
+        fs::write(
+            process.join("stat"),
+            b"91 (a)\n\xff) S 1 91 91 34817 91 0 0 0 0 0 0 0 0 0 0 0 0 88 99 111\n",
+        )
+        .unwrap();
+        fs::write(
+            process.join("status"),
+            b"Name:\ta)\xff\nUid:\t1001\t1002\t1002\t1002\n",
+        )
+        .unwrap();
+        let mut live = Live::default();
+        live.census(root.path());
+        let p = &live.processes[&91];
+        assert_eq!(
+            (p.uid, p.tty_index, p.pgid, p.tpgid),
+            (Some(1001), 1, 91, 91)
+        );
+        assert_eq!(p.image, Image::Census(99));
+        assert_eq!(read_start_ticks(&process.join("stat")), Some(99));
+    }
+
+    #[test]
     fn stat_line_parses_a_comm_with_spaces_and_a_pts() {
         // tty_nr 34817 = major 136, minor 1 -> pts1
-        let p = parse_stat(7, "7 (my prog (x)) S 1 7 7 34817 0 0").expect("parse");
+        let p = parse_stat(7, b"7 (my prog (x)) S 1 7 7 34817 0 0").expect("parse");
         assert_eq!(p.comm, "my prog (x)");
         assert_eq!((p.ppid, p.pgid, p.sid, p.tty_index), (1, 7, 7, 1));
         // tty_nr 0: no controlling terminal
-        let q = parse_stat(8, "8 (d) S 1 8 8 0 0").expect("parse");
+        let q = parse_stat(8, b"8 (d) S 1 8 8 0 0").expect("parse");
         assert_eq!(q.tty_index, -1);
     }
 
     #[test]
     fn a_census_lifetime_must_match_the_saved_start_even_after_taking_a_tty() {
-        let stat = "7 (my ) name\n(x)) S 1 7 7 34817 -1 0 0 0 0 0 0 0 0 0 0 0 0 88 99 111";
+        let stat = b"7 (my ) name\n(x)) S 1 7 7 34817 -1 0 0 0 0 0 0 0 0 0 0 0 0 88 99 111";
         let mut live = Live::default();
         live.learn(7, stat);
-        assert_eq!(start_ticks_in(stat), Some(99));
+        assert_eq!(ttx_api::procfs::start_ticks(stat), Some(99));
         assert_eq!(live.processes[&7].comm, "my ) name\n(x)");
         assert_eq!(live.processes[&7].tpgid, 0);
         assert!(live.matches_image(7, Image::Census(99)));
@@ -1625,10 +1683,10 @@ mod tests {
         assert!(!live.matches_image(7, Image::Exec(99)));
         live.meta(&meta(ttx_bpf_event::KIND_CTTY, 7, 1, 7, 7, 1, 0));
         assert!(live.matches_image(7, Image::Census(99)));
-        live.learn(8, "8 (short) R 1 8 8 0");
+        live.learn(8, b"8 (short) R 1 8 8 0");
         assert!(!live.matches_image(8, Image::Unknown));
         assert!(!live.matches_image(8, Image::Census(0)));
-        assert!(parse_stat(9, "9 (bad) S 1 xx 9 0").is_none());
+        assert!(parse_stat(9, b"9 (bad) S 1 xx 9 0").is_none());
     }
 
     #[test]
@@ -1764,8 +1822,8 @@ mod tests {
     #[test]
     fn an_unresolved_pinned_pause_cannot_expose_a_census_session_by_index() {
         let mut live = Live::default();
-        live.learn(10, "10 (sh) S 1 10 10 34819 10");
-        live.learn(20, "20 (sh) S 1 20 20 34820 20");
+        live.learn(10, b"10 (sh) S 1 10 10 34819 10");
+        live.learn(20, b"20 (sh) S 1 20 20 34820 20");
         live.untracked.insert(40);
         let list = |l: &Live| l.list(&Sockets::default(), 0);
         assert!(list(&live).is_empty());
@@ -1778,7 +1836,7 @@ mod tests {
         // Even another object with the same pts number must not pick up
         // the hidden shell. An exact session match still works.
         live.meta(&meta(KIND_EXEC, 30, 1, 30, 30, 50, 3));
-        live.learn(31, "31 (job) S 30 31 30 34819 31");
+        live.learn(31, b"31 (job) S 30 31 30 34819 31");
         let rows = list(&live);
         assert_eq!(rows.len(), 3);
         assert_eq!(
@@ -1890,7 +1948,7 @@ mod tests {
         for pid in [5, 8] {
             let stat = format!("{pid} (fish) S 1 {pid} {pid} 34819 {pid}");
             live.processes
-                .insert(pid, parse_stat(pid, &stat).expect("stat"));
+                .insert(pid, parse_stat(pid, stat.as_bytes()).expect("stat"));
         }
         live.bytes(&bytes(0xa, 3, PTY_TYPE_SLAVE, 5), 1, None);
         let rows = live.list(&Sockets::default(), 0);
@@ -2000,7 +2058,7 @@ mod tests {
         assert_eq!(relayed_by(&live.list(&s, 0), 16), (11, "socket".into()));
 
         // A census-only session can also occupy a separate display row.
-        live.learn(900, "900 (sh) S 1 900 900 34827 900");
+        live.learn(900, b"900 (sh) S 1 900 900 34827 900");
         let rows = live.list(&s, 0);
         assert_eq!(rows.iter().filter(|r| r.index == 11).count(), 2);
         assert_eq!(relayed_by(&rows, 16), (-1, String::new()));
@@ -2018,7 +2076,7 @@ mod tests {
     #[test]
     fn a_hidden_census_display_cannot_be_named_as_a_relay() {
         let mut live = Live::default();
-        live.learn(900, "900 (sh) S 1 900 900 34827 900");
+        live.learn(900, b"900 (sh) S 1 900 900 34827 900");
         live.bytes(&bytes(41, 16, PTY_TYPE_MASTER, 900), 1, None);
         let sockets = Sockets::default();
         assert_eq!(relayed_by(&live.list(&sockets, 0), 16), (11, "ctty".into()));
@@ -2155,9 +2213,9 @@ mod tests {
 
     #[test]
     fn the_census_foreground_stands_in_until_a_handoff() {
-        let p = parse_stat(9, "9 (vim) S 5 9 5 34819 9 0").expect("parse");
+        let p = parse_stat(9, b"9 (vim) S 5 9 5 34819 9 0").expect("parse");
         assert_eq!(p.tpgid, 9);
-        let none = parse_stat(8, "8 (d) S 1 8 8 0 -1 0").expect("parse");
+        let none = parse_stat(8, b"8 (d) S 1 8 8 0 -1 0").expect("parse");
         assert_eq!(none.tpgid, 0);
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2260,7 +2318,7 @@ mod tests {
         live.bytes(&bytes(0xa, 3, PTY_TYPE_MASTER, 700), 1, None);
         assert!(!live.knows(700));
         assert_eq!(live.held_by(0xa), None);
-        live.learn(700, "700 (sshd-session) S 600 600 600 0 -1");
+        live.learn(700, b"700 (sshd-session) S 600 600 600 0 -1");
         let held = live.held_by(0xa).expect("held");
         assert_eq!(
             (held.by.join(" < "), held.whole),
@@ -2269,7 +2327,7 @@ mod tests {
         assert!(interactive(&held));
         // script, known from /proc alone as on pts3 (34819), writes pts16's master.
         live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 800), 1, None);
-        live.learn(800, "800 (script) S 750 800 750 34819 800");
+        live.learn(800, b"800 (script) S 750 800 750 34819 800");
         let held = live.held_by(0xb).expect("held");
         assert_eq!(
             (held.by.join(" < "), held.whole),
@@ -2314,7 +2372,7 @@ mod tests {
     #[test]
     fn a_census_match_by_index_is_not_an_observed_leader() {
         let mut live = Live::default();
-        live.learn(101, "101 (bash) S 1 101 101 34819 101");
+        live.learn(101, b"101 (bash) S 1 101 101 34819 101");
         live.meta(&meta(KIND_EXEC, 202, 1, 200, 200, 0xba, 3));
         assert_eq!(live.session_leader(0xba), None);
         live.meta(&meta(KIND_EXEC, 200, 1, 200, 200, 0xba, 3));
@@ -2422,7 +2480,7 @@ mod tests {
         assert!(!live.socket_relayed(0xc, &s, &|_| false));
 
         // A census-only pts number does not prove the emulator owns it.
-        live.learn(900, "900 (sh) S 1 900 900 34827 900");
+        live.learn(900, b"900 (sh) S 1 900 900 34827 900");
         s.add(900, 1);
         assert!(live.socket_relayed(0xc, &s, &|_| false));
     }

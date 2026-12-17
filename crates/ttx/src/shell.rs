@@ -2046,12 +2046,7 @@ pub(crate) fn own_start_ticks() -> u64 {
 
 /// A process's start in clock ticks since boot: with its pid, which process it is.
 pub(crate) fn start_ticks(pid: &str) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.get(stat.rfind(')')? + 2..)?
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    ttx_api::procfs::start_ticks(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
 }
 
 pub(crate) fn openpty(

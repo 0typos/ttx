@@ -331,17 +331,15 @@ pub(crate) fn start_ticks(pid: i64) -> Option<u64> {
 }
 
 fn proc_stat(pid: i64) -> Option<Stat> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let f: Vec<&str> = stat
-        .get(stat.rfind(')')? + 2..)?
-        .split_whitespace()
-        .collect();
-    // After the comm: state(0) ppid(1) pgrp(2) session(3) tty_nr(4) ... starttime(19).
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let (_, mut fields) = ttx_api::procfs::stat_parts(&stat)?;
+
+    // After the name, parent, session, tty_nr and start are fields 1, 3, 4 and 19.
     Some(Stat {
-        ppid: f.get(1)?.parse().ok()?,
-        session: f.get(3)?.parse().ok()?,
-        ctty: decode_tty_nr(u64::try_from(f.get(4)?.parse::<i64>().ok()?).ok()?),
-        start: f.get(19)?.parse().ok()?,
+        ppid: fields.nth(1)?.parse().ok()?,
+        session: fields.nth(1)?.parse().ok()?,
+        ctty: decode_tty_nr(fields.next()?.parse::<u32>().ok()?.into()),
+        start: fields.nth(14)?.parse().ok()?,
     })
 }
 
@@ -474,11 +472,7 @@ fn exe_identity(pid: i32) -> Option<(u64, u64)> {
 
 /// Whether a debugger is attached to `pid`: what it sends may be the debugger's.
 fn traced(pid: i32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/status")).map_or(true, |s| {
-        s.lines()
-            .find_map(|l| l.strip_prefix("TracerPid:"))
-            .is_none_or(|t| t.trim() != "0")
-    })
+    !std::fs::read(format!("/proc/{pid}/status")).is_ok_and(|s| ttx_api::procfs::untraced(&s))
 }
 
 /// A terminal device as (major, minor), from `/proc/<pid>/stat`'s `tty_nr` (the kernel's
@@ -507,11 +501,8 @@ fn tty_device(fd: RawFd) -> Option<(u32, u32)> {
 /// Whether `pid` holds CAP_SYS_ADMIN in effect, as `ttx send`'s sender must.
 fn holds_admin(pid: i32) -> bool {
     const CAP_SYS_ADMIN: u32 = 21;
-    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix("CapEff:"))
-            .and_then(|caps| u64::from_str_radix(caps.trim(), 16).ok())
+    std::fs::read(format!("/proc/{pid}/status")).is_ok_and(|status| {
+        ttx_api::procfs::effective_caps(&status)
             .is_some_and(|caps| (caps >> CAP_SYS_ADMIN) & 1 == 1)
     })
 }

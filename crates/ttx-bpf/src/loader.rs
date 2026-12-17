@@ -18,10 +18,11 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use aya::maps::{Array, HashMap, Map, MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::links::{FdLink, PinnedLink};
-use aya::programs::{FEntry, FExit, Program, TracePoint};
+use aya::programs::{FEntry, FExit, Program, ProgramError, TracePoint};
 use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
 
 use crate::btf::{Btf, BtfError};
@@ -41,7 +42,7 @@ pub enum LoadError {
     #[error("program {0} missing from the object")]
     MissingProgram(&'static str),
     #[error("program {0}")]
-    Program(&'static str, #[source] aya::programs::ProgramError),
+    Program(&'static str, #[source] ProgramError),
     #[error("map {0} missing from the object")]
     MissingMap(&'static str),
     #[error("map {0} has an unexpected type")]
@@ -825,24 +826,54 @@ impl Capture {
     /// from an earlier start keep their lifecycle hooks. Write links can be shed independently. Returns
     /// whether the recording hooks are now detached.
     pub fn set_level(&mut self, level: Level) -> Result<bool, LoadError> {
+        let result = self.switch_level(level);
+        if result.is_err()
+            && let Ok(actual) = self.configured_level()
+        {
+            // A failed raise may have attached only one of the two write
+            // links. Retire it once any older writers have drained.
+            self.draining_writes = actual != Level::Pipes && self.out_live.is_some();
+            if actual == Level::Shells
+                && level != Level::Shells
+                && let Err(error) = self.recording_hooks(Level::Shells)
+            {
+                eprintln!("ttxd: detach hooks after a failed level change: {error}");
+            }
+        }
+        result
+    }
+
+    fn switch_level(&mut self, level: Level) -> Result<bool, LoadError> {
+        if level == Level::Shells {
+            self.write_level(Level::Shells)?;
+        }
+        self.recording_hooks(level)?;
+
+        // A recently unpinned link may still be retiring. Load the other
+        // hooks first, then require both write links before admitting work.
         if level == Level::Pipes {
             self.write_links(true)?;
         }
-        let settings = self
-            .settings
+        if level != Level::Shells {
+            self.write_level(level)?;
+        }
+        self.draining_writes = level != Level::Pipes && self.out_live.is_some();
+        self.finish_writes()?;
+        Ok(self.detached)
+    }
+
+    fn write_level(&mut self, level: Level) -> Result<(), LoadError> {
+        self.settings
             .as_mut()
-            .ok_or(LoadError::MissingMap(SETTINGS_MAP))?;
-        let mut set = |level: Level| {
-            settings
-                .set(0, level as u64, 0)
-                .map_err(|error| LoadError::Map(SETTINGS_MAP, error))
+            .ok_or(LoadError::MissingMap(SETTINGS_MAP))?
+            .set(0, level as u64, 0)
+            .map_err(|error| LoadError::Map(SETTINGS_MAP, error))
+    }
+
+    fn recording_hooks(&mut self, level: Level) -> Result<(), LoadError> {
+        let Some(ebpf) = self._ebpf.as_ref() else {
+            return Ok(());
         };
-        let Some(ebpf) = self._ebpf.as_mut() else {
-            set(level)?;
-            self.lower_writes(level)?;
-            return Ok(false);
-        };
-        let pins = self.pins.as_deref();
         let mut hooks: Vec<_> = RECORDING
             .into_iter()
             .filter(|name| !WRITES.contains(name))
@@ -850,16 +881,21 @@ impl Capture {
         for (entry, exit, _) in &self.spliced {
             hooks.extend([*entry, *exit]);
         }
+        if level != Level::Shells {
+            if hooks.iter().all(|&name| loaded(ebpf, name)) {
+                return Ok(());
+            }
+            self.write_level(Level::Shells)?;
+        }
+        let ebpf = self._ebpf.as_mut().expect("checked above");
+        let pins = self.pins.as_deref();
+
         // Each hook is taken to where it should be from where it is, so a switch that failed
         // part way is finished by asking again. Entries before their exits on the way down,
         // exits first on the way up.
         let result = if level == Level::Shells {
-            set(Level::Shells)?;
             hooks.iter().try_for_each(|&name| detach(ebpf, pins, name))
-        } else if hooks.iter().all(|&name| loaded(ebpf, name)) {
-            Ok(())
         } else {
-            set(Level::Shells)?;
             // A call under way as its exit went keeps its entry's mark: they go before the
             // exits can meet them.
             for name in STASHES {
@@ -882,17 +918,7 @@ impl Capture {
                 })
         };
         self.detached = !hooks.iter().any(|&name| loaded(ebpf, name));
-        result?;
-        if level != Level::Shells {
-            set(level)?;
-        }
-        self.lower_writes(level)?;
-        Ok(self.detached)
-    }
-
-    fn lower_writes(&mut self, level: Level) -> Result<(), LoadError> {
-        self.draining_writes = level != Level::Pipes && self.out_live.is_some();
-        self.finish_writes()
+        result
     }
 
     /// A downgrade stops starting commands. Keep following existing destinations until
@@ -936,6 +962,7 @@ impl Capture {
             }
             return Ok(());
         };
+        let deadline = Instant::now() + Duration::from_millis(150);
         for name in WRITES {
             let path = link_pin(dir, name);
             if enable {
@@ -945,7 +972,8 @@ impl Capture {
                 {
                     let mut prog = FExit::from_pin(write_program(dir, name))
                         .map_err(|e| LoadError::Program(name, e))?;
-                    let id = prog.attach().map_err(|e| LoadError::Program(name, e))?;
+                    let id = attach_pinned(deadline, || prog.attach())
+                        .map_err(|e| LoadError::Program(name, e))?;
                     let link = prog
                         .take_link(id)
                         .map_err(|e| LoadError::Program(name, e))?;
@@ -1371,6 +1399,30 @@ impl Capture {
     }
 }
 
+/// The old link can outlive its pin briefly. Only retry that syscall
+/// error, sharing one wait budget across both return hooks.
+fn attach_pinned<T>(
+    deadline: Instant,
+    mut attach: impl FnMut() -> Result<T, ProgramError>,
+) -> Result<T, ProgramError> {
+    let mut delay = Duration::from_millis(1);
+    loop {
+        match attach() {
+            Err(ProgramError::SyscallError(e))
+                if e.io_error.kind() == io::ErrorKind::ResourceBusy =>
+            {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(ProgramError::SyscallError(e));
+                }
+                std::thread::sleep(delay.min(left));
+                delay = (delay * 2).min(Duration::from_millis(8));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// A view of the kernel counters.
 #[derive(Clone, Copy)]
 pub struct Counters<'a>(&'a PerCpuArray<MapData, u64>);
@@ -1625,6 +1677,33 @@ fn pinned_ring(pins: &Path, name: &'static str) -> Result<RingBuf<MapData>, Load
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_retiring_link_can_delay_attachment() {
+        let failed = |kind| {
+            Err(ProgramError::SyscallError(aya::sys::SyscallError {
+                call: "bpf_raw_tracepoint_open",
+                io_error: io::Error::from(kind),
+            }))
+        };
+        let busy = io::ErrorKind::ResourceBusy;
+        let later = Instant::now() + Duration::from_secs(5);
+        let mut transient = [failed(busy), Ok(7)].into_iter();
+        assert_eq!(
+            attach_pinned(later, || transient.next().unwrap()).unwrap(),
+            7
+        );
+        for (deadline, kind) in [
+            (Instant::now(), busy),
+            (later, io::ErrorKind::PermissionDenied),
+        ] {
+            let mut permanent = [failed(kind)].into_iter();
+            assert!(matches!(
+                attach_pinned(deadline, || permanent.next().unwrap()),
+                Err(ProgramError::SyscallError(e)) if e.io_error.kind() == kind
+            ));
+        }
+    }
 
     #[test]
     fn capture_levels_use_the_configured_names() {

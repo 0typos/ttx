@@ -3763,18 +3763,14 @@ const MAX_INPUT: usize = 1024;
 /// root that could have typed into the terminal without the daemon's help.
 fn administrator(pid: u32) -> bool {
     let namespace = |of: &str| std::fs::read_link(format!("/proc/{of}/ns/user")).ok();
-    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| holds_admin(&status))
+    std::fs::read(format!("/proc/{pid}/status")).is_ok_and(|status| holds_admin(&status))
         && namespace(&pid.to_string()).is_some_and(|theirs| Some(theirs) == namespace("self"))
 }
 
 /// Whether a `/proc/<pid>/status` text shows CAP_SYS_ADMIN in effect.
-pub(crate) fn holds_admin(status: &str) -> bool {
+pub(crate) fn holds_admin(status: &[u8]) -> bool {
     const CAP_SYS_ADMIN: u32 = 21;
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("CapEff:"))
-        .and_then(|caps| u64::from_str_radix(caps.trim(), 16).ok())
-        .is_some_and(|caps| (caps >> CAP_SYS_ADMIN) & 1 == 1)
+    ttx_api::procfs::effective_caps(status).is_some_and(|caps| (caps >> CAP_SYS_ADMIN) & 1 == 1)
 }
 
 /// Who sent input, for the record: the process, and the user who logged in to run it.
@@ -5461,17 +5457,17 @@ mod tests {
     fn only_a_process_with_cap_sys_admin_in_effect_counts_as_an_administrator() {
         // Full capabilities, then everything but CAP_SYS_ADMIN (bit 21), then none.
         assert!(super::holds_admin(
-            "Name:\tttx\nCapEff:\t000001ffffffffff\n"
+            b"Name:\tttx\nCapEff:\t000001ffffffffff\n"
         ));
         assert!(!super::holds_admin(
-            "Name:\tttx\nCapEff:\t000001ffffdfffff\n"
+            b"Name:\tttx\nCapEff:\t000001ffffdfffff\n"
         ));
-        assert!(!super::holds_admin("CapEff:\t0000000000000000\n"));
+        assert!(!super::holds_admin(b"CapEff:\t0000000000000000\n"));
         // Permitted or bounding capabilities that are not in effect do not count.
         assert!(!super::holds_admin(
-            "CapPrm:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n"
+            b"CapPrm:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n"
         ));
-        assert!(!super::holds_admin("CapEff:\tnonsense\n"));
+        assert!(!super::holds_admin(b"CapEff:\tnonsense\n"));
     }
 
     #[test]
