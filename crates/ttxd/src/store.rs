@@ -27,6 +27,9 @@
 mod bindings;
 mod exclusions;
 mod holds;
+mod launch;
+
+pub(crate) use launch::Queued;
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -1348,38 +1351,6 @@ impl Store {
         std::mem::take(&mut self.fresh)
     }
 
-    /// Arguments drain before terminal metadata. A PID may have been
-    /// recycled while stopped, even twice. Split at a queued exit, never at
-    /// a changed command id alone (a stricter exec can also change it).
-    pub fn before_args(
-        &mut self,
-        h: &ttx_bpf_event::ArgsHeader,
-        held: &std::collections::VecDeque<MetaEvent>,
-        w: &mut Written,
-    ) -> io::Result<()> {
-        let Some(first) = self.runs.first_command(h.tgid) else {
-            return Ok(());
-        };
-        if first != h.cid
-            && let Some(exit) = held.iter().find(|ev| {
-                ev.kind == ttx_bpf_event::KIND_EXIT
-                    && ev.tgid == h.tgid
-                    && (first..h.ts_ns).contains(&ev.ts_ns)
-            })
-        {
-            if exit.ret == 1 || self.private.contains(&exit.tty_ptr) {
-                self.runs.gone(exit.tgid, exit.ts_ns)?;
-            } else {
-                w.frames += self.runs.exit(
-                    self.clock.time(exit.ts_ns),
-                    &event_process(exit),
-                    exit.exit_code,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
     #[cfg(test)]
     pub fn meta(&mut self, ev: &MetaEvent, w: &mut Written) -> io::Result<()> {
         self.record_meta(ev, true, w)
@@ -1551,34 +1522,6 @@ impl Store {
             body: Some(body),
         })?;
         w.frames += 1;
-        Ok(())
-    }
-
-    /// Record what a command was started with, in its launcher's run.
-    pub fn args(
-        &mut self,
-        h: &ttx_bpf_event::ArgsHeader,
-        area: &[u8],
-        fresh: bool,
-        w: &mut Written,
-    ) -> io::Result<()> {
-        if self.legacy_metadata || !self.record_commands {
-            w.skipped += 1;
-            return Ok(());
-        }
-        // The terminal its launcher is on, and the recording that terminal has, if any.
-        let launcher = (h.parent_tty != 0).then(|| {
-            let bound = self.recorded(h.parent_tty);
-            (
-                v1::TtyRef {
-                    tty_ptr: h.parent_tty,
-                    index: bound.map_or(-1, |k| k.index),
-                },
-                bound.map(|k| k.id),
-            )
-        });
-        let time = self.clock.time(h.ts_ns);
-        w.frames += self.runs.args(time, h, area, fresh, launcher)?;
         Ok(())
     }
 
@@ -2402,6 +2345,7 @@ fn set_comm(name: &mut String, raw: &[u8; 16]) {
 mod tests {
     mod bindings;
     mod exclusions;
+    mod launch;
 
     use super::*;
     use ttx_bpf_event::{EVENT_VERSION, KIND_EXEC};
@@ -4207,83 +4151,6 @@ mod tests {
         let before = w.frames;
         call(store, w);
         w.frames - before
-    }
-
-    #[test]
-    fn an_older_exit_cannot_unmute_a_new_command_at_the_same_pid() {
-        for private in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let mut store = opened(root.path());
-            store.record_commands = true;
-            let launcher = u32::MAX;
-            let start = 1_000_000_000;
-            fs::write(
-                root.path().join("muted"),
-                format!(
-                    "process boot {launcher} {} fixture\n",
-                    crate::mute::ticks(start)
-                ),
-            )
-            .unwrap();
-            let mutes = crate::mute::Mutes::load(root.path(), "boot");
-            mutes.check_loaded().unwrap();
-            store.runs.mutes = Some(std::sync::Arc::new(std::sync::Mutex::new(mutes)));
-            let mut w = Written::default();
-            let launch = |pid, ppid, at| ttx_bpf_event::ArgsHeader {
-                ts_ns: at,
-                cid: at,
-                ppid,
-                parent_start_ns: start,
-                ..command(pid, 0)
-            };
-            let send = |s: &mut Store, w: &mut Written, h| {
-                wrote(s, w, |s, w| s.args(&h, b"true", false, w).unwrap())
-            };
-            assert!(send(&mut store, &mut w, launch(7, 4, 5)) > 0);
-            let old = MetaEvent {
-                ts_ns: 19,
-                ret: i64::from(private),
-                ..exit(7)
-            };
-            let next = launch(7, launcher, 22);
-            store.before_args(&next, &[old].into(), &mut w).unwrap();
-            assert_eq!(send(&mut store, &mut w, next), 0);
-            store.meta(&old, &mut w).unwrap();
-
-            // The child forked before the kernel received the dark mark.
-            assert_eq!(send(&mut store, &mut w, launch(8, 7, 23)), 0);
-            store.meta(&exit(7), &mut w).unwrap();
-            assert!(send(&mut store, &mut w, launch(9, 7, 101)) > 0);
-        }
-    }
-
-    #[test]
-    fn an_exit_queued_before_pid_reuse_cannot_retire_the_new_command() {
-        for private in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let mut store = opened(root.path());
-            store.record_commands = true;
-            let mut w = Written::default();
-            let first = command(7, 0);
-            store.args(&first, b"last", false, &mut w).unwrap();
-            let old = MetaEvent {
-                ts_ns: 19,
-                ret: i64::from(private),
-                ..exit(7)
-            };
-            let next = ttx_bpf_event::ArgsHeader {
-                ts_ns: 20,
-                cid: 20,
-                ..first
-            };
-            store.before_args(&next, &[old].into(), &mut w).unwrap();
-            assert!(store.runs.first_command(7).is_none());
-            store.args(&next, b"next", false, &mut w).unwrap();
-            store.meta(&old, &mut w).unwrap();
-            assert_eq!(store.runs.first_command(7), Some(20));
-            store.meta(&exit(7), &mut w).unwrap();
-            assert!(store.runs.first_command(7).is_none());
-        }
     }
 
     #[test]

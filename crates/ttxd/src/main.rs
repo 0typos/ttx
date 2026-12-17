@@ -2130,6 +2130,7 @@ fn read_args(
     let args_target = args_positions
         .as_ref()
         .map(|positions| (positions, positions.producer.read()));
+    let queued = store::Queued::new(&live.held);
     let mut budget = DRAIN_BUDGET;
     while budget > 0
         && args_target.is_some_and(|(positions, target)| positions.consumer.read() < target)
@@ -2152,8 +2153,7 @@ fn read_args(
             // Read on a takeover, an event is minutes old.
             let fresh = monotonic_ns().saturating_sub(h.ts_ns) < 1_000_000_000;
             stored(store, |s| {
-                s.before_args(&h, &live.held, totals)?;
-                s.args(&h, &area, fresh, totals)
+                s.args_with_held(&h, &area, fresh, &queued, totals)
             })?;
         }
     }
