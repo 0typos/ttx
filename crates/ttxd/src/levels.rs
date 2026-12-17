@@ -183,6 +183,7 @@ impl Loop {
                 recover_pauses(&mut live, &mut self.store, set)?;
             }
             self.pauses.reset(&live.untracked);
+            self.pauses.recovered_status(&mut live);
         }
 
         let boundary = monotonic_ns();

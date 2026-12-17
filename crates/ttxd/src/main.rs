@@ -605,6 +605,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         _pins_lock.as_ref().map(|pin| pin.holds.clone()),
         &lock(&live)?.untracked,
     )?;
+    pauses.recovered_status(&mut *lock(&live)?);
     let (request_tx, requests) = std::sync::mpsc::sync_channel(server::CONTROL_QUEUE);
     let (observe_tx, observations) =
         std::sync::mpsc::sync_channel::<observed::Request>(server::LIVE_STREAMS);
@@ -1394,9 +1395,11 @@ impl Daemon {
     /// Service the pending controls before timers and typed keys.
     fn apply_tracking(&mut self) {
         for req in pending_tracking(&self.requests) {
+            let change = self.run.set_tracking(&req);
             let reply = self
                 .run
-                .set_tracking(&req)
+                .refresh_pauses()
+                .and(change)
                 .unwrap_or_else(|e| Err(format!("{e:#}")));
             let _ = req.done.send(reply);
         }
@@ -1413,12 +1416,16 @@ impl Daemon {
             .filter(|t| t.due <= now)
             .copied()
             .collect();
+        if due.is_empty() {
+            return Ok(());
+        }
         self.run.pauses.timed.retain(|t| t.due > now);
         for TimedPause {
             tty: ptr,
             index,
             uid,
             first_seen,
+            until_ms,
             ..
         } in due
         {
@@ -1460,6 +1467,7 @@ impl Daemon {
                         tty: ptr,
                         index,
                         due: Instant::now() + RETRY_RESUME,
+                        until_ms,
                         uid,
                         first_seen,
                     });
@@ -1468,7 +1476,7 @@ impl Daemon {
                 Err(e) => eprintln!("ttxd: end a timed pause on pts{index}: {e:#}"),
             }
         }
-        Ok(())
+        self.run.refresh_pauses()
     }
 
     /// Stop recording, once, when the kernel has stopped host capture for privacy.
@@ -1698,6 +1706,9 @@ impl Daemon {
                         }
                     }
                 }
+            }
+            if self.run.pauses.check_exits() {
+                self.run.refresh_pauses()?;
             }
             self.last_sync = Instant::now();
             self.evidence.publish(&self.run);
@@ -2615,6 +2626,11 @@ fn apply_meta(
 }
 
 impl Loop {
+    fn refresh_pauses(&self) -> anyhow::Result<()> {
+        self.pauses.refresh_status(&mut *lock(&self.live)?);
+        Ok(())
+    }
+
     /// Apply one tracking change between drain passes. Untrack: owned spools
     /// pause first, then the kernel stops, the rings are drained, then the
     /// marker, so every byte recorded before it is from before. Track: the
@@ -2786,9 +2802,13 @@ impl Loop {
                     tty: targets[0].0,
                     index,
                     due: Instant::now() + Duration::from_secs(u64::from(req.for_secs)),
+                    until_ms: health::unix_ns() / 1_000_000 + u64::from(req.for_secs) * 1000,
                     uid: req.uid,
                     first_seen: seen[0],
                 });
+            } else if !req.tracked {
+                self.pauses
+                    .note_manual(&mut *lock(&self.live)?, targets, req.pause);
             }
         }
 
@@ -2938,7 +2958,9 @@ impl Loop {
             self.untracked.as_ref(),
         );
         if self.meta_drops != before {
-            self.pauses.reset(&lock(&self.live)?.untracked);
+            let mut live = lock(&self.live)?;
+            self.pauses.reset(&live.untracked);
+            self.pauses.recovered_status(&mut live);
         }
         result
     }
@@ -2986,7 +3008,7 @@ impl Loop {
     /// Restore surviving partners after their last hold ends.
     fn follow_releases(&mut self) -> anyhow::Result<()> {
         let released = lock(&self.live)?.take_released();
-        if released.is_empty() {
+        if released.is_empty() || self.pauses.is_empty() {
             return Ok(());
         }
         let ready = self.pauses.retire(released);
@@ -3010,7 +3032,7 @@ impl Loop {
                         continue;
                     }
                 }
-                live.untracked.remove(&p);
+                live.forget_pause(p);
                 (index, live.owner_proxy(p))
             };
             self.store.set_private(p, false);
@@ -3028,7 +3050,7 @@ impl Loop {
                 eprintln!("ttxd: pts{index}'s proxy {pid} did not resume its recording");
             }
         }
-        Ok(())
+        self.refresh_pauses()
     }
 }
 
@@ -3089,7 +3111,7 @@ impl Loop {
                         )));
                     }
                 }
-                lock(&self.live)?.untracked.remove(&ptr);
+                lock(&self.live)?.forget_pause(ptr);
                 self.store.set_private(ptr, false);
             }
             self.pauses.groups.remove(&targets[0].0);
@@ -3122,7 +3144,7 @@ impl Loop {
                                 .remove_matching(p, private && p == targets[0].0)
                                 .context("undo partial tracking change")?
                             {
-                                live.untracked.remove(&p);
+                                live.forget_pause(p);
                             }
                         }
                         return Ok(Err(format!("untracked set full or failing: {e}")));
@@ -3184,7 +3206,7 @@ impl Loop {
                             "the privacy mark on pts{index} changed during rollback"
                         )));
                     }
-                    lock(&self.live)?.untracked.remove(&ptr);
+                    lock(&self.live)?.forget_pause(ptr);
                     let undone = ttx_frame::v1::Marker {
                         kind: "tracked".into(),
                         tty: Some(ttx_frame::v1::TtyRef {

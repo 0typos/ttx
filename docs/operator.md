@@ -1093,6 +1093,24 @@ outer terminal again. If the daemon recovered a private shell, it cannot
 tell which already-paused terminals displayed it. Those terminals must wait
 until all recovered private shells exit.
 
+Run `ttx status` in the affected terminal or `ttx list` to see what is
+keeping capture paused. The dashboard shows the same reason for live
+sessions with a recording. Open a session to see the next step.
+
+| Pause reason | What to do |
+|---|---|
+| Manual pause | Run `ttx capture resume` in that terminal when ready. |
+| Tracking off | Run `ttx capture track` to undo an explicit untrack. |
+| Timed pause | Wait for the countdown, then check that capture resumed. |
+| Privacy protected | Wait for the private session to end. |
+| Private relay | Close the nested terminal that can still forward private output. |
+| Attachment paused | Resume the attached session or detach from it. |
+| Ready to resume | Capture is still off. Run `ttx capture track` in that terminal. |
+
+If several conditions apply, a privacy hold takes priority. Check again
+after it clears. The reason never includes the text supplied with the
+pause command. Older daemons can report a pause without a reason.
+
 Root can type into a running `ttx shell` through the daemon:
 `sudo ttx send --keys pts7 'make test\r'` (or a terminal id; `\r` is return,
 and `\e`, `\t`, `\xNN` work as in `ttx send --raw`), one line at a

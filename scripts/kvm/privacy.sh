@@ -64,12 +64,37 @@ dark PRESTART-PRIVATE-OUTPUT
 dark PRESTART-FINAL-OUTPUT
 kept PRESTART-VISIBLE
 
+# Keep stdin open. EOF would make script write a byte to the master and
+# give the terminal a recording ID before it produced any output.
+mkfifo /tmp/silent.in
+exec 9<>/tmp/silent.in
+script -qefc 'ttx capture pause --for 1m SENTINEL-PAUSE-NOTE >/dev/null &&
+    ttx status --json >/tmp/silent-status &&
+    ttx capture resume >/dev/null' /dev/null <&9 || fail "silent terminal controls"
+exec 9>&-
+jq -e '.terminal | .recording == null and .untracked and .pause_reason == "timed"
+    and .pause_remaining_secs > 0' /tmp/silent-status >/dev/null || fail "missing pause before the first byte"
+! grep -qF SENTINEL-PAUSE-NOTE /tmp/silent-status || fail "published the pause note"
+
 mkfifo /tmp/a.in
 script -qfc 'bash --norc --noprofile -i' /dev/null </tmp/a.in >/tmp/a.out 2>&1 &
 exec 7>/tmp/a.in
 settle 0.5
 a 'echo BEFORE-PRIVATE'
 kept BEFORE-PRIVATE
+
+pause_reason() {
+    local reason=$1
+    for _ in {1..30}; do
+        if ttx list --json | jq -e --arg reason "$reason" '
+            any(.items[]; .tty == "pts0" and .untracked and .pause_reason == $reason
+                and .processes == [] and .session_leader == null and .foreground == null
+                and (if $reason == "timed" then (.pause_remaining_secs > 0 and .pause_remaining_secs <= 2)
+                     else .pause_remaining_secs == null end))' >/dev/null; then return; fi
+        settle 0.05
+    done
+    fail "expected a masked pts0 with pause reason $reason"
+}
 
 open_private() {
     a "ttx private bash -c 'mkdir /tmp/$1 && exec bash --norc --noprofile -i'" 0.5
@@ -147,6 +172,8 @@ said TTX-GUEST-SOCK-DIAG-FAILED
 [[ ! -d /tmp/should-not-start ]] || fail "started a private command without relay evidence"
 grep -qF 'cannot verify socket relays' /tmp/a.out || { cat /tmp/a.out; fail "missing relay diagnostic"; }
 ask 0 'pts0 paused' ttx capture pause pts0
+pause_reason manual
+ask 0 'ttx capture resume' ttx list
 ask 0 'pts0 resumed' ttx capture resume pts0
 a 'echo AFTER-PEER-ERROR'
 kept AFTER-PEER-ERROR
@@ -155,8 +182,10 @@ rm /run/ttx/fail-peer-dump
 
 # A timer can expire while the private shell still shows output.
 ask 0 'pts0 paused' ttx capture pause --for 2s pts0
+pause_reason timed
 open_private timed
 settle 2
+pause_reason private
 private_output DARK-AFTER-TIMER
 ask 1 'private' ttx capture track pts0 || fail "outer track unexpectedly succeeded"
 ask 1 'private' ttx capture resume pts1 || fail "inner resume unexpectedly succeeded"
@@ -168,12 +197,15 @@ kept AFTER-TIMER
 # A manual pause outlives the private shell in either order.
 ask 0 'pts0 paused' ttx capture pause pts0
 open_private earlier
+pause_reason private
 a 'exit' 0.5
+pause_reason manual
 private_output DARK-EARLIER
 ask 0 'pts0 resumed' ttx capture resume pts0
 open_private later
 ask 0 'pts0 untracked' ttx capture untrack pts0
 a 'exit' 0.5
+pause_reason untracked
 private_output DARK-LATER
 ask 0 'pts0 tracked again' ttx capture track pts0
 a 'echo AFTER-PRIVATE'
@@ -188,8 +220,10 @@ start_privacy
 mkdir /tmp/resumed
 settle 0.4
 ask 1 'private' ttx capture track pts0 || fail "lost private hold on restart"
+pause_reason private
 private_output DARK-RESTART
 a 'exit' 0.6
+pause_reason resume
 ask 0 'pts0 tracked again' ttx capture track pts0
 a 'echo AFTER-RESTART'
 kept AFTER-RESTART
@@ -211,7 +245,9 @@ done
 [[ -d /tmp/relay-ready ]] || fail "nested private command did not finish"
 grep -qF PRESTART-FINAL-OUTPUT /tmp/a.out || fail "nested private output missing"
 ttx list --json | jq -e 'any(.items[]; .tty == "pts1" and (.untracked | not))' >/dev/null || fail "inner terminal still paused"
-ask 1 'private' ttx capture track pts0 || fail "lost private relay before restart"
+pause_reason relay
+ask 0 'nested terminal' ttx list --tree
+ask 1 'nested terminal' ttx capture track pts0 || fail "lost private relay before restart"
 for cycle in clean crash; do
     if [[ $cycle == clean ]]; then
         stop
@@ -225,7 +261,8 @@ for cycle in clean crash; do
         if ttx list --json | jq -e 'any(.items[]; .tty == "pts0" and .untracked)' >/dev/null; then break; fi
         settle 0.05
     done
-    ask 1 'private' ttx capture track pts0 || fail "lost private relay after $cycle"
+    pause_reason relay
+    ask 1 'nested terminal' ttx capture track pts0 || fail "lost private relay after $cycle"
     ask 1 'private' ttx capture resume pts0 || fail "resumed a private relay after $cycle"
 done
 printf '\n' >&9
@@ -235,8 +272,10 @@ for _ in {1..60}; do
 done
 exec 9>&-
 [[ -d /tmp/relay-closed ]] || fail "relay did not close"
-ttx list --json | jq -e 'any(.items[]; .tty == "pts0" and .untracked)' >/dev/null || fail "recovered relay automatically resumed"
+pause_reason resume
+ask 0 'Ready to resume' ttx list
 ask 0 'pts0 tracked again' ttx capture track pts0
+ttx list --json | jq -e 'any(.items[]; .tty == "pts0" and (.untracked | not) and .pause_reason == null and .pause_remaining_secs == null)' >/dev/null || fail "stale pause after resume"
 a 'echo AFTER-RELAY-RESTART'
 kept AFTER-RELAY-RESTART
 dark PRESTART-PRIVATE-OUTPUT
@@ -284,6 +323,7 @@ for cycle in initial levels restart killed; do
     mkdir "/tmp/$cycle"
     settle 0.4
     ask 1 'held dark' ttx capture track pts0 || fail "lost client hold after $cycle"
+    pause_reason attached
     private_output "HELD-$cycle"
 done
 printf '\035d' >&7

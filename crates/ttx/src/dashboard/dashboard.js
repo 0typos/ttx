@@ -64,6 +64,8 @@ let listingVersion = null;
 let listingWindowed = false;
 // The live terminals as last sent: a report leaves out a section that has not changed.
 let shownSessions = null;
+let pauseClockOffset = 0;
+let pauseTick = null;
 // The runs still going, by recording: commands started without a terminal, as `ttx exec` or an
 // agent starts them, whose launcher has not exited.
 let openRuns = new Map();
@@ -362,6 +364,10 @@ function render(report) {
     sawLive([...before.keys(), ...openRuns.keys()]);
   }
   // Shown again even unchanged: what says how long a session has been up reads the clock.
+  if (report.sessions) {
+    const sampled = Number.isSafeInteger(report.pause_sample_ms) ? report.pause_sample_ms : Date.now();
+    pauseClockOffset = sampled - performance.now();
+  }
   shownSessions = report.sessions ?? shownSessions;
   if (shownSessions) renderTerminals(shownSessions);
   if (report.commands) {
@@ -1634,12 +1640,13 @@ function renderMeta() {
   for (const id of ["session-meta", "about", "session-kind", "session-state", "session-facts"]) byId(id).hidden = !one;
   metaId = one ? keyOf(one) : null;
   if (!one) {
+    if (!watched.length) byId("terminal-follow").replaceChildren();
     logMeasurement(null, false);
     metaSnapshot = "";
     return;
   }
   const listed = recordingByKey.get(metaId) ?? { recording: metaId };
-  const live = activeRecording(one);
+  const live = activeRecording(one) ?? activeRecording(watched[0].id);
   const container = sessionContainer(live, listed);
   const run = openRuns.get(metaId);
   const going = Boolean(live || run);
@@ -1655,6 +1662,7 @@ function renderMeta() {
   label("session-kind", kind === "shells" ? "shell" : kind === "ptys" ? "pty" : originOf(launched) === "ttx exec" ? "exec" : "piped");
   label("session-state", live ? (live.paused ? "paused" : "live") : run ? "running" : "ended");
   byId("session-state").toggleAttribute("data-live", going && !live?.paused);
+  byId("session-state").toggleAttribute("data-paused", Boolean(live?.paused));
   // Retention is by kind: what is said of this session is its kind's rule, and where that puts it.
   const maxAge = latest && limitOf(latest, `${kind}_max_age_secs`);
   const due = latest && maxAge !== "0" && listed.ended_ms && !going ? dayOf(listed.ended_ms + Number(maxAge) * 1000) : null;
@@ -2114,32 +2122,104 @@ function renderTerminals(sessions) {
 // A find lists matches instead of the session's command count, log size and start.
 const liveFacts = item => recordingFilter === null ? (recordingByKey.get(item.recording) ?? (item.managed ? recordingByKey.get(item.managed) : undefined)) : undefined;
 
+// Only the daemon can lift a pause. A timer reaching zero is not confirmation.
+function pauseText(item) {
+  switch (item.pause_reason) {
+    case "manual": return ["Manual pause", `In pts${item.tty}, run`, "ttx capture resume"];
+    case "untracked": return ["Tracking off", `In pts${item.tty}, run`, "ttx capture track"];
+    case "timed": return ["Timed pause", "Capture resumes automatically when the timer and any privacy holds end."];
+    case "private": return ["Privacy protected", "Wait for the private session to end."];
+    case "relay": return ["Private relay", "Close the nested terminal. It may still have private output to forward."];
+    case "attached": return ["Attachment paused", "Resume the attached session or detach from it."];
+    case "resume": return ["Ready to resume", `In pts${item.tty}, run`, "ttx capture track"];
+    default: return ["Capture paused", "The daemon did not report a reason."];
+  }
+}
+
+// Share one clock across the drawer and the selected session. Updating just
+// the time preserves focus, open menus and the current recording selection.
+function showPauseTime(node) {
+  const left = Math.ceil((Number(node.dataset.pauseUntil) - performance.now() - pauseClockOffset) / 1000);
+  const text = left > 0 ? `${left < 60 ? left + "s" : span(left * 1000)} left` : "Checking capture…";
+  if (node.textContent !== text) node.textContent = text;
+  return left > 0;
+}
+
+function showPause(node, item, full) {
+  // Preserve the selection when someone copies the suggested command.
+  const signature = full && JSON.stringify([item.tty, item.pause_reason, item.pause_until_ms]);
+  if (full && node.firstElementChild?.dataset.pause === signature) return;
+  const [reason, action, command] = pauseText(item);
+  const detail = Object.assign(document.createElement("strong"), { textContent: reason });
+  node.replaceChildren(detail);
+  if (item.pause_reason === "timed" && Number.isSafeInteger(item.pause_until_ms)) {
+    detail.dataset.pauseUntil = item.pause_until_ms;
+    if (showPauseTime(detail) && pauseTick === null) {
+      pauseTick = setInterval(() => {
+        let running = false;
+        for (const timer of document.querySelectorAll("[data-pause-until]")) {
+          if (showPauseTime(timer)) running = true;
+        }
+        if (!running) {
+          clearInterval(pauseTick);
+          pauseTick = null;
+        }
+      }, 1000);
+    }
+  }
+  if (full) {
+    detail.dataset.pause = signature;
+    node.append(" · ", action);
+    if (command) node.append(" ", Object.assign(document.createElement("code"), { textContent: command }));
+  } else node.title = [reason + " ·", action, command].filter(Boolean).join(" ");
+}
+
 function liveRow(item) {
   const title = `pts${item.tty}`;
   const named = labelOf(item.recording);
+  if (item.paused) {
+    const row = sessionRow(item.recording, named ?? title, "", "Paused", true, true, title);
+    showPause(row.querySelector(".session-row > .meta"), item, false);
+    return row;
+  }
   const listed = liveFacts(item);
   const session = sessionContainer(item);
-  const front = !item.paused && item.procs?.find(p => p.role === "foreground" && p.container && p.container !== session?.container);
+  const front = item.procs?.find(p => p.role === "foreground" && p.container && p.container !== session?.container);
   const meta = [named ? title : null, session?.container_label, front && `foreground ${front.container_label}`,
     item.session, item.foreground && item.foreground !== item.session ? item.foreground : null,
     listed?.commands == null ? null : count(listed.commands, "command"), listed?.bytes ? `${size(listed.bytes)} log` : null,
     listed?.created_ms ? `since ${ran(listed.created_ms)}` : null,
     listed?.by ?? (item.owner == null ? null : `UID ${item.owner}`)].filter(Boolean).join(" · ");
-  return sessionRow(item.recording, named ?? title, meta, item.paused ? "Paused" : "Live", true, item.paused, title);
+  return sessionRow(item.recording, named ?? title, meta, "Live", true, false, title);
 }
 
-// Active terminals not already being followed.
+// Keep an in-place name edit focused without freezing the privacy state
+// of other terminals. Finishing the edit restores the full list and order.
+function updateLiveRows(list, snapshot, build) {
+  if (list.dataset.snapshot === snapshot) return;
+  list.dataset.snapshot = snapshot;
+  if (list.contains(naming)) {
+    for (const button of list.querySelectorAll(".session-row")) {
+      const live = activeRecording(button.dataset.recording);
+      if (live && (live.paused || button.hasAttribute("data-paused"))) {
+        button.parentElement.replaceWith(liveRow(live));
+      }
+    }
+    return;
+  }
+  const focused = document.activeElement;
+  list.replaceChildren(...build());
+  refocus(list, focused);
+}
+
+// All active terminals, including those also being followed.
 function renderLive() {
   const rows = [...liveTerminals.values()];
   label("session-count", liveTerminals.size);
   label("session-empty", liveTerminals.size ? "" : "No active terminal has a recording yet.");
   const list = byId("sessions");
   const snapshot = JSON.stringify([rows, rows.map(item => labelOf(item.recording)), rows.map(item => liveFacts(item) ?? null)]);
-  if (list.dataset.snapshot === snapshot || naming?.isConnected) return;
-  list.dataset.snapshot = snapshot;
-  const focused = document.activeElement;
-  list.replaceChildren(...rows.map(liveRow));
-  refocus(list, focused);
+  updateLiveRows(list, snapshot, () => rows.map(liveRow));
 }
 
 // The sessions in view, live or ended, in a bucket of their own at the top of the cabinet.
@@ -2152,14 +2232,9 @@ function renderFollowing() {
     return { terminal: [terminal.id, terminal.recording, terminal.title], live, named: labelOf(terminal.recording) ?? labelOf(terminal.id),
       listed: recordingByKey.get(terminal.recording) };
   });
-  const snapshot = JSON.stringify(rows);
-  if (list.dataset.snapshot === snapshot || naming?.isConnected) return;
-  list.dataset.snapshot = snapshot;
-  const focused = document.activeElement;
-  list.replaceChildren(...rows.map(({ terminal: [id, recording, title], live, named, listed }) => live ? liveRow(live)
+  updateLiveRows(list, JSON.stringify(rows), () => rows.map(({ terminal: [id, recording, title], live, named, listed }) => live ? liveRow(live)
     : sessionRow(recording ?? id, named ?? listed?.launcher ?? (listed ? "" : title), listed?.commands == null ? "" : count(listed.commands, "command"),
       listed && isRun(listed) ? "" : "Ended", false, false, undefined, listed ? ran(listed.created_ms, listed.ended_ms) : null)));
-  refocus(list, focused);
 }
 
 // `title` is what the row shows; a live row opens under `opens`, its terminal's own name.
@@ -2181,7 +2256,10 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   // A click on the session already selected closes it. Not the keyboard resting on it, which has no click count, nor the second of a double click.
   button.onclick = event => event.detail === 1 && viewing === "peek" && inSet("peek", id) ? closeSessions() : open(false);
   heading.className = "session-row-title";
-  heading.textContent = title || short;
+  if (paused) {
+    button.dataset.paused = "";
+    heading.append(Object.assign(document.createElement("span"), { className: "session-name", textContent: title || short }));
+  } else heading.textContent = title || short;
   heading.title = title || id;
   heading.classList.toggle("unnamed", !title);
   // Marks are kept under a recording's key, which a live row may not go by yet.
@@ -2256,7 +2334,7 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
 }
 
 // Label a session where it is listed: its row becomes a field, Enter keeps it and Escape leaves it.
-// The lists hold still while one of their rows is a field.
+// The list keeps the field in place while its other rows can still change status.
 let naming = null;
 function nameSession(row, recording) {
   const form = document.createElement("form");
@@ -2478,7 +2556,11 @@ function renderRecordings() {
     const run = openRuns.get(item.recording);
     return run ? `Running${run.commands.length ? ` · ${[...new Set(run.commands)].join(", ")}` : ""}` : "";
   };
-  const stateOf = item => found ? (activeRecording(item.recording) ? "Live" : isRun(item) ? going(item) : "Ended") : going(item);
+  const stateOf = item => {
+    if (!found) return going(item);
+    const live = activeRecording(item.recording);
+    return live ? (live.paused ? "Paused" : "Live") : isRun(item) ? going(item) : "Ended";
+  };
   // What a run is doing changes by the second: it is written into its row, not rebuilt with the list.
   const showRuns = () => {
     const byKey = new Map(rows.map(item => [item.recording, item]));
@@ -2489,10 +2571,11 @@ function renderRecordings() {
       const state = stateOf(item);
       if (status.textContent !== state) status.textContent = state;
       status.toggleAttribute("data-live", openRuns.has(item.recording));
+      status.toggleAttribute("data-paused", state === "Paused");
     }
   };
   const signature = JSON.stringify([sessionSort, rows, rows.map(item => labelOf(item.recording)), found && rows.map(item => Boolean(activeRecording(item.recording)))]);
-  if (list.dataset.snapshot === signature || naming?.isConnected) {
+  if (list.dataset.snapshot === signature || list.contains(naming)) {
     showRuns();
     return markRows();
   }
@@ -2502,6 +2585,7 @@ function renderRecordings() {
   const row = item => {
     const made = rowFor(item);
     if (openRuns.has(item.recording)) made.querySelector(".session-row-state").setAttribute("data-live", "");
+    if (found && activeRecording(item.recording)?.paused) made.querySelector(".session-row-state").setAttribute("data-paused", "");
     return made;
   };
   const rowFor = item => found
@@ -2561,7 +2645,7 @@ function renderRecordings() {
 
 // Keep keyboard focus on the same session's same button when its list is rebuilt.
 function refocus(list, was) {
-  if (!was?.dataset?.recording) return;
+  if (was?.isConnected || !was?.dataset?.recording) return;
   [...list.querySelectorAll("button")].find(el => el.dataset.recording === was.dataset.recording && el.className === was.className)
     ?.focus({ preventScroll: true });
 }
@@ -2837,7 +2921,11 @@ function expandAutomatically(fold) {
 // writes as it writes it. One at a time: the daemon lets few terminals be watched at once.
 function follow(id, commands) {
   if (!following || byId(id).closest("[hidden]")) return;
-  const item = commands.find(command => !command.ended && command.id && command.recording && activeRecording(command.recording));
+  const item = commands.find(command => {
+    if (command.ended || !command.id) return false;
+    const live = activeRecording(command.recording);
+    return live && !live.paused;
+  });
   if (!item || tail?.key === invocation(item)) return;
   const fold = [...byId(id).children].find(row => row.dataset.invocation === invocation(item))?.querySelector(".command-fold");
   if (!fold) return;
@@ -3311,11 +3399,17 @@ function renderTape() {
 function updateFollowing() {
   if (!watched.length) return;
   markSession();
-  const live = watched.map(terminal => activeRecording(terminal.id)).filter(Boolean);
-  byId("terminal-detail").querySelector(".follow").hidden = !live.length;
-  byId("terminal-follow").toggleAttribute("data-live", live.length > 0);
+  const live = watched.map(terminal => activeRecording(terminal.id) ?? activeRecording(terminal.recording)).filter(Boolean);
+  const paused = live.filter(item => item.paused).length;
+  const active = live.length - paused;
+  const note = byId("terminal-follow");
+  byId("terminal-detail").querySelector(".follow").hidden = !active;
+  note.toggleAttribute("data-live", active > 0);
+  note.toggleAttribute("data-paused", paused > 0 && !active);
+  if (paused && watched.length === 1) return showPause(note, live[0], true);
   const going = watched.filter(terminal => openRuns.has(terminal.recording)).length;
-  label("terminal-follow", going ? `Still running${watched.length > 1 ? `: ${going} of ${watched.length}` : ""}. Commands appear as the index updates.`
+  label("terminal-follow", paused ? `${active + going} of ${watched.length} active · ${paused} paused. Open a paused session for details.`
+    : going ? `Still running${watched.length > 1 ? `: ${going} of ${watched.length}` : ""}. Commands appear as the index updates.`
     : !live.length ? ""
     : watched.length === 1 ? "New commands appear as they are indexed."
     : `Following ${count(live.length, "live session")} of ${watched.length}. Commands appear as the index updates.`);
@@ -4468,6 +4562,9 @@ function lock(message = "") {
   recordingByKey = new Map();
   listingVersion = null;
   shownSessions = null;
+  clearInterval(pauseTick);
+  pauseTick = null;
+  pauseClockOffset = 0;
   byId("recording-search").reset();
   setDrawer(false, false);
   liveTerminals.clear();
@@ -4706,7 +4803,8 @@ function lateEnvironment(lines) {
 
 function updateReplayControls() {
   const button = byId("replay-live");
-  button.hidden = !replay || (!replay.live && !activeRecording(replay.recording));
+  const terminal = activeRecording(replay?.recording);
+  button.hidden = !replay || (!replay.live && (!terminal || terminal.paused));
   button.setAttribute("aria-pressed", String(Boolean(replay?.live)));
   byId("terminal-replay").hidden = Boolean(replay?.empty && button.hidden);
   byId("stream-play").hidden = Boolean(replay?.empty && watched.length === 1);

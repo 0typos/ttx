@@ -205,7 +205,10 @@ details.hidden-fold .session-row { opacity: .62; }
 .session-row-state { display: inline-flex; flex: none; align-items: center; gap: .4rem; }
 .session-row-state[data-live]::before, .session-row-state[data-paused]::before { content: ""; inline-size: .42rem; block-size: .42rem; border-radius: 50%; background: currentColor; }
 .session-row-state[data-live], #terminal-follow[data-live] { color: var(--cyan); }
-.session-row-state[data-paused] { color: var(--yellow); }
+.session-row-state[data-paused], #terminal-follow[data-paused] strong { color: var(--yellow); }
+.session-row[data-paused] > .meta { flex: none; color: var(--ink); }
+.session-row[data-paused] .session-row-title { flex: 1; max-inline-size: none; }
+.session-row-title .session-name { overflow: hidden; text-overflow: ellipsis; }
 
 .workspace { min-width: 0; }
 /* Keep the transcript scrollable even when session details fill the window. */
@@ -232,11 +235,13 @@ details.hidden-fold .session-row { opacity: .62; }
 .chip.state::before { content: ""; inline-size: .42rem; block-size: .42rem; border-radius: 50%; border: 1px solid currentColor; }
 .chip.state[data-live] { color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 50%, var(--stroke)); }
 .chip.state[data-live]::before { background: currentColor; }
+.chip.state[data-paused] { color: var(--yellow); border-color: color-mix(in srgb, var(--yellow) 50%, var(--stroke)); }
 .session-facts { margin: 0; overflow-wrap: anywhere; text-wrap: pretty; font: .8rem var(--mono); color: var(--muted); }
 .session-facts :is(strong, span) { white-space: nowrap; }
 .session-facts strong { color: var(--ink); }
 .session-facts button { min-height: 0; padding: 0; background: none; border: none; font: inherit; color: var(--cyan); text-decoration: underline; text-underline-offset: .2em; }
 #terminal-follow, #session-placeholder .session-heading p { grid-column: 1 / -1; margin: 0; }
+#terminal-follow code { color: var(--ink); white-space: nowrap; }
 #older-terminal, #search-results > .toolbar { margin-top: .85rem; }
 
 /* Timeline: bars sit on a baseline, newest at the right edge. A long history clips its oldest bars. */

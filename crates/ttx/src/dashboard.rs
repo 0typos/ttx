@@ -1625,6 +1625,14 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
         let sessions: Vec<_> = terminals.iter().map(terminal_json).collect();
         let running: Vec<_> = runs.iter().map(run_json).collect();
         let mut report = json!({ "storage": storage, "sessions": sessions, "running": running });
+        // Keep the changing clock outside the deduplicated sessions array.
+        // The browser may be on a different clock from this host.
+        if terminals
+            .iter()
+            .any(|t| t.id.len() == 16 && crate::client::pause_until_ms(t).is_some())
+        {
+            report["pause_sample_ms"] = json!(crate::now_unix_ns() / 1_000_000);
+        }
         if let Some(history) = history {
             let (commands, history_error) = match history {
                 Ok(history) => (
@@ -1765,27 +1773,37 @@ fn run_json(run: &ttx_api::v1::Run) -> Value {
 }
 
 fn visible_foreground(t: &ttx_api::v1::Terminal) -> Option<&str> {
-    if t.untracked || t.id.is_empty() {
+    if t.untracked || t.id.len() != 16 {
         return None;
     }
     crate::client::foreground(t).map(|p| p.comm.as_str())
 }
 
 fn terminal_json(t: &ttx_api::v1::Terminal) -> Value {
-    let visible = !t.untracked && !t.id.is_empty();
-    json!({
+    let recording = id_string(&t.id);
+    let visible = !t.untracked && recording.is_some();
+    let mut row = json!({
         "tty": t.index, "foreground": visible_foreground(t),
-        "recording": id_string(&t.id), "managed": t.managed_recording,
+        "recording": recording, "managed": t.managed_recording,
         "session": t.session_leader.as_ref().filter(|_| visible).map(|p| &p.comm),
         "owner": t.owner_uid, "processes": if visible { t.processes.len() } else { 0 },
         "paused": t.untracked, "label": t.label, "procs": terminal_processes(t),
-    })
+    });
+    if recording.is_some()
+        && let Some(reason) = crate::client::pause_reason(t)
+    {
+        row["pause_reason"] = json!(reason);
+        if let Some(until) = crate::client::pause_until_ms(t) {
+            row["pause_until_ms"] = json!(until);
+        }
+    }
+    row
 }
 
 /// Only the daemon can connect a live process to this terminal. A parent
 /// outside the listing is known by the leader's recorded parent PID alone.
 fn terminal_processes(t: &ttx_api::v1::Terminal) -> Vec<Value> {
-    if t.untracked || t.id.is_empty() {
+    if t.untracked || t.id.len() != 16 {
         return Vec::new();
     }
     let leader = t.session_leader.as_ref();
@@ -2671,6 +2689,33 @@ mod tests {
         assert_eq!(json["procs"][1]["container_label"], "docker · ffffffffffff");
         assert_eq!(json["procs"][1]["command"], "tool --key (hidden)?x");
         assert_eq!(json["procs"][1]["name"], "cmd");
+    }
+
+    #[test]
+    fn only_a_bound_paused_session_sends_a_timer_and_clock_updates_do_not_resend_sessions() {
+        let mut t = ttx_api::v1::Terminal {
+            id: vec![1; 16],
+            untracked: true,
+            pause_reason: ttx_api::v1::PauseReason::Timed.into(),
+            pause_until_unix_ms: Some(12_000),
+            ..Default::default()
+        };
+        let row = terminal_json(&t);
+        assert_eq!(row["pause_reason"], "timed");
+        assert_eq!(row["pause_until_ms"], 12_000);
+        let mut sent = Sent::default();
+        let message = |now: u64| json!({"report": {"sessions": [row], "pause_sample_ms": now}});
+        assert!(sent.leave_out(&mut message(1000), false));
+        let mut next = message(2000);
+        assert!(!sent.leave_out(&mut next, false));
+        assert!(next["report"].get("sessions").is_none());
+        t.set_pause_reason(ttx_api::v1::PauseReason::Relay);
+        assert!(terminal_json(&t)["pause_until_ms"].is_null());
+        t.id.truncate(1);
+        assert!(terminal_json(&t)["pause_reason"].is_null());
+        assert!(terminal_json(&t)["recording"].is_null());
+        t.id.clear();
+        assert!(terminal_json(&t)["pause_reason"].is_null());
     }
 
     #[test]

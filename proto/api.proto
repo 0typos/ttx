@@ -1446,9 +1446,24 @@ message Process {
   optional string container = 6;
 }
 
+// Only the current obstacle to capture. Never carries a caller's audit
+// message, process identity or the name of another terminal.
+enum PauseReason {
+  PAUSE_REASON_UNSPECIFIED = 0;
+  PAUSE_REASON_MANUAL = 1;
+  PAUSE_REASON_TIMED = 2;
+  PAUSE_REASON_PRIVATE = 3;
+  PAUSE_REASON_RELAY = 4;
+  PAUSE_REASON_ATTACHED = 5;
+  // Recovery or a lost client left capture waiting for an explicit track.
+  PAUSE_REASON_RESUME = 6;
+  // Explicit capture untrack, paired with track in the audit log.
+  PAUSE_REASON_UNTRACKED = 7;
+}
+
 message Terminal {
-  // The recording id (16 bytes), empty before the first recorded byte
-  // or when only the caller's participation is known.
+  // The recording id (16 bytes), empty before the first recorded input
+  // or output byte, or when only the caller's participation is known.
   bytes id = 1;
   int32 index = 2;
   // Zero for an unresolved startup session or a participant-only row.
@@ -1480,6 +1495,10 @@ message Terminal {
   optional string managed_recording = 14;
   // The name given to this terminal's recording, shown to its owner and root.
   optional string label = 15;
+  // Advisory only. An unknown reason never overrides untracked.
+  PauseReason pause_reason = 16;
+  // Estimated timer expiry, only for TIMED. A later listing confirms capture.
+  optional uint64 pause_until_unix_ms = 17;
 }
 
 // ttxd's own: its grants and locks kept across a restart (on one boot:

@@ -25,7 +25,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
-use ttx_api::v1 as api;
+use ttx_api::v1::{self as api, PauseReason};
 use ttx_bpf_event::{ByteHeader, MetaEvent, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
 use ttx_id::Id;
 
@@ -232,8 +232,44 @@ impl Listed {
     }
 }
 
-pub(crate) fn mask_processes(row: &mut api::Terminal) {
+/// A listing hint, never used for authorization. A manual pause or
+/// recovery can outlast a private shell, an attachment or a timer.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PauseStatus {
+    pub(super) base: PauseReason,
+    pub(super) blocker: Option<PauseReason>,
+    pub(super) until_ms: Option<u64>,
+}
+
+impl PauseStatus {
+    pub(super) fn new(base: PauseReason) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn reason(self) -> PauseReason {
+        use PauseReason::{Manual, Private, Resume, Timed, Untracked};
+        match (self.base, self.blocker, self.until_ms) {
+            (Private, ..) => Private,
+            (base @ (Manual | Untracked), Some(Resume), _) => base,
+            (_, Some(reason), _) => reason,
+            (_, None, Some(_)) => Timed,
+            (base, ..) => base,
+        }
+    }
+
+    pub(super) fn until_ms(self) -> Option<u64> {
+        self.until_ms
+            .filter(|_| self.reason() == PauseReason::Timed)
+    }
+}
+
+pub(crate) fn mask_processes(row: &mut api::Terminal, pause: PauseStatus) {
     row.untracked = true;
+    row.set_pause_reason(pause.reason());
+    row.pause_until_unix_ms = pause.until_ms();
     row.processes.clear();
     row.session_leader = None;
     row.foreground_pgrp = 0;
@@ -253,6 +289,8 @@ pub struct Live {
     /// Changes with the terminal itself, including an inherited private
     /// claim followed by a release or address reuse in the same pass.
     pub untracked: HashSet<u64>,
+    /// Display hints have the lifetime of the exact paused kernel object.
+    pub(super) pause_status: HashMap<u64, PauseStatus>,
     /// Pins identify which terminals were private, but not which other
     /// paused terminals were displaying them before a restart or gap.
     recovered: HashMap<u64, bool>,
@@ -278,6 +316,7 @@ impl Live {
             held: std::collections::VecDeque::new(),
             uncertain_through: 0,
             untracked: HashSet::new(),
+            pause_status: HashMap::new(),
             recovered: HashMap::new(),
             processes: HashMap::new(),
             terminals: Default::default(),
@@ -297,11 +336,17 @@ impl Live {
     }
 
     pub(crate) fn restore_pauses(&mut self, mut recovered: HashMap<u64, bool>) {
+        self.pause_status.clear();
         self.untracked = recovered.keys().copied().collect();
         if !recovered.values().any(|&private| private) {
             recovered.clear();
         }
         self.recovered = recovered;
+    }
+
+    pub(super) fn forget_pause(&mut self, ptr: u64) {
+        self.untracked.remove(&ptr);
+        self.pause_status.remove(&ptr);
     }
 
     pub(crate) fn may_display_private(&self, ptr: u64) -> bool {
@@ -370,6 +415,8 @@ impl Live {
             ttx_bpf_event::KIND_EXEC | ttx_bpf_event::KIND_CTTY => {
                 if ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 && ev.tty_ptr != 0 {
                     self.untracked.insert(ev.tty_ptr);
+                    self.pause_status
+                        .insert(ev.tty_ptr, PauseStatus::new(PauseReason::Private));
                 }
 
                 // Exec leaves the leader as the only thread; a ctty ioctl
@@ -442,7 +489,7 @@ impl Live {
                 }
             }
             ttx_bpf_event::KIND_RELEASE => {
-                self.untracked.remove(&ev.tty_ptr);
+                self.forget_pause(ev.tty_ptr);
                 if self.recovered.remove(&ev.tty_ptr) == Some(true)
                     && !self.recovered.values().any(|&private| private)
                 {
@@ -640,14 +687,37 @@ impl Live {
 
     /// Include private claims already read from the kernel but still
     /// waiting for their turn in timestamp order.
-    pub(crate) fn hidden_terminals(&self) -> HashSet<u64> {
-        let mut dark = self.untracked.clone();
+    pub(crate) fn hidden_terminals(&self) -> HashMap<u64, PauseStatus> {
+        let private = PauseStatus::new(PauseReason::Private);
+        let mut dark: HashMap<_, _> = self
+            .untracked
+            .iter()
+            .map(|&ptr| {
+                let hint = if self.may_display_private(ptr) {
+                    private
+                } else {
+                    self.pause_status.get(&ptr).copied().unwrap_or_default()
+                };
+                (ptr, hint)
+            })
+            .collect();
         dark.extend(
             self.held
                 .iter()
                 .filter(|ev| ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 && ev.tty_ptr != 0)
-                .map(|ev| ev.tty_ptr),
+                .map(|ev| (ev.tty_ptr, private)),
         );
+        // A queued claim can belong to the next use of this address.
+        // Keep masking, but never attribute its cause to the old recording.
+        if !dark.is_empty() {
+            for ev in &self.held {
+                if ev.kind == ttx_bpf_event::KIND_RELEASE
+                    && let Some(hint) = dark.get_mut(&ev.tty_ptr)
+                {
+                    *hint = PauseStatus::default();
+                }
+            }
+        }
         dark
     }
 
@@ -660,9 +730,9 @@ impl Live {
             .filter(|ev| ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1)
             .map(|ev| ev.tgid)
             .collect();
-        let unresolved_dark = dark.iter().any(|ptr| !self.terminals.contains_key(ptr));
+        let unresolved_dark = dark.keys().any(|ptr| !self.terminals.contains_key(ptr));
         let dark_indices: HashSet<i32> = dark
-            .iter()
+            .keys()
             .filter_map(|ptr| self.terminals.get(ptr).map(|t| t.index))
             .collect();
         let mut unique = HashMap::new();
@@ -777,12 +847,12 @@ impl Live {
                     ..Default::default()
                 };
                 if let Some(t) = t {
-                    if uid == 0 && !dark.contains(&ptr) {
+                    if uid == 0 && !dark.contains_key(&ptr) {
                         row.master_writers
                             .extend(t.master_writers.iter().copied().filter(|pid| {
                                 !claiming.contains(pid)
                                     && !self.processes.get(pid).is_some_and(|p| {
-                                        dark.contains(&p.tty_ptr)
+                                        dark.contains_key(&p.tty_ptr)
                                             || (p.tty_ptr == 0
                                                 && p.tty_index >= 0
                                                 && (unresolved_dark
@@ -810,8 +880,8 @@ impl Live {
                         .map(|p| p.comm.clone())
                         .unwrap_or_default();
                 }
-                if dark.contains(&ptr) {
-                    mask_processes(&mut row);
+                if let Some(&pause) = dark.get(&ptr) {
+                    mask_processes(&mut row, pause);
                 }
                 Listed {
                     terminal: row,
@@ -2155,6 +2225,11 @@ mod tests {
             assert!(!live.same_terminals(&targets, &[1, 1]));
             live.held.clear();
         }
+        live.held.extend([release, claim]);
+        let row = &live.list(&Sockets::default(), 0)[1];
+        assert!(row.untracked && row.processes.is_empty());
+        assert_eq!(row.pause_reason(), PauseReason::Unspecified);
+        live.held.clear();
         live.meta(&release);
         assert!(!live.same_terminals(&targets, &[1, 1]));
         live.meta(&claim);
@@ -2187,6 +2262,8 @@ mod tests {
             for uid in [0, 101] {
                 let row = &live.list(&Sockets::default(), uid)[0];
                 assert!(row.untracked);
+                assert_eq!(row.pause_reason(), PauseReason::Private);
+                assert_eq!(row.pause_until_unix_ms, None);
                 assert_eq!(row.id, id.to_bytes());
                 assert!(row.processes.is_empty());
                 assert!(row.session_leader.is_none());

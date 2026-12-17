@@ -9,12 +9,23 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Context;
+use ttx_api::v1::PauseReason;
 
-use crate::{grants::Proxy, live, server::TrackRequest};
+use crate::{
+    grants::Proxy,
+    live::{self, PauseStatus},
+    server::TrackRequest,
+};
+
+/// Bound advisory procfs work even when many displays share clients.
+const EXIT_CHECKS_PER_SYNC: usize = 64;
 
 #[derive(Default)]
 pub(super) struct Pauses {
     holds: HashMap<u64, Hold>,
+    /// Display evidence only. A listing never releases or edits a hold.
+    ended: HashSet<Proxy>,
+    pending_checks: Vec<Proxy>,
     /// Each untracked target's relay partners, to bring back with it.
     pub(super) groups: HashMap<u64, Vec<(u64, i32)>>,
     pub(super) timed: Vec<TimedPause>,
@@ -34,6 +45,125 @@ struct SavedHold {
 }
 
 impl Pauses {
+    pub(super) fn is_empty(&self) -> bool {
+        self.holds.is_empty() && self.groups.is_empty() && self.timed.is_empty()
+    }
+
+    pub(super) fn note_manual(&self, live: &mut live::Live, targets: &[(u64, i32)], pause: bool) {
+        // Superseding a timer also stops the timer on its original partners.
+        let partners = self.groups.get(&targets[0].0).into_iter().flatten();
+        for &(ptr, _) in targets.iter().chain(partners) {
+            let hint = live.pause_status.entry(ptr).or_default();
+            if hint.base != PauseReason::Private {
+                hint.base = if pause {
+                    PauseReason::Manual
+                } else {
+                    PauseReason::Untracked
+                };
+            }
+        }
+    }
+
+    /// A recovered pause needs an explicit track even after its last veto
+    /// ends. Only publish that advice after checking the saved holds.
+    pub(super) fn recovered_status(&self, live: &mut live::Live) {
+        for &ptr in &live.untracked {
+            live.pause_status
+                .entry(ptr)
+                .or_insert(PauseStatus::new(PauseReason::Resume));
+        }
+        self.refresh_status(live);
+    }
+
+    /// A client can disappear without detaching, or a recovered relay
+    /// without a close event. Check a batch of lifetimes per sync, outside
+    /// the live lock. Never shorten a fresh private hold on this evidence.
+    pub(super) fn check_exits(&mut self) -> bool {
+        if self.holds.is_empty() {
+            self.pending_checks.clear();
+            self.ended.clear();
+            return false;
+        }
+        if self.pending_checks.is_empty() {
+            let mut clients = HashSet::new();
+            for hold in self.holds.values() {
+                clients.extend(
+                    hold.holders
+                        .iter()
+                        .map(|&(pid, start)| Proxy { pid, start }),
+                );
+                clients.extend(hold.private.iter().filter_map(|p| match p {
+                    Private::Relay {
+                        writer,
+                        recovered: true,
+                        ..
+                    } => Some(*writer),
+                    _ => None,
+                }));
+            }
+            self.ended.retain(|p| clients.contains(p));
+            self.pending_checks.extend(clients.difference(&self.ended));
+        }
+        let mut changed = false;
+        let first = self
+            .pending_checks
+            .len()
+            .saturating_sub(EXIT_CHECKS_PER_SYNC);
+        for p in self.pending_checks.drain(first..) {
+            if matches!(live::lifetime_ended(p.pid, p.start), Ok(true)) {
+                changed |= self.ended.insert(p);
+            }
+        }
+        changed
+    }
+
+    /// Project only on changes. Listings never read the saved roster
+    /// or probe processes. The owner must be able to resume every partner.
+    pub(super) fn refresh_status(&self, live: &mut live::Live) {
+        let status = &mut live.pause_status;
+        for hint in status.values_mut() {
+            hint.blocker = None;
+            hint.until_ms = None;
+        }
+        for (&ptr, hold) in &self.holds {
+            if live.untracked.contains(&ptr) {
+                status.entry(ptr).or_default().blocker = Some(hold.reason(&self.ended));
+            }
+        }
+        for (&owner, partners) in &self.groups {
+            if !live.untracked.contains(&owner) {
+                continue;
+            }
+            let blocker = std::iter::once(owner)
+                .chain(partners.iter().map(|&(p, _)| p))
+                .filter_map(|ptr| self.holds.get(&ptr))
+                .map(|hold| hold.reason(&self.ended))
+                .max_by_key(|reason| match reason {
+                    PauseReason::Private => 3,
+                    PauseReason::Relay => 2,
+                    PauseReason::Attached => 1,
+                    _ => 0,
+                });
+            status.entry(owner).or_default().blocker = blocker;
+        }
+        for timer in &self.timed {
+            let blocker = status.get(&timer.tty).and_then(|s| s.blocker);
+            let mut set = |ptr| {
+                if live.untracked.contains(&ptr) {
+                    let hint = status.entry(ptr).or_default();
+                    hint.until_ms = Some(timer.until_ms);
+                    hint.blocker = hint.blocker.or(blocker);
+                }
+            };
+            set(timer.tty);
+            if let Some(partners) = self.groups.get(&timer.tty) {
+                for &(ptr, _) in partners {
+                    set(ptr);
+                }
+            }
+        }
+    }
+
     pub(super) fn open(path: Option<PathBuf>, dark: &HashSet<u64>) -> anyhow::Result<Self> {
         let mut pauses = Self {
             path,
@@ -121,6 +251,8 @@ impl Pauses {
     /// be recording again. The kernel separately protects private shells.
     /// A gap loses the evidence needed to restore any display automatically.
     pub(super) fn reset(&mut self, dark: &HashSet<u64>) {
+        self.ended.clear();
+        self.pending_checks.clear();
         self.timed.clear();
         self.groups.clear();
         self.holds.retain(|ptr, hold| {
@@ -361,10 +493,19 @@ fn hold_step(
         (false, true) => HoldStep::Darkened,
         (true, true) if timed => HoldStep::Refused(crate::BUSY.into()),
         (true, true) => {
-            if let Some((_, i)) = targets
+            if let Some((p, i)) = targets
                 .iter()
                 .find(|(p, _)| holds.get(p).is_some_and(|h| !h.private.is_empty()))
             {
+                if holds[p]
+                    .private
+                    .iter()
+                    .all(|v| matches!(v, Private::Relay { .. }))
+                {
+                    return HoldStep::Refused(format!(
+                        "pts{i} may still forward private output. Close the nested terminal first"
+                    ));
+                }
                 return HoldStep::Refused(format!(
                     "pts{i} is showing a private session; wait for it to end"
                 ));
@@ -440,6 +581,18 @@ fn hold_done(
 }
 
 impl Hold {
+    fn reason(&self, ended: &HashSet<Proxy>) -> PauseReason {
+        if self.private.iter().any(|p| matches!(p, Private::Shell(_))) {
+            PauseReason::Private
+        } else if self.private.iter().any(|p| !matches!(p, Private::Relay { writer, recovered: true, .. } if ended.contains(writer))) {
+            PauseReason::Relay
+        } else if self.holders.iter().any(|&(pid, start)| !ended.contains(&Proxy { pid, start })) {
+            PauseReason::Attached
+        } else {
+            PauseReason::Resume
+        }
+    }
+
     /// Register a new veto once, even if another command shares its relay.
     fn protect(&mut self, child: Private) -> bool {
         if self.private.contains(&child) {
@@ -550,6 +703,8 @@ pub(super) struct TimedPause {
     pub(super) tty: u64,
     pub(super) index: i32,
     pub(super) due: Instant,
+    /// Stable display estimate. Retries never restart the user's countdown.
+    pub(super) until_ms: u64,
     pub(super) uid: u32,
     pub(super) first_seen: u64,
 }
@@ -687,12 +842,57 @@ mod tests {
             .hold_relays(&[(10, 20, Proxy { pid, start })])
             .unwrap();
         state.reset(&HashSet::from([10]));
+        let mut live = live::Live::default();
+        live.untracked.insert(10);
+        state.recovered_status(&mut live);
+        assert_eq!(live.pause_status[&10].reason(), PauseReason::Relay);
         let track =
             |s: &mut Pauses| hold_step(&mut s.holds, false, true, false, (0, 0), &screen, true);
         assert!(matches!(track(&mut state), HoldStep::Refused(_)));
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success());
+        assert!(state.check_exits());
+        state.refresh_status(&mut live);
+        assert_eq!(live.pause_status[&10].reason(), PauseReason::Resume);
+        assert!(!state.holds[&10].private.is_empty());
+        assert!(!state.check_exits());
         assert_eq!(track(&mut state), HoldStep::Proceed);
+    }
+
+    #[test]
+    fn exit_checks_share_work_across_displays_and_finish_a_large_batch() {
+        let mut state = Pauses::default();
+        // The same clients vanished from both displays between two syncs.
+        for ptr in [10, 11] {
+            state.holds.entry(ptr).or_default().holders = (0..=EXIT_CHECKS_PER_SYNC)
+                .map(|start| (u32::MAX, start as u64))
+                .collect();
+        }
+        assert!(state.check_exits());
+        assert_eq!(state.ended.len(), EXIT_CHECKS_PER_SYNC);
+        assert_eq!(state.pending_checks.len(), 1);
+        assert!(state.check_exits());
+        assert_eq!(state.ended.len(), EXIT_CHECKS_PER_SYNC + 1);
+        assert!(!state.check_exits());
+        state.retire(vec![10, 11]);
+        assert!(!state.check_exits());
+        assert!(state.ended.is_empty());
+    }
+
+    #[test]
+    fn a_vanished_attachment_needs_explicit_tracking_but_cannot_override_a_manual_pause() {
+        let mut state = Pauses::default();
+        let mut live = live::Live::default();
+        live.untracked.insert(10);
+        let group = [(10, 1)];
+        take(&mut state.holds, (u32::MAX, 1), &group, &[false]);
+        assert!(state.check_exits());
+        state.refresh_status(&mut live);
+        assert_eq!(live.pause_status[&10].reason(), PauseReason::Resume);
+        assert_eq!(state.holds[&10].holders.len(), 1);
+        state.note_manual(&mut live, &group, true);
+        state.refresh_status(&mut live);
+        assert_eq!(live.pause_status[&10].reason(), PauseReason::Manual);
     }
 
     #[test]
@@ -739,14 +939,38 @@ mod tests {
 
     #[test]
     fn a_timed_group_waits_for_a_held_partner_then_resumes_as_one_group() {
-        let mut holds = HashMap::new();
+        let mut state = Pauses::default();
+        let mut live = live::Live::default();
+        live.untracked.extend([10, 11]);
         let group = [(10, 1), (11, 2)];
+        state.groups.insert(10, group[1..].to_vec());
+        state.timed.push(TimedPause {
+            tty: 10,
+            index: 1,
+            due: Instant::now(),
+            until_ms: 123,
+            uid: 0,
+            first_seen: 1,
+        });
         let who = me();
-        take(&mut holds, who, &group[1..], &[true]);
+        take(&mut state.holds, who, &group[1..], &[true]);
         let expire = |h: &mut HashMap<_, _>| hold_step(h, false, true, true, (0, 0), &group, true);
-        assert_eq!(expire(&mut holds), HoldStep::Refused(crate::BUSY.into()));
-        hold_done(&mut holds, &HoldStep::LetGo, who, &group[1..], &[]);
-        assert_eq!(expire(&mut holds), HoldStep::Proceed);
+        assert_eq!(
+            expire(&mut state.holds),
+            HoldStep::Refused(crate::BUSY.into())
+        );
+        state.refresh_status(&mut live);
+        for ptr in [10, 11] {
+            assert_eq!(live.pause_status[&ptr].reason(), PauseReason::Attached);
+            assert_eq!(live.pause_status[&ptr].until_ms(), None);
+        }
+        hold_done(&mut state.holds, &HoldStep::LetGo, who, &group[1..], &[]);
+        assert_eq!(expire(&mut state.holds), HoldStep::Proceed);
+        state.refresh_status(&mut live);
+        for ptr in [10, 11] {
+            assert_eq!(live.pause_status[&ptr].reason(), PauseReason::Timed);
+            assert_eq!(live.pause_status[&ptr].until_ms(), Some(123));
+        }
     }
 
     #[test]

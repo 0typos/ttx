@@ -115,11 +115,14 @@ b 'ttx capture untrack mine >/tmp/home/own 2>&1'
 grep -qF 'pts1 untracked' /tmp/home/own || fail "own terminal: $(cat /tmp/home/own)"
 b 'echo USER-DARK'; dark 'USER-DARK'
 for uid in 0 1000; do
-    list_as "$uid" | jq -e 'any(.items[]; .tty == "pts1" and .untracked and .processes == [] and
+    list_as "$uid" | jq -e 'any(.items[]; .tty == "pts1" and .untracked and .pause_reason == "untracked" and .processes == [] and
         .session_leader == null and .foreground == null and .relayed_by == null)' >/dev/null ||
         fail "paused process details visible to uid $uid"
 done
 list_as 1001 | jq -e '.items == []' >/dev/null || fail "another user can see a paused terminal"
+b 'ttx status --json >/tmp/home/status'
+jq -e '.terminal | .untracked and .pause_reason == "untracked" and .pause_remaining_secs == null' /tmp/home/status >/dev/null ||
+    fail "status does not explain an untrack to its owner"
 count 'marker   untracked pts1 ' 1
 host; grep -F 'marker   untracked pts1' /tmp/host.txt | grep -qF 'by uid 1000 mine' || fail "the marker does not name its user"
 b 'ttx capture track >/tmp/home/track 2>&1'

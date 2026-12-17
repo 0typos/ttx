@@ -41,15 +41,22 @@ test("a paused or unresolved live session never inherits a recorded container", 
 });
 
 test("live rows distinguish a container foreground command from its host shell", () => {
-  const p = page("liveRow sessionContainer", {
-    labelOf: () => null, liveFacts: () => null, sessionRow: (_id, _title, meta) => meta,
+  const p = page("liveRow sessionContainer showPause pauseText", {
+    labelOf: () => null, liveFacts: () => null, document: { createElement: () => ({}) },
+    sessionRow: (_id, _title, textContent) => ({
+      textContent, querySelector() { return this; },
+      replaceChildren(child) { this.textContent = child.textContent; },
+    }),
   });
   const front = { role: "foreground", container: "podman:" + "b".repeat(64), container_label: "podman · bbbbbbbbbbbb" };
   const live = { recording: "id", tty: 2, session: "bash", foreground: "make", procs: [front] };
-  assert.match(p.liveRow(live), /foreground podman · bbbbbbbbbbbb/);
-  assert.doesNotMatch(p.liveRow({ ...live, paused: true }), /podman/);
+  assert.match(p.liveRow(live).textContent, /foreground podman · bbbbbbbbbbbb/);
+  const paused = p.liveRow({ ...live, paused: true, pause_reason: "manual" });
+  assert.equal(paused.textContent, "Manual pause");
+  assert.match(paused.title, /ttx capture resume/);
+  assert.doesNotMatch(paused.title, /podman|make|bash/);
   const same = p.liveRow({ ...live, procs: [{ ...front, role: "session" }, front] });
-  assert.equal(same.split("podman").length, 2, "show the same container only once");
+  assert.equal(same.textContent.split("podman").length, 2, "show the same container only once");
 });
 
 test("both short and expanded container labels copy the full runtime-ready ID", () => {

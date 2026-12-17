@@ -20,7 +20,9 @@ terminal's creator and its single verified session leader's uid. A user on
 someone else's terminal sees only their own processes. A pts number alone
 cannot establish ownership. Only root sees the relay topology and master
 writers. Paused, untracked and private terminals omit process details for
-everyone.
+everyone. A paused terminal can report a coarse `pause_reason` and, for a
+timer, its estimated `pause_until_unix_ms`. Only `untracked` tells you
+whether the daemon still has the terminal paused.
 
 Each RPC needs one of the following. The comment on each RPC in the proto
 file has the details.
@@ -214,6 +216,14 @@ the keys of its example.
 have no terminal (`runs`). The `processes` array includes visible processes
 and is empty while untracked. `--tree` changes only the text output.
 `writing` lists the pids that wrote output in the last 10 s.
+The open field `pause_reason` can be `manual` (an untimed pause), `untracked`
+(an explicit untrack), `timed`, `private`, `relay`, `attached` or `resume`
+(waiting for an explicit track). It is null when
+capture is active or the reason is unknown. `pause_remaining_secs` is the
+estimated time left on a visible timer, rounded up, or null. Zero means
+that the timer expired. Check `untracked` again before assuming capture
+resumed. A private session or attachment can extend a pause.
+
 For a visible process, `container` is the detected runtime and full ID,
 for example `podman:` followed by 64 lowercase hexadecimal digits. A null or
 absent value means no reliable association. A single run can include several
@@ -232,6 +242,8 @@ containers. The label gives no additional access to the process or recording.
       "label": "build",
       "owner_uid": 1000,
       "untracked": false,
+      "pause_reason": null,
+      "pause_remaining_secs": null,
       "last_output": "2026-11-25T22:33:11.123456789Z",
       "session_leader": { "pid": 4100, "ppid": 4090, "pgid": 4100, "sid": 4100, "comm": "fish", "container": null },
       "foreground": { "pid": 4200, "ppid": 4100, "pgid": 4200, "sid": 4100, "comm": "make", "container": null },
@@ -296,7 +308,9 @@ section has an `error` key, which is `null` when the section was read.
 reads with `--storage`. `terminal.seen` says whether the daemon sees this
 terminal. `shell_recording` is the id of the owned recording of the
 `ttx shell` this runs in (`TTX_TERMINAL`); `ttx list` gives its store key
-as that terminal's `managed_store`.
+as that terminal's `managed_store`. The terminal's pause fields have the
+same meaning as in `ttx list --json`. If several live terminals share a pts
+number, `terminal.error` explains the ambiguity.
 
 ```json
 {
@@ -316,6 +330,8 @@ as that terminal's `managed_store`.
     "recording": "019ab3c4-d5e6-7a00-8000-00000000aa01",
     "store": "019ab3c4-d5e6-7a00-8000-00000000aa01",
     "untracked": false,
+    "pause_reason": null,
+    "pause_remaining_secs": null,
     "owner_uid": 1000,
     "label": "build",
     "error": null

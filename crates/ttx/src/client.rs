@@ -14,7 +14,8 @@ use tonic::transport::{Endpoint, Uri};
 use ttx_api::v1::ttxd_client::TtxdClient;
 use ttx_api::v1::{GetStorageRequest, ListRunsRequest, Run};
 use ttx_api::v1::{
-    ListTerminalsRequest, Process, QueueOwnedSpoolRequest, SetTrackingRequest, Terminal,
+    ListTerminalsRequest, PauseReason, Process, QueueOwnedSpoolRequest, SetTrackingRequest,
+    Terminal,
 };
 
 use crate::json;
@@ -1521,8 +1522,63 @@ fn run_containers(r: &Run) -> String {
         .map_or_else(String::new, |label| format!("  commands [{label}]"))
 }
 
+/// The labels shared by both JSON commands and the dashboard. Older
+/// daemons and future reasons keep the ordinary untracked presentation.
+pub(crate) fn pause_reason(t: &Terminal) -> Option<&'static str> {
+    if !t.untracked {
+        return None;
+    }
+    Some(match t.pause_reason() {
+        PauseReason::Unspecified => return None,
+        PauseReason::Manual => "manual",
+        PauseReason::Untracked => "untracked",
+        PauseReason::Timed => "timed",
+        PauseReason::Private => "private",
+        PauseReason::Relay => "relay",
+        PauseReason::Attached => "attached",
+        PauseReason::Resume => "resume",
+    })
+}
+
+pub(crate) fn pause_until_ms(t: &Terminal) -> Option<u64> {
+    t.pause_until_unix_ms
+        .filter(|_| t.untracked && t.pause_reason() == PauseReason::Timed)
+}
+
+pub(crate) fn pause_remaining_secs(t: &Terminal, now_ns: u64) -> Option<u64> {
+    pause_until_ms(t).map(|until| until.saturating_sub(now_ns / 1_000_000).div_ceil(1000))
+}
+
+pub(crate) fn pause_hint(t: &Terminal, now_ns: u64) -> Option<String> {
+    if !t.untracked {
+        return None;
+    }
+    Some(match t.pause_reason() {
+        PauseReason::Unspecified => return None,
+        PauseReason::Manual => format!("Manual pause · in pts{} run ttx capture resume", t.index),
+        PauseReason::Untracked => format!("Tracking off · in pts{} run ttx capture track", t.index),
+        PauseReason::Timed => match pause_remaining_secs(t, now_ns) {
+            Some(0) => "Timer ended · waiting for capture to resume".into(),
+            Some(secs) => {
+                let remaining = match secs {
+                    0..60 => format!("{secs}s"),
+                    60..3600 => format!("{}m {}s", secs / 60, secs % 60),
+                    _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+                };
+                format!("Timed pause · {remaining} left")
+            }
+            None => "Timed pause".into(),
+        },
+        PauseReason::Private => "Privacy protected · wait for the private session to end".into(),
+        PauseReason::Relay => "Private relay · close the nested terminal first".into(),
+        PauseReason::Attached => "Attached session paused · resume that session or detach".into(),
+        PauseReason::Resume => format!("Ready to resume · in pts{} run ttx capture track", t.index),
+    })
+}
+
 pub fn list() -> anyhow::Result<()> {
     let (terminals, runs) = fetch_live()?;
+    let now = now_unix_ns();
     let out = std::io::stdout();
     let mut out = out.lock();
     writeln!(
@@ -1556,7 +1612,7 @@ pub fn list() -> anyhow::Result<()> {
             t.processes.len(),
             t.owner_uid
                 .map_or_else(|| "?".into(), |uid| format!("uid{uid}")),
-            terminal_containers(t)
+            pause_hint(t, now).map_or_else(|| terminal_containers(t), |hint| format!("  {hint}"))
         )?;
     }
     if runs.is_empty() {
@@ -1573,7 +1629,6 @@ pub fn list() -> anyhow::Result<()> {
         "\n{:<width$} {:<22} {:<5} {:<7} {:<10} OWNER",
         "RUN (no terminal)", "LAUNCHER", "PROCS", "WRITING", "LAST OUT"
     )?;
-    let now = now_unix_ns();
     for r in &runs {
         writeln!(
             out,
@@ -1611,6 +1666,8 @@ fn list_value(terminals: &[Terminal], runs: &[Run], now: u64) -> serde_json::Val
                 "label": t.label,
                 "owner_uid": t.owner_uid,
                 "untracked": t.untracked,
+                "pause_reason": pause_reason(t),
+                "pause_remaining_secs": pause_remaining_secs(t, now),
                 "last_output": time(t.last_output_unix_ns),
                 "session_leader": t.session_leader.as_ref().map(process),
                 "foreground": foreground(t).map(process),
@@ -1650,6 +1707,7 @@ fn launcher(r: &Run) -> String {
 
 pub fn tree() -> anyhow::Result<()> {
     let (terminals, runs) = fetch_live()?;
+    let now = now_unix_ns();
     let out = std::io::stdout();
     let mut out = out.lock();
     for t in &terminals {
@@ -1663,6 +1721,9 @@ pub fn tree() -> anyhow::Result<()> {
         }
         if t.untracked {
             relay += "  (untracked)";
+            if let Some(hint) = pause_hint(t, now) {
+                relay += &format!("  {hint}");
+            }
         }
         // The recording's id: what `ttx store delete` takes once it has ended.
         let id = <[u8; 16]>::try_from(t.id.as_slice())
@@ -1685,7 +1746,6 @@ pub fn tree() -> anyhow::Result<()> {
             print_tree(&mut out, root, &by_parent, 1, &|p| foreground_mark(p, t))?;
         }
     }
-    let now = now_unix_ns();
     for r in runs {
         print_run(&mut out, &r, now)?;
     }
@@ -1943,6 +2003,33 @@ mod tests {
                 "text         1023 B 1023.5 MiB",
             ]
         );
+    }
+
+    #[test]
+    fn a_timer_is_only_a_hint_for_a_known_timed_pause() {
+        let mut t = Terminal {
+            untracked: true,
+            pause_reason: PauseReason::Timed.into(),
+            pause_until_unix_ms: Some(2001),
+            ..Default::default()
+        };
+        let row = |t: &Terminal, ms: u64| {
+            list_value(std::slice::from_ref(t), &[], ms * 1_000_000)["items"][0].clone()
+        };
+        assert_eq!(row(&t, 1000)["pause_remaining_secs"], 2);
+        assert_eq!(row(&t, 3000)["pause_remaining_secs"], 0);
+        assert_eq!(row(&t, 3000)["untracked"], true);
+        assert!(pause_hint(&t, 3_000_000_000).unwrap().contains("waiting"));
+        t.set_pause_reason(PauseReason::Private);
+        assert_eq!(row(&t, 0)["pause_reason"], "private");
+        assert!(row(&t, 0)["pause_remaining_secs"].is_null());
+        for (paused, reason) in [(true, 0), (true, 999), (false, PauseReason::Timed as i32)] {
+            t.untracked = paused;
+            t.pause_reason = reason;
+            assert_eq!(pause_hint(&t, 0), None);
+            assert!(row(&t, 0)["pause_reason"].is_null());
+            assert!(row(&t, 0)["pause_remaining_secs"].is_null());
+        }
     }
 
     #[test]

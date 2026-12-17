@@ -106,12 +106,12 @@ fn gather(storage: bool) -> Report {
         }),
         notices: Err(String::new()),
         storage: Err(String::new()),
-        now_unix_ns: now,
+        now_unix_ns: crate::now_unix_ns(),
     };
     match answered {
         Ok((level, terminals, notices, storage)) => {
             report.level = level;
-            report.terminal = terminals.map(|reply| here(reply.terminals, tty));
+            report.terminal = terminals.and_then(|reply| here(reply.terminals, tty));
             report.notices = notices;
             report.storage = storage;
         }
@@ -166,13 +166,17 @@ async fn recent_notices(
 /// its index with the live one, so the live one wins.
 // shortcut: a pts number from a private devpts (a container) names some other host
 // terminal here; matching by kernel object needs the daemon to resolve the caller.
-pub(crate) fn here(terminals: Vec<Terminal>, tty: Option<i32>) -> Option<Terminal> {
-    let mut rows: Vec<Terminal> = terminals
-        .into_iter()
-        .filter(|t| Some(t.index) == tty)
-        .collect();
-    let live = rows.iter().position(|t| t.tty_ptr != 0).unwrap_or(0);
-    (!rows.is_empty()).then(|| rows.swap_remove(live))
+fn here(terminals: Vec<Terminal>, tty: Option<i32>) -> Result<Option<Terminal>, String> {
+    let Some(index) = tty else { return Ok(None) };
+    let mut rows = terminals.into_iter().filter(|t| t.index == index);
+    let mut best = rows.next();
+    for row in rows.filter(|t| t.tty_ptr != 0) {
+        if best.as_ref().is_some_and(|t| t.tty_ptr != 0) {
+            return Err(format!("several live terminals are pts{index}"));
+        }
+        best = Some(row);
+    }
+    Ok(best)
 }
 
 /// The person's terminal as `ptsN`'s N, from the controlling terminal in `stat`, which
@@ -308,6 +312,7 @@ impl Report {
             return vec![("here", "no controlling terminal".to_owned())];
         };
         let mut text = format!("pts{tty}");
+        let mut pause = None;
         match &self.terminal {
             Err(_) if self.down.is_some() => {}
             Err(e) => text += &format!(", unknown to ttxd: {e}"),
@@ -316,7 +321,12 @@ impl Report {
                 // At `shells` the kernel records no terminal; a ttx shell records its own.
                 let shells_only = self.level.as_ref().is_ok_and(|l| l.level == "shells");
                 if t.untracked {
-                    text += ", not recorded now (untracked or paused)";
+                    pause = crate::client::pause_hint(t, self.now_unix_ns);
+                    text += if pause.is_some() {
+                        ", capture paused"
+                    } else {
+                        ", not recorded now (untracked or paused)"
+                    };
                 } else if shells_only {
                     text += ", not observed (level shells)";
                 }
@@ -333,6 +343,9 @@ impl Report {
             }
         }
         let mut lines = vec![("here", text)];
+        if let Some(hint) = pause {
+            lines.push(("", hint));
+        }
         if let Some(shell) = &self.shell {
             // Inherited by whatever the shell started (a tmux server, say): not proof
             // that this terminal is the shell's.
@@ -440,6 +453,8 @@ impl Report {
                     "recording": terminal.and_then(recording),
                     "store": terminal.and_then(recording),
                     "untracked": terminal.map(|t| t.untracked),
+                    "pause_reason": terminal.and_then(crate::client::pause_reason),
+                    "pause_remaining_secs": terminal.and_then(|t| crate::client::pause_remaining_secs(t, self.now_unix_ns)),
                     "owner_uid": terminal.and_then(|t| t.owner_uid),
                     "label": terminal.and_then(|t| t.label.clone()),
                     "error": error(self.terminal.as_ref().map(|_| ())),
@@ -529,6 +544,18 @@ mod tests {
                  storage   root's: `ttx status --storage` asks sudo for it\n"
             )
         );
+    }
+
+    #[test]
+    fn status_explains_a_pause_even_before_the_first_recorded_byte() {
+        let mut report = healthy();
+        let t = report.terminal.as_mut().unwrap().as_mut().unwrap();
+        t.untracked = true;
+        t.id.clear();
+        t.set_pause_reason(ttx_api::v1::PauseReason::Relay);
+        assert!(report.text().contains("nested terminal"));
+        assert_eq!(report.json()["terminal"]["pause_reason"], "relay");
+        assert!(report.json()["terminal"]["pause_remaining_secs"].is_null());
     }
 
     #[test]
@@ -632,6 +659,8 @@ mod tests {
                 "recording": id,
                 "store": id,
                 "untracked": false,
+                "pause_reason": null,
+                "pause_remaining_secs": null,
                 "owner_uid": 1000,
                 "label": "build",
                 "error": null,
@@ -654,10 +683,11 @@ mod tests {
             ..Default::default()
         };
         let rows = vec![row(4, 0), row(5, 9), row(4, 7)];
-        assert_eq!(here(rows.clone(), Some(4)).map(|t| t.tty_ptr), Some(7));
-        assert_eq!(here(vec![row(4, 0)], Some(4)).map(|t| t.tty_ptr), Some(0));
-        assert_eq!(here(rows.clone(), Some(6)), None);
-        assert_eq!(here(rows, None), None);
+        assert_eq!(here(rows.clone(), Some(4)).unwrap().unwrap().tty_ptr, 7);
+        assert_eq!(here(vec![row(4, 0)], Some(4)).unwrap().unwrap().tty_ptr, 0);
+        assert_eq!(here(rows.clone(), Some(6)), Ok(None));
+        assert_eq!(here(rows, None), Ok(None));
+        assert!(here(vec![row(4, 7), row(4, 8)], Some(4)).is_err());
     }
 
     #[test]

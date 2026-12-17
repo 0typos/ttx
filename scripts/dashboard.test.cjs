@@ -371,6 +371,124 @@ test("a paused session never falls back to its saved shell in either process vie
     assert.doesNotMatch(await page.locator("#" + id).textContent(), /bash/);
   }
   assert.match(await page.locator("#about-process").textContent(), /paused/i);
+  assert.doesNotMatch(await page.locator("#terminal-follow").innerText(), /New commands|capture track/);
+  assert.deepEqual(errors, []);
+});
+
+test("pause guidance follows the live terminal, its managed alias and the daemon's confirmation", async t => {
+  const { page, errors } = await dashboard(t, { paused: true });
+  await page.goto("http://127.0.0.1/");
+  const row = page.locator("#sessions .session-row").first();
+  await row.evaluate(el => el.click());
+  await page.locator("#about-label").filter({ hasText: "Build log" }).waitFor({ state: "attached" });
+  const note = page.locator("#terminal-follow");
+  await page.evaluate(() => {
+    const session = shownSessions[0];
+    const managed = "owned/1000/" + session.recording;
+    window.pauseReport = (reason, extra = {}) => render({ pause_sample_ms: 1000, sessions: [{
+      ...session, managed, paused: Boolean(reason), pause_reason: reason, session: "shell-name", foreground: "command-name",
+      procs: [{ role: "foreground", container: "test", container_label: "private-container" }], ...extra,
+    }] });
+    window.pauseReport("manual");
+    watched[0].recording = managed;
+    sets.follow.push(terminalFor(managed, "test", true));
+    markSession();
+  });
+  const following = page.locator("#following .session-row").first();
+  await page.evaluate(() => {
+    setDrawer(true, false);
+    byId("following-box").open = true;
+    byId("sessions").closest("details").open = true;
+  });
+  await row.focus();
+  for (const [reason, label, advice] of [
+    ["manual", "Manual pause", "ttx capture resume"],
+    ["untracked", "Tracking off", "ttx capture track"],
+    ["private", "Privacy protected", "private session"],
+    ["attached", "Attachment paused", "detach"],
+    ["relay", "Private relay", "nested terminal"],
+    ["resume", "Ready to resume", "ttx capture track"],
+    ["future", "Capture paused", "did not report a reason"],
+  ]) {
+    await page.evaluate(reason => window.pauseReport(reason), reason);
+    assert.equal(await row.evaluate(el => el === document.activeElement), true, "keeps focus in the original list");
+    for (const el of [row, following, note]) {
+      assert.ok((await el.textContent()).includes(label), label);
+      assert.doesNotMatch(await el.textContent(), /shell-name|command-name|private-container/);
+    }
+    assert.ok((await note.textContent()).includes(advice), advice);
+    if (reason === "resume") {
+      const selected = await page.evaluate(() => {
+        const selection = getSelection();
+        selection.selectAllChildren(byId("terminal-follow").querySelector("code"));
+        render({});
+        return selection.toString();
+      });
+      assert.equal(selected, "ttx capture track");
+    }
+    assert.equal(await page.locator("#terminal-detail .follow").isVisible(), false);
+    assert.equal(await page.locator("#replay-live").evaluate(el => el.hidden), true);
+    assert.doesNotMatch(await page.locator("#session-facts").textContent(), /shell-name|command-name|private-container/);
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => {
+    learnLabel(shownSessions[0].recording, "A very long session name that would otherwise hide the state");
+    window.pauseReport("resume");
+    setDrawer(true, false);
+  });
+  assert.ok(await row.evaluate(el => {
+    const state = el.querySelector(".session-row-state");
+    return state.getBoundingClientRect().right <= state.parentElement.getBoundingClientRect().right + 1;
+  }));
+  await page.evaluate(() => setDrawer(false, false));
+  const initial = await page.evaluate(() => {
+    window.pauseReport("timed", { pause_until_ms: 2600 });
+    window.timedRow = byId("sessions").firstElementChild;
+    render({});
+    return byId("terminal-follow").textContent;
+  });
+  assert.match(initial, /2s left/);
+  await note.filter({ hasText: "Checking capture" }).waitFor({ state: "attached" });
+  assert.equal(await page.evaluate(() => window.timedRow === byId("sessions").firstElementChild), true);
+  assert.equal(await page.locator("#session-state").textContent(), "paused");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await page.evaluate(() => window.pauseReport(null));
+  assert.equal(await page.locator("#session-state").textContent(), "live");
+  assert.match(await note.textContent(), /New commands/);
+  assert.doesNotMatch(await following.textContent(), /Paused|Checking/);
+  assert.equal(await page.locator("[data-pause-until]").count(), 0);
+  await page.evaluate(() => {
+    window.pauseReport("timed", { pause_until_ms: 600_000 });
+    closeSessions();
+    window.pauseReport(null);
+  });
+  assert.equal(await page.locator("[data-pause-until]").count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("editing one session keeps the other paused rows masked and up to date", async t => {
+  const { page, errors } = await dashboard(t, { paused: true });
+  await page.goto("http://127.0.0.1/");
+  await page.locator("#sessions .session-row").first().waitFor({ state: "attached" });
+  const state = await page.evaluate(() => {
+    setDrawer(true, false);
+    const first = shownSessions[0];
+    const other = { ...first, recording: "0195a83d-678b-7043-87ac-000000254103", tty: 4, paused: false, session: "previous-shell" };
+    sets.follow.push(terminalFor(other.recording, "pts4", true));
+    render({ sessions: [first, other] });
+    nameSession(byId("sessions").firstElementChild, first.recording);
+    const field = naming.querySelector("input");
+    field.value = "Work in progress";
+    render({ sessions: [first, { ...other, paused: true, pause_reason: "relay" }] });
+    return { focused: field === document.activeElement, value: field.value,
+      lists: ["sessions", "following"].map(id => byId(id).textContent) };
+  });
+  assert.equal(state.focused, true);
+  assert.equal(state.value, "Work in progress");
+  for (const list of state.lists) {
+    assert.match(list, /Private relay/);
+    assert.doesNotMatch(list, /previous-shell/);
+  }
   assert.deepEqual(errors, []);
 });
 

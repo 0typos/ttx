@@ -3907,10 +3907,16 @@ impl Service {
             .map_err(|_| Status::internal("live model poisoned"))?;
         let hidden = live.hidden_terminals();
         for (t, &id) in terminals.iter_mut().zip(ids) {
-            if hidden.contains(&t.tty_ptr) {
-                crate::live::mask_processes(t);
-            }
             let unchanged = id.is_some_and(|id| live.has_recording(t.tty_ptr, id));
+            // Never restore process details or carry advice across an
+            // identity change while a proxy lookup was in flight.
+            let pause = hidden.get(&t.tty_ptr);
+            if t.untracked || pause.is_some() {
+                crate::live::mask_processes(
+                    t,
+                    pause.filter(|_| unchanged).copied().unwrap_or_default(),
+                );
+            }
             let proxy = live.recording_proxy(t.tty_ptr);
             if let Some((expected, key)) = resolved.remove(&t.tty_ptr)
                 && unchanged
