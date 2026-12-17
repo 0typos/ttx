@@ -197,14 +197,20 @@ impl Commands {
                     last: 0,
                 },
             );
-        } else if let Some(member) = self.shared().members.get_mut(&tgid) {
-            // An exec in place preserves activity but changes the image.
+        } else {
+            self.replace_image(tgid, image);
+        }
+        self.starts.entry(tgid).or_insert(start).clone()
+    }
+
+    /// An exec in place preserves activity but changes the image.
+    fn replace_image(&self, tgid: u32, image: Image) {
+        if let Some(member) = self.shared().members.get_mut(&tgid) {
             member.image = image;
             if image == Image::Unknown {
                 member.preview = None;
             }
         }
-        self.starts.entry(tgid).or_insert(start).clone()
     }
 
     fn remove(&mut self, tgid: u32) -> Option<(Key, Id)> {
@@ -350,16 +356,30 @@ impl Runs {
         launcher: Launcher,
     ) -> io::Result<u64> {
         self.settle()?;
-        // A muted launcher's: nothing of it is written.
-        if let Some(mutes) = &self.mutes
-            && mutes
+        let muted = self.mutes.as_ref().is_some_and(|mutes| {
+            mutes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .muted(h)
-        {
+        });
+        if muted && !self.commands.of.contains_key(&h.tgid) {
             return Ok(0);
         }
         let uid = self.owner(h.session_slice, h.uid);
+
+        // An exec in place belongs to the first frame, across rotation too.
+        let prior = self
+            .commands
+            .of
+            .get(&h.tgid)
+            .copied()
+            .filter(|(k, id)| k.0 == uid && !tombstone::is_tombstoned(&self.dir(uid, *id)));
+        if muted {
+            if prior.is_some() {
+                self.restrict_prior(h, time.unix_ns)?;
+            }
+            return Ok(0);
+        }
         let mut key = (uid, h.ppid, h.parent_start_ns);
         // Started by a command that is itself on record (the shell an agent ran, starting
         // what its line says): one more command of that launcher's run, not a run of its own
@@ -376,13 +396,6 @@ impl Runs {
         if h.ppid == 0 || h.parent_start_ns == 0 || crowded {
             key = (uid, 0, 0);
         }
-        // An exec in place belongs to the first frame, across rotation too.
-        let prior = self
-            .commands
-            .of
-            .get(&h.tgid)
-            .copied()
-            .filter(|(k, id)| k.0 == uid && !tombstone::is_tombstoned(&self.dir(uid, *id)));
         if let Some((original, id)) = prior {
             key = original;
             // Exec in place must stay with its original command for privacy
@@ -395,18 +408,7 @@ impl Runs {
                 .is_some_and(Run::full)
             {
                 self.skipped += 1;
-                if let Some((cid, start, dir)) = self.commands.starts.get(&h.tgid) {
-                    if h.rules & RULE_NOT_SEARCHABLE != 0 {
-                        ttx_log::unsearchable::command(dir, *cid, *start)?;
-                        self.noted.insert(dir.clone());
-                    }
-                    if h.rules & RULE_NO_OUTPUT != 0
-                        && let Some(piped) = &mut self.piped
-                    {
-                        piped.forget(*cid, dir);
-                        forget_packed(dir, *cid, *start, time.unix_ns)?;
-                    }
-                }
+                self.restrict_prior(h, time.unix_ns)?;
                 return Ok(0);
             }
         } else if let Some(run) = self.open.get(&key)
@@ -529,6 +531,27 @@ impl Runs {
         }
         packed?;
         Ok(frames + 1)
+    }
+
+    /// A muted exec or a full run admits no new frame. Stricter rules
+    /// still apply to the command it replaced, including after takeover.
+    fn restrict_prior(&mut self, h: &ArgsHeader, now_ns: u64) -> io::Result<()> {
+        self.commands.replace_image(h.tgid, Image::Unknown);
+        let Some((cid, start, dir)) = self.commands.starts.get(&h.tgid) else {
+            return Ok(());
+        };
+        let mut packed = Ok(());
+        if h.rules & RULE_NO_OUTPUT != 0
+            && let Some(piped) = &mut self.piped
+        {
+            piped.forget(*cid, dir);
+            packed = forget_packed(dir, *cid, *start, now_ns);
+        }
+        if h.rules & RULE_NOT_SEARCHABLE != 0 {
+            ttx_log::unsearchable::command(dir, *cid, *start)?;
+            self.noted.insert(dir.clone());
+        }
+        packed
     }
 
     /// Begin a run and publish its launcher note before accepting command frames.
@@ -1614,6 +1637,27 @@ mod tests {
     }
 
     #[test]
+    fn a_suppressed_exec_after_handoff_still_honors_stricter_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = paused_command(root.path());
+        fs::write(root.path().join("muted"), b"program\n").unwrap();
+        let mut runs = Runs::new(root.path(), "boot".into());
+        runs.piped = Some(crate::piped::Piped::new(8));
+        runs.mutes = Some(std::sync::Arc::new(std::sync::Mutex::new(
+            crate::mute::Mutes::load(root.path(), "boot"),
+        )));
+        assert_eq!(
+            runs.recover(Some((11, 7)), &Default::default()).unwrap(),
+            (1, 1)
+        );
+        let first = runs.commands.starts[&std::process::id()].1;
+        let h = piped_command(std::process::id(), 90, RULE_NO_OUTPUT | RULE_NOT_SEARCHABLE);
+        assert_eq!(runs.args(time(90), &h, b"muted\0", false, None).unwrap(), 0);
+        assert!(!ttx_log::piped::path(&dir, 89, 0).exists());
+        assert!(ttx_log::unsearchable::Unsearchable::read(&dir).hides(first));
+    }
+
+    #[test]
     fn a_command_a_rule_holds_by_its_file_has_its_arguments_recorded_and_no_output_kept() {
         use ttx_bpf_event::{RULE_DESCENDANTS, RULE_NO_OUTPUT};
         use ttx_log::piped::{Found, find};
@@ -1887,30 +1931,38 @@ mod tests {
 
     #[test]
     fn a_rule_can_hide_a_running_command_without_losing_its_exit_route() {
-        let root = tempfile::tempdir().unwrap();
-        let mut runs = Runs::open(root.path(), "boot".into()).unwrap();
-        let mut command = piped_command(10, 100, RULE_NO_OUTPUT);
-        command.ts_ns = 100;
-        runs.args(
-            time(1),
-            &command,
-            b"ordinary\0--token\0private-value\0",
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(runs.commands.shared().members[&10].image, Image::Exec(100));
-        assert_eq!(
-            runs.commands.shared().members[&10].preview.as_deref(),
-            Some("ordinary --token '(hidden)'")
-        );
-        command.ts_ns = 101;
-        command.rules = RULE_NOT_SEARCHABLE;
-        runs.args(time(2), &command, b"held\0", false, None)
+        for suppressed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut runs = Runs::open(root.path(), "boot".into()).unwrap();
+            let mut command = piped_command(10, 100, RULE_NO_OUTPUT);
+            command.ts_ns = 100;
+            runs.args(
+                time(1),
+                &command,
+                b"ordinary\0--token\0private-value\0",
+                false,
+                None,
+            )
             .unwrap();
-        assert_eq!(runs.commands.shared().members[&10].image, Image::Unknown);
-        assert!(runs.commands.shared().members[&10].preview.is_none());
-        assert_eq!(runs.exit(time(3), &process(10), 0).unwrap(), 1);
+            assert_eq!(runs.commands.shared().members[&10].image, Image::Exec(100));
+            assert_eq!(
+                runs.commands.shared().members[&10].preview.as_deref(),
+                Some("ordinary --token '(hidden)'")
+            );
+            if suppressed {
+                fs::write(root.path().join("muted"), b"program\n").unwrap();
+                runs.mutes = Some(std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::mute::Mutes::load(root.path(), "boot"),
+                )));
+            }
+            command.ts_ns = 101;
+            command.rules = RULE_NOT_SEARCHABLE;
+            runs.args(time(2), &command, b"held\0", false, None)
+                .unwrap();
+            assert_eq!(runs.commands.shared().members[&10].image, Image::Unknown);
+            assert!(runs.commands.shared().members[&10].preview.is_none());
+            assert_eq!(runs.exit(time(3), &process(10), 0).unwrap(), 1);
+        }
     }
 
     #[test]

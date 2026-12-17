@@ -144,5 +144,29 @@ kept 'TTX-WATCHED-SIX'
 [[ $(grep -h '^close ' $data/terminals/*/unsearchable | wc -l) -ge 2 ]] \
     || fail "the span held across a restart did not close: $(cat $data/terminals/*/unsearchable)"
 stop
+
+# A torn launcher policy must pause new non-terminal commands without
+# interrupting the terminal or overwriting the damaged policy.
+set -euo pipefail
+[[ $stopped == 0 ]] || fail 'unclean stop before policy recovery'
+printf 'program\n' >"$data/muted"
+start --config /etc/ttx/ttxd.toml --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+ttx status --json | jq -e 'any(.notices.past_hour[]; .kind=="mutes-unavailable")' >/dev/null ||
+    fail 'no notice for damaged mutes'
+if ttx capture mute --list >/tmp/mutes 2>&1; then fail 'listed a broken policy as empty'; fi
+if ttx capture mute --program /bin/cat >/tmp/mutes 2>&1; then fail 'saved over a broken policy'; fi
+[[ $(cat "$data/muted") == program ]] || fail 'damaged policy overwritten'
+run bash -c 'echo TTX-SKIPPED-RUN'
+a 'echo TTX-CONTINUING-PTY'
+kept TTX-CONTINUING-PTY
+! grep -raqF TTX-SKIPPED-RUN "$data/runs" || fail 'admitted a new command'
+stop
+: >"$data/muted"
+start --config /etc/ttx/ttxd.toml --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+ttx capture mute --list >/dev/null
+run bash -c 'echo TTX-RESTORED-RUN'
+settle 0.5
+grep -raqF --include='*.out' TTX-RESTORED-RUN "$data/runs" || fail 'no command after repair'
+stop
 echo TTX-CONTROL-OK
 exit 0

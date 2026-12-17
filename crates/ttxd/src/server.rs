@@ -3142,6 +3142,7 @@ impl Ttxd for Service {
                 let mutes = mutes
                     .lock()
                     .map_err(|_| Status::internal("mutes poisoned"))?;
+                mutes.check_loaded().map_err(Status::failed_precondition)?;
                 return Ok(Ok(MuteReply {
                     muted: visible_mutes(&mutes, uid),
                     ..Default::default()

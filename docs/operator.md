@@ -839,8 +839,14 @@ life (yours, on sudo's prompt, or root's); `sudo ttx capture mute
 now and later. `--delete` also deletes the runs it already left, `ttx capture mute
 --unmute ...` takes a mute off, and `ttx capture mute --list` shows them. A mute
 stops what is started after it: commands already running are recorded to
-their end. These are kept per login
-user under `<data>/runs/<uid>/`, one recording (a run) per launcher for at
+their end. A failed save leaves the previous mutes active. If the daemon
+cannot read or parse an existing `<data>/muted` file at startup, it reports
+`mutes-unavailable`, refuses mute changes and pauses recording new commands
+outside terminals. Terminal capture continues. Restore the file from a
+known good copy or repair the damaged record, restart `ttxd` and check
+`ttx capture mute --list` before relying on command capture again.
+
+Commands are kept per login user under `<data>/runs/<uid>/`, one recording (a run) per launcher for at
 most a day, and never in the host log. `sudo ttx debug dump` prints a run's
 segment; remove a run with `ttx store delete`, never by hand under `<data>/runs`. Each becomes a command in the index (found by `kernel-argv`, with
 its line, directory, exit and duration, and nothing of what it printed), so

@@ -394,7 +394,11 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         user: String::new(),
     });
     store.runs.origin = store.origin.clone();
-    let mutes = Arc::new(Mutex::new(mute::Mutes::load(&data_dir, &boot_id)));
+    let mutes = mute::Mutes::load(&data_dir, &boot_id);
+    if let Err(warning) = mutes.check_loaded() {
+        health.emit("mutes-unavailable", 1, warning);
+    }
+    let mutes = Arc::new(Mutex::new(mutes));
     let rules = Arc::new(Mutex::new(rules::Rules::new(opts.rules.clone())));
     store.runs.mutes = Some(Arc::clone(&mutes));
     let mut plan = opts

@@ -10,8 +10,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use ttx_bpf_event::ArgsHeader;
@@ -39,12 +39,32 @@ struct Program {
     files: Vec<(u64, u64)>,
 }
 
+impl Program {
+    fn matches(&mut self, file: (u64, u64)) -> bool {
+        if self.files.contains(&file) {
+            return true;
+        }
+
+        // Remember the replacement too. Processes can still run the old file.
+        let Ok(meta) = fs::metadata(&self.path) else {
+            return false;
+        };
+        let current = (meta.dev(), meta.ino());
+        if !self.files.contains(&current) {
+            self.files.push(current);
+        }
+        current == file
+    }
+}
+
 pub(crate) struct Mutes {
     file: PathBuf,
     boot: String,
     processes: Vec<Process>,
     programs: Vec<Program>,
-    /// Each launcher decided, by pid and start in nanoseconds since boot.
+    /// A failed startup read cannot be treated as an empty policy.
+    unavailable: bool,
+    /// Only decisions stable across exec, by PID and start time since boot.
     decided: HashMap<(u32, u64), bool>,
     /// Commands not recorded for their launcher, by tgid: what they start is not either.
     muted: HashSet<u32>,
@@ -68,6 +88,9 @@ fn exe(pid: u32) -> Option<(u64, u64)> {
 
 /// Every process now running one of `files`.
 fn running(files: &[(u64, u64)]) -> Vec<u32> {
+    if files.is_empty() {
+        return Vec::new();
+    }
     fs::read_dir("/proc")
         .into_iter()
         .flatten()
@@ -86,32 +109,17 @@ impl Mutes {
             boot: boot.to_owned(),
             processes: Vec::new(),
             programs: Vec::new(),
+            unavailable: false,
             decided: HashMap::new(),
             muted: HashSet::new(),
             darken: Vec::new(),
         };
-        let text = fs::read_to_string(&mutes.file).unwrap_or_default();
-        for line in text.lines() {
-            let words: Vec<&str> = line.splitn(5, ' ').collect();
-            match words.as_slice() {
-                ["process", at, pid, start, name] if *at == boot => {
-                    if let (Ok(pid), Ok(start)) = (pid.parse(), start.parse()) {
-                        mutes.processes.push(Process {
-                            pid,
-                            start,
-                            name: (*name).to_owned(),
-                        });
-                    }
-                }
-                ["program", ..] => {
-                    let path = PathBuf::from(&line["program ".len()..]);
-                    let files = fs::metadata(&path)
-                        .map(|meta| vec![(meta.dev(), meta.ino())])
-                        .unwrap_or_default();
-                    mutes.programs.push(Program { path, files });
-                }
-                _ => {}
-            }
+        if let Err(error) = mutes.restore() {
+            eprintln!("ttxd: cannot load saved mutes: {}", error.kind());
+            mutes.processes.clear();
+            mutes.programs.clear();
+            mutes.unavailable = true;
+            return mutes;
         }
         let alive: Vec<u32> = mutes
             .processes
@@ -123,62 +131,154 @@ impl Mutes {
         let files: Vec<(u64, u64)> = mutes
             .programs
             .iter()
-            .flat_map(|p| p.files.clone())
+            .flat_map(|p| p.files.iter().copied())
             .collect();
         mutes.darken.extend(running(&files));
         mutes
     }
 
-    fn save(&self) -> io::Result<()> {
+    pub(crate) fn check_loaded(&self) -> Result<(), &'static str> {
+        if self.unavailable {
+            Err(
+                "Saved mutes could not be read. New commands outside terminals are not being recorded. Repair the muted file in the data directory and restart ttxd.",
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        let mut file = match fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&self.file)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        if !file.metadata()?.is_file() {
+            return Err(invalid());
+        }
         let mut text = String::new();
-        for p in &self.processes {
+        file.read_to_string(&mut text)?;
+
+        // Each saved record ends with LF. A torn final path could otherwise
+        // turn a program mute into a mute of a different executable.
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(invalid());
+        }
+        for line in text.lines() {
+            if let Some(path) = line.strip_prefix("program ") {
+                let path = PathBuf::from(path);
+                if !path.is_absolute() || line.contains('\0') {
+                    return Err(invalid());
+                }
+                let files = fs::metadata(&path)
+                    .map(|meta| vec![(meta.dev(), meta.ino())])
+                    .unwrap_or_default();
+                self.programs.push(Program { path, files });
+            } else if let Some(process) = line.strip_prefix("process ") {
+                let mut fields = process.splitn(4, ' ');
+                let boot = fields
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(invalid)?;
+                let pid = fields
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .filter(|pid| *pid != 0)
+                    .ok_or_else(invalid)?;
+                let start = fields
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(invalid)?;
+                let name = fields.next().ok_or_else(invalid)?;
+                if boot == self.boot {
+                    self.processes.push(Process {
+                        pid,
+                        start,
+                        name: name.to_owned(),
+                    });
+                }
+            } else {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    /// The rename commits the change. A failed write must leave both the
+    /// active policy and its cached decisions as the caller last saw them.
+    fn replace(&mut self, processes: Vec<Process>, programs: Vec<Program>) -> Result<(), String> {
+        let mut text = String::new();
+        for p in &processes {
             text.push_str(&format!(
                 "process {} {} {} {}\n",
                 self.boot, p.pid, p.start, p.name
             ));
         }
-        for p in &self.programs {
+        for p in &programs {
             text.push_str(&format!("program {}\n", p.path.display()));
         }
         let new = self.file.with_extension("new");
-        fs::write(&new, text)?;
-        fs::rename(new, &self.file)
+        fs::File::options()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&new)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .and_then(|()| fs::rename(new, &self.file))
+            .map_err(|e| format!("{}: {e}", self.file.display()))?;
+        self.processes = processes;
+        self.programs = programs;
+        self.decided.clear();
+        Ok(())
     }
 
     /// Whether the command `h` describes is not to be recorded: its launcher is muted, or it
     /// was started by a command that was not recorded for that.
     pub(crate) fn muted(&mut self, h: &ArgsHeader) -> bool {
-        let launcher = (h.ppid, h.parent_start_ns);
-        let muted = self.muted.contains(&h.ppid)
-            || match self.decided.get(&launcher) {
-                Some(muted) => *muted,
-                None => {
-                    // A program updated in place is another file at its path from here.
-                    for p in &mut self.programs {
-                        if let Ok(meta) = fs::metadata(&p.path)
-                            && !p.files.contains(&(meta.dev(), meta.ino()))
-                        {
-                            p.files.push((meta.dev(), meta.ino()));
-                        }
-                    }
-                    let muted = self
-                        .processes
-                        .iter()
-                        .any(|p| p.pid == h.ppid && p.start == ticks(h.parent_start_ns))
-                        || (!self.programs.is_empty()
-                            && exe(h.ppid).is_some_and(|file| {
-                                self.programs.iter().any(|p| p.files.contains(&file))
-                            }));
-                    if self.decided.len() >= DECIDED {
-                        self.decided.clear();
-                    }
-                    self.decided.insert(launcher, muted);
-                    muted
-                }
-            };
+        if self.unavailable {
+            // Do not admit new commands or leave spurious marks on pinned
+            // hooks. Terminal capture and already-open outputs can continue.
+            return true;
+        }
+        let muted = self.muted.contains(&h.ppid) || self.launcher_muted(h);
         if muted {
             self.muted.insert(h.tgid);
             self.darken.push(h.tgid);
+        }
+        muted
+    }
+
+    fn launcher_muted(&mut self, h: &ArgsHeader) -> bool {
+        if self.processes.is_empty() && self.programs.is_empty() {
+            return false;
+        }
+        let launcher = (h.ppid, h.parent_start_ns);
+        if let Some(&muted) = self.decided.get(&launcher) {
+            return muted;
+        }
+
+        let muted = self
+            .processes
+            .iter()
+            .any(|p| p.pid == h.ppid && p.start == ticks(h.parent_start_ns))
+            || (!self.programs.is_empty()
+                && exe(h.ppid)
+                    .is_some_and(|file| self.programs.iter_mut().any(|p| p.matches(file))));
+
+        // An exec preserves PID and start time. A negative program decision
+        // can become wrong before the exec event reaches the other ring.
+        if muted || self.programs.is_empty() {
+            if self.decided.len() >= DECIDED {
+                self.decided.clear();
+            }
+            self.decided.insert(launcher, muted);
         }
         muted
     }
@@ -196,6 +296,7 @@ impl Mutes {
         pid: u32,
         judged: Option<Option<u64>>,
     ) -> Result<(String, u64), String> {
+        self.check_loaded()?;
         let start = crate::live::start_ticks(pid).ok_or_else(|| format!("no process {pid}"))?;
         if judged.is_some_and(|then| then != Some(start)) {
             return Err(format!("process {pid} ended while this was decided"));
@@ -211,25 +312,26 @@ impl Mutes {
             .iter()
             .any(|p| p.pid == pid && p.start == start)
         {
-            self.processes.push(Process {
+            let mut processes = self.processes.clone();
+            processes.push(Process {
                 pid,
                 start,
                 name: name.clone(),
             });
-            self.save()
-                .map_err(|e| format!("{}: {e}", self.file.display()))?;
+            self.replace(processes, self.programs.clone())?;
         }
-        self.decided.clear();
         self.darken.push(pid);
         Ok((name, start))
     }
 
     /// Mute the program at `path`: every process running it, now and later.
     pub(crate) fn mute_program(&mut self, path: &Path) -> Result<PathBuf, String> {
+        self.check_loaded()?;
         let path = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        // Kept a line a mute.
-        if path.as_os_str().as_encoded_bytes().contains(&b'\n') {
-            return Err("a program's path with a line break in it is not muted".into());
+
+        // One line per mute, with the exact name restored on restart.
+        if path.to_str().is_none_or(|path| path.contains(['\n', '\r'])) {
+            return Err("a program mute requires a single-line UTF-8 path".into());
         }
         let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if !meta.is_file() {
@@ -240,15 +342,14 @@ impl Mutes {
             Some(p) if !p.files.contains(&file) => p.files.push(file),
             Some(_) => {}
             None => {
-                self.programs.push(Program {
+                let mut programs = self.programs.clone();
+                programs.push(Program {
                     path: path.clone(),
                     files: vec![file],
                 });
-                self.save()
-                    .map_err(|e| format!("{}: {e}", self.file.display()))?;
+                self.replace(self.processes.clone(), programs)?;
             }
         }
-        self.decided.clear();
         self.darken.extend(running(&[file]));
         Ok(path)
     }
@@ -261,24 +362,27 @@ impl Mutes {
         program: Option<&Path>,
         judged: Option<Option<u64>>,
     ) -> Result<bool, String> {
+        self.check_loaded()?;
         let program = program.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_owned()));
         let before = self.processes.len() + self.programs.len();
+
         // Judged its owner's by one start (or as ended): a mute of another process that has
         // the number by now is not this caller's to lift.
         let stale = |p: &Process| crate::live::start_ticks(p.pid) != Some(p.start);
+
         // A mute left by a process that has ended is anyone's to clear from the list.
         let meant = |p: &Process| match judged {
             None => true,
             Some(Some(start)) => p.start == start || stale(p),
             Some(None) => stale(p),
         };
-        self.processes.retain(|p| Some(p.pid) != pid || !meant(p));
-        self.programs.retain(|p| Some(&p.path) != program.as_ref());
-        let changed = before != self.processes.len() + self.programs.len();
+        let mut processes = self.processes.clone();
+        let mut programs = self.programs.clone();
+        processes.retain(|p| Some(p.pid) != pid || !meant(p));
+        programs.retain(|p| Some(&p.path) != program.as_ref());
+        let changed = before != processes.len() + programs.len();
         if changed {
-            self.decided.clear();
-            self.save()
-                .map_err(|e| format!("{}: {e}", self.file.display()))?;
+            self.replace(processes, programs)?;
         }
         Ok(changed)
     }
@@ -515,6 +619,129 @@ mod tests {
         mutes.mute_process(me, None).expect("mute again");
         assert!(mutes.unmute(Some(me), None, None).expect("root's unmute"));
         assert!(!mutes.muted(&header(15, me, my_start_ns)));
+    }
+
+    #[test]
+    fn an_unmuted_launcher_can_exec_a_muted_program_without_changing_pid() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        let data = tempfile::tempdir().unwrap();
+        let mut mutes = Mutes::load(data.path(), "boot");
+        mutes.mute_program(Path::new("/bin/cat")).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "echo ready; read -r go; exec /bin/cat"])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(output.next().unwrap().unwrap(), "ready");
+        let pid = child.id();
+        // SAFETY: sysconf reads a constant.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+        let start = crate::live::start_ticks(pid).unwrap() * (1_000_000_000 / hz);
+        let was_muted = mutes.muted(&header(1, pid, start));
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"go\nreplaced\n")
+            .unwrap();
+        assert_eq!(output.next().unwrap().unwrap(), "replaced");
+        let now_muted = mutes.muted(&header(2, pid, start));
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(!was_muted && now_muted);
+    }
+
+    #[test]
+    fn a_failed_mute_does_not_turn_a_retry_into_an_unsaved_success() {
+        let data = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let mut mutes = Mutes::load(data.path(), "boot");
+        let blocked = mutes.file.with_extension("new");
+        fs::create_dir(&blocked).unwrap();
+        assert!(mutes.mute_process(me, None).is_err());
+        assert!(mutes.mute_program(Path::new("/bin/cat")).is_err());
+        assert!(mutes.list().is_empty());
+        assert!(mutes.darken.is_empty());
+        fs::remove_dir(&blocked).unwrap();
+        mutes.mute_process(me, None).unwrap();
+        mutes.mute_program(Path::new("/bin/cat")).unwrap();
+        assert_eq!(Mutes::load(data.path(), "boot").list().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_unmute_leaves_the_active_policy_intact() {
+        let data = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let mut mutes = Mutes::load(data.path(), "boot");
+        mutes.mute_process(me, None).unwrap();
+        let prior = mutes.list();
+        let blocked = mutes.file.with_extension("new");
+        fs::create_dir(&blocked).unwrap();
+        assert!(mutes.unmute(Some(me), None, None).is_err());
+        assert_eq!(mutes.list(), prior);
+        assert_eq!(Mutes::load(data.path(), "boot").list(), prior);
+        fs::remove_dir(&blocked).unwrap();
+        assert!(mutes.unmute(Some(me), None, None).unwrap());
+        assert!(Mutes::load(data.path(), "boot").list().is_empty());
+    }
+
+    #[test]
+    fn a_damaged_mute_file_suppresses_commands_without_changing_the_persisted_policy() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join(FILE);
+        for raw in [
+            &b"program\n"[..],
+            b"program /missing/saved\nprocess boot 43",
+            b"program /missing/unterminated",
+            b"process boot 42 not-a-number name\n",
+            b"process  42 3 name\n",
+            b"process boot 0 3 name\n",
+            b"program /tmp/bad\xffname\n",
+        ] {
+            fs::write(&path, raw).unwrap();
+            let mut mutes = Mutes::load(data.path(), "boot");
+            assert!(mutes.muted(&header(4, 5, 6)));
+            assert!(mutes.darken.is_empty());
+            assert!(mutes.mute_process(std::process::id(), None).is_err());
+            assert!(
+                mutes
+                    .unmute(None, Some(Path::new("/missing/saved")), None)
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), raw);
+        }
+        fs::write(
+            &path,
+            b"process boot 12 3 \nprocess stale 13 4 old\nprogram /missing/has spaces\r\n",
+        )
+        .unwrap();
+        let mutes = Mutes::load(data.path(), "boot");
+        assert_eq!(mutes.processes.len(), 1);
+        assert_eq!(mutes.programs[0].path, Path::new("/missing/has spaces"));
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(Mutes::load(data.path(), "boot").muted(&header(4, 5, 6)));
+    }
+
+    #[test]
+    fn a_program_mute_must_round_trip_the_exact_canonical_path() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let data = tempfile::tempdir().unwrap();
+        let mut mutes = Mutes::load(data.path(), "boot");
+        for (i, bytes) in [b"bad\xff", b"bad\n", b"bad\r"].into_iter().enumerate() {
+            let target = data.path().join(std::ffi::OsStr::from_bytes(bytes));
+            let alias = data.path().join(i.to_string());
+            fs::write(&target, b"").unwrap();
+            symlink(target, &alias).unwrap();
+            assert!(mutes.mute_program(&alias).is_err());
+        }
+        assert!(!mutes.file.exists());
     }
 
     #[test]
