@@ -2310,6 +2310,13 @@ fn write_items(
                     && written.len as usize + more.len() <= JOIN_BYTES
                 {
                     if joined.is_empty() {
+                        // The first call may be too old to associate while
+                        // the next one, on the same writer, is still valid.
+                        if older_byte(&h, live.sighting(h.tty_ptr))
+                            || older_byte(&h, store.binding(h.tty_ptr))
+                        {
+                            break;
+                        }
                         joined.extend_from_slice(data);
                     }
                     joined.extend_from_slice(more);
@@ -2347,7 +2354,8 @@ fn write_items(
 fn joinable(first: &ByteHeader, next: &ByteHeader, until: u64, uncertain_through: u64) -> bool {
     next.version == EVENT_VERSION
         && whole_call(next)
-        && next.ts_ns.saturating_sub(first.ts_ns) <= JOIN_WITHIN_NS
+        && next.ts_ns >= first.ts_ns
+        && next.ts_ns - first.ts_ns <= JOIN_WITHIN_NS
         && next.subtype == first.subtype
         && next.tty_ptr == first.tty_ptr
         && next.tty_index == first.tty_index
@@ -2356,6 +2364,15 @@ fn joinable(first: &ByteHeader, next: &ByteHeader, until: u64, uncertain_through
         && (next.lflag, next.rows, next.cols) == (first.lflag, first.rows, first.cols)
         && next.ts_ns < until
         && next.ts_ns > uncertain_through
+}
+
+/// An older timestamp alone is not enough. A write starts before its
+/// payload reaches the ring, sometimes before the first observed claim.
+fn older_byte(h: &ByteHeader, evidence: Option<(i32, u64)>) -> bool {
+    h.ts_ns != 0
+        && h.tty_index >= 0
+        && evidence
+            .is_some_and(|(index, since)| h.ts_ns < since && index >= 0 && h.tty_index != index)
 }
 
 /// Whether a byte item is a whole driver call: not one of the chunks a long call is cut into,
@@ -2516,6 +2533,18 @@ fn write_byte(
     let mut id = None;
     let already_in_outage = store.in_outage();
     let output = h.subtype == ttx_bpf_event::PTY_TYPE_SLAVE;
+    let opening = !already_in_outage && store.opens(h.tty_ptr);
+
+    // Storage forgets all its bindings during an outage. Live evidence
+    // can still disqualify a delayed first write, including after recovery.
+    if (opening || already_in_outage) && older_byte(h, live.sighting(h.tty_ptr)) {
+        if output {
+            store_discard(store, 0, data.len(), totals)?;
+        } else {
+            totals.skipped += 1;
+        }
+        return Ok(());
+    }
     if already_in_outage && output {
         store.lost_output(data.len());
     }
@@ -2530,7 +2559,6 @@ fn write_byte(
         };
         (environment_of(dir), container)
     };
-    let opening = !already_in_outage && store.opens(h.tty_ptr);
     let (environment, container) = opening.then(leader).unwrap_or_default();
     stored(store, |s| {
         s.bytes_from(
@@ -2549,7 +2577,7 @@ fn write_byte(
 
     // A login banner may precede the session leader. Schedule a retry
     // on the opening write without reading the same directory twice.
-    if !store.in_outage() && store.wants_environment(h.tty_ptr) {
+    if id.is_some() && !store.in_outage() && store.wants_environment(h.tty_ptr) {
         let (environment, container) = (!opening).then(leader).unwrap_or_default();
         stored(store, |s| {
             s.leader_context(h, environment.as_deref(), container.as_deref(), totals)
@@ -2560,7 +2588,7 @@ fn write_byte(
     // are found from it.
     let pty =
         h.subtype == ttx_bpf_event::PTY_TYPE_SLAVE || h.subtype == ttx_bpf_event::PTY_TYPE_MASTER;
-    if id.is_some() || (store.in_outage() && pty) {
+    if id.is_some() || (store.in_outage() && pty && !older_byte(h, live.sighting(h.tty_ptr))) {
         live.bytes(h, unix_ns, id);
     }
     // What holds the terminal, asked as input reaches it: only then is its holder seen, and
@@ -2612,11 +2640,29 @@ fn apply_meta(
     live: &mut Live,
     totals: &mut Written,
 ) -> anyhow::Result<()> {
+    let current = ev.tty_ptr == 0 || !store.superseded(ev, live.sighting(ev.tty_ptr));
+    if !current && ev.kind == ttx_bpf_event::KIND_RELEASE {
+        let result = store.late_release(ev, live.first_seen(ev.tty_ptr), totals);
+        storage_result(
+            store,
+            result.map(|bound| {
+                if let Some((bound, retired)) = bound {
+                    live.late_release(ev.tty_ptr, ev.ts_ns, bound, retired);
+                }
+            }),
+        )?;
+        totals.skipped += 1;
+        return Ok(());
+    }
+
     // The kernel made a terminal led from a private one private: its
     // process events stay off the record the same way, and the mirror of
     // the kernel's set learns it (so `ttx capture track` and `ttx list` see it).
     if ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 {
         store.set_private(ev.tty_ptr, true);
+    }
+    if !current {
+        live.late_process(ev);
     }
     if ev.kind == ttx_bpf_event::KIND_RELEASE
         && !store.in_outage()
@@ -2626,10 +2672,12 @@ fn apply_meta(
     }
 
     // A full store still needs the lifetimes of private terminals and
-    // search exclusions. Store::meta counts the unwritten events.
-    let result = store.meta(ev, totals);
+    // search exclusions. Store::record_meta counts the unwritten events.
+    let result = store.record_meta(ev, current, totals);
     storage_result(store, result).context("write process frame")?;
-    live.meta(ev);
+    if current {
+        live.meta(ev);
+    }
     Ok(())
 }
 
@@ -3733,6 +3781,8 @@ fn install_signals() {
 
 #[cfg(test)]
 mod tests {
+    mod terminal_lifetimes;
+
     #[test]
     fn output_limit_details_require_a_complete_consistent_sample() {
         use ttx_bpf_event as k;
@@ -4778,8 +4828,28 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_older_write_cannot_absorb_the_first_valid_write() {
+        let mut f = Fixture::new();
+        f.apply(&MetaEvent {
+            ts_ns: 15,
+            tty_index: 9,
+            ..event(KIND_CTTY, 6, 1, 10, "sh")
+        });
+        let out = |ts| byte(10, 3, PTY_TYPE_SLAVE, ts, 7);
+        let ((_, frames, _), mut f) = joined_in(f, &[(out(10), b"a"), (out(20), b"b")], u64::MAX);
+        assert_eq!(frames, [b"b".to_vec()]);
+        assert!(
+            f.host().iter().any(
+                |frame| matches!(&frame.body,Some(Body::Gap(g)) if g.lost_output_bytes==Some(1))
+            )
+        );
+    }
+
+    #[test]
     fn a_join_stops_at_a_state_change_input_its_time_bound_its_size_and_the_frontier() {
         let out = |ts_ns| byte(10, 3, PTY_TYPE_SLAVE, ts_ns, 7);
+        let (_, reversed, _) = joined_outputs(&[(out(2_000), b"a"), (out(1_000), b"b")], u64::MAX);
+        assert_eq!(reversed, [b"a".to_vec(), b"b".to_vec()]);
         let big = vec![b'x'; 900];
         let (_, frames, _) = joined_outputs(
             &[
@@ -5212,7 +5282,10 @@ mod tests {
         });
         f.apply(&event(KIND_CTTY, 5, 77, 50, "sh"));
         f.write(&byte(50, 3, PTY_TYPE_SLAVE, 2, 5), b"$ ");
-        f.apply(&event(KIND_RELEASE, 5, 77, 50, "sh"));
+        f.apply(&MetaEvent {
+            ts_ns: 3,
+            ..event(KIND_RELEASE, 5, 77, 50, "sh")
+        });
         let owners: Vec<_> = f
             .host()
             .into_iter()

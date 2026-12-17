@@ -128,12 +128,7 @@ impl Store {
     /// erase a queued exec or exit before it ever reaches the store.
     pub fn lose_exclusion_bindings(&mut self, through: u64) {
         for (pid, (tty, _)) in std::mem::take(&mut self.spans) {
-            if let Some(index) = self
-                .terminals
-                .get(&tty)
-                .map(|t| t.index)
-                .or_else(|| self.known.get(&tty).map(|k| k.index))
-            {
+            if let Some(Known { index, .. }) = self.recorded(tty) {
                 self.inherit_index(pid, index);
             }
         }
@@ -159,7 +154,7 @@ impl Store {
     }
 
     pub(super) fn inherit_notes(&mut self, bindings: &HashMap<u64, Known>) -> io::Result<()> {
-        for (&tty, &Known { id, index }) in bindings {
+        for (&tty, &Known { id, index, .. }) in bindings {
             let dir = self.root.join("terminals").join(id.to_string());
             for pid in ttx_log::unsearchable::open_processes(&dir)? {
                 if let Some(holds) = &mut self.pinned_holds {
@@ -291,8 +286,10 @@ impl Store {
         let candidates: Vec<_> = self
             .terminals
             .iter()
-            .filter(|(_, terminal)| index < 0 || terminal.index < 0 || terminal.index == index)
-            .map(|(&tty, terminal)| (tty, terminal.id))
+            .filter(|(_, terminal)| {
+                index < 0 || terminal.binding.index < 0 || terminal.binding.index == index
+            })
+            .map(|(&tty, terminal)| (tty, terminal.binding.id))
             .collect();
         for (tty, id) in candidates {
             if self.tentative.get(&(pid, tty)) == Some(&id) {
@@ -368,14 +365,16 @@ impl Store {
     ) -> io::Result<()> {
         if !self.spans_by_index.is_empty() {
             let terminal = &self.terminals[&tty];
-            let id = terminal.id;
+            let id = terminal.binding.id;
             // Keep a resumed segment independently readable. The note
             // still represents one continuous interval for the PID.
             let fresh = terminal.segment.is_fresh();
             let due: Vec<_> = self
                 .spans_by_index
                 .iter()
-                .filter(|(_, index)| **index < 0 || terminal.index < 0 || **index == terminal.index)
+                .filter(|(_, index)| {
+                    **index < 0 || terminal.binding.index < 0 || **index == terminal.binding.index
+                })
                 .map(|(&pid, _)| pid)
                 .collect();
             for pid in due {
@@ -406,7 +405,7 @@ impl Store {
         time: v1::Time,
         w: &mut Written,
     ) -> io::Result<()> {
-        if let Some(id) = self.terminals.get(&tty).map(|t| t.id)
+        if let Some(id) = self.terminals.get(&tty).map(|t| t.binding.id)
             && self.spans[&pid].1 != Some(id)
         {
             self.mark_span(tty, pid, true, time, w)?;
@@ -416,10 +415,7 @@ impl Store {
     }
 
     fn recording(&self, tty: u64) -> Option<Id> {
-        self.terminals
-            .get(&tty)
-            .map(|t| t.id)
-            .or_else(|| self.known.get(&tty).map(|k| k.id))
+        self.recorded(tty).map(|k| k.id)
     }
 
     /// Write where process `tgid`'s span opens or closes into the recording of `tty`:
@@ -436,11 +432,11 @@ impl Store {
         use ttx_log::unsearchable;
         let mut idle = None;
         let (id, index, segment) = if let Some(t) = self.terminals.get_mut(&tty) {
-            (t.id, t.index, &mut t.segment)
+            (t.binding.id, t.binding.index, &mut t.segment)
         } else {
             // An exit can precede the first byte after a restart. An
             // idle recording must get the close before it resumes.
-            let Some(&Known { id, index }) = self.known.get(&tty) else {
+            let Some(&Known { id, index, .. }) = self.known.get(&tty) else {
                 return Ok(());
             };
             let dir = self.root.join("terminals").join(id.to_string());

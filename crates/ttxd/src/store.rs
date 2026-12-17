@@ -24,6 +24,7 @@
 //! or the last run did not shut down cleanly; a meta-ring loss ends every
 //! terminal, open or not; and an unreadable host segment voids the replay.
 
+mod bindings;
 mod exclusions;
 mod holds;
 
@@ -202,8 +203,7 @@ struct OutputScratch {
 }
 
 struct Terminal {
-    id: Id,
-    index: i32,
+    binding: Known,
     segment: Segment,
     last_seen: Instant,
     /// The slave's line flags and window size as last recorded in the
@@ -229,11 +229,40 @@ struct Terminal {
 const ENVIRONMENT_LOOKS: u8 = 20;
 const ENVIRONMENT_EVERY: Duration = Duration::from_millis(500);
 
-/// The id and pts index a tty object was last bound to.
+/// The last recorded binding of a tty object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Known {
     id: Id,
     index: i32,
+    subtype: u32,
+    bound_ns: u64,
+    /// Opening stamp for this ID, before any idle reopen or refinement.
+    first_bound_ns: u64,
+}
+
+impl Known {
+    fn frame(
+        self,
+        ptr: u64,
+        clock: &Clock,
+        boot_id: &str,
+        origin: &Option<v1::Origin>,
+    ) -> v1::Frame {
+        v1::Frame {
+            time: Some(clock.time(self.bound_ns)),
+            body: Some(Body::Terminal(v1::Terminal {
+                id: self.id.to_bytes().to_vec(),
+                boot_id: boot_id.to_owned(),
+                tty: Some(v1::TtyRef {
+                    tty_ptr: ptr,
+                    index: self.index,
+                }),
+                subtype: self.subtype,
+                origin: origin.clone(),
+                ..v1::Terminal::default()
+            })),
+        }
+    }
 }
 
 pub struct Store {
@@ -358,6 +387,8 @@ fn injected() -> io::Result<()> {
 
 #[derive(Default)]
 struct Owners {
+    /// A terminal claim or exec can precede the first recorded byte.
+    before_bytes: Option<(i32, u64)>,
     /// Per session leader on it: the real uid at each of its execs, and
     /// its uid when it took the terminal.
     leaders: HashMap<u32, (std::collections::BTreeSet<u32>, Option<u32>)>,
@@ -574,7 +605,7 @@ impl Store {
             self.cut_all_observed("the store stopped recording");
             self.interrupted.extend(self.known.values().map(|k| k.id));
             for (_, mut t) in self.terminals.drain() {
-                self.interrupted.insert(t.id);
+                self.interrupted.insert(t.binding.id);
                 let _ = t.segment.sync();
             }
             self.known.clear();
@@ -1003,7 +1034,15 @@ impl Store {
         }
         self.advance_exclusions(h.ts_ns, w)?;
         let time = self.clock.time(h.ts_ns);
-        self.ensure_terminal(h, &time, environment, container, w)?;
+        if !self.ensure_terminal(h, &time, environment, container, w)? {
+            // A contradictory older write has no safe recording. Keep
+            // the existing loss receipt, never the current user's ID.
+            if h.subtype == PTY_TYPE_SLAVE {
+                self.discard_uncertain_output(0, data.len())?;
+            }
+            w.skipped += 1;
+            return Ok(None);
+        }
         let terminal = self
             .terminals
             .get_mut(&h.tty_ptr)
@@ -1013,7 +1052,7 @@ impl Store {
         let withheld = h.lflag & ICANON != 0 && h.lflag & ECHO == 0;
         let repeat = withheld && terminal.withholding && h.subtype == PTY_TYPE_MASTER;
         terminal.withholding = withheld && (terminal.withholding || h.subtype == PTY_TYPE_MASTER);
-        let id = terminal.id;
+        let id = terminal.binding.id;
         let state = v1::State {
             lflag: h.lflag,
             rows: u32::from(h.rows),
@@ -1116,12 +1155,7 @@ impl Store {
         if self.in_outage() {
             return Ok(Err("the store cannot record now: nothing is typed then"));
         }
-        let bound = self
-            .terminals
-            .get(&tty)
-            .map(|t| (t.id, t.index))
-            .or_else(|| self.known.get(&tty).map(|k| (k.id, k.index)));
-        let Some((_, index)) = bound.filter(|(bound, _)| *bound == id) else {
+        let Some(Known { index, .. }) = self.recorded(tty).filter(|k| k.id == id) else {
             return Ok(Err("the terminal is no longer the one named"));
         };
         if self.private.contains(&tty) || untracked.is_some_and(|set| set.contains(tty)) {
@@ -1148,7 +1182,9 @@ impl Store {
             cols: 0,
             comm: [0; 16],
         };
-        self.ensure_terminal(&opening, &time, None, None, w)?;
+        if !self.ensure_terminal(&opening, &time, None, None, w)? {
+            return Ok(Err("the terminal is no longer the one named"));
+        }
         Ok(Ok(time))
     }
 
@@ -1344,8 +1380,19 @@ impl Store {
         Ok(())
     }
 
-    /// Observe a process event and record it when storage is available.
+    #[cfg(test)]
     pub fn meta(&mut self, ev: &MetaEvent, w: &mut Written) -> io::Result<()> {
+        self.record_meta(ev, true, w)
+    }
+
+    /// Keep process facts and exclusion coverage even if the old terminal
+    /// reference cannot be joined to the one now at that address.
+    pub(super) fn record_meta(
+        &mut self,
+        ev: &MetaEvent,
+        current: bool,
+        w: &mut Written,
+    ) -> io::Result<()> {
         let release = ev.kind == ttx_bpf_event::KIND_RELEASE;
         let exit = ev.kind == ttx_bpf_event::KIND_EXIT;
         let hidden = !release
@@ -1363,10 +1410,21 @@ impl Store {
         // A process can go private after an ordinary held exec. Its exit
         // still ends that exclusion without recording the private process.
         let pending = self.advance_exclusions(ev.ts_ns, w);
+        let sighting = if current
+            && ev.tty_ptr != 0
+            && !self.in_outage()
+            && (matches!(ev.kind, ttx_bpf_event::KIND_CTTY | ttx_bpf_event::KIND_EXEC)
+                || (ev.kind == ttx_bpf_event::KIND_HANDOFF && ev.ret == 0))
+        {
+            self.observe_index(ev.tty_ptr, ev.tty_index, ev.ts_ns, !hidden, w)
+        } else {
+            Ok(())
+        };
         if !hidden || exit || self.legacy_metadata {
             self.update_exclusions(ev, w)?;
         }
         pending?;
+        sighting?;
         if self.in_outage() {
             self.lost_to_storage();
             return Ok(());
@@ -1387,7 +1445,7 @@ impl Store {
         }
 
         // The session leader, on its own terminal: whose terminal it is.
-        if ev.tty_ptr != 0 && ev.tgid == ev.sid {
+        if current && ev.tty_ptr != 0 && ev.tgid == ev.sid {
             match ev.kind {
                 ttx_bpf_event::KIND_EXEC => {
                     let o = self.owners.entry(ev.tty_ptr).or_default();
@@ -1395,6 +1453,7 @@ impl Store {
                 }
                 ttx_bpf_event::KIND_CTTY => {
                     let o = self.owners.entry(ev.tty_ptr).or_default();
+                    o.before_bytes.get_or_insert((ev.tty_index, ev.ts_ns));
                     o.leaders
                         .entry(ev.tgid)
                         .or_default()
@@ -1405,7 +1464,7 @@ impl Store {
             }
         }
         let process = Some(event_process(ev));
-        let tty = (ev.tty_ptr != 0).then_some(v1::TtyRef {
+        let tty = (current && ev.tty_ptr != 0).then_some(v1::TtyRef {
             tty_ptr: ev.tty_ptr,
             index: ev.tty_index,
         });
@@ -1437,11 +1496,19 @@ impl Store {
             }),
             ttx_bpf_event::KIND_CTTY => Body::Ctty(v1::Ctty { process, tty }),
             ttx_bpf_event::KIND_RELEASE => {
+                let mismatch = ev.tty_index >= 0
+                    && self
+                        .binding(ev.tty_ptr)
+                        .is_some_and(|(i, _)| i >= 0 && i != ev.tty_index);
                 if let Some(old) = self.terminals.get_mut(&ev.tty_ptr) {
                     old.segment.sync()?;
                 }
                 let known = self.known.remove(&ev.tty_ptr).map(|k| k.id);
-                let id = self.terminals.remove(&ev.tty_ptr).map(|t| t.id).or(known);
+                let id = self
+                    .terminals
+                    .remove(&ev.tty_ptr)
+                    .map(|t| t.binding.id)
+                    .or(known);
                 if id.is_some() {
                     self.open_dirty = true;
                 }
@@ -1449,7 +1516,8 @@ impl Store {
                     viewers.release();
                 }
                 let unknown = self.ownerless.remove(&ev.tty_ptr);
-                if let (Some(id), Some(o), false) = (id, self.owners.remove(&ev.tty_ptr), unknown)
+                if let (Some(id), Some(o), false) =
+                    (id, self.owners.remove(&ev.tty_ptr), unknown || mismatch)
                     && o.complete()
                 {
                     let (uids, how) = o.uids();
@@ -1500,17 +1568,13 @@ impl Store {
         }
         // The terminal its launcher is on, and the recording that terminal has, if any.
         let launcher = (h.parent_tty != 0).then(|| {
-            let bound = self
-                .terminals
-                .get(&h.parent_tty)
-                .map(|t| (t.index, t.id))
-                .or_else(|| self.known.get(&h.parent_tty).map(|k| (k.index, k.id)));
+            let bound = self.recorded(h.parent_tty);
             (
                 v1::TtyRef {
                     tty_ptr: h.parent_tty,
-                    index: bound.map_or(-1, |(index, _)| index),
+                    index: bound.map_or(-1, |k| k.index),
                 },
-                bound.map(|(_, id)| id),
+                bound.map(|k| k.id),
             )
         });
         let time = self.clock.time(h.ts_ns);
@@ -1616,7 +1680,7 @@ impl Store {
     pub fn meta_gap(&mut self, dropped: u64, through: u64, w: &mut Written) -> io::Result<()> {
         self.uncertain_bindings.clear();
         self.uncertain_bindings
-            .extend(self.terminals.iter().map(|(&ptr, t)| (ptr, t.id)));
+            .extend(self.terminals.iter().map(|(&ptr, t)| (ptr, t.binding.id)));
         self.uncertain_bindings
             .extend(self.known.iter().map(|(&ptr, t)| (ptr, t.id)));
         self.forget_all()?;
@@ -1669,7 +1733,7 @@ impl Store {
         let ptr = self
             .terminals
             .iter()
-            .find_map(|(&ptr, terminal)| (terminal.id == id).then_some(ptr))
+            .find_map(|(&ptr, terminal)| (terminal.binding.id == id).then_some(ptr))
             .or_else(|| {
                 self.known
                     .iter()
@@ -1694,11 +1758,7 @@ impl Store {
     }
 
     pub fn cut_observed(&mut self, tty_ptr: u64) {
-        let id = self
-            .terminals
-            .get(&tty_ptr)
-            .map(|t| t.id)
-            .or_else(|| self.known.get(&tty_ptr).map(|k| k.id));
+        let id = self.recorded(tty_ptr).map(|k| k.id);
         if let Some(viewers) = id.and_then(|id| self.observed.remove(&id)) {
             viewers.stop(Status::failed_precondition(
                 "capture is paused for this terminal",
@@ -1734,7 +1794,7 @@ impl Store {
         guard.extend(
             self.terminals
                 .values()
-                .map(|t| t.id)
+                .map(|t| t.binding.id)
                 .chain(self.known.values().map(|k| k.id)),
         );
     }
@@ -1768,24 +1828,25 @@ impl Store {
         let gone: Vec<u64> = self
             .terminals
             .iter()
-            .filter(|(_, t)| ttx_log::tombstone::is_tombstoned(&dir(t.id)))
+            .filter(|(_, t)| ttx_log::tombstone::is_tombstoned(&dir(t.binding.id)))
             .map(|(p, _)| *p)
             .collect();
         for p in gone {
             if let Some(t) = self.terminals.remove(&p) {
                 self.open_dirty = true;
-                if let Some(viewers) = self.observed.remove(&t.id) {
+                if let Some(viewers) = self.observed.remove(&t.binding.id) {
                     viewers.stop(Status::not_found("the recording was deleted"));
                 }
             }
             self.ownerless.insert(p);
         }
         let open_dirty = &mut self.open_dirty;
-        self.known.retain(|_, k| {
+        self.known.retain(|ptr, k| {
             if !ttx_log::tombstone::is_tombstoned(&dir(k.id)) {
                 return true;
             }
             *open_dirty = true;
+            self.ownerless.insert(*ptr);
             if let Some(viewers) = self.observed.remove(&k.id) {
                 viewers.stop(Status::not_found("the recording was deleted"));
             }
@@ -1798,21 +1859,18 @@ impl Store {
             // A close marker must go into this same recording even if
             // the held program has been quiet for the entire idle interval.
             if now.duration_since(terminal.last_seen) >= IDLE_CLOSE
-                && !self.spans.values().any(|(_, id)| *id == Some(terminal.id))
-                && !self.tentative.values().any(|id| *id == terminal.id)
+                && !self
+                    .spans
+                    .values()
+                    .any(|(_, id)| *id == Some(terminal.binding.id))
+                && !self.tentative.values().any(|id| *id == terminal.binding.id)
             {
                 idle.push(*ptr);
             }
         }
         for ptr in idle {
             if let Some(t) = self.terminals.remove(&ptr) {
-                self.known.insert(
-                    ptr,
-                    Known {
-                        id: t.id,
-                        index: t.index,
-                    },
-                );
+                self.known.insert(ptr, t.binding);
             }
         }
         let discarded = self.persist_discards()?;
@@ -1868,44 +1926,60 @@ impl Store {
         environment: Option<&str>,
         container: Option<&str>,
         w: &mut Written,
-    ) -> io::Result<()> {
-        // A failed index read reports -1. It cannot prove that the
-        // kernel object was replaced or invalidate a known pts number.
-        let reused = h.tty_index >= 0
-            && self
-                .terminals
-                .get(&h.tty_ptr)
-                .is_some_and(|t| t.index != h.tty_index);
-        if reused && let Some(old) = self.terminals.get_mut(&h.tty_ptr) {
-            old.segment.sync()?;
-            if let Some(viewers) = self.observed.remove(&old.id) {
-                viewers.stop(Status::data_loss("the terminal was replaced"));
+    ) -> io::Result<bool> {
+        let mut index = h.tty_index;
+        let mut bound_ns = time.mono_ns;
+        if self
+            .terminals
+            .get(&h.tty_ptr)
+            .is_none_or(|t| index >= 0 && t.binding.index != index)
+            && let Some((previous, since)) = self.binding(h.tty_ptr)
+        {
+            if previous >= 0 && index >= 0 && previous != index {
+                if bound_ns != 0 && bound_ns < since {
+                    return Ok(false);
+                }
+                self.observe_index(h.tty_ptr, index, bound_ns, false, w)?;
+            } else {
+                // A write is stamped on entry and published on return.
+                // Its binding cannot precede the claim that closed the
+                // previous recording. The output keeps its own timestamp.
+                index = index.max(previous);
+                bound_ns = bound_ns.max(since);
             }
-            self.terminals.remove(&h.tty_ptr);
-            self.open_dirty = true;
         }
+        let subtype = u32::from(h.subtype);
+        let binding = |id: Id, first_bound_ns| Known {
+            id,
+            index,
+            subtype,
+            bound_ns,
+            first_bound_ns,
+        };
+        let frame = |k: Known| k.frame(h.tty_ptr, &self.clock, &self.boot_id, &self.origin);
         let seen = self.pass_began;
         match self.terminals.entry(h.tty_ptr) {
             Entry::Occupied(entry) => {
                 let terminal = entry.into_mut();
+                if terminal.binding.index < 0 && index >= 0 {
+                    // The first successful index read refines this same ID.
+                    let updated = binding(terminal.binding.id, terminal.binding.first_bound_ns);
+                    self.host.append(&frame(updated))?;
+                    w.frames += 1;
+                    terminal.binding = updated;
+                }
                 terminal.last_seen = seen;
                 if !terminal.exclusions_pending {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             Entry::Vacant(entry) => {
-                let (id, index, resumed) = match self.known.get(&h.tty_ptr) {
-                    Some(known) if h.tty_index < 0 || known.index == h.tty_index => {
-                        w.terminals_resumed += 1;
-                        (known.id, known.index, true)
-                    }
-                    Some(known) => {
-                        if let Some(viewers) = self.observed.remove(&known.id) {
-                            viewers.stop(Status::data_loss("the terminal was replaced"));
-                        }
-                        (Id::try_now()?, h.tty_index, false)
-                    }
-                    None => (Id::try_now()?, h.tty_index, false),
+                let (id, first_bound_ns, resumed) = if let Some(known) = self.known.get(&h.tty_ptr)
+                {
+                    w.terminals_resumed += 1;
+                    (known.id, known.first_bound_ns, true)
+                } else {
+                    (Id::try_now()?, bound_ns, false)
                 };
                 // Retention must see the id as writable before the directory appears.
                 self.open_ids
@@ -1923,21 +1997,8 @@ impl Store {
                 };
                 let mut segment = Segment::open(&dir)?;
                 segment.inner.set_gate(self.journal.gate());
-                self.host.append(&v1::Frame {
-                    time: Some(*time),
-                    body: Some(Body::Terminal(v1::Terminal {
-                        id: id.to_bytes().to_vec(),
-                        boot_id: self.boot_id.clone(),
-                        tty: Some(v1::TtyRef {
-                            tty_ptr: h.tty_ptr,
-                            index,
-                        }),
-                        subtype: u32::from(h.subtype),
-                        proxy_pid: 0,
-                        proxy_start: 0,
-                        origin: self.origin.clone(),
-                    })),
-                })?;
+                let binding = binding(id, first_bound_ns);
+                self.host.append(&frame(binding))?;
                 w.frames += 1;
                 w.terminals_seen += 1;
 
@@ -1956,8 +2017,7 @@ impl Store {
                 self.fresh.push(h.tty_ptr);
                 self.open_dirty = true;
                 entry.insert(Terminal {
-                    id,
-                    index,
+                    binding,
                     segment,
                     last_seen: Instant::now(),
                     state: None,
@@ -1981,7 +2041,7 @@ impl Store {
             .get_mut(&h.tty_ptr)
             .expect("terminal opened")
             .exclusions_pending = false;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -2154,6 +2214,9 @@ impl Replaying<'_> {
                 let bound = Known {
                     id: Id::from_bytes(<[u8; 16]>::try_from(t.id.as_slice()).ok()?),
                     index: tty.index,
+                    subtype: t.subtype,
+                    bound_ns: at,
+                    first_bound_ns: at,
                 };
                 self.events.push((at, tty.tty_ptr, Some(bound)));
             }
@@ -2260,7 +2323,13 @@ fn replay(
     events.sort_by_key(|e| e.0);
     for (_, ptr, bound) in events {
         match bound {
-            Some(bound) => {
+            Some(mut bound) => {
+                if let Some(prior) = replay.bindings.get(&ptr).filter(|k| k.id == bound.id) {
+                    bound.first_bound_ns = prior.first_bound_ns;
+                    if bound.index < 0 {
+                        bound.index = prior.index;
+                    }
+                }
                 replay.bindings.insert(ptr, bound);
             }
             None if ptr == 0 => replay.bindings.clear(),
@@ -2331,6 +2400,7 @@ fn set_comm(name: &mut String, raw: &[u8; 16]) {
 
 #[cfg(test)]
 mod tests {
+    mod bindings;
     mod exclusions;
 
     use super::*;
@@ -3267,6 +3337,15 @@ mod tests {
         let got = all_frames(&terminal_dirs(root.path())[0]);
         let kinds: Vec<_> = got.iter().map(ttx_frame::kind).collect();
         assert_eq!(kinds, ["state", "output", "state", "output"]);
+    }
+
+    fn claim(ptr: u64, index: i32, at: u64, uid: u32) -> MetaEvent {
+        MetaEvent {
+            kind: ttx_bpf_event::KIND_CTTY,
+            ts_ns: at,
+            uid,
+            ..release(ptr, index)
+        }
     }
 
     #[test]
@@ -4952,6 +5031,9 @@ mod tests {
                     Known {
                         id: Id::from_u128(id),
                         index: 3,
+                        subtype: 0,
+                        bound_ns: if ptr == 0xd { 50 } else { 70 },
+                        first_bound_ns: if ptr == 0xd { 50 } else { 70 },
                     },
                 )
             })

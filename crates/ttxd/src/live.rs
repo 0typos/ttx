@@ -477,6 +477,28 @@ impl Live {
         }
     }
 
+    fn inherit_private(&mut self, tty_ptr: u64) {
+        self.untracked.insert(tty_ptr);
+        self.pause_status
+            .insert(tty_ptr, PauseStatus::new(PauseReason::Private));
+    }
+
+    /// A stale terminal reference can still end an earlier process image.
+    /// Do not attach the process to the replacement terminal.
+    pub(super) fn late_process(&mut self, ev: &MetaEvent) {
+        if ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 {
+            self.inherit_private(ev.tty_ptr);
+            self.resumable_ids.remove(&ev.tty_ptr);
+        } else if ev.kind != ttx_bpf_event::KIND_EXEC {
+            return;
+        }
+        if let Some(p) = self.processes.get_mut(&ev.tgid)
+            && !matches!(p.image, Image::Exec(at) if at > ev.ts_ns)
+        {
+            p.image = Image::Unknown;
+        }
+    }
+
     pub fn meta(&mut self, ev: &MetaEvent) {
         match ev.kind {
             // A ctty event describes its caller the way an exec does, with
@@ -484,9 +506,7 @@ impl Live {
             ttx_bpf_event::KIND_EXEC | ttx_bpf_event::KIND_CTTY => {
                 let private = ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 && ev.tty_ptr != 0;
                 if private {
-                    self.untracked.insert(ev.tty_ptr);
-                    self.pause_status
-                        .insert(ev.tty_ptr, PauseStatus::new(PauseReason::Private));
+                    self.inherit_private(ev.tty_ptr);
                 }
 
                 // Exec leaves the leader as the only thread; a ctty ioctl
@@ -672,6 +692,42 @@ impl Live {
     /// First kernel sighting of a terminal, or zero for census-only rows.
     pub fn first_seen(&self, tty_ptr: u64) -> u64 {
         self.terminals.get(&tty_ptr).map_or(0, |t| t.first_seen_ns)
+    }
+
+    pub(super) fn sighting(&self, ptr: u64) -> Option<(i32, u64)> {
+        self.terminals.get(&ptr).map(|t| (t.index, t.first_seen_ns))
+    }
+
+    /// A late release between the old claim and the new recording rules
+    /// out the old affiliations, even if both terminals had the same index.
+    pub(super) fn late_release(&mut self, ptr: u64, at: u64, bound: u64, retired: bool) {
+        // A new claim followed a clean takeover, before the first byte.
+        // The saved ID belongs to the closed lifetime.
+        if retired {
+            self.resumable_ids.remove(&ptr);
+            if let Some(t) = self.terminals.get_mut(&ptr) {
+                t.id = None;
+                t.prior_index = None;
+                t.recording_proxy = None;
+                t.last_output_unix_ns = 0;
+            }
+        }
+        if let Some(t) = self.terminals.get_mut(&ptr)
+            && t.first_seen_ns < at
+        {
+            let (id, index, output) = (t.id, t.index, t.last_output_unix_ns);
+            t.reset(
+                ptr,
+                &mut self.processes,
+                &mut self.written_by,
+                self.untracked.contains(&ptr),
+            );
+            t.id = id;
+            t.index = index;
+            t.last_output_unix_ns = output;
+            t.first_seen_ns = bound;
+            self.resumable_ids.remove(&ptr);
+        }
     }
 
     /// A queued release or private claim invalidates an earlier view of a PTY.
@@ -1981,6 +2037,19 @@ mod tests {
         assert_eq!(live.owner_proxy(41), None);
         live.meta(&meta(KIND_EXIT, 200, 1, 200, 200, 0, -1));
         assert_eq!(live.recording_owner(41), Some(90));
+    }
+
+    #[test]
+    fn a_private_replacement_cannot_expose_the_image_it_detaches() {
+        let mut live = Live::default();
+        live.meta(&meta(KIND_EXEC, 10, 1, 10, 10, 40, 3));
+        live.meta(&MetaEvent {
+            ts_ns: 2,
+            ret: 1,
+            ..meta(ttx_bpf_event::KIND_CTTY, 11, 1, 11, 11, 40, 9)
+        });
+        assert_eq!(live.ctty_of(10), None);
+        assert!(!live.matches_image(10, Image::Exec(1)));
     }
 
     #[test]
