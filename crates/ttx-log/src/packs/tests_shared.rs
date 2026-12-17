@@ -25,6 +25,40 @@ fn rewrite(path: &Path, restore: bool) -> Rewrite {
 }
 
 #[test]
+fn a_hot_shared_pack_recovers_both_output_and_content_together() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let (run, _, path, raw) = fixture(data.path());
+    rewrite(&path, false).commit().unwrap();
+    let db = writer(&path).unwrap();
+    let id = place(&run).unwrap().1;
+    db.execute_batch("PRAGMA cache_size=5; BEGIN IMMEDIATE")
+        .unwrap();
+    insert(&db, &id, 1, 0, 9, &records("uncommitted")).unwrap();
+    for cid in 100..200 {
+        insert(&db, &id, cid, 0, 9, &raw[..4096]).unwrap();
+    }
+
+    // A non-UTF8 store prefix does not change the ASCII hour name.
+    let copy = data.path().join(std::ffi::OsStr::from_bytes(b"copy-\xff"));
+    let other = run_at(&copy, 1, 1);
+    let (dest, _) = place(&other).unwrap();
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::copy(&path, &dest).unwrap();
+    fs::copy(
+        path.with_extension("sqlite-journal"),
+        dest.with_extension("sqlite-journal"),
+    )
+    .unwrap();
+    assert_eq!(piped::find(&other, 1, 0), Found::Unreadable);
+    recover(&copy).unwrap();
+    assert!(piped::find(&other, 1, 0) == Found::Piped(piped::decode(&raw)));
+    assert_eq!(piped::find(&other, 100, 0), Found::None);
+    assert!(rewrite(&dest, true).sizes().0 > 0);
+}
+
+#[test]
 fn version_two_survives_late_writes_and_round_trips_through_version_one() {
     let root = tempfile::tempdir().unwrap();
     let (a, b, path, raw) = fixture(root.path());

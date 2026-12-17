@@ -95,6 +95,16 @@ pub fn place(run: &Path) -> Option<(PathBuf, [u8; 16])> {
     Some((pack, id.to_bytes()))
 }
 
+/// The exact spelling used by `place`, with at least eight digits.
+pub fn hour(name: &str) -> Option<u64> {
+    let number = name.strip_suffix(".sqlite")?;
+    if number.len() < 8 || (number.len() > 8 && number.starts_with('0')) || number.starts_with('+')
+    {
+        return None;
+    }
+    number.parse().ok()
+}
+
 /// A run's pack, open for reading.
 #[derive(Debug)]
 pub struct Pack {
@@ -259,11 +269,14 @@ fn parent_dir(path: &Path) -> &Path {
 /// Build an empty pack outside the namespace readers walk. A crash here can
 /// leave only an unpublished skeleton, never output or a recovery journal.
 fn stage_pack(dir: &Path) -> io::Result<TempPath> {
+    let packs = parent_dir(dir);
+    if packs.ends_with(DIR) && !crate::tombstone::no_links(parent_dir(packs), dir) {
+        return Err(io::Error::other("linked output pack directory"));
+    }
     fs::create_dir_all(dir)?;
 
     // First use can create both packs/ and packs/<uid>/. Persist both names
     // before publication, including directories left by an interrupted try.
-    let packs = parent_dir(dir);
     if packs.ends_with(DIR) {
         File::open(packs)?.sync_all()?;
         File::open(parent_dir(packs))?.sync_all()?;
@@ -273,8 +286,8 @@ fn stage_pack(dir: &Path) -> io::Result<TempPath> {
         .permissions(Permissions::from_mode(0o644))
         .tempfile_in(dir)?
         .into_temp_path();
-    let db =
-        Connection::open_with_flags(&temp, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(other)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let db = Connection::open_with_flags(&temp, flags).map_err(other)?;
     db.execute_batch("PRAGMA journal_mode=MEMORY; PRAGMA auto_vacuum=FULL;")
         .map_err(other)?;
     initialize(&db)?;
@@ -291,6 +304,25 @@ fn initialize(db: &Connection) -> io::Result<()> {
     .map_err(other)
 }
 
+/// Older writers could stop before creating the table or between its
+/// creation and setting user_version. Reject all other version-zero files.
+fn checked_version(db: &Connection) -> io::Result<i64> {
+    let version = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(other)?;
+    if version == 0 {
+        let empty: bool = db
+            .query_row("SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)", [], |r| {
+                r.get(0)
+            })
+            .map_err(other)?;
+        if !empty && !recognized_with_raw_version(db, 0).map_err(other)? {
+            return Err(io::Error::other("unrecognized version-zero database"));
+        }
+    }
+    Ok(version)
+}
+
 /// A concurrent creator may already have committed rows. Never replace its file.
 fn publish_pack(temp: TempPath, path: &Path) -> io::Result<()> {
     match temp.persist_noclobber(path) {
@@ -301,16 +333,40 @@ fn publish_pack(temp: TempPath, path: &Path) -> io::Result<()> {
     File::open(parent_dir(path))?.sync_all()
 }
 
-/// Open the pack at `path` for writing, making it and its directory if need be. The
-/// daemon's alone to call. Opening rolls back what a writer cut short left.
-pub fn writer(path: &Path) -> io::Result<Connection> {
-    if !path.try_exists()? {
+/// A rollback journal belongs to exactly one database. Never open a
+/// link for recovery or pair an orphan journal with a new database.
+fn regular(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => Ok(true),
+        Ok(_) => Err(io::Error::other(format!(
+            "expected a regular file with a single link: {}",
+            path.display()
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn writable(path: &Path, create: bool) -> io::Result<Connection> {
+    let mut journal = path.as_os_str().to_owned();
+    journal.push("-journal");
+    let has_journal = regular(Path::new(&journal))?;
+    if !regular(path)? {
+        if has_journal || !create {
+            return Err(io::Error::other(format!(
+                "missing output pack for journal: {}",
+                path.display()
+            )));
+        }
         publish_pack(stage_pack(parent_dir(path))?, path)?;
     }
 
     // Even if the published file disappears, never expose a schema-less pack.
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(other)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    Connection::open_with_flags(path, flags).map_err(other)
+}
 
+fn configure_writer(db: &Connection) -> io::Result<()> {
     // FULL returns whole free pages after expiry. Setting it again commits
     // a header write even when no row changes.
     // That also invalidates retention's count of a previously quiet pack.
@@ -328,10 +384,15 @@ pub fn writer(path: &Path) -> io::Result<Connection> {
         "pragma journal_mode = delete; pragma synchronous = extra; \
          pragma secure_delete = on;",
     )
-    .map_err(other)?;
-    let version: i64 = db
-        .query_row("pragma user_version", [], |row| row.get(0))
-        .map_err(other)?;
+    .map_err(other)
+}
+
+/// Open the pack at `path` for writing, making it and its directory if need be. The
+/// daemon's alone to call. Opening rolls back what a writer cut short left.
+pub fn writer(path: &Path) -> io::Result<Connection> {
+    let db = writable(path, true)?;
+    let version = checked_version(&db)?;
+    configure_writer(&db)?;
     match version {
         0 => initialize(&db)?,
         VERSION => {}
@@ -376,7 +437,9 @@ pub fn remove(run: &Path, cid: Option<u64>) -> io::Result<()> {
 // shortcut: reads the pack's every row, small records and all; an index over the live
 // rows if a pack that is being written to is slow to count each minute.
 pub fn live(pack: &Path) -> io::Result<Vec<(Id, u64, u64)>> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let db = Connection::open_with_flags(pack, flags).map_err(other)?;
     // One [`writer`] would refuse is not counted: nothing of it could be expired.
     let version: i64 = db
@@ -477,6 +540,10 @@ fn maintenance_error(e: rusqlite::Error) -> io::Error {
 
 /// Reject unrelated files and extra schema objects before any maintenance.
 fn recognized(db: &Connection) -> rusqlite::Result<bool> {
+    recognized_with_raw_version(db, VERSION)
+}
+
+fn recognized_with_raw_version(db: &Connection, raw: i64) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT (SELECT journal_mode FROM pragma_journal_mode)='delete'
           AND EXISTS (SELECT 1 FROM pragma_table_list WHERE schema='main' AND name='output' AND type='table' AND wr=1 AND ncol=9)
@@ -489,7 +556,7 @@ fn recognized(db: &Connection) -> rusqlite::Result<bool> {
               AND (SELECT group_concat(name||pk,',' ORDER BY cid) FROM pragma_table_xinfo('content'))
                   ='id1,refs0,bytes0,data0,inverse0'
             ELSE 0 END",
-        [VERSION, shared::VERSION],
+        [raw, shared::VERSION],
         |r| r.get(0),
     )
 }
@@ -605,34 +672,85 @@ impl Levelling {
     }
 }
 
-/// Open each pack a writer left a journal beside, which rolls it back: until then no
-/// read-only reader can read that pack. At the daemon's start, before anything reads one.
-/// Every pack is tried; the first error is returned.
-pub fn recover(data: &Path) -> io::Result<()> {
-    let Ok(users) = std::fs::read_dir(data.join(DIR)) else {
-        return Ok(());
-    };
+/// A failure at one name must not prevent recovery of other hours or users.
+fn visit(dir: &Path, mut each: impl FnMut(fs::DirEntry) -> io::Result<()>) -> io::Result<()> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::other(format!(
+            "expected a pack directory: {}",
+            dir.display()
+        )));
+    }
     let mut failure = None;
-    for user in users.flatten() {
-        let entries = match std::fs::read_dir(user.path()) {
-            Ok(entries) => entries,
-            Err(e) => {
-                failure.get_or_insert(e);
-                continue;
-            }
-        };
-        for entry in entries.flatten() {
-            let journal = entry.path();
-            if let Some(pack) = journal
-                .to_str()
-                .and_then(|name| name.strip_suffix("-journal"))
-                && let Err(e) = writer(Path::new(pack))
-            {
-                failure.get_or_insert(e);
-            }
+    for entry in fs::read_dir(dir)? {
+        if let Err(e) = entry.and_then(&mut each) {
+            failure.get_or_insert(e);
         }
     }
     failure.map_or(Ok(()), Err)
+}
+
+/// Walk canonical hourly files only, reporting a listing or callback
+/// failure after visiting all readable siblings. The suffix selects
+/// databases or rollback journals without opening any other files.
+fn visit_hours(
+    data: &Path,
+    suffix: &str,
+    mut each: impl FnMut(&str, u64, PathBuf) -> io::Result<()>,
+) -> io::Result<()> {
+    let root = data.join(DIR);
+    if matches!(fs::symlink_metadata(&root), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    visit(&root, |user| {
+        let uid = user.file_name();
+        let Some(uid) = uid
+            .to_str()
+            .filter(|s| s.parse::<u32>().is_ok_and(|n| n.to_string() == *s))
+        else {
+            return Ok(());
+        };
+        let dir = user.path();
+        visit(&dir, |entry| {
+            let file = entry.file_name();
+            let Some(name) = file.to_str().and_then(|s| s.strip_suffix(suffix)) else {
+                return Ok(());
+            };
+            let Some(hour) = hour(name) else {
+                return Ok(());
+            };
+            each(uid, hour, dir.join(name))
+        })
+    })
+}
+
+/// Run maintenance on each pack with its owner's directory name and hour.
+pub fn visit_packs(
+    data: &Path,
+    each: impl FnMut(&str, u64, PathBuf) -> io::Result<()>,
+) -> io::Result<()> {
+    visit_hours(data, "", each)
+}
+
+/// Open only existing hourly packs with rollback journals. The first
+/// database read rolls back a hot journal before read-only clients start.
+pub fn recover(data: &Path) -> io::Result<()> {
+    visit_hours(data, "-journal", |_, _, path| {
+        let db = writable(&path, false)?;
+        db.busy_timeout(Duration::ZERO).map_err(other)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF")
+            .map_err(other)?;
+        if checked_version(&db)? == 0 {
+            configure_writer(&db)?;
+            return initialize(&db);
+        }
+        if !recognized(&db).map_err(other)? {
+            return Err(io::Error::other(format!(
+                "unrecognized output pack: {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    })
 }
 
 /// How much goes into a pack in one transaction, in destinations and in bytes: what is
@@ -1498,6 +1616,128 @@ mod tests {
     }
 
     #[test]
+    fn recovery_reports_an_unlistable_root_but_allows_an_absent_one() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join(DIR);
+        assert!(recover(data.path()).is_ok());
+        fs::write(&root, []).unwrap();
+        assert!(recover(data.path()).is_err());
+    }
+
+    #[test]
+    fn only_a_canonical_existing_pack_is_a_recovery_target() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join(DIR);
+
+        for (uid, name) in [
+            ("1000", "other"),
+            ("1000", "1.sqlite"),
+            ("1000", "+0000001.sqlite"),
+            ("1000", "000000003.sqlite"),
+            ("01000", "00000003.sqlite"),
+            ("xyz", "00000003.sqlite"),
+        ] {
+            let dir = root.join(uid);
+            fs::create_dir_all(&dir).unwrap();
+            let unrelated = dir.join(format!("{name}-journal"));
+            fs::write(&unrelated, b"unrelated").unwrap();
+            recover(data.path()).unwrap();
+            assert!(!dir.join(name).exists());
+            assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated");
+        }
+    }
+
+    #[test]
+    fn recovery_and_later_packing_leave_an_orphan_journal_intact() {
+        let data = tempfile::tempdir().unwrap();
+
+        // A missing database is not an empty hour. Leave the journal
+        // untouched even when a later packer tries to create the hour.
+        let run = run_at(data.path(), 3, 1);
+        let (path, _) = place(&run).unwrap();
+        let journal = path.with_extension("sqlite-journal");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&journal, b"orphan").unwrap();
+        assert!(recover(data.path()).is_err());
+        assert!(writer(&path).is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(&journal).unwrap(), b"orphan");
+    }
+
+    #[test]
+    fn recovery_rejects_linked_databases_journals_and_owners() {
+        use std::os::unix::fs::symlink;
+        let data = tempfile::tempdir().unwrap();
+        let run = run_at(data.path(), 3, 1);
+        let (path, _) = place(&run).unwrap();
+        let journal = path.with_extension("sqlite-journal");
+        let sentinel = data.path().join("sentinel");
+        fs::write(&sentinel, []).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        symlink(&sentinel, &path).unwrap();
+        fs::write(&journal, []).unwrap();
+        assert!(recover(data.path()).is_err());
+        assert!(writer(&path).is_err());
+        assert_eq!(fs::metadata(&sentinel).unwrap().len(), 0);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&journal).unwrap();
+        drop(writer(&path).unwrap());
+        symlink(&sentinel, &journal).unwrap();
+        assert!(recover(data.path()).is_err());
+        assert!(journal.is_symlink());
+        fs::remove_file(&journal).unwrap();
+        fs::hard_link(&sentinel, &journal).unwrap();
+        assert!(recover(data.path()).is_err());
+        assert_eq!(fs::metadata(&sentinel).unwrap().nlink(), 2);
+        fs::remove_file(&journal).unwrap();
+        let user = path.parent().unwrap();
+        let alias = data.path().join("alias");
+        fs::rename(user, &alias).unwrap();
+        symlink(&alias, user).unwrap();
+        fs::write(&journal, []).unwrap();
+        assert!(recover(data.path()).is_err());
+        assert!(journal.exists());
+        let next = path.with_file_name("00000004.sqlite");
+        assert!(writer(&next).is_err());
+        assert!(!next.exists());
+    }
+
+    #[test]
+    fn recovery_repairs_only_the_two_interrupted_legacy_schemas() {
+        for sql in ["", SCHEMA, "CREATE TABLE unrelated(data)"] {
+            let data = tempfile::tempdir().unwrap();
+            let run = run_at(data.path(), 3, 1);
+            let (path, _) = place(&run).unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(sql).unwrap();
+            drop(db);
+            fs::write(path.with_extension("sqlite-journal"), []).unwrap();
+            let result = recover(data.path());
+            if sql.contains("unrelated") {
+                assert!(result.is_err());
+                assert!(writer(&path).is_err());
+                let db = Connection::open(&path).unwrap();
+                let version: i64 = db
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .unwrap();
+                assert_eq!(version, 0);
+                assert!(!db.table_exists(None, "output").unwrap());
+            } else {
+                result.unwrap();
+                assert!(live(&path).unwrap().is_empty());
+                if sql.is_empty() {
+                    let db = Connection::open(&path).unwrap();
+                    let mode: i64 = db
+                        .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+                        .unwrap();
+                    assert_eq!(mode, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_pack_its_writer_was_cut_short_in_reads_to_no_one_until_it_is_recovered() {
         let data = tempfile::tempdir().expect("tempdir");
         let run = run_at(data.path(), 3, 1);
@@ -1526,7 +1766,14 @@ mod tests {
         std::fs::copy(&path, &copy).expect("pack");
         std::fs::copy(journal(&path), journal(&copy)).expect("a journal mid-transaction");
         assert_eq!(piped::find(&there, 5, 0), Found::Unreadable);
-        recover(crashed.path()).expect("recover");
+
+        // A different hour has only a journal. Its failure is reported
+        // after every valid target has been given a chance to recover.
+        let orphan = copy.with_file_name("00000002.sqlite-journal");
+        fs::write(&orphan, b"orphan").unwrap();
+        assert!(recover(crashed.path()).is_err());
+        assert_eq!(fs::read(&orphan).unwrap(), b"orphan");
+        assert!(!orphan.with_extension("sqlite").exists());
         assert!(matches!(piped::find(&there, 5, 0), Found::Piped(_)));
         assert_eq!(piped::find(&there, 100, 0), Found::None);
     }

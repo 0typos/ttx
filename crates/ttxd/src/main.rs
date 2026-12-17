@@ -376,6 +376,11 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     // which every reader says; recording does not wait on it.
     if let Err(e) = ttx_log::packs::recover(&data_dir) {
         eprintln!("ttxd: a pack of kept output could not be recovered: {e}");
+        health.emit(
+            "retention-pack",
+            1,
+            "Command output recovery was incomplete. Some output may be unavailable. Check the daemon journal before repairing the store.",
+        );
     }
     let deleter = Arc::new(delete::Deleter::new(data_dir.clone()));
     let mut store = Store::open(&data_dir, boot_id.clone(), clock)

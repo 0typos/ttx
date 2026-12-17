@@ -1490,7 +1490,12 @@ What the skeptic's read changes:
 - A pack that cannot be written stops no deletion: the directory, the text
   and the ledger's line go, the error is said, and the ledger's pass asks
   for the rows again each minute until they are taken. At start the daemon
-  opens every pack with a journal beside it before anything reads one.
+  opens existing hourly packs with rollback journals before readers
+  start. It reports incomplete recovery and continues with the other
+  hours. A journal without its database is left for repair. Even a
+  later packer must not create a replacement under that journal.
+  Retention ignores files outside the hourly naming scheme and refuses
+  to charge a run from a pack whose hour disagrees with the run ID.
 - `indexed_as_is`, `held`, retention's two paths and the indexer's source
   ask one function for a run's outputs (command, slot, bytes, when ended,
   expired or not), which reads the loose files and the pack. The source's

@@ -1021,9 +1021,12 @@ impl Packed {
             return Ok(());
         };
         let uid = parent.file_name().and_then(|name| name.to_str());
-        let hour = path.file_stem().and_then(|name| name.to_str());
+        let hour = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(ttx_log::packs::hour);
         if !uid.is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n.to_string() == s))
-            || !hour.is_some_and(|s| s.parse::<u64>().is_ok_and(|n| format!("{n:08}") == s))
+            || hour.is_none()
             || !tombstone::no_links(data, path)
         {
             return Ok(());
@@ -1051,68 +1054,59 @@ impl Packed {
     /// Count what has changed. A pack that cannot be read is left out, so nothing of it is
     /// counted or expired, and the first such error is returned once the rest is counted.
     fn refresh(&mut self, data: &Path) -> std::io::Result<()> {
-        let mut failure = None;
         let mut packs = HashMap::new();
         let mut changed = false;
-        for user in subdirs(&data.join(ttx_log::packs::DIR)) {
-            let Some(runs) = user.file_name().map(|uid| data.join("runs").join(uid)) else {
-                continue;
-            };
-            let entries = match fs::read_dir(&user) {
-                Ok(entries) => entries,
-                Err(e) => {
-                    failure.get_or_insert(e);
-                    continue;
-                }
-            };
-            for pack in entries.flatten() {
-                let pack = pack.path();
-                if pack.extension().is_none_or(|x| x != "sqlite") {
-                    continue;
-                }
-                let count = |stamp: SystemTime, bytes: u64| {
-                    let read = SystemTime::now();
-                    let live = ttx_log::packs::live(&pack)?;
-                    let compact_after =
-                        if live.is_empty() && ttx_log::packs::COMPACT_BYTES.contains(&bytes) {
-                            stamp.checked_add(PACK_IDLE)
-                        } else {
-                            None
-                        };
-                    Ok::<_, std::io::Error>(Counted {
-                        stamp,
-                        read,
-                        compact_after,
-                        runs: live
-                            .into_iter()
-                            .map(|(id, bytes, ended)| (runs.join(id.to_string()), bytes, ended))
-                            .collect(),
-                    })
-                };
-                let counted = fs::metadata(&pack).and_then(|m| {
-                    let stamp = m.modified()?;
-                    let held = self.packs.remove(&pack).filter(|c| {
-                        c.stamp == stamp && c.read.duration_since(stamp).is_ok_and(|d| d > STILL)
-                    });
-                    match held {
-                        Some(held) => Ok(held),
-                        None => {
-                            changed = true;
-                            count(stamp, m.len())
-                        }
-                    }
-                });
-                match counted {
-                    Ok(counted) => {
-                        packs.insert(pack, counted);
-                    }
-                    Err(e) => {
-                        changed = true;
-                        failure.get_or_insert(e);
-                    }
-                }
+        let result = ttx_log::packs::visit_packs(data, |uid, hour, pack| {
+            let m = fs::symlink_metadata(&pack)?;
+            if !m.is_file() || m.nlink() != 1 {
+                return Err(std::io::Error::other(format!(
+                    "expected a regular pack with a single link: {}",
+                    pack.display()
+                )));
             }
-        }
+            let stamp = m.modified()?;
+            if let Some(held) = self.packs.remove(&pack).filter(|c| {
+                c.stamp == stamp && c.read.duration_since(stamp).is_ok_and(|d| d > STILL)
+            }) {
+                packs.insert(pack, held);
+                return Ok(());
+            }
+            changed = true;
+            let read = SystemTime::now();
+            let live = ttx_log::packs::live(&pack)?;
+
+            // An unrelated copy must never charge a run and then
+            // direct expiry to its real pack in another hour.
+            if live
+                .iter()
+                .any(|(id, ..)| id.unix_millis() / 3_600_000 != hour)
+            {
+                return Err(std::io::Error::other(format!(
+                    "misplaced run in {}",
+                    pack.display()
+                )));
+            }
+            let compact_after =
+                if live.is_empty() && ttx_log::packs::COMPACT_BYTES.contains(&m.len()) {
+                    stamp.checked_add(PACK_IDLE)
+                } else {
+                    None
+                };
+            let runs = data.join("runs").join(uid);
+            packs.insert(
+                pack,
+                Counted {
+                    stamp,
+                    read,
+                    compact_after,
+                    runs: live
+                        .into_iter()
+                        .map(|(id, bytes, ended)| (runs.join(id.to_string()), bytes, ended))
+                        .collect(),
+                },
+            );
+            Ok(())
+        });
         if !self.packs.is_empty() {
             changed = true;
         }
@@ -1128,7 +1122,7 @@ impl Packed {
                 })
                 .collect();
         }
-        failure.map_or(Ok(()), Err)
+        result
     }
 }
 
@@ -3118,6 +3112,49 @@ mod tests {
             .compact_one(root, later + PACK_IDLE * 2, room)
             .unwrap();
         assert!(sizes()[0] < original[0], "the deferred pack is retried");
+    }
+
+    #[test]
+    fn a_linked_pack_root_cannot_supply_or_retain_an_expiry_candidate() {
+        use ttx_log::packs;
+        let data = tempfile::tempdir().unwrap();
+        let run = data
+            .path()
+            .join("runs/1000")
+            .join(Id::from_parts(1, 1).to_string());
+        let (pack, id) = packs::place(&run).unwrap();
+        packs::insert(&packs::writer(&pack).unwrap(), &id, 5, 0, 9, b"records").unwrap();
+        let mut packed = Packed::default();
+        packed.refresh(data.path()).unwrap();
+        assert!(packed.runs.contains_key(&run));
+        let root = data.path().join(packs::DIR);
+        let other = data.path().join("other");
+        fs::rename(&root, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &root).unwrap();
+        assert!(packed.refresh(data.path()).is_err());
+        assert!(packed.runs.is_empty() && packed.packs.is_empty());
+    }
+
+    #[test]
+    fn a_backup_or_misplaced_pack_never_charges_another_hour() {
+        use ttx_log::packs;
+        let data = tempfile::tempdir().unwrap();
+        let run = data
+            .path()
+            .join("runs/1000")
+            .join(Id::from_parts(1, 1).to_string());
+        let (path, id) = packs::place(&run).unwrap();
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        let backup = parent.join("backup.sqlite");
+        packs::insert(&packs::writer(&backup).unwrap(), &id, 5, 0, 9, b"leftover").unwrap();
+        let mut packed = Packed::default();
+        packed.refresh(data.path()).unwrap();
+        assert!(packed.runs.is_empty());
+        fs::rename(&backup, parent.join("00000001.sqlite")).unwrap();
+        assert!(packed.refresh(data.path()).is_err());
+        assert!(packed.runs.is_empty());
+        assert!(!path.exists());
     }
 
     #[test]

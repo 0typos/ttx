@@ -112,11 +112,7 @@ fn walk(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        if !name
-            .strip_suffix(".sqlite")
-            .and_then(|s| s.parse::<u64>().ok())
-            .is_some_and(|hour| format!("{hour:08}.sqlite") == name)
-        {
+        if ttx_log::packs::hour(name).is_none() {
             continue;
         }
         report.checked += 1;
