@@ -22,11 +22,12 @@ use std::time::{Duration, Instant};
 
 use aya::maps::{Array, HashMap, Map, MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::links::{FdLink, PinnedLink};
-use aya::programs::{FEntry, FExit, Program, ProgramError, TracePoint};
+use aya::programs::{Program, ProgramError, TracePoint};
 use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
 
 use crate::btf::{Btf, BtfError};
 
+mod hooks;
 pub mod live;
 
 #[derive(Debug, thiserror::Error)]
@@ -265,17 +266,10 @@ fn write_program(dir: &Path, name: &str) -> PathBuf {
 /// rest keep private and dark processes marked, and terminals' owners known, whatever the
 /// level, so a level raised again finds them right.
 /// Exec and exit stay attached so terminal-rule lifetimes are continuous while resuming.
-/// Neither sends events at a steady [`Level::Shells`]. Loaded again, a program
-/// finds its maps by the descriptors fixed when the object was loaded: every map these use
-/// must stay open in the object or in [`Capture`] (the rings, the counters, the level, the
-/// dark and untracked sets, the followed commands' `CMD_OF`, `OUT_BUDGET` and `OUT_LIVE`),
-/// which `PROBE` and `PTY_OWNERS`, used only by hooks that stay, need not.
-const RECORDING: [&str; 4] = [
-    "on_ksys_write_ret",
-    "on_do_writev_ret",
-    "on_pty_write",
-    "on_pty_output",
-];
+/// Neither sends events at a steady [`Level::Shells`]. The daemon keeps
+/// the verified programs while their links are detached. A pinned takeover
+/// independently controls the two write links by their program pins.
+const PTY: (&str, &str) = ("on_pty_write", OUTPUT_HOOK.0);
 /// The processes of private terminals' trees: kept wherever the untracked set is.
 const PRIVATE_TASKS_MAP: &str = "PRIVATE_TASKS";
 /// The processes begun under dark terminals: kept with it too.
@@ -394,9 +388,9 @@ pub struct Capture {
     /// The budget counter and program pins share the lifetime of this object generation.
     out_live: Option<Array<MapData, u64>>,
     draining_writes: bool,
-    pins: Option<PathBuf>,
-    /// The splice hooks attached: (entry, exit, function).
-    spliced: Vec<(&'static str, &'static str, &'static str)>,
+    links: hooks::Links,
+    /// Available splice pairs, in entry-before-exit order.
+    spliced: Vec<(&'static str, &'static str)>,
     /// The recording hooks are detached ([`Level::Shells`]).
     detached: bool,
 }
@@ -715,13 +709,14 @@ impl Capture {
         for hook in TRACEPOINTS {
             attach_tracepoint(&mut ebpf, pins, hook)?;
         }
+        let mut links = hooks::Links::new(pins);
         for hook in FENTRIES.into_iter().chain(TASK_HOOKS) {
-            attach_fentry(&mut ebpf, &kbtf, pins, hook)?;
+            links.load_entry(&mut ebpf, &kbtf, hook)?;
         }
         for hook in FEXITS {
-            attach_fexit(&mut ebpf, &kbtf, pins, hook)?;
+            links.load_exit(&mut ebpf, &kbtf, hook)?;
         }
-        attach_fexit(&mut ebpf, &kbtf, pins, OUTPUT_HOOK)?;
+        links.load_exit(&mut ebpf, &kbtf, OUTPUT_HOOK)?;
         let mut spliced = Vec::new();
         if splice {
             // Best effort: without them spliced bytes are not kept, and nothing else changes.
@@ -733,22 +728,23 @@ impl Capture {
                 {
                     continue;
                 }
-                let attached = match attach_fexit(&mut ebpf, &kbtf, pins, (exit, func)) {
+                let attached = match links.load_exit(&mut ebpf, &kbtf, (exit, func)) {
                     Ok(()) => {
-                        let attached = attach_fentry(&mut ebpf, &kbtf, pins, (entry, func));
+                        let attached = links.load_entry(&mut ebpf, &kbtf, (entry, func));
                         if attached.is_err() {
-                            detach(&mut ebpf, pins, exit)?;
-                            detach(&mut ebpf, None, entry)?;
+                            links.detach(exit)?;
+                            unload(&mut ebpf, exit)?;
+                            unload_if_loaded(&mut ebpf, entry)?;
                         }
                         attached
                     }
                     Err(error) => {
-                        detach(&mut ebpf, None, exit)?;
+                        unload_if_loaded(&mut ebpf, exit)?;
                         Err(error)
                     }
                 };
                 match attached {
-                    Ok(()) => spliced.push((entry, exit, func)),
+                    Ok(()) => spliced.push((entry, exit)),
                     Err(e) => {
                         eprintln!("ttxd: what commands splice through {func} is not kept: {e}")
                     }
@@ -758,7 +754,7 @@ impl Capture {
         let owner_available = owner
             && (dispatcher.is_none()
                 || pins.is_some_and(|dir| live::table(dir, OWNER_HOOK.0).exists()))
-            && attach_fexit(&mut ebpf, &kbtf, pins, OWNER_HOOK).is_ok();
+            && links.load_exit(&mut ebpf, &kbtf, OWNER_HOOK).is_ok();
         if let (Some(dir), Some(_)) = (pins, dispatcher) {
             live::initialize(dir, object_id(object))?;
         }
@@ -802,7 +798,7 @@ impl Capture {
             probe: probe.map(Probe),
             settings: Some(settings),
             privacy_stop: Some(privacy_stop),
-            pins: pins.map(Path::to_path_buf),
+            links,
             spliced,
             detached: false,
         };
@@ -833,11 +829,13 @@ impl Capture {
             // A failed raise may have attached only one of the two write
             // links. Retire it once any older writers have drained.
             self.draining_writes = actual != Level::Pipes && self.out_live.is_some();
-            if actual == Level::Shells
-                && level != Level::Shells
-                && let Err(error) = self.recording_hooks(Level::Shells)
-            {
-                eprintln!("ttxd: detach hooks after a failed level change: {error}");
+            if actual == Level::Shells && level != Level::Shells {
+                if let Err(error) = self.recording_hooks(Level::Shells, Instant::now()) {
+                    eprintln!("ttxd: detach hooks after a failed level change: {error}");
+                }
+                if let Err(error) = self.finish_writes() {
+                    eprintln!("ttxd: detach writes after a failed level change: {error}");
+                }
             }
         }
         result
@@ -847,18 +845,33 @@ impl Capture {
         if level == Level::Shells {
             self.write_level(Level::Shells)?;
         }
-        self.recording_hooks(level)?;
+        let deadline = Instant::now() + Duration::from_millis(150);
+        self.recording_hooks(level, deadline)?;
 
         // A recently unpinned link may still be retiring. Load the other
         // hooks first, then require both write links before admitting work.
-        if level == Level::Pipes {
-            self.write_links(true)?;
+        if level == Level::Pipes
+            && self.out_live.is_some()
+            && let Err(error) = self.links.writes(self._ebpf.as_mut(), true, deadline)
+        {
+            // An inherited setting can already say pipes with an incomplete
+            // link set. Stop admitting commands until both hooks are ready.
+            if self.configured_level()? == Level::Pipes {
+                self.write_level(Level::Ptys)?;
+            }
+            return Err(error);
         }
         if level != Level::Shells {
             self.write_level(level)?;
         }
         self.draining_writes = level != Level::Pipes && self.out_live.is_some();
-        self.finish_writes()?;
+        if self.draining_writes {
+            // At ptys a takeover can still have active pipe destinations
+            // even if a link disappeared while the daemon was stopped.
+            let active = level == Level::Ptys && self.writers_active()?;
+            self.links.writes(self._ebpf.as_mut(), active, deadline)?;
+            self.draining_writes = active;
+        }
         Ok(self.detached)
     }
 
@@ -870,120 +883,48 @@ impl Capture {
             .map_err(|error| LoadError::Map(SETTINGS_MAP, error))
     }
 
-    fn recording_hooks(&mut self, level: Level) -> Result<(), LoadError> {
-        let Some(ebpf) = self._ebpf.as_ref() else {
+    fn recording_hooks(&mut self, level: Level, deadline: Instant) -> Result<(), LoadError> {
+        let Some(ebpf) = self._ebpf.as_mut() else {
             return Ok(());
         };
-        let mut hooks: Vec<_> = RECORDING
-            .into_iter()
-            .filter(|name| !WRITES.contains(name))
-            .collect();
-        for (entry, exit, _) in &self.spliced {
-            hooks.extend([*entry, *exit]);
-        }
-        if level != Level::Shells {
-            if hooks.iter().all(|&name| loaded(ebpf, name)) {
-                return Ok(());
-            }
-            self.write_level(Level::Shells)?;
-        }
-        let ebpf = self._ebpf.as_mut().expect("checked above");
-        let pins = self.pins.as_deref();
+        let pairs = std::iter::once(PTY).chain(self.spliced.iter().copied());
+        let mut hooks = pairs.clone().flat_map(|(entry, exit)| [entry, exit]);
 
-        // Each hook is taken to where it should be from where it is, so a switch that failed
-        // part way is finished by asking again. Entries before their exits on the way down,
-        // exits first on the way up.
+        // Retire each entry before its exit. Restore the earliest detached
+        // pairs first so later links can finish retiring in parallel.
         let result = if level == Level::Shells {
-            hooks.iter().try_for_each(|&name| detach(ebpf, pins, name))
+            hooks.clone().try_for_each(|name| self.links.detach(name))
+        } else if hooks.clone().all(|name| self.links.attached(name)) {
+            Ok(())
         } else {
-            // A call under way as its exit went keeps its entry's mark: they go before the
-            // exits can meet them.
+            // Discard per-thread marks left when an exit was detached.
             for name in STASHES {
                 clear_keys(ebpf, name);
             }
-            AyaBtf::from_sys_fs()
-                .map_err(LoadError::KernelBtf)
-                .and_then(|kbtf| {
-                    hooks.iter().rev().try_for_each(|&name| {
-                        if loaded(ebpf, name) {
-                            return Ok(());
-                        }
-                        // Loaded is attached: one whose attaching failed is taken off again.
-                        reattach(ebpf, &kbtf, pins, name, &self.spliced).inspect_err(|_| {
-                            if loaded(ebpf, name) {
-                                let _ = unload(ebpf, name);
-                            }
-                        })
-                    })
-                })
+            pairs
+                .flat_map(|(entry, exit)| [exit, entry])
+                .try_for_each(|name| self.links.attach(ebpf, name, deadline))
         };
-        self.detached = !hooks.iter().any(|&name| loaded(ebpf, name));
+        self.detached = !hooks.any(|name| self.links.attached(name));
         result
+    }
+
+    fn writers_active(&self) -> Result<bool, LoadError> {
+        let Some(live) = &self.out_live else {
+            return Ok(false);
+        };
+        Ok(live.get(&0, 0).map_err(|e| LoadError::Map(LIVE_MAP, e))? != 0)
     }
 
     /// A downgrade stops starting commands. Keep following existing destinations until
     /// the last budget retires. No map reads in steady state.
     pub fn finish_writes(&mut self) -> Result<(), LoadError> {
         if self.draining_writes
-            && let Some(live) = &self.out_live
-            && live.get(&0, 0).map_err(|e| LoadError::Map(LIVE_MAP, e))? == 0
+            && (self.configured_level()? == Level::Shells || !self.writers_active()?)
         {
-            self.write_links(false)?;
+            self.links
+                .writes(self._ebpf.as_mut(), false, Instant::now())?;
             self.draining_writes = false;
-        }
-        Ok(())
-    }
-
-    /// Keep a loaded program separate from the attachment. A daemon taking over
-    /// the pins can attach the very same program with the very same maps.
-    fn write_links(&mut self, enable: bool) -> Result<(), LoadError> {
-        if self.out_live.is_none() {
-            return Ok(());
-        }
-        let Some(dir) = self.pins.as_deref() else {
-            let Some(ebpf) = self._ebpf.as_mut() else {
-                return Ok(());
-            };
-            let mut btf = None;
-            for name in WRITES {
-                if enable && !loaded(ebpf, name) {
-                    let btf = match btf.as_ref() {
-                        Some(btf) => btf,
-                        None => btf.insert(AyaBtf::from_sys_fs().map_err(LoadError::KernelBtf)?),
-                    };
-                    reattach(ebpf, btf, None, name, &self.spliced).inspect_err(|_| {
-                        if loaded(ebpf, name) {
-                            let _ = unload(ebpf, name);
-                        }
-                    })?;
-                } else if !enable {
-                    detach(ebpf, None, name)?;
-                }
-            }
-            return Ok(());
-        };
-        let deadline = Instant::now() + Duration::from_millis(150);
-        for name in WRITES {
-            let path = link_pin(dir, name);
-            if enable {
-                if !path
-                    .try_exists()
-                    .map_err(|e| LoadError::PinDir(path.clone(), e))?
-                {
-                    let mut prog = FExit::from_pin(write_program(dir, name))
-                        .map_err(|e| LoadError::Program(name, e))?;
-                    let id = attach_pinned(deadline, || prog.attach())
-                        .map_err(|e| LoadError::Program(name, e))?;
-                    let link = prog
-                        .take_link(id)
-                        .map_err(|e| LoadError::Program(name, e))?;
-                    pin_link(link.into(), &path)?;
-                }
-            } else if let Err(e) = fs::remove_file(&path)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                return Err(LoadError::PinDir(path, e));
-            }
         }
         Ok(())
     }
@@ -1046,7 +987,7 @@ impl Capture {
             } else {
                 None
             },
-            pins: Some(pins.to_path_buf()),
+            links: hooks::Links::new(Some(pins)),
             spliced: Vec::new(),
             detached: false,
             _ebpf: None,
@@ -1399,30 +1340,6 @@ impl Capture {
     }
 }
 
-/// The old link can outlive its pin briefly. Only retry that syscall
-/// error, sharing one wait budget across both return hooks.
-fn attach_pinned<T>(
-    deadline: Instant,
-    mut attach: impl FnMut() -> Result<T, ProgramError>,
-) -> Result<T, ProgramError> {
-    let mut delay = Duration::from_millis(1);
-    loop {
-        match attach() {
-            Err(ProgramError::SyscallError(e))
-                if e.io_error.kind() == io::ErrorKind::ResourceBusy =>
-            {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(ProgramError::SyscallError(e));
-                }
-                std::thread::sleep(delay.min(left));
-                delay = (delay * 2).min(Duration::from_millis(8));
-            }
-            result => return result,
-        }
-    }
-}
-
 /// A view of the kernel counters.
 #[derive(Clone, Copy)]
 pub struct Counters<'a>(&'a PerCpuArray<MapData, u64>);
@@ -1491,24 +1408,15 @@ fn loaded(ebpf: &Ebpf, name: &str) -> bool {
     ebpf.program(name).is_some_and(|p| p.fd().is_ok())
 }
 
-/// Release one program. Pass the pin directory only when this attachment owns the link pin.
-fn detach(ebpf: &mut Ebpf, pins: Option<&Path>, name: &'static str) -> Result<(), LoadError> {
-    if let Some(dir) = pins {
-        let path = link_pin(dir, name);
-        match fs::remove_file(&path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                return Err(LoadError::PinDir(path, error));
-            }
-            _ => {}
-        }
-    }
+/// Optional setup may have failed during load or during attachment.
+fn unload_if_loaded(ebpf: &mut Ebpf, name: &'static str) -> Result<(), LoadError> {
     if loaded(ebpf, name) {
         unload(ebpf, name)?;
     }
     Ok(())
 }
 
-/// Detach and unload one program, which stays in the object to be loaded again.
+/// Release a program that could not be installed as part of a splice pair.
 fn unload(ebpf: &mut Ebpf, name: &'static str) -> Result<(), LoadError> {
     let unloaded = match ebpf.program_mut(name) {
         Some(Program::TracePoint(p)) => p.unload(),
@@ -1517,57 +1425,6 @@ fn unload(ebpf: &mut Ebpf, name: &'static str) -> Result<(), LoadError> {
         _ => return Err(LoadError::MissingProgram(name)),
     };
     unloaded.map_err(|e| LoadError::Program(name, e))
-}
-
-/// Load and attach again one program [`unload`] took off, where it was before.
-fn reattach(
-    ebpf: &mut Ebpf,
-    btf: &AyaBtf,
-    pins: Option<&Path>,
-    name: &'static str,
-    spliced: &[(&'static str, &'static str, &'static str)],
-) -> Result<(), LoadError> {
-    if let Some(&hook) = TRACEPOINTS.iter().find(|(p, _, _)| *p == name) {
-        return attach_tracepoint(ebpf, pins, hook);
-    }
-    if let Some(&hook) = FENTRIES.iter().find(|(p, _)| *p == name) {
-        return attach_fentry(ebpf, btf, pins, hook);
-    }
-    if let Some(&hook) = FEXITS
-        .iter()
-        .chain([&OUTPUT_HOOK])
-        .find(|(p, _)| *p == name)
-    {
-        return attach_fexit(ebpf, btf, pins, hook);
-    }
-    match spliced
-        .iter()
-        .find(|(entry, exit, _)| *entry == name || *exit == name)
-    {
-        Some(&(entry, _, func)) if entry == name => attach_fentry(ebpf, btf, pins, (name, func)),
-        Some(&(_, _, func)) => attach_fexit(ebpf, btf, pins, (name, func)),
-        None => Err(LoadError::MissingProgram(name)),
-    }
-}
-
-/// Load, attach, and optionally pin one entry trampoline.
-fn attach_fentry(
-    ebpf: &mut Ebpf,
-    btf: &AyaBtf,
-    pins: Option<&Path>,
-    (prog, func): (&'static str, &str),
-) -> Result<(), LoadError> {
-    let f: &mut FEntry = program(ebpf, prog)?;
-    f.load(func, btf).map_err(|e| LoadError::Program(prog, e))?;
-    let id = f.attach().map_err(|e| LoadError::Program(prog, e))?;
-    if let Some(dir) = pins {
-        let link: FdLink = f
-            .take_link(id)
-            .map_err(|e| LoadError::Program(prog, e))?
-            .into();
-        pin_link(link, &link_pin(dir, prog))?;
-    }
-    Ok(())
 }
 
 /// [`SPLICE_OFFSETS`], then the sizes of a pipe buffer and a page's struct and where the
@@ -1614,32 +1471,6 @@ fn kallsyms(text: &str) -> Option<(u64, u64)> {
     Some((find("page_offset_base")?, find("vmemmap_base")?))
 }
 
-/// Load, attach, and optionally pin one exit trampoline.
-fn attach_fexit(
-    ebpf: &mut Ebpf,
-    btf: &AyaBtf,
-    pins: Option<&Path>,
-    (prog, func): (&'static str, &str),
-) -> Result<(), LoadError> {
-    let f: &mut FExit = program(ebpf, prog)?;
-    f.load(func, btf).map_err(|e| LoadError::Program(prog, e))?;
-    if let Some(dir) = pins
-        && WRITES.contains(&prog)
-    {
-        let path = write_program(dir, prog);
-        f.pin(&path).map_err(|e| LoadError::Pin(path, e))?;
-    }
-    let id = f.attach().map_err(|e| LoadError::Program(prog, e))?;
-    if let Some(dir) = pins {
-        let link: FdLink = f
-            .take_link(id)
-            .map_err(|e| LoadError::Program(prog, e))?
-            .into();
-        pin_link(link, &link_pin(dir, prog))?;
-    }
-    Ok(())
-}
-
 fn take_map(ebpf: &mut Ebpf, name: &'static str) -> Result<aya::maps::Map, LoadError> {
     ebpf.take_map(name).ok_or(LoadError::MissingMap(name))
 }
@@ -1679,33 +1510,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_retiring_link_can_delay_attachment() {
-        let failed = |kind| {
-            Err(ProgramError::SyscallError(aya::sys::SyscallError {
-                call: "bpf_raw_tracepoint_open",
-                io_error: io::Error::from(kind),
-            }))
-        };
-        let busy = io::ErrorKind::ResourceBusy;
-        let later = Instant::now() + Duration::from_secs(5);
-        let mut transient = [failed(busy), Ok(7)].into_iter();
-        assert_eq!(
-            attach_pinned(later, || transient.next().unwrap()).unwrap(),
-            7
-        );
-        for (deadline, kind) in [
-            (Instant::now(), busy),
-            (later, io::ErrorKind::PermissionDenied),
-        ] {
-            let mut permanent = [failed(kind)].into_iter();
-            assert!(matches!(
-                attach_pinned(deadline, || permanent.next().unwrap()),
-                Err(ProgramError::SyscallError(e)) if e.io_error.kind() == kind
-            ));
-        }
-    }
-
-    #[test]
     fn capture_levels_use_the_configured_names() {
         for (name, level) in [
             ("shells", Level::Shells),
@@ -1731,22 +1535,18 @@ mod tests {
 
     #[test]
     fn every_recording_hook_can_be_attached_again() {
-        let known: Vec<&str> = TRACEPOINTS
+        let known: Vec<&str> = FENTRIES
             .iter()
-            .map(|(p, _, _)| *p)
-            .chain(
-                FENTRIES
-                    .iter()
-                    .chain(FEXITS.iter())
-                    .chain([&OUTPUT_HOOK])
-                    .map(|(p, _)| *p),
-            )
+            .chain(&FEXITS)
+            .chain([&OUTPUT_HOOK])
+            .map(|(p, _)| *p)
             .collect();
-        for name in RECORDING {
+        let recording = [PTY.0, PTY.1, WRITES[0], WRITES[1]];
+        for name in recording {
             assert!(known.contains(&name), "{name} cannot be attached again");
         }
         assert!(
-            !RECORDING.contains(&"on_exec"),
+            !recording.contains(&"on_exec"),
             "exec marks private processes at every level"
         );
         let expected: Vec<_> = TRACEPOINTS
@@ -1901,6 +1701,7 @@ mod tests {
                 assert!(capture.spliced.iter().any(|pair| pair.0 != entry));
                 assert!(link_pin(pins.path(), blocked).is_dir());
                 for program in [entry, exit] {
+                    assert!(!capture.links.attached(program));
                     assert!(!loaded(capture._ebpf.as_ref().unwrap(), program));
                     if program != blocked {
                         assert!(!link_pin(pins.path(), program).exists());

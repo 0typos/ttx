@@ -18,3 +18,4 @@ thiserror.workspace = true
 ttx-bpf-event = { path = "../ttx-bpf-event" }
 aya = "0.14"
 aya-obj = "0.3"
+libc = "0.2"

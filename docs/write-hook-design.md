@@ -1,6 +1,7 @@
 # The write hooks' cost to every write: design
 
-Status: C built (2026-11-28), as amended in "As built" at the end; A rejected, B not pursued.
+The options below describe the original design. See [As built](#as-built) for the current
+combination of the budget check, pinned programs and detachable links.
 
 ## The problem
 
@@ -145,4 +146,29 @@ deadline to check that the lower level remains in force and a later retry record
   | `pipes`, nothing followed | +54.7 ns | +42.9 ns |
   | `pipes`, one command followed | +53.1 ns | +54.4 ns |
   | Same-build takeover at `pipes` | +56.8 ns | +48.5 ns |
+
+### Reusing verified programs
+
+The loader keeps the program descriptors when it detaches links. It can then restore the
+links without loading and verifying the programs again. On a pinned takeover, only the
+two write programs need to be reopened. Check their tracing targets, the program ID of
+any existing link and the link type before relying on them. This works with the service's
+reduced capabilities. A partial attachment leaves new pipe capture disabled. Cleanup
+errors trigger one warning per incident and a retry each sync while storage keeps running.
+
+The KVM guest measured 18 immediate `shells → pipes` requests per case, from RPC request
+to reply. A fresh daemon had already loaded the full set at startup.
+
+| Mode | Previous median | Reuse median |
+|---|---:|---:|
+| Direct pins | 591 ms | 116 ms |
+| Unpinned | 736 ms | 59 ms |
+| Live upgrade dispatchers | 129 ms | 121 ms |
+| Direct pins after takeover | 18 ms | 19 ms |
+
+Waiting 250 ms between the two requests reduced the direct-pins median to 63 ms in 20
+trials. At `shells`, retention costs ten extra program descriptors with direct pins
+(56 KiB of reported program memory) or dispatchers (40 KiB), and twelve without pins
+(72 KiB). Those totals exclude shared maps. A guest checked the program run counters
+across 512 terminal writes and saw no detached terminal program run.
 

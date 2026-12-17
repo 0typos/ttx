@@ -522,6 +522,14 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
                 .context("read effective kernel level")?;
             settings.detached = cap.detached();
             store.record_commands = settings.level == Level::Pipes;
+            health.emit(
+                "capture-level",
+                1,
+                &format!(
+                    "Could not restore all capture hooks. Recording at {}. Check the daemon log and retry the level change.",
+                    settings.level.name()
+                ),
+            );
         }
     }
     // Rebind only to the same kernel queues after a complete drain. Seed
@@ -810,6 +818,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         told_bytes,
         told_meta,
         storage_told: None,
+        write_cleanup_warned: false,
         rules,
         rules_told: Vec::new(),
         rules_resolved: Instant::now(),
@@ -1073,6 +1082,8 @@ struct Daemon {
     told_meta: u64,
     /// When a storage outage was last told of.
     storage_told: Option<Instant>,
+    /// Report each failed cleanup once while the recorder keeps trying.
+    write_cleanup_warned: bool,
     /// Root's rules, and what was last told of their paths, and when they were resolved.
     rules: Arc<Mutex<rules::Rules>>,
     rules_told: rules::Warnings,
@@ -1629,7 +1640,19 @@ impl Daemon {
             self.spoken = ready > 0;
         }
         if self.last_sync.elapsed() >= SYNC_EVERY {
-            self.run.cap.finish_writes()?;
+            match self.run.cap.finish_writes() {
+                Ok(()) => self.write_cleanup_warned = false,
+                Err(error) if !self.write_cleanup_warned => {
+                    eprintln!("ttxd: retire idle write hooks: {error}");
+                    self.health.emit(
+                        "write-hook-cleanup",
+                        1,
+                        "Could not remove idle write hooks. Recording continues while the daemon retries. Check the daemon log for the affected hook.",
+                    );
+                    self.write_cleanup_warned = true;
+                }
+                Err(_) => {}
+            }
             if self.run.store.in_outage() {
                 match recover_store(&mut self.run.store, &mut self.run.totals, &self.deleter) {
                     Ok(Some(lost)) => {
