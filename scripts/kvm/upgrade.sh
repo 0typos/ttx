@@ -1,0 +1,153 @@
+# Real, different objects. Write continuously through verification, clean
+# shutdown, live switch and rollback. Compare each original stream to its file.
+set -euo pipefail
+: "${data:?guest store}" "${session:?guest cgroup}"
+# shellcheck source=scripts/deploy-capture.sh
+source /bin/deploy-capture.sh
+pins=/sys/fs/bpf/ttx
+options=(--data-dir "$data" --pin-dir "$pins" --level pipes --no-indexer --output-max 262144)
+guest_ttxd=ttxd
+# Change the task ceiling across a sizing threshold with the original
+# privacy maps still in place. Their capacity is fixed at creation.
+echo 65536 >/proc/sys/kernel/pid_max
+echo 65536 >/proc/sys/kernel/threads-max
+# During conversion from direct hooks, exec must keep marking descendants
+# even after its old pin disappears and before the new one is published.
+mkdir -p /etc/ttx
+cat /bin/bash >/bin/heldsh
+chmod 755 /bin/heldsh
+cat >/etc/ttx/ttxd.toml <<'CONFIG'
+[[rules]]
+on = "run"
+program = ["/bin/heldsh"]
+no_output = true
+CONFIG
+echo TTX-HELD-ACROSS-INSTALL >/tmp/private
+start "${options[@]}"
+stop
+mkfifo /tmp/continue
+exec 8<>/tmp/continue
+(
+    printf '%s\n' "$BASHPID" >"$session/cgroup.procs"
+    while [[ -e $pins/link-on_exec ]]; do sleep 0.005; done
+    exec /bin/heldsh -c '
+        [[ ! -e /sys/fs/bpf/ttx/link-on_exec ]] || exit 1
+        read -r _ <&8
+        setsid cat /tmp/private >/tmp/actual-private
+    '
+) &
+held=$!
+start "${options[@]}" --live-upgrades
+echo go >&8
+wait "$held" || fail 'missed cold replacement interval'
+cmp /tmp/private /tmp/actual-private
+echo 131072 >/proc/sys/kernel/pid_max
+echo 131072 >/proc/sys/kernel/threads-max
+mkfifo /tmp/end
+exec 7<>/tmp/end
+cat >/tmp/writer <<'WRITER'
+set -euo pipefail
+printf '%0196608d' "$1"
+i=0
+while ! read -r -t 0.025 -N1 <&7; do
+    printf 'line-%02d-%06d\n' "$1" "$((++i))"
+done
+printf 'done-%02d\n' "$1"
+WRITER
+writers=()
+for n in {1..64}; do
+    (
+        printf '%s\n' "$BASHPID" >"$session/cgroup.procs"
+        exec setsid bash /tmp/writer "$n" >"/tmp/out-$n" 2>/dev/null
+    ) &
+    writers+=("$!")
+    if ((n % 8 == 0)); then sleep 0.04; fi
+done
+for ((i=0; i<150; ++i)); do
+    paths=("$data"/runs/*/*/*.out)
+    if (("${#paths[@]}" == 64)); then break; fi
+    settle 0.04
+done
+(("${#paths[@]}" == 64)) || fail "found ${#paths[@]} of 64 streams"
+running=$(ttx store status --json)
+plan() { capture_plan "$running" "$1" "${options[@]}" --live-upgrades; }
+original=$(plan "$guest_ttxd")
+byte_map=$(jq -er .byte_map <<<"$original")
+jq -e '.active_destinations == 64 and .live_upgrade == false' <<<"$original" >/dev/null
+
+# A cold transition or missing command map must still defer.
+cold=$(capture_plan "$running" ttxd "${options[@]}")
+jq -e '.defer and .mode_deferred and .replacement == null' <<<"$cold" >/dev/null
+# A late deferral restarts the old daemon with the new file settings.
+stop
+start "${options[@]}"
+said 'keeping the current hooks'
+said 'Resumed output for 64 of 64'
+running=$(ttx store status --json)
+mv "$pins/CMD_OF" "$pins/saved"
+incomplete=$(plan ttxd-other)
+mv "$pins/saved" "$pins/CMD_OF"
+jq -e '.defer and .replacement != null' <<<"$incomplete" >/dev/null
+# A managed service takes this setting from its configuration file.
+sed -i '1i live_upgrades = true' /etc/ttx/ttxd.toml
+for rep in {1..5}; do
+    if ((rep % 2)); then next=ttxd-other; else next=ttxd; fi
+    candidate=$(plan "$next")
+    jq -e --argjson map "$byte_map" '.live_upgrade and .risk == null and .byte_map == $map' <<<"$candidate" >/dev/null
+    staged_at=${EPOCHREALTIME/./}
+    "$next" "${options[@]}" --stage-upgrade
+    stage_us=$(("${EPOCHREALTIME/./}" - staged_at))
+    jq -e '.live_upgrade == false and .replacement == null' <<<"$(plan "$guest_ttxd")" >/dev/null
+
+    # Damage a previously valid rollback slot after a successful switch.
+    # A failed start must leave the same handoff consumable by the old binary.
+    if ((rep == 2)); then
+        stop
+        if ttxd-rejected "${options[@]}" 2>/tmp/daemon.err; then
+            fail 'verifier accepted invalid candidate'
+        fi
+        said 'program on_ksys_write_ret'
+        [[ -s $data/clean-stop && -s $data/command-handoff-v1 ]] || fail 'lost handoff on rejection'
+        start "${options[@]}"
+        said 'Resumed output for 64 of 64'
+        unsaid 'switched capture programs'
+        "$next" "${options[@]}" --stage-upgrade
+    fi
+    before=${EPOCHREALTIME/./}
+    stop
+    [[ $stopped == 0 ]] || fail "recorder exited $stopped"
+    stopped_at=${EPOCHREALTIME/./}
+    guest_ttxd=$next
+    ready_interval=0.005 start "${options[@]}"
+    ready=${EPOCHREALTIME/./}
+    said 'switched capture programs'
+    said 'Resumed output for 64 of 64'
+    running=$(ttx store status --json)
+    jq -e --argjson map "$byte_map" '.restart | .took_over and .byte_map == $map and .resumed == 64' <<<"$running" >/dev/null
+    printf 'TTX-BENCH upgrade rep=%d stage_us=%d stop_us=%d ready_us=%d\n' "$rep" "$stage_us" "$((stopped_at-before))" "$((ready-stopped_at))"
+done
+printf '%064d' 0 >&7
+for pid in "${writers[@]}"; do wait "$pid"; done
+settle
+# Deliberately remove one program table from this disposable guest after
+# takeover. A missed exec must stop recording, including on other hooks.
+rm "$pins/targets-on_exec"
+for ((i=0; i<100; ++i)); do
+    if ttx store status --json | jq -e '.level == "shells"' >/dev/null; then break; fi
+    settle 0.05
+done
+((i < 100)) || fail 'lost exec target did not latch the privacy stop'
+stop
+if grep -raqF TTX-HELD-ACROSS-INSTALL "$data/runs"; then fail 'captured a held descendant'; fi
+gaps=$(gapcheck "${paths[@]}") && fail "$gaps"
+[[ $gaps == *'bytes=0 destinations=64 clean_ends=64' ]] || fail "$gaps"
+for n in {1..64}; do
+    final=$(printf 'done-%02d' "$n")
+    file=$(grep -alF "$final" "${paths[@]}") || fail "missing $final"
+    pattern='line-[0-9]{2}-[0-9]{6}|done-[0-9]{2}'
+    grep -aoE "$pattern" "/tmp/out-$n" >/tmp/expected
+    grep -aoE "$pattern" "$file" >/tmp/actual
+    cmp /tmp/expected /tmp/actual || fail "writer $n changed order or lost or duplicated output"
+done
+echo "TTX-BENCH $gaps"
+echo TTX-CONTROL-OK

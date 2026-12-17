@@ -17,22 +17,26 @@ capture_plan() {
             error("incomplete capture preflight")
         else . end |
         .risk = (.replacement //
-            if .byte_map == null then "cannot verify pinned byte ring"
+            if .mode_deferred then "changing stable hooks waits for idle output"
+            elif .byte_map == null then "cannot verify pinned byte ring"
             elif .level != "pipes" or $old.level != "pipes" then "command capture disabled at stop or start"
             elif .output_max_bytes != (($old.output_max_bytes // -1) | tonumber) then "output limit changed"
             else null end) |
-        .defer = (.risk != null and (.active_destinations != 0 or .handoff_pending))'
+        .defer = (.mode_deferred == true or (.risk != null and (.active_destinations != 0 or .handoff_pending)))'
 }
 
 # A pending handoff can outlive the writer, even when the kernel count is zero.
 guard_capture() {
     local plan=$1 mode=$2
-    jq -r '"Capture: " + (if .replacement then "replace hooks (" + .replacement + ")" else "reuse pinned hooks" end)
+    jq -r '"Capture: " + (if .replacement then "replace hooks (" + .replacement + ")" elif .live_upgrade then "switch programs on pinned hooks" else "reuse pinned hooks" end)
         + ". Active output destinations: " + ((.active_destinations // "unknown") | tostring)
         + (if .handoff_pending then ". Command handoff pending" else "" end)
         + (if .risk and .risk != .replacement then ". Handoff risk: " + .risk else "" end)' <<<"$plan"
     if [[ $(jq -r .defer <<<"$plan") == true ]]; then
-        if [[ $mode != --allow-interruption ]]; then
+        if [[ $(jq -r .mode_deferred <<<"$plan") == true ]]; then
+            echo "The recorder will keep its current hooks until an idle restart." >&2
+            [[ $mode == --allow-interruption ]] || return 75
+        elif [[ $mode != --allow-interruption ]]; then
             echo "Deployment deferred. Retry when output is idle or use just deploy --allow-interruption to accept partial recordings." >&2
             return 75
         fi

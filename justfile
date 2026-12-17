@@ -58,9 +58,11 @@ check-ebpf-repro:
             out=$(cargo check -p ttx-bpf-object --message-format=json |
                 jq -er 'select(.reason == "build-script-executed" and (.package_id | contains("ttx-bpf-object"))) | .out_dir')
             cp "$out/ttx-bpf-ebpf" "$work/$tree.elf"
+            cp "$out/ttx-dispatch" "$work/$tree.dispatch"
         )
     done
     cmp "$work/a.elf" "$work/longer-checkout.elf"
+    cmp "$work/a.dispatch" "$work/longer-checkout.dispatch"
 
 # Spikes are separate workspaces; the root checks do not see them.
 check-spikes:
@@ -90,6 +92,28 @@ kvm-acceptance *scenarios:
     cargo build --release --locked -p ttx
     cargo build --release --locked -p ttxd
     TTX_KVM_BIN="{{bin}}" scripts/kvm/run.sh {{scenarios}}
+
+# Two guest-only variants. Change the wake interval, then request an impossible
+# fexit argument so the verifier rejects a program partway through staging.
+kvm-upgrade:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ttx-variants.XXXXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    cp -a crates proto Cargo.lock Cargo.toml rust-toolchain.toml "$work/"
+    (
+        cd "$work"
+        unset CARGO_BUILD_BUILD_DIR
+        export CARGO_TARGET_DIR="$work/target"
+        src=crates/ttx-bpf/ebpf/src/main.rs
+        sed -i 's/const PROCESS_WAKE_NS: u64 = 10_000_000;/const PROCESS_WAKE_NS: u64 = 8_000_000;/' "$src"
+        cargo build --release --locked -p ttxd
+        cp target/release/ttxd ttxd-other
+        sed -i '/^pub fn on_ksys_write_ret(/,+1 s/ctx.arg(3)/ctx.arg(17)/' "$src"
+        cargo build --release --locked -p ttxd
+        cp target/release/ttxd ttxd-rejected
+    )
+    TTX_KVM_VARIANTS="$work" just kvm-acceptance upgrade
 
 # Build and install (sudo). Use --check for a preview or --allow-interruption to accept partial recordings.
 deploy $mode="":

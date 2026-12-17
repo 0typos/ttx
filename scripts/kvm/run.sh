@@ -35,9 +35,15 @@ done
 ln -s bash "$root/bin/sh"
 install_program "$bin/ttxd"
 install_program "$bin/ttx"
-if [[ " ${scenarios[*]} " == *" restart "* ]]; then
+if [[ " ${scenarios[*]} " == *" restart "* || " ${scenarios[*]} " == *" upgrade "* ]]; then
     install_program "$(command -v jq)"
     cp "$repo/scripts/deploy-capture.sh" "$root/bin/"
+fi
+if [[ " ${scenarios[*]} " == *" upgrade "* ]]; then
+    : "${TTX_KVM_VARIANTS:?use just kvm-upgrade to build the guest fixtures}"
+    install_program "$TTX_KVM_VARIANTS/ttxd-other"
+    install_program "$TTX_KVM_VARIANTS/ttxd-rejected"
+    install_program "$(command -v cmp)"
 fi
 # The bench scenario profiles the daemon when perf is there.
 [[ -z ${TTX_KVM_PERF:-} ]] || install_program "$(command -v perf)"

@@ -24,6 +24,12 @@ pin_dir = "/sys/fs/bpf/ttx"
 # Flag: --no-pin.
 # pin = false
 
+# Keep stable hooks for compatible eBPF updates (experimental). Requires pinning. Enable or
+# disable only when command output is idle.
+# Takes true or false.
+# Flag: --live-upgrades.
+live_upgrades = false
+
 # What is recorded at first: every terminal and the commands run without one (pipes), every
 # terminal (ptys), or only `ttx shell` (shells). `ttx capture level` changes it while the
 # daemon runs, and what it sets is saved ahead of this.

@@ -7,3 +7,8 @@
 pub fn object() -> &'static [u8] {
     aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/ttx-bpf-ebpf"))
 }
+
+/// Stable entry points for opt-in upgrades of pinned programs.
+pub fn dispatcher() -> &'static [u8] {
+    aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/ttx-dispatch"))
+}

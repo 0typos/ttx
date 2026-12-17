@@ -52,6 +52,12 @@ struct Cli {
     /// Inspect the proposed deployment without starting the recorder.
     #[arg(long, hide = true, conflicts_with_all = ["view", "print_config"])]
     check_deploy: bool,
+    /// Verify new capture programs in the inactive slot, leaving the recorder running.
+    #[arg(long, hide = true, conflicts_with_all = ["check_deploy", "print_config", "view", "no_pin"])]
+    stage_upgrade: bool,
+    /// Opt into stable pinned hooks for compatible eBPF upgrades (experimental)
+    #[arg(long, conflicts_with_all = ["no_pin", "view"])]
+    live_upgrades: bool,
 
     /// What is recorded at first: pipes, ptys or shells [default: ptys]
     #[arg(long, value_name = "LEVEL", value_parser = level, overrides_with = "record_commands",
@@ -174,6 +180,7 @@ struct File {
     data_dir: Option<PathBuf>,
     pin_dir: Option<PathBuf>,
     pin: Option<bool>,
+    live_upgrades: Option<bool>,
     #[serde(default, deserialize_with = "level_key")]
     level: Option<Level>,
     allow_input: Option<bool>,
@@ -332,6 +339,8 @@ pub struct Options {
     pub view: bool,
     /// Print the read-only deployment assessment and exit.
     pub check_deploy: bool,
+    pub stage_upgrade: bool,
+    pub live_upgrades: bool,
     /// The configuration file read, if one was.
     file: Option<PathBuf>,
     /// Each file key's source, before the level and limits the store saved; the settings
@@ -603,6 +612,23 @@ impl Options {
         };
         let relay_commands = cli.relay_commands.map(listed);
         let interactive_programs = cli.interactive_programs.map(listed);
+        let live_upgrades = pick(
+            s,
+            "live_upgrades",
+            false,
+            file.live_upgrades,
+            cli.no_pin
+                .then_some(false)
+                .or(cli.live_upgrades.then_some(true)),
+        );
+        anyhow::ensure!(
+            !live_upgrades || cli.pin_dir.is_some() || file_pin != Some(None),
+            "live_upgrades requires pinning"
+        );
+        anyhow::ensure!(
+            !cli.stage_upgrade || live_upgrades,
+            "stable capture hooks are disabled"
+        );
         Ok(Options {
             data_dir: pick(
                 s,
@@ -687,6 +713,8 @@ impl Options {
             print_only: cli.print_config.then_some(cli.annotated),
             view: cli.view,
             check_deploy: cli.check_deploy,
+            stage_upgrade: cli.stage_upgrade,
+            live_upgrades,
             file: path,
             sources: std::mem::take(s),
             notes,
@@ -976,6 +1004,14 @@ pub(crate) const SETTINGS: &[Setting] = &[
         flag: "--no-pin",
         doc: "Pin nothing: a restart starts capture afresh. It cannot be set with pin_dir.",
         example: Some("false"),
+    },
+    Setting {
+        key: "live_upgrades",
+        takes: "true or false",
+        flag: "--live-upgrades",
+        doc: "Keep stable hooks for compatible eBPF updates (experimental). Requires pinning. \
+              Enable or disable only when command output is idle.",
+        example: None,
     },
     Setting {
         key: "level",
@@ -1328,6 +1364,7 @@ impl Options {
             Some(dir) => row("pin_dir", "pin_dir", path(dir)),
             None => row("pin", "pin_dir", false.into()),
         }
+        row("live_upgrades", "live_upgrades", self.live_upgrades.into());
         row("level", "level", level.name().into());
         row("allow_input", "allow_input", input.into());
         row(
@@ -1750,7 +1787,7 @@ mod tests {
             let value = match (setting.key, value) {
                 (_, v) if !v.is_empty() => v,
                 ("level", _) => "\"pipes\"",
-                ("allow_input", _) => "true",
+                ("allow_input" | "live_upgrades", _) => "true",
                 ("relay_commands", _) => "[\"tmux\"]",
                 ("interactive_programs", _) => "[\"kitty\"]",
                 ("attestation.terminals", _) => "[\"kitty\"]",
@@ -1894,6 +1931,19 @@ mod tests {
         ] {
             assert!(printed.contains(line), "{line:?} in\n{printed}");
         }
+    }
+
+    #[test]
+    fn stable_hooks_require_pinning_and_are_opt_in() {
+        let enabled = "live_upgrades = true";
+        assert!(!parse(&[], "").unwrap().live_upgrades);
+        assert!(parse(&["--live-upgrades"], "").unwrap().live_upgrades);
+        let file = parse(&["--stage-upgrade"], enabled).unwrap();
+        assert!(file.live_upgrades && file.stage_upgrade);
+        assert!(file.print(false).contains("live_upgrades = true"));
+        assert!(parse(&["--stage-upgrade"], "").is_err());
+        assert!(parse(&[], "pin = false\nlive_upgrades = true").is_err());
+        assert!(!parse(&["--no-pin"], enabled).unwrap().live_upgrades);
     }
 
     #[test]

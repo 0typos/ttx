@@ -85,6 +85,12 @@ plan=$(capture_plan "$running" "$bin/ttxd" "${args[@]}")
 guard_capture "$plan" "$mode"
 if [[ $mode == --check ]]; then exit 0; fi
 
+# Verify and install the inactive slot while the recorder can still drain
+# the rings. A rejected target leaves the old daemon and binaries alone.
+if jq -e '.live_upgrade' <<<"$plan" >/dev/null; then
+    "$bin/ttxd" "${args[@]}" --stage-upgrade
+fi
+
 prior_unit=$(systemctl list-units --type=service --state=active --no-legend --plain 'ttx-dashboard-*' 'ttx-dashboard@*.service' | awk '{print $1}')
 [[ $prior_unit != *$'\n'* ]] || { echo "multiple dashboards active" >&2; exit 1; }
 managed=false

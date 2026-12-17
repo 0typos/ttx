@@ -14,32 +14,133 @@ pub(super) fn pin_id(object_id: u64) -> u64 {
     object_id.bitxor(loader::user_slice_id().rotate_left(17))
 }
 
-/// Only a complete old set can be drained before replacement.
 pub(super) enum Pins {
     Incomplete,
     Drain(&'static str),
     Reuse,
+    Upgrade(String),
+    KeepMode,
+}
+
+pub(super) struct Plan<'a> {
+    pub dir: &'a Path,
+    pub action: Pins,
+    pub dispatcher: Option<&'static [u8]>,
+}
+
+impl<'a> Plan<'a> {
+    pub fn new(dir: &'a Path, data: &Path, level: Level, enabled: bool) -> Self {
+        let dispatcher = (enabled && level != Level::Shells).then(ttx_bpf_object::dispatcher);
+        let marker = data.join(PINNED_OBJECT_ID);
+        let mut action = pins(dir, &marker, level, dispatcher);
+
+        // A managed service reads the edited configuration even on
+        // rollback. If a writer arrived after preflight, the old binary
+        // must resume the installed mode instead of converting its hooks.
+        if level == Level::Pipes
+            && matches!(action, Pins::Drain(_))
+            && (Capture::pinned_destinations(dir).ok() != Some(0)
+                || Runs::handoff_pending(data).unwrap_or(true))
+            && matches!(
+                pins(
+                    dir,
+                    &marker,
+                    level,
+                    (!enabled).then(ttx_bpf_object::dispatcher)
+                ),
+                Pins::Reuse
+            )
+        {
+            action = Pins::KeepMode;
+        }
+        Self {
+            dir,
+            action,
+            dispatcher,
+        }
+    }
+
+    fn stage(&self) -> anyhow::Result<()> {
+        let Pins::Upgrade(marker) = &self.action else {
+            anyhow::bail!("no compatible capture upgrade to stage");
+        };
+        loader::live::stage(
+            self.dir,
+            ttx_bpf_object::object(),
+            ttx_bpf_object::dispatcher(),
+            marker,
+        )
+        .context("stage compatible capture programs")
+    }
+
+    /// Only under the pin lock. The previous daemon's clean stop is still
+    /// intact, so a rejected program can be retried or rolled back.
+    pub fn prepare(&mut self) -> anyhow::Result<()> {
+        if matches!(self.action, Pins::KeepMode) {
+            eprintln!(
+                "ttxd: keeping the current hooks for active output, retry the mode change when idle"
+            );
+            self.action = Pins::Reuse;
+        }
+        if matches!(self.action, Pins::Upgrade(_)) {
+            self.stage()?;
+            loader::live::activate(self.dir, loader::object_id(ttx_bpf_object::object()))
+                .context("switch capture programs")?;
+            eprintln!("ttxd: switched capture programs on the existing rings");
+            self.action = Pins::Reuse;
+        }
+        Ok(())
+    }
 }
 
 /// Decide with the effective level, including root's persisted override.
-pub(super) fn pins(dir: &Path, marker: &Path, id: u64, level: Level) -> Pins {
+fn pins(dir: &Path, marker: &Path, level: Level, dispatcher: Option<&[u8]>) -> Pins {
     if !Capture::pins_complete(dir) {
         return Pins::Incomplete;
     }
-    let recorded = fs::read_to_string(marker)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok());
-    match recorded {
-        None => Pins::Drain("missing or invalid pin fingerprint"),
-        Some(old) if old != id => Pins::Drain("eBPF object or user slice changed"),
-        _ if !Capture::current_pins(dir) || !dir.join(loader::RULE_FILES_MAP).exists() => {
-            Pins::Drain("required maps or links are missing")
-        }
-
-        // At shells the recording hooks must detach, which requires loading them here.
-        _ if level == Level::Shells => Pins::Drain("shells level requires detached hooks"),
-        _ => Pins::Reuse,
+    if !Capture::current_pins(dir) || !dir.join(loader::RULE_FILES_MAP).exists() {
+        return Pins::Drain("required maps or links are missing");
     }
+    if level == Level::Shells {
+        return Pins::Drain("shells level requires detached hooks");
+    }
+    let Ok(text) = fs::read_to_string(marker) else {
+        return Pins::Drain("missing or invalid pin fingerprint");
+    };
+    let object = ttx_bpf_object::object();
+    let id = loader::object_id(object);
+    if let Some(front) = dispatcher {
+        if !text.starts_with("live-") {
+            return Pins::Drain("install stable capture hooks");
+        }
+        if !loader::live::fingerprint(dir, object, front).is_ok_and(|seal| seal == text.trim()) {
+            return Pins::Drain("capture ABI, user slice or pinned maps changed");
+        }
+        return match loader::live::current(dir) {
+            Ok(old) if old == id => Pins::Reuse,
+            Ok(_) => Pins::Upgrade(text.trim().to_owned()),
+            Err(_) => Pins::Drain("unreadable capture selector"),
+        };
+    }
+    match text.trim().parse::<u64>() {
+        Ok(old) if old == pin_id(id) => Pins::Reuse,
+        Ok(_) => Pins::Drain("eBPF object or user slice changed"),
+        Err(_) if text.starts_with("live-") => Pins::Drain("remove stable capture hooks"),
+        Err(_) => Pins::Drain("missing or invalid pin fingerprint"),
+    }
+}
+
+/// A staging process can run beside a recorder but never beside another
+/// stager or a startup that might change the selector or replace the pins.
+pub(super) fn stage_lock(dir: &Path) -> anyhow::Result<super::PinsLock> {
+    super::lock_pins(&Path::new(super::PIN_LOCK_DIR).join("upgrade"), dir)
+}
+
+pub(super) fn stage(opts: &Options) -> anyhow::Result<()> {
+    let dir = opts.pin_dir.as_deref().context("missing pin directory")?;
+    let _lock = stage_lock(dir)?;
+    let level = Settings::load(&opts.data_dir, opts.level, opts.allow_input)?.level;
+    Plan::new(dir, &opts.data_dir, level, opts.live_upgrades).stage()
 }
 
 /// Report facts from the candidate binary and live maps. A missing count
@@ -54,12 +155,22 @@ pub(super) fn check(opts: &Options) -> anyhow::Result<()> {
         .level;
     let object = loader::object_id(ttx_bpf_object::object());
     let dir = opts.pin_dir.as_deref();
+    let mut upgrade = false;
+    let mut keep_mode = false;
     let replacement = match dir {
         None => Some("pinning disabled"),
-        Some(dir) => match pins(dir, &data.join(PINNED_OBJECT_ID), pin_id(object), level) {
+        Some(dir) => match Plan::new(dir, data, level, opts.live_upgrades).action {
             Pins::Incomplete => Some("incomplete pin set"),
             Pins::Drain(reason) => Some(reason),
             Pins::Reuse => None,
+            Pins::KeepMode => {
+                keep_mode = true;
+                None
+            }
+            Pins::Upgrade(_) => {
+                upgrade = true;
+                None
+            }
         },
     };
     let plan = serde_json::json!({
@@ -69,6 +180,8 @@ pub(super) fn check(opts: &Options) -> anyhow::Result<()> {
         "output_max_bytes": opts.output_max,
         "object": format!("{object:016x}"),
         "replacement": replacement,
+        "live_upgrade": upgrade,
+        "mode_deferred": keep_mode,
         "byte_map": dir.and_then(|d| Capture::pinned_byte_map_id(d).ok()),
         "active_destinations": dir.and_then(|d| Capture::pinned_destinations(d).ok()),
         "handoff_pending": Runs::handoff_pending(data)?,

@@ -483,7 +483,7 @@ Increasing disk retention cannot restore skipped bytes.
 
 With pinned capture, the kernel keeps buffering even when the service
 is deliberately stopped. A clean restart on the same boot can resume
-command output when the same kernel programs and maps remain attached,
+command output when the same kernel rings and command state survive,
 the output limit is unchanged and process and argument events were not
 lost. The restart event reports how many active commands resumed when
 a handoff was available. The recorder preserves the same output offsets
@@ -495,6 +495,26 @@ loaded for. With the same toolchain and inputs, moving a checkout now
 preserves that object. The first upgrade from an older build can still
 replace the hooks. Schedule it when interrupting active commands is safe.
 
+For frequent kernel program updates, install a recorder that understands
+the experimental `live_upgrades` setting first. Then set `live_upgrades = true`
+at the top level of `ttxd.toml` or pass `--live-upgrades` on every start.
+**Make this change during an idle window.** Enabling or disabling stable
+entry points replaces the hooks. Pinning is required. Direct hooks remain
+the default and cost less per write. If only the hook mode changes and the
+same programs can resume active output, the recorder keeps its existing
+mode until an idle restart, even on deployment rollback.
+
+With stable hooks installed, `just deploy --check` reports **switch programs
+on pinned hooks** for a compatible change. `just deploy` has the kernel verify
+the candidate while the old recorder drains the rings. A failed verification
+leaves the recorder running. After a clean stop the new recorder selects the
+verified programs together, preserving command identity, output offsets,
+remaining budgets and privacy marks. A manual restart performs any necessary
+verification while stopped, so there is less headroom for a burst of output.
+
+A change of user slice, incompatible state or different entry points still
+requires replacement. The shells level needs detached recording hooks.
+Check for a deferred deployment and the resumed command count as usual.
 A crash, replaced hooks, a reboot or `--no-pin` can leave partial output.
 Use `--no-pin` when stopping the daemon must also detach its hooks.
 See the [restart and saturation measurements](restart-reliability.md) for

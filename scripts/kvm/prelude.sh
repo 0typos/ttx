@@ -30,7 +30,7 @@ data=/var/lib/ttx
 daemon=
 start() {
     : >/tmp/daemon.err
-    ttxd "$@" 2>/tmp/daemon.err &
+    "${guest_ttxd:-ttxd}" "$@" 2>/tmp/daemon.err &
     daemon=$!
     for ((attempt=0; attempt<200; attempt++)); do
         kill -0 "$daemon" 2>/dev/null || { cat /tmp/daemon.err; fail "daemon died at start: $*"; }
@@ -44,7 +44,7 @@ said() { grep -qF -- "$1" /tmp/daemon.err || { cat /tmp/daemon.err; fail "daemon
 unsaid() { ! grep -qF -- "$1" /tmp/daemon.err || { cat /tmp/daemon.err; fail "daemon said: $1"; }; }
 kept() { grep -raqF -- "$1" $data/terminals || fail "not recorded: $1"; }
 dark() { ! grep -raqF -- "$1" $data/terminals || fail "recorded: $1"; }
-host() { for seg in $data/host/*/*.seg; do ttx debug dump "$seg"; done >/tmp/host.txt 2>&1; }
+host() { for seg in "$data"/host/*/*.seg; do ttx debug dump "$seg"; done >/tmp/host.txt 2>&1; }
 count() { host; local n; n=$(grep -cF -- "$1" /tmp/host.txt); [[ "$n" == "$2" ]] || { grep -F marker /tmp/host.txt; fail "host log has $n of '$1', wanted $2"; }; }
 # Run a ttx command and require its exit status and a phrase of its output.
 ask() {

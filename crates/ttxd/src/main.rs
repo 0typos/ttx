@@ -106,6 +106,9 @@ fn main() -> anyhow::Result<()> {
     if opts.check_deploy {
         return deploy::check(&opts);
     }
+    if opts.stage_upgrade {
+        return deploy::stage(&opts);
+    }
     config::started(&opts);
     if let Some(annotated) = opts.print_only {
         print!("{}", opts.print(annotated));
@@ -278,6 +281,13 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         }
         None => None,
     };
+    let stage_lock = opts
+        .pin_dir
+        .as_deref()
+        .filter(|dir| opts.live_upgrades || dir.join("ACTIVE").exists())
+        .map(deploy::stage_lock)
+        .transpose()?;
+
     // A reset that was asked (P77), before anything in the store is opened or read.
     if reset::due(&data_dir) {
         let (gone, left) = reset::wipe(&data_dir).context("reset the store")?;
@@ -381,6 +391,14 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let mutes = Arc::new(Mutex::new(mute::Mutes::load(&data_dir, &boot_id)));
     let rules = Arc::new(Mutex::new(rules::Rules::new(opts.rules.clone())));
     store.runs.mutes = Some(Arc::clone(&mutes));
+    let mut plan = opts
+        .pin_dir
+        .as_deref()
+        .map(|dir| deploy::Plan::new(dir, &data_dir, level, opts.live_upgrades));
+    if let Some(plan) = &mut plan {
+        plan.prepare()?;
+    }
+
     // Consumed here and rewritten at a clean stop: a run that died may have
     // taken a release off the ring without its frame reaching the disk.
     let clean_file = data_dir.join(CLEAN_STOP);
@@ -426,7 +444,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         rules.kernel()
     };
     let (mut cap, took_over) = capture(
-        opts.pin_dir.as_deref(),
+        plan,
         &data_dir,
         &mut store,
         &live,
@@ -434,6 +452,8 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         keep_pinned_evidence,
         &rule_table,
     )?;
+    drop(stage_lock);
+
     // A program replaced in the meantime is seen at once, the minute's pass the backstop.
     let rules_watch = watch_rules(
         &rules
@@ -3565,7 +3585,7 @@ fn start_receipts(
 /// Returns whether the set was taken over; if not, there was a time with no
 /// hooks attached, and the store has forgotten every terminal.
 fn capture(
-    pin_dir: Option<&Path>,
+    plan: Option<deploy::Plan<'_>>,
     data_dir: &Path,
     store: &mut Store,
     live: &SharedLive,
@@ -3574,14 +3594,21 @@ fn capture(
     rules: &[ttx_bpf::loader::RuleFile],
 ) -> anyhow::Result<(Capture, bool)> {
     let object = ttx_bpf_object::object();
-    let Some(dir) = pin_dir else {
+    let Some(deploy::Plan {
+        dir,
+        action,
+        dispatcher,
+    }) = plan
+    else {
         store.forget_all().context("forget bindings")?;
         let cap = Capture::attach_with_rules(object, None, rules).context("load eBPF object")?;
         return Ok((cap, false));
     };
-    let id = deploy::pin_id(ttx_bpf::loader::object_id(object));
     let id_file = data_dir.join(PINNED_OBJECT_ID);
-    match deploy::pins(dir, &id_file, id, ttx_bpf::loader::starts_at()) {
+    match action {
+        deploy::Pins::KeepMode | deploy::Pins::Upgrade(_) => {
+            anyhow::bail!("capture startup was not prepared")
+        }
         deploy::Pins::Reuse => {
             eprintln!("ttxd: taking over pinned programs under {}", dir.display());
             return Ok((Capture::open(dir).context("open pinned maps")?, true));
@@ -3671,9 +3698,13 @@ fn capture(
     // From here until the new programs attach nothing is hooked, so a tty
     // object may be released and its address reused unseen.
     store.forget_all().context("forget bindings")?;
-    let cap = Capture::replace(object, dir, rules).context("replace and pin eBPF object")?;
-    std::fs::write(&id_file, id.to_string())
-        .with_context(|| format!("write {}", id_file.display()))?;
+    let cap = Capture::replace_with_dispatcher(object, dir, rules, dispatcher)
+        .context("replace and pin eBPF object")?;
+    let marker = match dispatcher {
+        Some(front) => ttx_bpf::loader::live::fingerprint(dir, object, front)?,
+        None => deploy::pin_id(ttx_bpf::loader::object_id(object)).to_string(),
+    };
+    std::fs::write(&id_file, marker).with_context(|| format!("write {}", id_file.display()))?;
     Ok((cap, false))
 }
 

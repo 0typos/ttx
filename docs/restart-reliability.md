@@ -41,6 +41,84 @@ code zero. The separate terminal soak decoded 80,000 lines in order across
 an abrupt kill and takeover. Terminal recovery and command recovery have
 different guarantees.
 
+## Compatible program changes
+
+The opt-in `--live-upgrades` path keeps the kernel links attached. In the
+test guest, direct link updates returned EINVAL on the tracepoint, entry
+and exit links tested. Each stable entry point instead makes one tail call
+through its own two-slot program array. A single selector publishes the
+same slot for every hook. In-flight calls can still finish on the prior
+programs, so both versions must agree on shared state in **both** directions.
+The first installation and genuinely incompatible replacements still need
+an idle window.
+
+All mutable maps stay pinned, including the command table, output budgets,
+per-task write state, splice state and privacy tables. The store marker
+binds the dispatcher, hook definitions, user slice, event versions, map
+identities and layouts. A task limit change does not resize existing
+privacy maps. On a change to same-width field meanings, lifecycle rules or
+in-flight entry/exit semantics, **bump `ABI` in the live loader**. Layout
+checks alone cannot detect these changes.
+
+A separate lock serializes staging with startup. Each candidate loses its
+old identity before the first write. It gets a new identity only after
+the last hook passes verification. Reuse also requires matching kernel
+program IDs. A rejected partial set cannot be selected on rollback. Only
+the daemon holding the pin lock can switch, before removing the clean-stop
+record. The selected slot identifies the running object even after a crash.
+A missing tail-call target latches the kernel privacy stop.
+
+### Measurements
+
+Run `just kvm-upgrade` to build a second object with an 8 ms wake interval
+and a third with an invalid fexit argument, entirely in a scratch workspace.
+The guest alternates real objects across five restarts with 64 writers.
+Each writes 192 KiB, then numbered lines every 25 ms, then a final marker.
+The test checks the same ring ID and original streams, confirmed ends,
+zero missing offsets, and exact line order against each writer's file.
+A deliberately rejected candidate partially overwrites the standby set.
+The previous recorder must still resume all 64 commands and rebuild the
+damaged rollback set before switching.
+
+Initial measurements on the x86-64 KVM guest showed about 1 s to load
+and verify an uncached set. During a deployment the current recorder
+continues to run for that interval. The two-slot design keeps one old
+set of programs resident. Both sets use the same rings and map storage.
+The timing below excludes systemd, binary installation and dashboard work.
+
+On kernel `7.3.8-300.fc45.x86_64` all 64 commands resumed on every
+switch. All 64 streams had confirmed ends, no gaps and no reordered or
+duplicated numbered lines. The median interval from asking the old daemon
+to stop until the first successful CLI listing was **46.0 ms**. A 5 ms
+polling interval is included in the measurement.
+
+| Switch | Preparation while recording | Stop | Start | Stop through ready |
+| --- | ---: | ---: | ---: | ---: |
+| First change | 1,006.0 ms | 11.1 ms | 35.0 ms | 46.1 ms |
+| Rollback | 6.3 ms | 9.9 ms | 34.2 ms | 44.1 ms |
+| Forward | 7.2 ms | 11.0 ms | 31.4 ms | 42.4 ms |
+| Rollback | 6.2 ms | 10.4 ms | 35.7 ms | 46.0 ms |
+| Forward | 5.9 ms | 15.1 ms | 32.8 ms | 47.9 ms |
+
+The first rollback row times its cached preparation and the actual switch.
+An intervening fault injection, restart of the previous binary and rebuild
+of the damaged candidate are separate from those timings. The guest also
+checked privacy inheritance during first installation, a hook change
+deferred by a pending handoff, a changed kernel task limit and a missing
+exec target. Ring capacity, configured limits and loss of metadata still
+bound recovery. A successful test cannot guarantee continuity under
+saturation.
+
+To isolate the cost paid by other applications, the same guest alternated
+direct and stable hooks twice with BPF statistics off. Each sample made
+two million one-byte writes to `/dev/null` from an unrelated process.
+Across eight samples per condition, median wall time per write rose from
+456 ns to 473 ns with no followed command and from 471 ns to 485 ns with
+one followed command. At one million writes per second that difference
+amounts to roughly 14–17 ms per second. These are guest measurements of
+a tiny syscall. They do not predict whole-application throughput. Keep
+direct hooks where upgrades can wait for idle periods.
+
 ## Saturation
 
 The second comparison used the same optimized userspace in both builds.
@@ -113,7 +191,7 @@ The loader still compares the entire object, including maps and relocations.
 Toolchain changes can still require replacement.
 
 Run `just check-ebpf-repro` with the dependencies cached. It builds the
-embedded object through Aya in two independent source and target directories
+capture and dispatcher objects through Aya in independent source and target directories
 and compares every byte. A shared target directory can mask the problem by
 returning the first object twice. Use `just kvm-acceptance restart control
 bench-restart` to check takeover, replacement and concurrent writers.

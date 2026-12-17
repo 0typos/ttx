@@ -26,12 +26,16 @@ use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
 
 use crate::btf::{Btf, BtfError};
 
+pub mod live;
+
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     #[error("resolving kernel struct offsets from BTF")]
     Btf(#[from] BtfError),
     #[error("reading kernel BTF for the loader")]
     KernelBtf(#[source] aya::BtfError),
+    #[error("incompatible live capture: {0}")]
+    Live(&'static str),
     #[error("loading the eBPF object")]
     Ebpf(#[from] aya::EbpfError),
     #[error("program {0} missing from the object")]
@@ -366,6 +370,7 @@ pub struct Capture {
     /// Held only when this process loaded the object; pinned sets need no
     /// owner.
     _ebpf: Option<Ebpf>,
+    _dispatch_maps: Vec<Map>,
     bytes: RingBuf<MapData>,
     byte_map_id: u32,
     /// The byte ring's data bytes.
@@ -462,23 +467,36 @@ impl Untracked {
     }
 }
 
-impl Capture {
-    /// Loads `object`, patches the BTF-resolved offsets, attaches every
-    /// hook, and takes the ring buffers and counters. With `pins`, every map
-    /// and link is pinned under that bpffs directory (created if needed);
-    /// maps already pinned there are reused rather than recreated. `object` is the compiled eBPF
-    /// ELF (`ttx-bpf-object` embeds it).
-    pub fn attach(object: &[u8], pins: Option<&Path>) -> Result<Capture, LoadError> {
-        Capture::attach_with_rules(object, pins, &[])
-    }
+const PINNED_MAPS: [&str; 15] = [
+    "BYTES",
+    "META",
+    "STATS",
+    UNTRACKED_MAP,
+    OWNERS_MAP,
+    PROBE_MAP,
+    PRIVATE_TASKS_MAP,
+    DARK_TASKS_MAP,
+    RULE_FILES_MAP,
+    RULE_TASKS_MAP,
+    ARGS_MAP,
+    OUT_MAP,
+    LIVE_MAP,
+    SETTINGS_MAP,
+    PRIVACY_STOP_MAP,
+];
 
-    /// [`attach`](Self::attach), with root's rules in the kernel's table before any program
-    /// is attached: no exec goes unheld in between.
-    pub fn attach_with_rules(
-        object: &[u8],
-        pins: Option<&Path>,
-        rules: &[RuleFile],
-    ) -> Result<Capture, LoadError> {
+/// Relocation and map binding only. Staging a replacement must never write
+/// settings, refresh rules, consume rings or attach a second copy of a hook.
+struct Loaded {
+    ebpf: Ebpf,
+    kbtf: AyaBtf,
+    reads_files: bool,
+    owner: bool,
+    splice: bool,
+}
+
+impl Loaded {
+    fn new(object: &[u8], pins: Option<&Path>, live: bool) -> Result<Self, LoadError> {
         let resolver = Btf::from_sys_fs()?;
         let mut offsets = [0u32; OFFSETS.len()];
         for (slot, (_, st, member)) in offsets.iter_mut().zip(OFFSETS) {
@@ -575,24 +593,64 @@ impl Capture {
         loader.override_global("TTY_DRIVER_TYPE_PTY", &pty_type, true);
         if let Some(dir) = pins {
             fs::create_dir_all(dir).map_err(|e| LoadError::PinDir(dir.to_path_buf(), e))?;
-            for name in MAPS.into_iter().chain([
-                UNTRACKED_MAP,
-                OWNERS_MAP,
-                PROBE_MAP,
-                PRIVATE_TASKS_MAP,
-                DARK_TASKS_MAP,
-                RULE_FILES_MAP,
-                RULE_TASKS_MAP,
-                ARGS_MAP,
-                OUT_MAP,
-                LIVE_MAP,
-                SETTINGS_MAP,
-                PRIVACY_STOP_MAP,
-            ]) {
+            for name in PINNED_MAPS {
                 loader.map_pin_path(name, dir.join(name));
             }
+            if live {
+                for name in live::EXTRA_MAPS {
+                    loader.map_pin_path(name, dir.join(name));
+                }
+            }
         }
-        let mut ebpf = loader.load(object)?;
+        Ok(Self {
+            ebpf: loader.load(object)?,
+            kbtf,
+            reads_files,
+            owner: owner_offsets.into_iter().all(|off| off.is_ok()),
+            splice: splice.is_some(),
+        })
+    }
+}
+
+impl Capture {
+    /// Loads `object`, patches the BTF-resolved offsets, attaches every
+    /// hook, and takes the ring buffers and counters. With `pins`, every map
+    /// and link is pinned under that bpffs directory (created if needed);
+    /// maps already pinned there are reused rather than recreated. `object` is the compiled eBPF
+    /// ELF (`ttx-bpf-object` embeds it).
+    pub fn attach(object: &[u8], pins: Option<&Path>) -> Result<Capture, LoadError> {
+        Capture::attach_with_rules(object, pins, &[])
+    }
+
+    /// [`attach`](Self::attach), with root's rules in the kernel's table before any program
+    /// is attached: no exec goes unheld in between.
+    pub fn attach_with_rules(
+        object: &[u8],
+        pins: Option<&Path>,
+        rules: &[RuleFile],
+    ) -> Result<Capture, LoadError> {
+        Self::install(object, pins, rules, None)
+    }
+
+    fn install(
+        object: &[u8],
+        pins: Option<&Path>,
+        rules: &[RuleFile],
+        dispatcher: Option<&[u8]>,
+    ) -> Result<Capture, LoadError> {
+        let mut loaded = Loaded::new(object, pins, dispatcher.is_some())?;
+        let dispatch_maps = if let (Some(dir), Some(dispatcher)) = (pins, dispatcher) {
+            live::install(&mut loaded, dir, dispatcher)?
+        } else {
+            Vec::new()
+        };
+        let Loaded {
+            mut ebpf,
+            kbtf,
+            reads_files,
+            owner,
+            splice,
+        } = loaded;
         let mut settings: Array<MapData, u64> = Array::try_from(take_map(&mut ebpf, SETTINGS_MAP)?)
             .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;
         let mut privacy_stop: Array<MapData, u32> =
@@ -631,9 +689,16 @@ impl Capture {
         }
         attach_fexit(&mut ebpf, &kbtf, pins, OUTPUT_HOOK)?;
         let mut spliced = Vec::new();
-        if splice.is_some() {
+        if splice {
             // Best effort: without them spliced bytes are not kept, and nothing else changes.
             for (entry, exit, func) in SPLICE_HOOKS {
+                if dispatcher.is_some()
+                    && pins.is_some_and(|dir| {
+                        !live::table(dir, entry).exists() || !live::table(dir, exit).exists()
+                    })
+                {
+                    continue;
+                }
                 let attached = match attach_fexit(&mut ebpf, &kbtf, pins, (exit, func)) {
                     Ok(()) => {
                         let attached = attach_fentry(&mut ebpf, &kbtf, pins, (entry, func));
@@ -656,8 +721,13 @@ impl Capture {
                 }
             }
         }
-        let owner_available = owner_offsets.into_iter().all(|off| off.is_ok())
+        let owner_available = owner
+            && (dispatcher.is_none()
+                || pins.is_some_and(|dir| live::table(dir, OWNER_HOOK.0).exists()))
             && attach_fexit(&mut ebpf, &kbtf, pins, OWNER_HOOK).is_ok();
+        if let (Some(dir), Some(_)) = (pins, dispatcher) {
+            live::initialize(dir, object_id(object))?;
+        }
         let (bytes, byte_map_id, byte_ring_size) = byte_ring(take_map(&mut ebpf, "BYTES")?)?;
         let meta = ring(&mut ebpf, "META")?;
         let args = ring(&mut ebpf, ARGS_MAP)?;
@@ -682,6 +752,7 @@ impl Capture {
             out_live: Some(out_live),
             draining_writes: false,
             _ebpf: Some(ebpf),
+            _dispatch_maps: dispatch_maps,
             bytes,
             byte_map_id,
             byte_ring_size,
@@ -918,6 +989,7 @@ impl Capture {
             spliced: Vec::new(),
             detached: false,
             _ebpf: None,
+            _dispatch_maps: Vec::new(),
             bytes,
             byte_map_id,
             byte_ring_size,
@@ -1023,17 +1095,42 @@ impl Capture {
     /// Replace the capture hooks while keeping untracked and private PTYs
     /// dark from the first event collected by the new hooks.
     pub fn replace(object: &[u8], pins: &Path, rules: &[RuleFile]) -> Result<Capture, LoadError> {
+        Self::replace_with_dispatcher(object, pins, rules, None)
+    }
+
+    /// As for [`Self::replace`], optionally installing stable entry points.
+    pub fn replace_with_dispatcher(
+        object: &[u8],
+        pins: &Path,
+        rules: &[RuleFile],
+        dispatcher: Option<&[u8]>,
+    ) -> Result<Capture, LoadError> {
         // Keep inheriting privacy and retiring released keys while the
         // old programs are unpinned and their replacements attach.
+        let mut tables = Vec::new();
         let mut lifecycle = Vec::new();
-        for name in ["on_ctty", "on_release", TASK_HOOKS[0].0, TASK_HOOKS[1].0] {
+
+        // Exec also marks held programs and their descendants. Keep the
+        // old rules effective until the new exec hook is attached.
+        for name in [
+            "on_exec",
+            "on_ctty",
+            "on_release",
+            TASK_HOOKS[0].0,
+            TASK_HOOKS[1].0,
+        ] {
             let path = link_pin(pins, name);
             if path.exists() {
+                // Removing the last userspace reference empties a program array.
+                let table = live::table(pins, name);
+                if table.exists() {
+                    tables.push(MapData::from_pin(table).map_err(|e| LoadError::Map(name, e))?);
+                }
                 lifecycle.push(PinnedLink::from_pin(path).map_err(|e| LoadError::Link(name, e))?);
             }
         }
         Self::remove_pins(pins, true)?;
-        let capture = Self::attach_with_rules(object, Some(pins), rules);
+        let capture = Self::install(object, Some(pins), rules, dispatcher);
         drop(lifecycle);
         capture
     }
@@ -1069,6 +1166,7 @@ impl Capture {
         for (entry, exit, _) in SPLICE_HOOKS {
             paths.extend([link_pin(pins, entry), link_pin(pins, exit)]);
         }
+        paths.extend(live::pins(pins));
         for path in paths {
             match fs::remove_file(&path) {
                 Ok(()) => {}
