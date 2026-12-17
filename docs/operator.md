@@ -1844,7 +1844,11 @@ PTY without its non-terminal commands being recorded.
 
 Older recordings have no backfilled ID. A blank label can also mean
 the task exited too quickly, the identity could not be verified, or the
-runtime used an unfamiliar cgroup name. Terminal history depends on
+runtime used an unfamiliar cgroup name. After a restart the live list
+can show a shell before it can confirm its container. Two terminals in
+different containers can share a pts number. A process observed on that
+exact terminal in the same session can confirm the association.
+Terminal history depends on
 retained early recording metadata. A downgrade to index schema 9 drops
 the optional command labels from the index.
 

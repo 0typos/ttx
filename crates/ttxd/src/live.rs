@@ -212,6 +212,8 @@ pub struct Terminal {
 pub(crate) struct Listed {
     pub terminal: api::Terminal,
     pub first_seen: u64,
+    /// A display match by pts number alone cannot establish membership.
+    pub can_label_containers: bool,
     login: bool,
 }
 
@@ -803,6 +805,7 @@ impl Live {
             Listed {
                 terminal,
                 first_seen: t.first_seen_ns,
+                can_label_containers: false,
                 login,
             },
         ))
@@ -970,9 +973,19 @@ impl Live {
                 if let Some(&pause) = dark.get(&ptr) {
                     mask_processes(&mut row, pause);
                 }
+                // After a restart the leader may be known only from the census.
+                // A peer in its session can confirm the exact kernel terminal.
+                let can_label_containers = !row.untracked
+                    && !row.id.is_empty()
+                    && ptr != 0
+                    && procs.iter().all(|p| {
+                        p.tty_index == index
+                            && (p.tty_ptr == ptr || confirmed.get(&(index, p.sid)) == Some(&ptr))
+                    });
                 Listed {
                     terminal: row,
                     first_seen: t.map_or(0, |t| t.first_seen_ns),
+                    can_label_containers,
                     login,
                 }
             })
@@ -1269,35 +1282,37 @@ impl Live {
 
     /// Resolve the leader against a single open proc directory. A display-only
     /// guess by pts number must never supply another recording's environment.
-    pub fn leader_context(&self, tty: u64, index: i32) -> Option<(fs::File, Option<String>)> {
+    pub fn leader_context(
+        &self,
+        tty: u64,
+        index: i32,
+        proc_dir: &Path,
+    ) -> Option<(fs::File, Option<String>)> {
         let pid = self.session_leader(tty)?;
         let p = self.processes.get(&pid)?;
-        let dir = fs::File::open(format!("/proc/{pid}")).ok()?;
-        let root = format!("/proc/self/fd/{}", dir.as_raw_fd());
+
         // A replacement character in a display name cannot distinguish
         // literal text from a different byte sequence decoded lossily.
-        if p.comm.contains(char::REPLACEMENT_CHARACTER) {
+        if index < 0
+            || index != p.tty_index
+            || !self.matches_image(pid, p.image)
+            || p.comm.contains(char::REPLACEMENT_CHARACTER)
+        {
             return None;
         }
+        let dir = fs::File::open(proc_dir.join(pid.to_string())).ok()?;
+        let root = format!("/proc/self/fd/{}", dir.as_raw_fd());
         let stat = fs::read(format!("{root}/stat")).ok()?;
         let current = parse_stat(pid, &stat)?;
         if current.sid != pid
             || current.tty_index != p.tty_index
             || current.comm != p.comm
+            || !crate::container::same_lifetime(p.image, current.census_ticks()?)
             || read_uid(&Path::new(&root).join("status"))? != p.uid?
         {
             return None;
         }
-        let container = match current.image {
-            Image::Census(start)
-                if index >= 0
-                    && self.index_of(tty) == Some(index)
-                    && crate::container::same_lifetime(p.image, start) =>
-            {
-                crate::container::from_directory(&dir)
-            }
-            _ => None,
-        };
+        let container = crate::container::from_directory(&dir);
         Some((dir, container))
     }
 
@@ -2946,7 +2961,7 @@ mod tests {
         let proof = live.census_display(0xa, 200, 1000, dir.path()).unwrap();
         assert_eq!(proof.leader, (100, 10));
         assert_eq!(live.session_leader(0xa), None);
-        assert!(live.leader_context(0xa, 3).is_none());
+        assert!(live.leader_context(0xa, 3, dir.path()).is_none());
         assert!(live.census_display(0xa, 200, 1001, dir.path()).is_none());
         assert!(live.census_display(0xa, 200, 0, dir.path()).is_some());
 
@@ -2957,6 +2972,38 @@ mod tests {
         live.meta(&meta(KIND_EXEC, 302, 300, 302, 300, 0xa, 3));
         assert!(live.census_display(0xa, 200, 1000, dir.path()).is_none());
         assert!(live.census_display(0xa, 200, 0, dir.path()).is_none());
+    }
+
+    #[test]
+    fn leader_context_requires_the_same_terminal_and_process_lifetime_even_without_a_label() {
+        let (mut live, dir) = preexisting_display("term");
+        let mut leader = meta(ttx_bpf_event::KIND_CTTY, 100, 50, 100, 100, 0xa, 3);
+        leader.uid = 1000;
+        leader.comm[..4].copy_from_slice(b"bash");
+        live.meta(&leader);
+        let context = |live: &Live, index| live.leader_context(0xa, index, dir.path());
+        assert!(context(&live, 3).unwrap().1.is_none());
+        assert!(context(&live, 4).is_none());
+        assert!(context(&live, -1).is_none());
+
+        // Even a shell with the same uid, sid, comm and pts can be a new process.
+        let proc = dir.path().join("100");
+        let stat = fs::read_to_string(proc.join("stat")).unwrap();
+        fs::write(proc.join("stat"), stat.replace(" 10\n", " 11\n")).unwrap();
+        assert!(context(&live, 3).is_none());
+        fs::write(proc.join("stat"), "100 (bash) S 50 100 100 34819 200").unwrap();
+        assert!(context(&live, 3).is_none());
+        fs::write(proc.join("stat"), stat).unwrap();
+        live.processes.get_mut(&100).unwrap().image = Image::Unknown;
+        assert!(context(&live, 3).is_none());
+
+        // A later exec supplies evidence missing when the leader took the PTY.
+        leader.kind = KIND_EXEC;
+        leader.ts_ns = clock_ns(libc::CLOCK_MONOTONIC);
+        live.meta(&leader);
+        let id = "a".repeat(64);
+        fs::write(proc.join("cgroup"), format!("0::/libpod/{id}\n")).unwrap();
+        assert_eq!(context(&live, 3).unwrap().1, Some(format!("podman:{id}")));
     }
 
     #[test]

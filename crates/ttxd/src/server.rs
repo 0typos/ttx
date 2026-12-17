@@ -1753,7 +1753,7 @@ impl Ttxd for Service {
                 &live,
                 crate::container::Scope::Terminal,
                 rows.iter()
-                    .filter(|row| !row.terminal.untracked && !row.terminal.id.is_empty())
+                    .filter(|row| row.can_label_containers)
                     .flat_map(|row| &row.terminal.processes),
             );
             (rows, proxies, containers)

@@ -44,7 +44,7 @@ fn real_uid(dir: &File) -> Option<u32> {
 fn membership(data: &[u8]) -> Option<String> {
     let mut lines = data.split(|&b| b == b'\n').filter(|line| !line.is_empty());
     let line = lines.next()?.strip_prefix(b"0::/")?;
-    if lines.next().is_some() || !data.ends_with(b"\n") {
+    if lines.next().is_some() || !data.ends_with(b"\n") || line.ends_with(b" (deleted)") {
         return None;
     }
     let mut found = None;
@@ -217,6 +217,8 @@ mod tests {
             format!("0::/docker-{id}.scope/libpod-{id}.scope\n"),
             format!("0::/libpod-conmon-{id}.scope\n"),
             format!("0::/docker-{id}.scope (deleted)\n"),
+            format!("0::/docker-{id}.scope/container (deleted)\n"),
+            format!("0::/libpod/{id}/child (deleted)\n"),
             format!("1:name=systemd:/docker/{id}\n"),
             format!("0::/foo\n0::/docker/{id}\n"),
             format!("0::/docker/{id}"),

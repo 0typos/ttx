@@ -28,20 +28,36 @@ outside=$!
     exec setsid bash -c 'echo TTXOUTOFSCOPE; read -r step <&7' >/tmp/ignored
 ) &
 ignored=$!
+cat >/tmp/leader <<'SHELL'
+set -euo pipefail
+echo "$BASHPID" >/tmp/leader.pid
+echo TTXCONTAINERPTY
+read -r step
+echo TTXAWAKE
+read -r step
+# Keep a peer on this exact terminal until the listing has checked its leader.
+bash -c 'read -r step'
+:
+SHELL
 (
     printf '%s\n' "$BASHPID" >"$docker/cgroup.procs"
-    exec script -qfc 'exec bash -c "echo TTXCONTAINERPTY; read -r step; echo TTXAWAKE; read -r step"' /dev/null
+    exec script -qfc 'exec bash /tmp/leader' /dev/null
 ) </tmp/input >/tmp/display 2>&1 &
 launcher=$!
 exec 8>/tmp/input
+for _ in {1..100}; do
+    [[ -s /tmp/leader.pid ]] && break
+    settle 0.05
+done
+read -r leader </tmp/leader.pid || fail 'missing leader PID'
 
 check_visible() {
     local expected=$1
     for _ in {1..100}; do
         ttx list --json >/tmp/list
         if jq -e --argjson inside "$inside" --argjson outside "$outside" --argjson ignored "$ignored" \
-            --argjson pod "$expected" --arg docker "docker:$b" '
-            any(.items[]; .session_leader.container == $docker) and
+            --argjson pod "$expected" --arg docker "docker:$b" --argjson leader "$leader" '
+            any(.items[]; .recording != null and .session_leader.pid == $leader and .session_leader.container == $docker) and
             any(.runs[]; any(.commands[]; .pid == $inside and .container == $pod) and
                          any(.commands[]; .pid == $outside and .container == null)) and
             all(.runs[].commands[]; .pid != $ignored)' /tmp/list >/dev/null; then return; fi
@@ -65,6 +81,22 @@ stop
 printf '%s\n' "$inside" >"$docker/cgroup.procs"
 start "${options[@]}"
 echo wake >&8
+
+# A census process and a recording can share a pts number in different
+# devpts instances. A display match cannot vouch for a container.
+for ((i=0; i<100; i++)); do
+    ttx list --json >/tmp/recovered
+    if jq -e --argjson leader "$leader" '
+        any(.items[]; .recording != null and .session_leader.pid == $leader)
+    ' /tmp/recovered >/dev/null; then break; fi
+    settle 0.05
+done
+((i < 100)) || fail 'missing recovered leader'
+jq -e --argjson leader "$leader" '
+    all(.items[] | select(.recording != null and .session_leader.pid == $leader);
+        .session_leader.container == null and all(.processes[]; .container == null))
+' /tmp/recovered >/dev/null || fail 'unconfirmed leader supplied a container'
+echo peer >&8
 check_visible null
 printf 'done\ndone\ndone\n' >&7
 echo "done" >&8

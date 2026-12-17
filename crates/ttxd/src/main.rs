@@ -2514,7 +2514,9 @@ fn write_byte(
     // Only a confirmed leader on this exact terminal can supply context.
     // Share its pinned proc directory, including for programs without a shell.
     let leader = || {
-        let Some((dir, container)) = live.leader_context(h.tty_ptr, h.tty_index) else {
+        let Some((dir, container)) =
+            live.leader_context(h.tty_ptr, h.tty_index, Path::new("/proc"))
+        else {
             return (None, None);
         };
         (environment_of(dir), container)
@@ -5094,12 +5096,15 @@ mod tests {
             dirs.remove(0)
         };
 
+        // Unlike the synthetic PIDs in other fixtures, this shell has a
+        // real start tick. Its exec event must not predate that lifetime.
         f.live.meta(&MetaEvent {
+            ts_ns: monotonic_ns(),
             tty_index: index,
             uid,
             ..event(KIND_EXEC, pid, 1, 10, "sh")
         });
-        f.write(&byte(10, index, PTY_TYPE_SLAVE, 2, 1), b"$ ");
+        f.write(&byte(10, index, PTY_TYPE_SLAVE, monotonic_ns(), 1), b"$ ");
         let known = only(&terminals);
         let frames = f.frames(&known);
         let output = frames
@@ -5113,17 +5118,21 @@ mod tests {
         std::fs::remove_dir_all(&known).expect("set the first recording aside");
 
         // Begun before its shell is known: one look fails, and the next waits its turn.
-        f.write(&byte(20, index, PTY_TYPE_SLAVE, 3, 1), b"login: ");
+        f.write(
+            &byte(20, index, PTY_TYPE_SLAVE, monotonic_ns(), 1),
+            b"login: ",
+        );
         f.live.meta(&MetaEvent {
+            ts_ns: monotonic_ns(),
             tty_index: index,
             uid,
             ..event(KIND_EXEC, pid, 1, 20, "sh")
         });
-        f.write(&byte(20, index, PTY_TYPE_SLAVE, 4, 1), b"$ ");
+        f.write(&byte(20, index, PTY_TYPE_SLAVE, monotonic_ns(), 1), b"$ ");
         let late = only(&terminals);
         assert!(environments(&f.frames(&late)).is_empty());
         std::thread::sleep(Duration::from_millis(520));
-        f.write(&byte(20, index, PTY_TYPE_SLAVE, 5, 1), b"ls");
+        f.write(&byte(20, index, PTY_TYPE_SLAVE, monotonic_ns(), 1), b"ls");
         assert_eq!(environments(&f.frames(&late)).len(), 1);
         drop(child.stdin.take());
         child.wait().expect("reap shell");

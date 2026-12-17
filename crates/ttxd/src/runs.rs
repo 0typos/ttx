@@ -540,7 +540,6 @@ impl Runs {
         launcher: Launcher,
     ) -> io::Result<()> {
         let uid = key.0;
-        let fresh_launcher = fresh && key.1 != 0;
         let id = Id::try_now()?;
         let dir = self.dir(uid, id);
         fs::create_dir_all(&dir)?;
@@ -556,18 +555,11 @@ impl Runs {
             bytes: 0,
             commands: 0,
         };
-        // Read the launcher's description only for a recent event.
-        let comm: String = fresh_launcher
-            .then(|| fs::read_to_string(format!("/proc/{}/comm", key.1)).ok())
+
+        // Fetch both fields before the append, from the same verified process.
+        let (comm, exe) = (fresh && key.1 != 0)
+            .then(|| launcher_description(key.1, key.2))
             .flatten()
-            // A name is its process's to set: nothing in it that a reader cannot see, or
-            // that would break the line it is noted on.
-            .map(|comm| {
-                comm.trim()
-                    .chars()
-                    .filter(|c| !ttx_api::hidden(*c))
-                    .collect()
-            })
             .unwrap_or_default();
         let (tty, terminal) = launcher.filter(|_| key.1 != 0).unzip();
         let terminal_id = terminal.flatten();
@@ -610,12 +602,6 @@ impl Runs {
             (pid, comm) => format!("{comm} {pid}"),
         };
         let on = terminal_id.map(|id: Id| id.to_string()).unwrap_or_default();
-        // And the program it ran, and which process it was: what a mute is matched on.
-        let exe = fresh_launcher
-            .then(|| fs::read_link(format!("/proc/{}/exe", key.1)).ok())
-            .flatten()
-            .map(|path| path.to_string_lossy().replace('\n', ""))
-            .unwrap_or_default();
         fs::write(
             dir.join(LAUNCHER),
             format!("{launcher}\n{on}\n{exe}\n{} {}\n", self.boot_id, key.2),
@@ -918,6 +904,35 @@ fn stdio(h: &ArgsHeader, fresh: bool) -> Vec<v1::Stdio> {
             }
         })
         .collect()
+}
+
+/// A PID can already belong to someone else by the time even a fresh event
+/// is drained. Pin the directory and match the launcher's kernel start time.
+fn launcher_description(pid: u32, start_ns: u64) -> Option<(String, String)> {
+    let dir = fs::File::open(format!("/proc/{pid}")).ok()?;
+    let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let stat = fs::read(root.join("stat")).ok()?;
+    if ttx_api::procfs::start_ticks(&stat)? != crate::mute::ticks(start_ns) {
+        return None;
+    }
+    let comm = std::str::from_utf8(ttx_api::procfs::stat_parts(&stat)?.0)
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .filter(|c| !ttx_api::hidden(*c))
+        .collect();
+    let exe = fs::read_link(root.join("exe"))
+        .ok()
+        .and_then(launcher_executable)
+        .unwrap_or_default();
+    Some((comm, exe))
+}
+
+/// A program mute can use this line for deletion. Never turn a path that
+/// cannot be represented exactly in the note into another program's name.
+fn launcher_executable(path: PathBuf) -> Option<String> {
+    let path = path.into_os_string().into_string().ok()?;
+    (!path.contains(['\n', '\r']) && !path.ends_with(" (deleted)")).then_some(path)
 }
 
 /// A rule drops what command `cid` of the run at `dir` wrote, and it ended at its exec,
@@ -1238,6 +1253,20 @@ mod tests {
     }
 
     #[test]
+    fn a_launcher_note_never_changes_the_program_a_deletion_would_match() {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(
+            launcher_executable("/a path/bin".into()).as_deref(),
+            Some("/a path/bin")
+        );
+        for path in ["/bin/tool\nname", "/bin/tool\r", "/bin/tool (deleted)"] {
+            assert_eq!(launcher_executable(path.into()), None);
+        }
+        let invalid = std::ffi::OsStr::from_bytes(b"/bin/tool\xff");
+        assert_eq!(launcher_executable(invalid.into()), None);
+    }
+
+    #[test]
     fn launch_metadata_respects_freshness_and_requires_a_launcher_identity() {
         let pid = std::process::id();
         let comm: String = fs::read_to_string(format!("/proc/{pid}/comm"))
@@ -1248,10 +1277,15 @@ mod tests {
             .collect();
         let cwd = fs::read_link(format!("/proc/{pid}/cwd")).expect("working directory");
         let exe = fs::read_link(format!("/proc/{pid}/exe")).expect("executable");
+        // SAFETY: sysconf reads a constant.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+        let started =
+            crate::live::start_ticks(pid).expect("test process lifetime") * (1_000_000_000 / hz);
         let terminal = Id::from_u128(5);
         for (parent, start, fresh) in [
-            (pid, 7, true),
-            (pid, 7, false),
+            (pid, started, true),
+            (pid, started, false),
+            (pid, started + 1_000_000_000, true),
             (pid, 0, true),
             (0, 7, true),
         ] {
@@ -1294,14 +1328,12 @@ mod tests {
                     Vec::new()
                 }
             );
-            assert_eq!(
-                run.launcher_comm,
-                if identified && fresh { &comm } else { "" }
-            );
+            let verified = identified && fresh && start == started;
+            assert_eq!(run.launcher_comm, if verified { &comm } else { "" });
             let note = fs::read_to_string(dir.join(LAUNCHER)).expect("launcher note");
             assert_eq!(
                 note.lines().nth(2),
-                Some(if identified && fresh {
+                Some(if verified {
                     exe.to_str().expect("executable path")
                 } else {
                     ""
