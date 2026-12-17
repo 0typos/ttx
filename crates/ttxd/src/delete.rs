@@ -585,14 +585,29 @@ pub(crate) fn sole(o: &ttx_frame::v1::Owner, uid: u32) -> bool {
 /// The proxy a deletion's tombstone noted.
 fn proxy_noted(dir: &Path) -> Option<(String, u32, u64)> {
     let note = fs::read_to_string(dir.join(tombstone::TOMBSTONE)).ok()?;
-    let line = note.lines().find_map(|l| l.strip_prefix("proxy "))?;
-    let (pid, rest) = line.split_once(" boot ")?;
-    let (boot, start) = rest.split_once(" start ").unwrap_or((rest, "0"));
-    Some((
-        boot.trim().to_owned(),
-        pid.parse().ok()?,
-        start.trim().parse().unwrap_or(0),
-    ))
+    let mut proxies = note.lines().filter_map(|l| l.strip_prefix("proxy "));
+    let line = proxies.next()?;
+    if proxies.next().is_some() {
+        return None;
+    }
+    let mut fields = line.split_ascii_whitespace();
+    let pid = fields.next()?.parse().ok()?;
+    if pid == 0 || fields.next()? != "boot" {
+        return None;
+    }
+    let boot = fields.next()?;
+
+    // Only the old format omits the start. Corrupt evidence must never
+    // turn into permission to match by boot and PID alone.
+    let start = match fields.next() {
+        None => 0,
+        Some("start") => fields.next()?.parse().ok()?,
+        _ => return None,
+    };
+    fields
+        .next()
+        .is_none()
+        .then(|| (boot.to_owned(), pid, start))
 }
 
 /// Owner records by recording id.
@@ -977,6 +992,37 @@ mod tests {
             Ok(vec![lost.clone()])
         );
         assert!(proxy_noted(&dir).is_some() && !dir.join("a.seg").exists());
+    }
+
+    #[test]
+    fn only_valid_proxy_notes_can_link_an_observed_recording() {
+        let data = tempfile::tempdir().unwrap();
+        let read = |line| {
+            fs::write(data.path().join(tombstone::TOMBSTONE), line).unwrap();
+            proxy_noted(data.path())
+        };
+        assert_eq!(
+            read("proxy 77 boot boot-a"),
+            Some(("boot-a".to_owned(), 77, 0))
+        );
+        assert_eq!(
+            read("proxy 77 boot boot-a start 0"),
+            Some(("boot-a".to_owned(), 77, 0))
+        );
+        assert_eq!(
+            read("proxy 77 boot boot-a start 1234\n"),
+            Some(("boot-a".to_owned(), 77, 1234))
+        );
+        for line in [
+            "proxy 0 boot boot-a",
+            "proxy 77 boot ",
+            "proxy 77 boot boot-a start bad",
+            "proxy 77 boot boot-a start ",
+            "proxy 77 boot boot-a start 1234 extra",
+            "proxy 77 boot boot-a start 1234\nproxy 88 boot boot-a start 5678",
+        ] {
+            assert_eq!(read(line), None, "{line}");
+        }
     }
 
     #[test]

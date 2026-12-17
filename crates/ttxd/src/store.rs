@@ -361,9 +361,56 @@ struct Owners {
     /// Per session leader on it: the real uid at each of its execs, and
     /// its uid when it took the terminal.
     leaders: HashMap<u32, (std::collections::BTreeSet<u32>, Option<u32>)>,
-    proxy: Option<u32>,
-    /// That proxy's start, as when the pty first wrote.
-    proxy_start: u64,
+    proxy: ProxyEvidence,
+}
+
+/// First output (including after an idle close) can supply a start time.
+/// Release can name just a PID. A conflict must survive further sightings
+/// or deletion could match a different process by PID alone.
+#[derive(Default)]
+enum ProxyEvidence {
+    #[default]
+    Unknown,
+    Observed {
+        pid: u32,
+        // A missed lookup (None) can contradict a later PID, but cannot
+        // establish a link alone. Release confirms at least the PID (Some(0)).
+        start: Option<u64>,
+    },
+    Conflicting,
+}
+
+impl ProxyEvidence {
+    fn observe(&mut self, pid: u32, start: Option<u64>) {
+        match self {
+            Self::Unknown => *self = Self::Observed { pid, start },
+            Self::Observed {
+                pid: old,
+                start: born,
+            } if *old == pid => {
+                if let (Some(a), Some(b)) = (*born, start)
+                    && a != 0
+                    && b != 0
+                    && a != b
+                {
+                    *self = Self::Conflicting;
+                } else {
+                    *born = (*born).max(start);
+                }
+            }
+            _ => *self = Self::Conflicting,
+        }
+    }
+
+    fn identity(self) -> (u32, u64) {
+        match self {
+            Self::Observed {
+                pid,
+                start: Some(start),
+            } => (pid, start),
+            _ => (0, 0),
+        }
+    }
 }
 
 impl Owners {
@@ -1248,14 +1295,16 @@ impl Store {
     /// The `ttx` proxy that owns a terminal about to be released, as the
     /// live model knows it.
     pub fn note_proxy(&mut self, tty_ptr: u64, proxy: u32) {
-        self.owners.entry(tty_ptr).or_default().proxy = Some(proxy);
+        self.note_proxy_start(tty_ptr, proxy, Some(0));
     }
 
     /// The proxy owning a terminal and its start, at its first output.
-    pub fn note_proxy_start(&mut self, tty_ptr: u64, proxy: u32, start: u64) {
-        let o = self.owners.entry(tty_ptr).or_default();
-        o.proxy = Some(proxy);
-        o.proxy_start = start;
+    pub fn note_proxy_start(&mut self, tty_ptr: u64, proxy: u32, start: Option<u64>) {
+        self.owners
+            .entry(tty_ptr)
+            .or_default()
+            .proxy
+            .observe(proxy, start);
     }
 
     /// Terminals first seen since the last call.
@@ -1404,6 +1453,7 @@ impl Store {
                     && o.complete()
                 {
                     let (uids, how) = o.uids();
+                    let (proxy_pid, proxy_start) = o.proxy.identity();
                     if !Vec::is_empty(&uids) {
                         self.host.append(&v1::Frame {
                             time: Some(self.clock.time(ev.ts_ns)),
@@ -1411,8 +1461,8 @@ impl Store {
                                 id: id.to_bytes().to_vec(),
                                 uids,
                                 how: how.into(),
-                                proxy_pid: o.proxy.unwrap_or(0),
-                                proxy_start: o.proxy_start,
+                                proxy_pid,
+                                proxy_start,
                                 boot_id: self.boot_id.clone(),
                             })),
                         })?;
@@ -4437,6 +4487,74 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_proxy_lookup_can_dispute_but_not_establish_a_link() {
+        for (release, expected) in [(None, (0, 0)), (Some(77), (77, 0)), (Some(88), (0, 0))] {
+            let mut proxy = ProxyEvidence::default();
+            proxy.observe(77, None);
+            if let Some(pid) = release {
+                proxy.observe(pid, Some(0));
+            }
+            assert_eq!(proxy.identity(), expected);
+        }
+    }
+
+    #[test]
+    fn conflicting_proxy_lifetimes_do_not_inherit_the_first_start_or_fall_back_to_pid() {
+        for (fresh, release_pid, expected) in [
+            (None, 77, (77, 1234)),
+            (None, 88, (0, 0)),
+            (Some((77, 1234)), 77, (77, 1234)),
+            (Some((77, 5678)), 77, (0, 0)),
+            (Some((88, 1234)), 88, (0, 0)),
+            (Some((88, 5678)), 77, (0, 0)),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut store = Store::open(root.path(), "boot".into(), Clock::now()).unwrap();
+            let mut w = Written::default();
+            let ptr = 0xabc;
+            let id = store
+                .bytes(&header(ptr, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
+                .unwrap()
+                .unwrap();
+            store
+                .meta(
+                    &MetaEvent {
+                        kind: ttx_bpf_event::KIND_CTTY,
+                        uid: 1000,
+                        ..release(ptr, 3)
+                    },
+                    &mut w,
+                )
+                .unwrap();
+            store.note_proxy_start(ptr, 77, Some(1234));
+            if let Some((pid, start)) = fresh {
+                // Idle close and resume rediscover the proxy for the same recording.
+                store.terminals.get_mut(&ptr).unwrap().last_seen = Instant::now() - IDLE_CLOSE;
+                store.sync().unwrap();
+                assert!(store.known.contains_key(&ptr));
+                assert_eq!(
+                    store
+                        .bytes(&header(ptr, 3, PTY_TYPE_SLAVE, 2, 1), b"b", &mut w)
+                        .unwrap(),
+                    Some(id)
+                );
+                store.note_proxy_start(ptr, pid, Some(start));
+            }
+            store.note_proxy(ptr, release_pid);
+            store.meta(&release(ptr, 3), &mut w).unwrap();
+            store.sync().unwrap();
+            let got = owners(root.path());
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].uids, [1000]);
+            assert_eq!(
+                (got[0].proxy_pid, got[0].proxy_start),
+                expected,
+                "fresh {fresh:?}, release {release_pid}"
+            );
+        }
+    }
+
+    #[test]
     fn an_owner_record_names_the_proxy_and_its_start() {
         let root = tempfile::tempdir().expect("tempdir");
         let mut store = opened(root.path());
@@ -4450,7 +4568,7 @@ mod tests {
             ..release(0xabc, 3)
         };
         store.meta(&ctty, &mut w).expect("ctty");
-        store.note_proxy_start(0xabc, 77, 1234);
+        store.note_proxy_start(0xabc, 77, Some(1234));
         let released = wrote(&mut store, &mut w, |s, w| {
             s.meta(&release(0xabc, 3), w).expect("release");
         });

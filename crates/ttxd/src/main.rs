@@ -2580,10 +2580,8 @@ fn write_byte(
     // A new terminal's proxy, while it lives: its start pins which process
     // it was, for `ttx store delete` to match its spool by.
     for ptr in store.take_fresh() {
-        if let Some(proxy) = live.owner_proxy(ptr)
-            && let Some(start) = live::start_ticks(proxy)
-        {
-            store.note_proxy_start(ptr, proxy, start);
+        if let Some(proxy) = live.owner_proxy(ptr) {
+            store.note_proxy_start(ptr, proxy, live::start_ticks(proxy));
         }
         if live.recording_proxy(ptr).is_none()
             && let Some(proxy) = live.recording_owner(ptr)
