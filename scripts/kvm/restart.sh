@@ -68,7 +68,7 @@ for ((i=0; i<100; ++i)); do
 done
 grep -qF during /tmp/stdout || fail 'writer did not run while stopped'
 final=$(capture_plan "$running" ttxd "${options[@]}")
-jq -e '.handoff_pending and .defer == false' <<<"$final" >/dev/null
+jq -e '.queued_commands and .handoff_pending and .defer == false' <<<"$final" >/dev/null
 deferred "$(capture_plan "$running" "${limited[@]}")"
 
 # Refusing a malformed or unavailable map must leave the same clean
@@ -155,7 +155,7 @@ stop
 echo finish >&8
 wait "$late"
 final=$(capture_plan "$running" "${limited[@]}")
-jq -e '.active_destinations == 0 and .handoff_pending' <<<"$final" >/dev/null
+jq -e '.active_destinations == 0 and .handoff_pending and .queued_commands' <<<"$final" >/dev/null
 deferred "$final"
 guard_capture "$final" --allow-interruption
 start "${limited[@]:1}"

@@ -28,8 +28,42 @@ pub(super) struct Plan<'a> {
     pub dispatcher: Option<&'static [u8]>,
 }
 
+struct Commands {
+    active_destinations: Option<u64>,
+    handoff_pending: bool,
+    queued_commands: Option<bool>,
+}
+
+impl Commands {
+    fn sample(dir: Option<&Path>, data: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            active_destinations: dir.and_then(|d| Capture::pinned_destinations(d).ok()),
+            handoff_pending: Runs::handoff_pending(data)?,
+            queued_commands: dir.and_then(|d| Capture::pinned_commands_pending(d).ok()),
+        })
+    }
+
+    fn idle(&self) -> bool {
+        self.active_destinations == Some(0)
+            && !self.handoff_pending
+            && self.queued_commands == Some(false)
+    }
+}
+
 impl<'a> Plan<'a> {
     pub fn new(dir: &'a Path, data: &Path, level: Level, enabled: bool) -> anyhow::Result<Self> {
+        Self::select(dir, data, level, enabled, || {
+            Commands::sample(Some(dir), data).is_ok_and(|work| work.idle())
+        })
+    }
+
+    fn select(
+        dir: &'a Path,
+        data: &Path,
+        level: Level,
+        enabled: bool,
+        idle: impl FnOnce() -> bool,
+    ) -> anyhow::Result<Self> {
         let dispatcher = (enabled && level != Level::Shells).then(ttx_bpf_object::dispatcher);
         if !Capture::programs_pinned(dir) {
             return Ok(Self {
@@ -64,12 +98,11 @@ impl<'a> Plan<'a> {
         }
 
         // A managed service reads the edited configuration even on
-        // rollback. If a writer arrived after preflight, the old binary
-        // must resume the installed mode instead of converting its hooks.
+        // rollback. If a writer arrived or completed after preflight,
+        // resume the installed mode so its queues can drain.
         if level != Level::Shells
             && matches!(action, Pins::Drain(_))
-            && (Capture::pinned_destinations(dir).ok() != Some(0)
-                || Runs::handoff_pending(data).unwrap_or(true))
+            && !idle()
             && matches!(
                 decide((!enabled).then(ttx_bpf_object::dispatcher)),
                 Pins::Reuse
@@ -102,7 +135,7 @@ impl<'a> Plan<'a> {
     pub fn prepare(&mut self) -> anyhow::Result<()> {
         if matches!(self.action, Pins::KeepMode) {
             eprintln!(
-                "ttxd: keeping the current hooks for active output, retry the mode change when idle"
+                "ttxd: keeping the current hooks until command capture is idle, retry the mode change later"
             );
             self.action = Pins::Reuse;
         }
@@ -184,23 +217,26 @@ pub(super) fn check(opts: &Options) -> anyhow::Result<()> {
         .level;
     let object = loader::object_id(ttx_bpf_object::object());
     let dir = opts.pin_dir.as_deref();
+    let work = Commands::sample(dir, data)?;
     let mut upgrade = false;
     let mut keep_mode = false;
     let replacement = match dir {
         None => Some("pinning disabled"),
-        Some(dir) => match Plan::new(dir, data, level, opts.live_upgrades)?.action {
-            Pins::Incomplete => Some("incomplete pin set"),
-            Pins::Drain(reason) => Some(reason),
-            Pins::Reuse => None,
-            Pins::KeepMode => {
-                keep_mode = true;
-                None
+        Some(dir) => {
+            match Plan::select(dir, data, level, opts.live_upgrades, || work.idle())?.action {
+                Pins::Incomplete => Some("incomplete pin set"),
+                Pins::Drain(reason) => Some(reason),
+                Pins::Reuse => None,
+                Pins::KeepMode => {
+                    keep_mode = true;
+                    None
+                }
+                Pins::Upgrade(_) => {
+                    upgrade = true;
+                    None
+                }
             }
-            Pins::Upgrade(_) => {
-                upgrade = true;
-                None
-            }
-        },
+        }
     };
     let plan = serde_json::json!({
         "data_dir": data,
@@ -212,8 +248,9 @@ pub(super) fn check(opts: &Options) -> anyhow::Result<()> {
         "live_upgrade": upgrade,
         "mode_deferred": keep_mode,
         "byte_map": dir.and_then(|d| Capture::pinned_byte_map_id(d).ok()),
-        "active_destinations": dir.and_then(|d| Capture::pinned_destinations(d).ok()),
-        "handoff_pending": Runs::handoff_pending(data)?,
+        "active_destinations": work.active_destinations,
+        "handoff_pending": work.handoff_pending,
+        "queued_commands": work.queued_commands,
     });
     println!("{plan}");
     Ok(())

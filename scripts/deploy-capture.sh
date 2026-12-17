@@ -9,20 +9,23 @@ capture_plan() {
     shift
     "$@" --check-deploy | jq -ce --argjson old "$running" '
         ($old.restart.byte_map // $old.capture.byte_map) as $map |
+        (.output_max_bytes != (($old.output_max_bytes // -1) | tonumber)) as $limit_changed |
         if .data_dir != $old.data_dir or .pin_dir != $old.pin_dir then
             error("store or pin directory changed; deploy those settings separately")
         elif .byte_map != null and $map != null and .byte_map != $map then
             error("pinned byte ring does not belong to the running recorder")
-        elif (has("replacement") and has("active_destinations") and has("handoff_pending")) | not then
+        elif (has("replacement") and has("active_destinations") and (.handoff_pending | type == "boolean")) | not then
             error("incomplete capture preflight")
         else . end |
         .risk = (.replacement //
-            if .mode_deferred then "changing stable hooks waits for idle output"
+            if .mode_deferred then "changing stable hooks waits for idle command capture"
             elif .byte_map == null then "cannot verify pinned byte ring"
             elif .level != "pipes" or $old.level != "pipes" then "command capture disabled at stop or start"
-            elif .output_max_bytes != (($old.output_max_bytes // -1) | tonumber) then "output limit changed"
+            elif $limit_changed then "output limit changed"
             else null end) |
-        .defer = (.mode_deferred == true or (.risk != null and (.active_destinations != 0 or .handoff_pending)))'
+        .defer = (.mode_deferred == true
+            or ((.replacement != null or $limit_changed) and .queued_commands != false)
+            or (.risk != null and (.active_destinations != 0 or .handoff_pending)))'
 }
 
 # A pending handoff can outlive the writer, even when the kernel count is zero.
@@ -31,6 +34,9 @@ guard_capture() {
     jq -r '"Capture: " + (if .replacement then "replace hooks (" + .replacement + ")" elif .live_upgrade then "switch programs on pinned hooks" else "reuse pinned hooks" end)
         + ". Active output destinations: " + ((.active_destinations // "unknown") | tostring)
         + (if .handoff_pending then ". Command handoff pending" else "" end)
+        + (if .queued_commands then ". Command records queued"
+            elif .queued_commands == null and .defer then ". Command queue state unknown"
+            else "" end)
         + (if .risk and .risk != .replacement then ". Handoff risk: " + .risk else "" end)' <<<"$plan"
     if [[ $(jq -r .defer <<<"$plan") == true ]]; then
         if [[ $(jq -r .mode_deferred <<<"$plan") == true ]]; then
@@ -59,6 +65,8 @@ verify_capture() {
         (if $r.clean_stop != true then fail("previous recorder did not stop cleanly")
          elif $r.byte_map != .capture.byte_map or .capture.object != $plan.object then
             fail("capture evidence does not match the deployed recorder")
+         elif $plan.replacement != null and $r.took_over and $r.byte_map == $plan.byte_map then
+            fail("planned replacement kept the installed hooks. Check the recorder log and retry when idle")
          elif $r.took_over != ($plan.replacement == null) or ($r.took_over and $r.byte_map != $plan.byte_map) then
             fail("actual pin takeover differed from preflight")
          elif .level != $plan.level or .output_max_bytes != $plan.output_max_bytes then

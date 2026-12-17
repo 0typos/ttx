@@ -229,6 +229,20 @@ The live count returns to zero, but its pending handoff still prevents
 the limit change. Forcing that change in the guest resumes zero of one
 commands and fails continuity verification.
 
+A command can also start and exit entirely during the stop. The live
+count and handoff are then both empty. Preflight polls the argument and
+output rings without reading any records. A hook replacement or output
+limit change waits when records are queued or readiness is unknown.
+Compatible restarts can drain the queues as usual. During a change between
+direct and stable hooks, startup rechecks the queues and keeps the installed
+hooks if they can be reused. Retry the change after the queues drain.
+Install this version in the current mode first so the rollback binary also
+knows to do that. A poll cannot prevent a new writer arriving after it.
+
+The `modes` guest exercises both directions, including an argument-only
+command, a simultaneous reduction to `ptys` and an idle retry after each
+takeover.
+
 Reusing an old output stream across a genuine program replacement would
 require preserving command identity, per-destination offsets and budgets,
 and the queues carrying the final events. The current replacement keeps

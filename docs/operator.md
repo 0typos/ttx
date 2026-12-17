@@ -345,15 +345,18 @@ terminal-less launcher can itself have active output.
 From a committed checkout, `just deploy` repeats the check, installs the
 binaries and restarts the recorder and dashboard. It defers a disruptive
 restart if output is active, its count is unknown (including `--no-pin`),
-or a handoff is waiting. Changing the output limit can interrupt commands
-even when the hooks stay attached. Retry when idle or run
+or a handoff is waiting. Replacing hooks or changing the output limit
+also waits for the argument and output queues to be empty. A short command
+can leave records there even after its last writer exits. Retry when idle or run
 `just deploy --allow-interruption` to accept partial recordings. The
 override applies only to that risk. It cannot authorize a reset, a changed
 store or pin directory, or an incompatible index.
 
 During the stop, the script checks the installed candidate against the
 remaining pins and any pending handoff. A late deferral restores the old
-release. Commands can still start between this check and hook replacement.
+release. Install the queue-aware recorder in the current hook mode before
+changing `live_upgrades` so a rollback can also detect queued commands.
+Commands can still start between this check and hook replacement.
 When recording every command matters, pause new work for a disruptive upgrade.
 
 The script restores the old release on service failure. A failed continuity

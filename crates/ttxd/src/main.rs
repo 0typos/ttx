@@ -54,7 +54,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use ttx_bpf::{Capture, Level};
+use ttx_bpf::{Capture, Level, loader::ring_pending};
 use ttx_bpf_event::{
     ByteHeader, EVENT_VERSION, MetaEvent, RingRecord, STAT_ARGS_DROP, STAT_BYTE_DROP,
     STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL, decode,
@@ -2185,7 +2185,7 @@ fn write_bytes(
     store.put_byte_ring(ring);
     let deferred = result?;
     flushed?;
-    Ok(deferred || ring_pending(cap.bytes().as_raw_fd())?)
+    Ok(deferred || ring_pending(cap.bytes()).context("sample capture ring readiness")?)
 }
 
 /// Items read between acknowledgements: each batch's receipts are written in one call.
@@ -2406,30 +2406,6 @@ fn header_and_payload<'a, H: RingRecord>(
         return None;
     };
     Some((h, payload))
-}
-
-fn ring_pending(fd: std::os::fd::RawFd) -> anyhow::Result<bool> {
-    let mut fds = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one valid pollfd and a nonblocking timeout.
-    let result = unsafe { libc::poll(&raw mut fds, 1, 0) };
-    if result >= 0 {
-        anyhow::ensure!(
-            fds.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0,
-            "capture ring poll failed"
-        );
-        Ok(result != 0)
-    } else {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::Interrupted {
-            Ok(true)
-        } else {
-            Err(error).context("sample capture ring readiness")
-        }
-    }
 }
 
 fn store_discard(
@@ -4060,13 +4036,12 @@ mod tests {
         use std::os::unix::net::UnixStream;
 
         let (mut reader, mut writer) = UnixStream::pair().expect("socket pair");
-        let fd = reader.as_raw_fd();
-        assert!(!ring_pending(fd).expect("empty descriptor"));
+        assert!(!ring_pending(&reader).expect("empty descriptor"));
         writer.write_all(b"x").expect("write");
-        assert!(ring_pending(fd).expect("readable descriptor"));
+        assert!(ring_pending(&reader).expect("readable descriptor"));
         reader.read_exact(&mut [0]).expect("read");
         drop(writer);
-        let error = ring_pending(fd).expect_err("closed writer");
+        let error = ring_pending(&reader).expect_err("closed writer");
         assert_eq!(error.to_string(), "capture ring poll failed");
     }
 

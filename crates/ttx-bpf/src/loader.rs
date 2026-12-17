@@ -17,6 +17,7 @@
 
 use std::fs;
 use std::io;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,8 @@ pub enum LoadError {
     InvalidLevel(u64),
     #[error("map {0}")]
     Map(&'static str, #[source] aya::maps::MapError),
+    #[error("polling capture ring {0}")]
+    Poll(&'static str, #[source] io::Error),
     #[error("pinning {0}")]
     Pin(PathBuf, #[source] aya::pin::PinError),
     #[error("link for program {0}")]
@@ -1097,6 +1100,20 @@ impl Capture {
             .map_err(|e| LoadError::Map(LIVE_MAP, e))
     }
 
+    /// An entire command can start and exit during a stop. Sample both
+    /// rings after OUT_LIVE, without opening a second consumer.
+    pub fn pinned_commands_pending(pins: &Path) -> Result<bool, LoadError> {
+        for name in [ARGS_MAP, OUT_MAP] {
+            let Map::RingBuf(data) = pinned_map(pins, name)? else {
+                return Err(LoadError::WrongMapType(name));
+            };
+            if ring_pending(data.fd()).map_err(|e| LoadError::Poll(name, e))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Only a capture that predates untracking can safely lack this pin.
     /// A running hook can still have private terminals in an unpinned map.
     pub fn pinned_untracked(pins: &Path) -> Result<Option<Untracked>, LoadError> {
@@ -1531,6 +1548,32 @@ fn pin_link(link: FdLink, path: &Path) -> Result<(), LoadError> {
     link.pin(path)
         .map(|_| ())
         .map_err(|e| LoadError::Pin(path.to_path_buf(), e))
+}
+
+/// Sample a ring without mapping it or advancing its consumer. An interrupted
+/// poll is inconclusive, so callers must assume work remains.
+pub fn ring_pending(ring: impl AsFd) -> io::Result<bool> {
+    let mut fds = libc::pollfd {
+        fd: ring.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+
+    // SAFETY: one valid pollfd and a nonblocking timeout.
+    let result = unsafe { libc::poll(&raw mut fds, 1, 0) };
+    if result >= 0 {
+        if fds.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(io::Error::other("capture ring poll failed"));
+        }
+        Ok(result != 0)
+    } else {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            Ok(true)
+        } else {
+            Err(error)
+        }
+    }
 }
 
 fn pinned_map(pins: &Path, name: &'static str) -> Result<Map, LoadError> {
