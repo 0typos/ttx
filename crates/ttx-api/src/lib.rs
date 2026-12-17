@@ -637,6 +637,81 @@ pub mod proxy {
 }
 
 #[cfg(test)]
+mod count_tests {
+    use super::v1::{
+        ListStoreCommandsReply, RecordingCountsReply, RecordingFacts, StoreRecordings,
+    };
+    use prost::Message;
+
+    #[test]
+    fn count_workers_and_daemons_can_upgrade_in_either_order() {
+        for all_applied in [false, true] {
+            let mut legacy = ListStoreCommandsReply {
+                all_applied,
+                ..Default::default()
+            };
+            for recordings in [
+                None,
+                Some(StoreRecordings::default()),
+                Some(StoreRecordings {
+                    facts: [None, Some(0), Some(1), Some(100_000), Some(u64::MAX)]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, commands)| {
+                            (
+                                i.to_string(),
+                                RecordingFacts {
+                                    commands,
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
+            ] {
+                legacy.recordings = recordings;
+                let counts = RecordingCountsReply::decode(&*legacy.encode_to_vec()).unwrap();
+                assert_eq!(counts.all_applied, all_applied);
+                assert_eq!(
+                    ListStoreCommandsReply::decode(&*counts.encode_to_vec()).unwrap(),
+                    legacy
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_count_probe_skips_unrelated_recording_metadata() {
+        let legacy = ListStoreCommandsReply {
+            recordings: Some(StoreRecordings {
+                facts: [(
+                    "run".to_owned(),
+                    RecordingFacts {
+                        commands: Some(42),
+                        shell: "shell".to_owned(),
+                        bytes: 1000,
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let counts = RecordingCountsReply::decode(&*legacy.encode_to_vec()).unwrap();
+        let projected = ListStoreCommandsReply::decode(&*counts.encode_to_vec()).unwrap();
+        assert_eq!(
+            projected.recordings.unwrap().facts["run"],
+            RecordingFacts {
+                commands: Some(42),
+                ..Default::default()
+            }
+        );
+    }
+}
+
+#[cfg(test)]
 mod label_tests {
     use super::clean_label;
 

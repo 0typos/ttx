@@ -5479,9 +5479,8 @@ mod tests {
         let counted = [("d", 1), ("b", 2), ("a", 3)]
             .into_iter()
             .map(|(key, commands)| {
-                let facts = ttx_api::v1::RecordingFacts {
+                let facts = ttx_api::v1::recording_counts_reply::Count {
                     commands: Some(commands),
-                    ..Default::default()
                 };
                 (key.to_owned(), facts)
             })

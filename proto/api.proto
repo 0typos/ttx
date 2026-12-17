@@ -983,6 +983,21 @@ message SearchChildRequest {
   optional uint32 owner_uid = 16;
 }
 
+// Internal reply to SearchChildRequest.counts. Keep the same wire fields
+// as ListStoreCommandsReply so old and new workers can answer either daemon.
+// A presence probe can cover the whole store, including runs that will
+// never need the strings and metadata of a displayed RecordingFacts row.
+message RecordingCountsReply {
+  message Count {
+    optional uint64 commands = 1;
+  }
+  message Recordings {
+    map<string, Count> facts = 3;
+  }
+  optional Recordings recordings = 2;
+  bool all_applied = 6;
+}
+
 message WatchCommandsRequest {
   optional string recording = 1;
   optional string after = 2;

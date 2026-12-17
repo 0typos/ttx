@@ -8,7 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tonic::Status;
 use ttx_api::v1::{
     CommandFilters, CommandPageBefore, ListStoreCommandsReply, ListStoreCommandsRequest,
-    SearchChildRequest, SearchStoreReply, StoreCommand, StoreRecordings,
+    RecordingCountsReply, SearchChildRequest, SearchStoreReply, StoreCommand, StoreRecordings,
+    recording_counts_reply::Count,
 };
 use ttx_frame::Message;
 use ttx_id::Id;
@@ -780,7 +781,7 @@ fn list_recordings(
             limit: u32::from(presence),
             ..Default::default()
         };
-        history_child::<ListStoreCommandsReply>(binary, data, "__commands", &request, None)
+        history_child::<RecordingCountsReply>(binary, data, "__commands", &request, None)
             .inspect_err(|status| {
                 if let Some(message) = count_failure_message(status) {
                     eprintln!("ttxd: counting commands: {message}");
@@ -1012,7 +1013,7 @@ fn recording_ids_where(data: &Path, parent: &Path, live: bool) -> Vec<Id> {
 /// themselves, and would crowd out the ones somebody worked in.
 pub(super) fn newest_of_each(
     keys: &mut Vec<String>,
-    counted: Option<&HashMap<String, ttx_api::v1::RecordingFacts>>,
+    counted: Option<&HashMap<String, Count>>,
     limit: usize,
     available: &mut dyn FnMut(&str) -> bool,
 ) {

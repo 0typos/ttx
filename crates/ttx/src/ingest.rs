@@ -1384,6 +1384,11 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     }
     if req.counts {
+        use ttx_api::v1::{
+            RecordingCountsReply,
+            recording_counts_reply::{Count, Recordings},
+        };
+
         let keys = (!req.all).then_some(req.keys.as_slice());
         let counts = if req.limit == 1 {
             idx.command_presence_in(keys)?
@@ -1393,20 +1398,15 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
         let facts = counts
             .into_iter()
             .map(|(key, commands)| {
-                let facts = ttx_api::v1::RecordingFacts {
+                let facts = Count {
                     commands: Some(commands),
-                    ..Default::default()
                 };
                 (key, facts)
             })
             .collect();
-        let reply = ttx_api::v1::ListStoreCommandsReply {
-            recordings: Some(ttx_api::v1::StoreRecordings {
-                facts,
-                ..Default::default()
-            }),
+        let reply = RecordingCountsReply {
+            recordings: Some(Recordings { facts }),
             all_applied: req.all,
-            ..Default::default()
         };
         std::io::stdout().write_all(&reply.encode_to_vec())?;
         return Ok(());
