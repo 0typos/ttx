@@ -514,7 +514,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     };
     let commands = store
         .runs
-        .recover(generation)
+        .recover(generation, &*lock(&live)?)
         .context("recover command runs")?;
     let settings = Arc::new(Mutex::new(settings));
     let (level_tx, levels) = std::sync::mpsc::channel::<server::LevelRequest>();
@@ -569,8 +569,8 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             search: opts.indexer.clone().map(|b| (b, data_dir.clone())),
             mutes: Arc::clone(&mutes),
             rules: Arc::clone(&rules),
-            run_members: store.runs.members(),
-            open_runs: store.runs.opened(),
+            run_activity: store.runs.activity(),
+            boot_id: Arc::from(boot_id.as_str()),
             settings: Arc::clone(&settings),
             levels: Rung::new(level_tx, &bell),
             bell: bell.clone(),
@@ -1839,7 +1839,7 @@ impl Daemon {
         } else {
             None
         };
-        let handoff = self.run.store.runs.pause(generation);
+        let handoff = self.run.store.runs.pause(generation, &self.run.live);
         if let Some(piped) = self.run.store.runs.piped.as_mut() {
             piped.stop(health::unix_ns());
         }
@@ -1915,8 +1915,7 @@ fn drain(
     meta_drops: &mut u64,
     untracked: Option<&ttx_bpf::Untracked>,
 ) -> anyhow::Result<Drain> {
-    let shared = live;
-    let mut live = lock(shared)?;
+    let mut live = lock(live)?;
     // A release that preceded a byte no newer than this cutoff has already
     // reserved a metadata record or incremented the loss counter.
     let frontier = monotonic_ns();
@@ -1971,10 +1970,7 @@ fn drain(
     if let Some(target) = out_target
         && store.prepare_pipe_output(args_caught_up, out_lost)
     {
-        let (processes, runs) = write_pipe_output(cap, store, totals, bad_version, target);
-        if !processes.is_empty() {
-            lock(shared)?.wrote(processes, runs);
-        }
+        write_pipe_output(cap, store, totals, bad_version, target);
     }
 
     if terminal_work_pending {
@@ -2346,17 +2342,15 @@ fn deliver_observed(cap: &Capture, store: &mut Store) -> anyhow::Result<()> {
 }
 
 /// Write the output ring's pipe output up to `target`, its producer before the arguments were read.
-/// Returns when each command whose output came last had some, and each run written to (by
-/// store key).
+/// Publish at most one activity update per command, after the pass.
 fn write_pipe_output(
     cap: &mut Capture,
     store: &mut Store,
     totals: &mut Written,
     bad_version: &mut u64,
     target: u64,
-) -> (HashMap<u32, u64>, HashMap<String, u64>) {
-    let mut processes: HashMap<u32, u64> = HashMap::new();
-    let mut runs: HashMap<PathBuf, u64> = HashMap::new();
+) {
+    let mut writes = HashMap::new();
     let mut budget = DRAIN_BUDGET;
     let positions = store.out_positions.take().expect("output cursors");
     while budget > 0
@@ -2373,26 +2367,13 @@ fn write_pipe_output(
         ) else {
             continue;
         };
-        if let Some((at, dir, command)) = store.out(&h, data) {
-            let last = processes.entry(command).or_default();
-            *last = (*last).max(at);
-            match runs.get_mut(dir) {
-                Some(last) => *last = (*last).max(at),
-                None => drop(runs.insert(dir.to_owned(), at)),
-            }
+        if let Some(output) = store.out(&h, data) {
+            let latest = writes.entry(h.cid).or_insert(output);
+            latest.at = latest.at.max(output.at);
         }
     }
     store.out_positions = Some(positions);
-    // A run's directory is `<data>/runs/<uid>/<id>`: its key is the last two.
-    let runs = runs
-        .into_iter()
-        .filter_map(|(dir, at)| {
-            let id = dir.file_name()?.to_str()?;
-            let uid = dir.parent()?.file_name()?.to_str()?;
-            Some((format!("runs/{uid}/{id}"), at))
-        })
-        .collect();
-    (processes, runs)
+    store.runs.wrote(writes);
 }
 
 /// A ring item's header and the payload after it. An item too short for either counts as

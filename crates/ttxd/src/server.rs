@@ -42,8 +42,7 @@ use ttx_api::v1::{
     WatchHealthRequest, WatchLiveRequest,
 };
 use ttx_api::v1::{
-    GetStorageRequest, ListRunsReply, ListRunsRequest, Process as ApiProcess, Run as ListedRun,
-    SetRetentionRequest, StorageStatus,
+    GetStorageRequest, ListRunsReply, ListRunsRequest, SetRetentionRequest, StorageStatus,
 };
 use ttx_api::{ExportFailure, caps};
 
@@ -72,6 +71,8 @@ mod history;
 mod key_rpc;
 #[path = "server/owner_cache.rs"]
 mod owner_cache;
+#[path = "server/run_activity.rs"]
+pub(crate) mod run_activity;
 
 use history::{
     HistoryScope, commands_child, live_recording_keys, recording_available, recording_ids,
@@ -160,12 +161,6 @@ pub struct LevelState {
     pub detached: bool,
 }
 
-/// Each running recorded command's run (its user and id), by tgid: the capture loop's,
-/// shared.
-pub type RunMembers = Arc<Mutex<std::collections::HashMap<u32, (u32, Id)>>>;
-/// The runs the daemon holds open: each one's uid and id.
-pub type OpenRuns = Arc<Mutex<std::collections::HashSet<(u32, Id)>>>;
-
 pub struct Tracking {
     /// Effective caps and the last completed retention sample.
     pub storage: Arc<Mutex<StorageStatus>>,
@@ -192,10 +187,10 @@ pub struct Tracking {
     pub bell: crate::bell::Bell,
     /// Root's rules, for listing.
     pub rules: Arc<Mutex<crate::rules::Rules>>,
-    /// Each running recorded command's run, by tgid.
-    pub run_members: RunMembers,
-    /// The runs still open, for listing them without walking the store.
-    pub open_runs: OpenRuns,
+    /// Open runs and command activity, without walking the store.
+    pub run_activity: run_activity::Shared,
+    /// Launchers from another boot cannot own a current PID.
+    pub boot_id: Arc<str>,
     /// The recording level and whether terminals may be typed into, as root last set them.
     pub settings: Arc<Mutex<crate::settings::Settings>>,
     /// Level changes, for the capture loop, which holds the kernel programs.
@@ -1466,6 +1461,10 @@ impl Ttxd for Service {
         request: Request<ListRunsRequest>,
     ) -> Result<Response<ListRunsReply>, Status> {
         let (uid, _) = caller(&request)?;
+        let previews = request.into_inner().include_previews;
+        if previews {
+            require_root(uid, "live command previews require root")?;
+        }
         // A daemon without a store records no runs.
         let Some(tracking) = self.tracking.as_ref() else {
             return Ok(Response::new(ListRunsReply::default()));
@@ -1473,61 +1472,28 @@ impl Ttxd for Service {
         let data = tracking.deleter.data_dir().to_path_buf();
         // A user's runs are theirs by where the daemon files them; root sees every user's.
         let owner = (uid != 0).then_some(uid);
-        let open: Vec<(u32, String)> = tracking
-            .open_runs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(uid, id)| (*uid, id.to_string()))
-            .collect();
-        let found = tokio::task::spawn_blocking(move || crate::mute::open_runs(&data, owner, open))
-            .await
-            .map_err(|_| Status::internal("listing runs failed"))?;
-        // The commands each run recorded and that still run.
-        let mut members: std::collections::HashMap<String, Vec<u32>> =
-            found.iter().map(|r| (r.key.clone(), Vec::new())).collect();
-        for (&tgid, (uid, id)) in tracking
-            .run_members
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-        {
-            if let Some(pids) = members.get_mut(&format!("runs/{uid}/{id}")) {
-                pids.push(tgid);
-            }
-        }
-        let live = self
-            .live
-            .lock()
-            .map_err(|_| Status::internal("live model poisoned"))?;
-        let runs = found
-            .into_iter()
-            .map(|r| {
-                let mut pids = members.remove(&r.key).unwrap_or_default();
-                pids.sort_unstable();
-                let commands: Vec<ApiProcess> = pids
-                    .into_iter()
-                    .filter_map(|pid| live.process(pid))
-                    .take(256)
-                    .collect();
-                (r, commands)
-            })
-            .map(|(r, commands)| ListedRun {
-                last_output_unix_ns: live.run_last_wrote(&r.key).unwrap_or(0),
-                output_by_pid_unix_ns: std::iter::once(r.pid)
-                    .chain(commands.iter().map(|p| p.pid))
-                    .filter_map(|pid| Some((pid, live.last_wrote(pid)?)))
-                    .collect(),
-                recording: r.key,
-                uid: r.uid,
-                launcher: Some(ApiProcess {
-                    pid: r.pid,
-                    comm: r.comm,
-                    ..Default::default()
-                }),
-                commands,
-            })
-            .collect();
+        let boot_id = Arc::clone(&tracking.boot_id);
+        let activity = Arc::clone(&tracking.run_activity);
+        let live = Arc::clone(&self.live);
+        let runs = tokio::task::spawn_blocking(move || {
+            let open = activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keys(owner);
+            let found = crate::mute::launchers(&data, &boot_id, owner, open);
+            let joined = {
+                let model = live
+                    .lock()
+                    .map_err(|_| Status::internal("live model poisoned"))?;
+                run_activity::join(&activity, &model, found, previews)
+            };
+            Ok::<_, Status>(run_activity::verify_launchers(
+                joined,
+                crate::live::start_ticks,
+            ))
+        })
+        .await
+        .map_err(|_| Status::internal("listing runs failed"))??;
         Ok(Response::new(ListRunsReply { runs }))
     }
 
@@ -5062,6 +5028,37 @@ mod tests {
         let refusal = person(&PeerPin::Held(me), "x").unwrap_err();
         assert_eq!(refusal.code(), tonic::Code::PermissionDenied);
         assert_eq!(refusal.metadata().get(ttx_api::PERSON).unwrap(), "sudo");
+    }
+
+    #[tokio::test]
+    async fn only_root_can_request_live_argument_previews() {
+        let service = Service {
+            live: Default::default(),
+            sockets: Default::default(),
+            tracking: None,
+            grants: Default::default(),
+            labels: Default::default(),
+            keys: Default::default(),
+            asks: Default::default(),
+            history: None,
+        };
+        let (server, _client) = UnixStream::pair().unwrap();
+        let list = |uid, include_previews| {
+            let mut request = Request::new(ListRunsRequest { include_previews });
+            request.extensions_mut().insert(Peer {
+                cred: Some(server.peer_cred().unwrap()),
+                pid: None,
+                no_pidfds: true,
+                asker: Some(uid),
+            });
+            service.list_runs(request)
+        };
+        assert_eq!(
+            list(4242, true).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        assert!(list(4242, false).await.is_ok());
+        assert!(list(0, true).await.is_ok());
     }
 
     #[tokio::test]

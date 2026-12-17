@@ -494,8 +494,8 @@ pub fn arguments(raw: &[u8], cut: bool) -> Vec<String> {
         return out;
     }
     if cut && let Some(last) = out.last_mut() {
-        let at = last.rfind(char::is_whitespace).map_or(0, |at| at + 1);
-        last.truncate(at);
+        let prefix = last.trim_end_matches(|c: char| !c.is_whitespace());
+        last.truncate(prefix.len());
         last.push_str(HIDDEN);
     }
     out
@@ -803,6 +803,17 @@ mod label_tests {
         same(&["ttx", "private"]);
         assert!(super::arguments(b"", false).is_empty());
         assert!(super::arguments(&[0xff, 0, b'=', 0, b':', b' ', 0], true).len() == 3);
+    }
+
+    #[test]
+    fn a_cut_argument_ends_after_a_whole_whitespace_character() {
+        for separator in [' ', '\t', '\u{a0}', '\u{2002}', '\u{3000}'] {
+            let raw = format!("sh\0abc{separator}def");
+            assert_eq!(
+                super::arguments(raw.as_bytes(), true),
+                ["sh".to_owned(), format!("abc{separator}(hidden)")]
+            );
+        }
     }
 
     #[test]

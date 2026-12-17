@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 
 use ttx_bpf_event::ArgsHeader;
 
+use crate::server::run_activity::RunKey;
+
 /// What is kept of the mutes in the data directory.
 const FILE: &str = "muted";
 /// Launchers decided, remembered: past it the memory starts again.
@@ -393,64 +395,57 @@ fn first_run_frame(dir: &Path) -> Option<ttx_frame::v1::Run> {
     }
 }
 
-/// An open run whose launcher still runs.
-pub(crate) struct Running {
-    /// `runs/<uid>/<id>`.
+/// A launcher recorded on this boot. Check the lifetime after joining
+/// current run members so a reused PID cannot contribute its activity.
+pub(crate) struct Launcher {
     pub key: String,
-    pub uid: u32,
+    pub run: RunKey,
     pub pid: u32,
     pub comm: String,
+    pub start_ticks: u64,
 }
 
-/// Of the runs the daemon holds open, `open` (each its uid and directory name), those of user
-/// `uid` (every user's, for none) whose launcher is still the process the note beside the run
-/// names, this boot. A run left open by a failed seal, and a user's catch-all, run nothing
-/// and are left out. Only those are looked at: the store keeps every sealed run beside them.
-pub(crate) fn open_runs(
-    data: &Path,
-    uid: Option<u32>,
-    open: impl IntoIterator<Item = (u32, String)>,
-) -> Vec<Running> {
-    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
-    let mut found = Vec::new();
-    {
-        for (uid, name) in open
-            .into_iter()
-            .filter(|(of, _)| uid.is_none_or(|uid| uid == *of))
-        {
-            let dir = data.join("runs").join(uid.to_string()).join(&name);
-            if dir.join(ttx_log::tombstone::RUN_CLOSED).exists() {
-                continue;
-            }
-            let Ok(note) = fs::read_to_string(dir.join(ttx_log::tombstone::RUN_LAUNCHER)) else {
-                continue;
-            };
-            let lines: Vec<&str> = note.lines().collect();
-            let (comm, pid) = match lines.first().map(|l| l.rsplit_once(' ')) {
-                Some(Some((comm, pid))) => (comm, pid),
-                _ => ("", lines.first().copied().unwrap_or_default()),
-            };
-            let Ok(pid) = pid.parse::<u32>() else {
-                continue;
-            };
-            let alive = lines
-                .get(3)
-                .and_then(|l| l.split_once(' '))
-                .and_then(|(b, start)| Some((b, start.parse::<u64>().ok()?)))
-                .is_some_and(|(b, start)| {
-                    b == boot.trim() && crate::live::start_ticks(pid) == Some(ticks(start))
-                });
-            if pid == 0 || !alive {
-                continue;
-            }
-            found.push(Running {
-                key: format!("runs/{uid}/{name}"),
-                uid,
-                pid,
-                comm: comm.to_owned(),
-            });
-        }
+fn launcher(run: RunKey, key: String, note: &str, boot: &str) -> Option<Launcher> {
+    let mut lines = note.lines();
+    let first = lines.next()?;
+    let (comm, pid) = first.rsplit_once(' ').unwrap_or(("", first));
+    let pid: u32 = pid.parse().ok()?;
+    let (recorded_boot, start) = lines.nth(2)?.split_once(' ')?;
+    if pid == 0 || boot.is_empty() || recorded_boot != boot {
+        return None;
     }
+    Some(Launcher {
+        key,
+        run,
+        pid,
+        comm: comm.to_owned(),
+        start_ticks: ticks(start.parse().ok()?),
+    })
+}
+
+/// Look only at the daemon's open runs. A failed seal and a user's
+/// catch-all have no live launcher.
+pub(crate) fn launchers(
+    data: &Path,
+    boot: &str,
+    uid: Option<u32>,
+    open: impl IntoIterator<Item = RunKey>,
+) -> Vec<Launcher> {
+    let mut found: Vec<_> = open
+        .into_iter()
+        .filter(|run| uid.is_none_or(|uid| uid == run.uid))
+        .filter_map(|run| {
+            let key = format!("runs/{}/{}", run.uid, run.id);
+            let dir = data.join(&key);
+            if dir.join(ttx_log::tombstone::RUN_CLOSED).try_exists().ok()?
+                || ttx_log::tombstone::is_tombstoned(&dir)
+            {
+                return None;
+            }
+            let note = fs::read_to_string(dir.join(ttx_log::tombstone::RUN_LAUNCHER)).ok()?;
+            launcher(run, key, &note, boot)
+        })
+        .collect();
     found.sort_by(|a, b| a.key.cmp(&b.key));
     found
 }
@@ -595,15 +590,19 @@ mod tests {
     }
 
     #[test]
-    fn only_an_open_run_whose_launcher_still_runs_is_running() {
+    fn launcher_candidates_require_an_open_run_on_this_boot() {
         let data = tempfile::tempdir().expect("data");
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot id");
         let me = std::process::id();
         // SAFETY: sysconf reads a constant.
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
         let start_ns = crate::live::start_ticks(me).expect("own start") * (1_000_000_000 / hz);
-        let run = |name: &str, note: String, closed: bool| {
-            let dir = data.path().join("runs/1000").join(name);
+        let key = |n| RunKey {
+            uid: 1000,
+            id: ttx_id::Id::from_u128(n),
+        };
+        let run = |n, note: String, closed: bool| {
+            let dir = data.path().join("runs/1000").join(key(n).id.to_string());
             fs::create_dir_all(&dir).expect("run dir");
             fs::write(dir.join(ttx_log::tombstone::RUN_LAUNCHER), note).expect("note");
             if closed {
@@ -611,37 +610,50 @@ mod tests {
             }
         };
         let note = |pid: u32, start: u64| format!("agent x {pid}\n\n\n{} {start}\n", boot.trim());
-        run("a-live", note(me, start_ns), false);
-        run("b-sealed", note(me, start_ns), true);
-        run("c-reused-pid", note(me, start_ns + 10_000_000_000), false);
-        run("d-catch-all", format!("\n\n\n{} 0\n", boot.trim()), false);
+        run(1, note(me, start_ns), false);
+        run(2, note(me, start_ns), true);
+        run(3, note(me, start_ns + 10_000_000_000), false);
+        run(4, format!("\n\n\n{} 0\n", boot.trim()), false);
         run(
-            "e-other-boot",
+            5,
             format!("agent x {me}\n\n\nnot-this-boot {start_ns}\n"),
             false,
         );
-        let open = || {
-            [
-                "a-live",
-                "b-sealed",
-                "c-reused-pid",
-                "d-catch-all",
-                "e-other-boot",
-            ]
-            .map(|name| (1000, name.to_owned()))
-        };
-        let found = open_runs(data.path(), None, open());
-        let keys: Vec<_> = found.iter().map(|r| r.key.as_str()).collect();
-        assert_eq!(keys, ["runs/1000/a-live"]);
+        let open = || (1..=5).map(key);
+        let found = launchers(data.path(), boot.trim(), None, open());
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].key, format!("runs/1000/{}", key(1).id));
+        assert_eq!(found[0].pid, me);
+        assert_eq!(found[0].comm, "agent x");
+        assert_eq!(found[0].start_ticks, ticks(start_ns));
+        assert_eq!(found[1].run, key(3));
+        assert_ne!(found[1].start_ticks, ticks(start_ns));
         assert_eq!(
-            (found[0].uid, found[0].pid, found[0].comm.as_str()),
-            (1000, me, "agent x")
+            launchers(data.path(), boot.trim(), Some(1000), open()).len(),
+            2
         );
-        let mine: Vec<_> = open_runs(data.path(), Some(1000), open())
-            .into_iter()
-            .map(|r| r.key)
-            .collect();
-        assert_eq!(mine, ["runs/1000/a-live"]);
-        assert!(open_runs(data.path(), Some(1001), open()).is_empty());
+        assert!(launchers(data.path(), boot.trim(), Some(1001), open()).is_empty());
+        assert!(launcher(key(1), String::new(), "abc 10\n\n\n 0\n", "").is_none());
+
+        // The ledger can precede physical cleanup of the launcher's note.
+        let parent = data.path().join("runs/1000");
+        ttx_log::removals::append(
+            &parent,
+            &[ttx_log::removals::Removal::recording(
+                &key(1).id.to_string(),
+                0,
+                1,
+            )],
+            true,
+        )
+        .unwrap();
+        fs::write(
+            parent
+                .join(key(3).id.to_string())
+                .join(ttx_log::tombstone::TOMBSTONE),
+            b"deleted",
+        )
+        .unwrap();
+        assert!(launchers(data.path(), boot.trim(), None, open()).is_empty());
     }
 }

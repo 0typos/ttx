@@ -87,8 +87,18 @@ pub fn interactive(held: &ttx_frame::v1::Held) -> bool {
 /// Rule 3's default list, shared with command derivation.
 pub use ttx_model::RELAY_COMMANDS;
 
+/// A PID is reusable. The command and metadata rings share an exec
+/// timestamp. A validated handoff can instead match a census lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Image {
+    Exec(u64),
+    Census(u64),
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Process {
+    image: Image,
     pub pid: u32,
     pub ppid: u32,
     pub pgid: u32,
@@ -136,10 +146,6 @@ pub struct Live {
     relay_commands: Vec<String>,
     /// tty objects released since the daemon last asked.
     released: Vec<u64>,
-    /// When each process last wrote recorded command output, by tgid, till it exits.
-    wrote: HashMap<u32, u64>,
-    /// When each run, by store key, last had output, for a day after.
-    run_wrote: HashMap<String, u64>,
     /// Pids currently recorded in any terminal's `master_writers` (avoids O(T) exit scans).
     master_writer_pids: std::collections::HashSet<u32>,
 }
@@ -159,8 +165,6 @@ impl Live {
             terminals: Default::default(),
             relay_commands,
             released: Vec::new(),
-            wrote: HashMap::new(),
-            run_wrote: HashMap::new(),
             master_writer_pids: std::collections::HashSet::new(),
         }
     }
@@ -171,7 +175,6 @@ impl Live {
         self.terminals.clear();
         self.master_writer_pids.clear();
         self.released.clear();
-        self.wrote.clear();
         self.held.retain(|event| event.ts_ns > through);
     }
 
@@ -235,9 +238,19 @@ impl Live {
                         }
                     })
                 };
+                let image = if ev.kind == ttx_bpf_event::KIND_EXEC {
+                    Image::Exec(ev.ts_ns)
+                } else if ev.ret == 1 {
+                    // Taking a private controlling terminal also ends
+                    // visibility through the previous command's run.
+                    Image::Unknown
+                } else {
+                    self.processes.get(&pid).map_or(Image::Unknown, |p| p.image)
+                };
                 self.processes.insert(
                     pid,
                     Process {
+                        image,
                         pid,
                         ppid: ev.ppid,
                         pgid: ev.pgid,
@@ -256,7 +269,6 @@ impl Live {
             }
             ttx_bpf_event::KIND_EXIT => {
                 self.processes.remove(&ev.pid);
-                self.wrote.remove(&ev.pid);
                 // A reused pid must not inherit the master.
                 if self.master_writer_pids.remove(&ev.pid) {
                     for t in self.terminals.values_mut() {
@@ -305,38 +317,15 @@ impl Live {
         t
     }
 
+    /// Both sides must name the same image, even when an exec or exit is
+    /// still queued and has not reached the other ring's snapshot yet.
+    pub(crate) fn matches_image(&self, pid: u32, image: Image) -> bool {
+        image != Image::Unknown && self.processes.get(&pid).is_some_and(|p| p.image == image)
+    }
+
     /// What the model knows of process `pid`.
     pub fn process(&self, pid: u32) -> Option<api::Process> {
         self.processes.get(&pid).map(to_api)
-    }
-
-    /// Recorded command output was written: by these processes and to these runs, when.
-    /// A process already gone (its exit applied before its output was drained) is not kept.
-    pub fn wrote(&mut self, processes: HashMap<u32, u64>, runs: HashMap<String, u64>) {
-        for (tgid, at) in processes {
-            if self.processes.contains_key(&tgid) {
-                let last = self.wrote.entry(tgid).or_default();
-                *last = (*last).max(at);
-            }
-        }
-        let newest = runs.values().copied().max().unwrap_or(0);
-        for (run, at) in runs {
-            let last = self.run_wrote.entry(run).or_default();
-            *last = (*last).max(at);
-        }
-        // A run is sealed within a day of opening, so not listed after.
-        let horizon = newest.saturating_sub(24 * 3600 * 1_000_000_000);
-        self.run_wrote.retain(|_, at| *at >= horizon);
-    }
-
-    /// When `tgid` last wrote recorded command output, if it has.
-    pub fn last_wrote(&self, tgid: u32) -> Option<u64> {
-        self.wrote.get(&tgid).copied()
-    }
-
-    /// When run `key` last had output, if it has within a day.
-    pub fn run_last_wrote(&self, key: &str) -> Option<u64> {
-        self.run_wrote.get(key).copied()
     }
 
     /// First kernel sighting of a terminal, or zero for census-only rows.
@@ -988,16 +977,17 @@ pub(crate) fn read_uid(path: &Path) -> Option<u32> {
 fn parse_stat(pid: u32, stat: &str) -> Option<Process> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
-    let comm = stat.get(open + 1..close)?.to_owned();
-    let rest: Vec<&str> = stat.get(close + 2..)?.split_whitespace().collect();
+    let comm = stat.get(open + 1..close)?;
+    let mut fields = stat.get(close + 2..)?.split_whitespace();
+
     // rest[0] = state, [1] = ppid, [2] = pgrp, [3] = session, [4] = tty_nr,
     // [5] = tpgid (-1 without a tty)
-    let ppid = rest.get(1)?.parse().ok()?;
-    let pgid = rest.get(2)?.parse().ok()?;
-    let sid = rest.get(3)?.parse().ok()?;
-    let tty_nr: u32 = rest.get(4)?.parse().ok()?;
-    let tpgid = rest
-        .get(5)
+    let ppid = fields.nth(1)?.parse().ok()?;
+    let pgid = fields.next()?.parse().ok()?;
+    let sid = fields.next()?.parse().ok()?;
+    let tty_nr: u32 = fields.next()?.parse().ok()?;
+    let tpgid = fields
+        .next()
         .and_then(|g| g.parse::<i64>().ok())
         .and_then(|g| u32::try_from(g).ok())
         .unwrap_or(0);
@@ -1009,11 +999,16 @@ fn parse_stat(pid: u32, stat: &str) -> Option<Process> {
         -1
     };
     Some(Process {
+        // Start time is field 22, thirteen fields after tpgid to skip.
+        image: fields
+            .nth(13)
+            .and_then(|v| v.parse().ok())
+            .map_or(Image::Unknown, Image::Census),
         pid,
         ppid,
         pgid,
         sid,
-        comm,
+        comm: comm.to_owned(),
         uid: None,
         tty_ptr: 0,
         tty_index,
@@ -1310,6 +1305,25 @@ mod tests {
         // tty_nr 0: no controlling terminal
         let q = parse_stat(8, "8 (d) S 1 8 8 0 0").expect("parse");
         assert_eq!(q.tty_index, -1);
+    }
+
+    #[test]
+    fn a_census_lifetime_must_match_the_saved_start_even_after_taking_a_tty() {
+        let stat = "7 (my ) name\n(x)) S 1 7 7 34817 -1 0 0 0 0 0 0 0 0 0 0 0 0 88 99 111";
+        let mut live = Live::default();
+        live.learn(7, stat);
+        assert_eq!(start_ticks_in(stat), Some(99));
+        assert_eq!(live.processes[&7].comm, "my ) name\n(x)");
+        assert_eq!(live.processes[&7].tpgid, 0);
+        assert!(live.matches_image(7, Image::Census(99)));
+        assert!(!live.matches_image(7, Image::Census(88)));
+        assert!(!live.matches_image(7, Image::Exec(99)));
+        live.meta(&meta(ttx_bpf_event::KIND_CTTY, 7, 1, 7, 7, 1, 0));
+        assert!(live.matches_image(7, Image::Census(99)));
+        live.learn(8, "8 (short) R 1 8 8 0");
+        assert!(!live.matches_image(8, Image::Unknown));
+        assert!(!live.matches_image(8, Image::Census(0)));
+        assert!(parse_stat(9, "9 (bad) S 1 xx 9 0").is_none());
     }
 
     #[test]
@@ -1789,22 +1803,201 @@ mod tests {
             "not the proxy owning the terminal asked about"
         );
     }
+
     #[test]
-    fn output_drained_after_its_writers_exit_is_kept_for_the_run_only() {
+    fn listing_limits_apply_after_omitting_exited_and_unresolved_commands() {
+        use crate::server::run_activity::{Member, RunKey, Shared, join};
+        let shared = Shared::default();
+        let run = RunKey {
+            uid: 1000,
+            id: ttx_id::Id::from_u128(123),
+        };
+        let mut live = Live::default();
+        {
+            let mut state = shared.lock().unwrap();
+            state.open.insert(run, 9);
+            for pid in (1..=300).rev() {
+                live.meta(&meta(KIND_EXEC, pid, 999, 999, 999, 0, -1));
+                let image = if pid == 2 {
+                    Image::Unknown
+                } else {
+                    Image::Exec(1)
+                };
+                state.members.insert(
+                    pid,
+                    Member {
+                        run,
+                        image,
+                        last: u64::from(pid != 3),
+                        preview: Some(format!("cmd-{pid}").into()),
+                    },
+                );
+            }
+        }
+        live.held
+            .push_back(meta(KIND_EXIT, 1, 999, 999, 999, 0, -1));
+        let found = vec![crate::mute::Launcher {
+            run,
+            key: "runs/1000/example".into(),
+            pid: 999,
+            comm: "launch".into(),
+            start_ticks: 7,
+        }];
+        let (row, _) = join(&shared, &live, found, true).pop().unwrap();
+        assert_eq!(row.preview_by_pid.len(), 32);
+        assert_eq!(row.preview_by_pid[&3], "cmd-3");
+        assert!(row.preview_by_pid.keys().all(|p| (3..=34).contains(p)));
+        let listed: Vec<_> = row.commands.iter().map(|p| p.pid).collect();
+        assert_eq!(listed, (3..=258).collect::<Vec<_>>());
+        assert_eq!(row.output_by_pid_unix_ns.len(), 255);
+        assert!(
+            row.output_by_pid_unix_ns
+                .keys()
+                .all(|pid| (4..=258).contains(pid))
+        );
+    }
+
+    #[test]
+    fn a_run_listing_binds_activity_only_to_current_processes() {
+        use crate::mute::Launcher;
+        use crate::server::run_activity::{Member, RunKey, Shared, join, verify_launchers};
+        use ttx_id::Id;
+
+        let list = |shared: &Shared, live: &Live, found| {
+            verify_launchers(join(shared, live, found, false), |_| Some(17))
+        };
+        let shared = Shared::default();
+        let run = RunKey {
+            uid: 1000,
+            id: Id::from_u128(1),
+        };
+        let launcher = RunKey {
+            uid: 1000,
+            id: Id::from_u128(2),
+        };
+        let found = || {
+            vec![Launcher {
+                start_ticks: 17,
+                key: format!("runs/1000/{}", run.id),
+                run,
+                pid: 500,
+                comm: "launcher".into(),
+            }]
+        };
+        let member = |run, last| Member {
+            run,
+            last,
+            image: Image::Exec(1),
+            preview: Some("withheld".into()),
+        };
         let mut live = Live::default();
         live.meta(&meta(KIND_EXEC, 500, 1, 500, 500, 0, -1));
         live.meta(&meta(KIND_EXEC, 501, 500, 500, 500, 0, -1));
-        live.meta(&meta(KIND_EXIT, 501, 500, 500, 500, 0, -1));
-        let run = "runs/1000/r".to_owned();
-        live.wrote([(500, 7), (501, 9)].into(), [(run.clone(), 9)].into());
-        assert_eq!(live.last_wrote(500), Some(7));
-        assert_eq!(
-            live.last_wrote(501),
-            None,
-            "gone before its output was drained"
+        {
+            let mut state = shared.lock().unwrap();
+            state.open.extend([(run, 9), (launcher, 12)]);
+            state
+                .members
+                .extend([(500, member(launcher, 12)), (501, member(run, 7))]);
+        }
+        let row = list(&shared, &live, found()).pop().unwrap();
+        assert_eq!(row.last_output_unix_ns, 9);
+        assert_eq!(row.output_by_pid_unix_ns, [(500, 12), (501, 7)].into());
+        assert_eq!(row.commands.len(), 1);
+        assert!(row.preview_by_pid.is_empty());
+
+        // The new exec can already be in the live model while its ARG
+        // record is still outside the last snapshot.
+        let mut newer = meta(KIND_EXEC, 501, 500, 500, 500, 0, -1);
+        newer.ts_ns = 2;
+        live.meta(&newer);
+        assert!(list(&shared, &live, found())[0].commands.is_empty());
+        // Conversely, newer arguments can arrive before the model sees
+        // the old exit or the next exec. Neither direction can use bare PID.
+        shared.lock().unwrap().members.get_mut(&501).unwrap().image = Image::Exec(3);
+        assert!(list(&shared, &live, found())[0].commands.is_empty());
+        newer.ts_ns = 3;
+        live.meta(&newer);
+        assert_eq!(list(&shared, &live, found())[0].commands.len(), 1);
+
+        // Even matching rows may have a queued exit.
+        let exit = meta(KIND_EXIT, 501, 500, 500, 500, 0, -1);
+        live.held.push_back(exit);
+        let row = list(&shared, &live, found()).pop().unwrap();
+        assert!(row.commands.is_empty());
+        assert_eq!(row.output_by_pid_unix_ns, [(500, 12)].into());
+        live.held.clear();
+        live.meta(&exit);
+
+        // Reassign the launcher and child during the filesystem checks.
+        let stale = found();
+        {
+            let mut state = shared.lock().unwrap();
+            let other = RunKey { uid: 1001, ..run };
+            state.open.insert(other, 19);
+            state
+                .members
+                .extend([(500, member(other, 19)), (501, member(other, 18))]);
+            assert_eq!(state.keys(Some(1001)), [other]);
+        }
+        live.meta(&meta(KIND_EXEC, 501, 1, 501, 501, 0, -1));
+        let row = list(&shared, &live, stale).pop().unwrap();
+        assert_eq!(row.last_output_unix_ns, 9);
+        assert!(row.commands.is_empty());
+        assert!(row.output_by_pid_unix_ns.is_empty());
+        shared.lock().unwrap().open.remove(&run);
+        assert!(list(&shared, &live, found()).is_empty());
+    }
+
+    #[test]
+    fn taking_a_private_terminal_withholds_the_command_even_while_queued() {
+        use crate::mute::Launcher;
+        use crate::server::run_activity::{Member, RunKey, Shared, join};
+        let mut live = Live::default();
+        let run = RunKey {
+            uid: 42,
+            id: Id::from_u128(1),
+        };
+        let activity = Shared::default();
+        activity.lock().unwrap().open.insert(run, 9);
+        activity.lock().unwrap().members.insert(
+            7,
+            Member {
+                run,
+                image: Image::Exec(1),
+                last: 9,
+                preview: Some("withheld".into()),
+            },
         );
-        assert_eq!(live.run_last_wrote(&run), Some(9));
-        live.meta(&meta(KIND_EXIT, 500, 1, 500, 500, 0, -1));
-        assert_eq!(live.last_wrote(500), None);
+        let listed = |live: &Live| {
+            join(
+                &activity,
+                live,
+                vec![Launcher {
+                    run,
+                    key: "runs/42/example".into(),
+                    pid: 1,
+                    comm: "launcher".into(),
+                    start_ticks: 5,
+                }],
+                true,
+            )
+            .pop()
+            .unwrap()
+            .0
+        };
+        live.meta(&meta(KIND_EXEC, 7, 1, 7, 7, 0, -1));
+        assert_eq!(listed(&live).commands.len(), 1);
+        let mut private = meta(ttx_bpf_event::KIND_CTTY, 7, 1, 7, 7, 12, 3);
+        private.ret = 1;
+        live.held.push_back(private);
+        assert!(listed(&live).commands.is_empty());
+        live.held.clear();
+        live.meta(&private);
+        let row = listed(&live);
+        assert!(row.commands.is_empty());
+        assert!(row.output_by_pid_unix_ns.is_empty());
+        assert!(row.preview_by_pid.is_empty());
+        assert_eq!(row.last_output_unix_ns, 9);
     }
 }

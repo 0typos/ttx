@@ -1639,8 +1639,8 @@ function renderMeta() {
   const maxAge = latest && limitOf(latest, `${kind}_max_age_secs`);
   const due = latest && maxAge !== "0" && listed.ended_ms && !going ? dayOf(listed.ended_ms + Number(maxAge) * 1000) : null;
   label("session-facts", [
-    isRun(listed) ? launcher && `started by ${launcher}` : live?.session ?? listed.shell,
-    live?.foreground && live.foreground !== live.session ? `${live.foreground} in front` : null,
+    live?.paused ? null : isRun(listed) ? launcher && `started by ${launcher}` : live?.session ?? listed.shell,
+    !live?.paused && live?.foreground && live.foreground !== live.session ? `${live.foreground} in front` : null,
     listed.created_ms == null ? null : going ? `since ${ran(listed.created_ms)}` : listed.ended_ms > listed.created_ms ? `ran ${span(listed.ended_ms - listed.created_ms)}` : null,
     listed.commands == null ? null : count(listed.commands, "command"),
     due ? `kept until ${due}` : null,
@@ -1714,13 +1714,13 @@ function renderMeta() {
     label("about-input", sizes.input_events
       ? `${exactSize(sizes.input_metadata)} of metadata came from ${sizes.input_events.toLocaleString()} input event${sizes.input_events === 1 ? "" : "s"}.` : "");
   }
-  // Process. The server reads pids and command lines while a session runs; ended, there is the name alone.
-  const procs = live?.procs?.length ? live.procs : run?.procs?.length ? run.procs
+  // A paused session must not fall back to the shell on its saved record.
+  const procs = live ? (live.paused ? [] : live.procs ?? []) : run?.procs?.length ? run.procs
     : isRun(listed) ? (launcher ? [{ role: "launcher", name: launcher, pid: Number(listed.launcher?.split(" ").find(word => /^\d+$/.test(word))) || null }] : [])
     : listed.shell ? [{ role: "session", name: listed.shell }] : [];
-  const none = "No process is on record for this session.";
+  const none = live?.paused ? "Process details are hidden while capture is paused." : "No process is on record for this session.";
   rowTable(byId("about-process"), "5.5rem 5rem 7rem minmax(0, 1fr)", ["Role", "Pid", "Name", "Command line"],
-    procs.map(item => ({ cells: [item.role, item.pid ?? "—", item.name ?? "—", item.command ?? (going ? "not readable" : "not recorded")] })), none);
+    procs.map(item => ({ cells: [item.role, item.pid ?? "—", item.name ?? "—", item.command ?? "—"] })), none);
   // Each under the one that started it; what is in front or still going, started further down, under the first.
   const above = item => procs.find(other => other !== item && other.pid === item.ppid) ?? (["foreground", "command"].includes(item.role) ? procs.find(other => ["session", "launcher"].includes(other.role)) : undefined);
   const depth = (item, seen = 0) => above(item) && seen < 8 ? depth(above(item), seen + 1) + 1 : 0;
@@ -1728,7 +1728,7 @@ function renderMeta() {
   byId("about-process").hidden = processView !== "table";
   byId("about-tree").hidden = processView !== "tree";
   for (const choice of byId("process-view").children) choice.setAttribute("aria-pressed", String(choice.dataset.process === processView));
-  label("about-process-note", going ? "" : "Process ids and command lines are read while a session runs. They are not recorded once it has ended.");
+  label("about-process-note", going && run ? "Command lines show filtered launch arguments when available." : "");
   const mark = hasTag(metaId, HIGHLIGHT) ? "★" : hasTag(metaId, HIDE) ? "hidden" : "";
   label("mark-summary", `${mark ? ` · ${mark}` : ""}${mine.length ? ` · ${mine.length}` : ""}`);
   label("about-tags", mine.join(", ") || "None.");

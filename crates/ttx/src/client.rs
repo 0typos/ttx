@@ -1933,6 +1933,7 @@ mod tests {
             launcher: Some(p(20, 1, "claude")),
             commands: vec![p(21, 20, "cargo"), p(22, 20, "sleep")],
             output_by_pid_unix_ns: [(21, now), (22, now - 60_000_000_000)].into(),
+            preview_by_pid: HashMap::new(),
             last_output_unix_ns: now,
         };
         let list = crate::json::object("ttx.list/1", list_value(&[terminal, census], &[run], now));
@@ -2090,6 +2091,7 @@ mod tests {
                 p(6, 1, "tail"),
             ],
             output_by_pid_unix_ns: [(4, now - 1), (6, now - 60_000_000_000), (7, now)].into(),
+            preview_by_pid: HashMap::new(),
             last_output_unix_ns: now - 1,
         };
         let mut out = Vec::new();

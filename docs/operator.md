@@ -1460,12 +1460,14 @@ the list to close it.
 **About this session** unfolds the rest in groups: Identity (name, id, the
 key it is stored under, each copied by a click, owner, and its terminal or
 the terminal session a run was launched from), Lifetime, Groups and tags,
-Process, Retention and the environment it started with. Process lists a
-live terminal's parent, session leader and foreground program, or a running
-run's launcher and the commands still going, each with its pid and command
-line, as a table or a tree. The dashboard reads the command lines from
-`/proc` while the session runs; once it has ended only the names the store
-kept are shown, and a terminal whose capture is paused lists none.
+Process, Retention and the environment it started with. Process shows a
+table or tree of the live terminal's session leader, its recorded parent
+PID and the foreground program. Pausing capture hides these details.
+For a live run it shows the launcher and up to 32 commands still running.
+Command previews use the filtered arguments recorded at launch, up to
+400 bytes each. A dash means the field is unavailable. Previews are kept
+in memory and disappear on restart. Once a session ends the dashboard
+shows only the names the store kept.
 Retention is by kind, so the date is an estimate from the kind's age limit;
 storage pressure can remove a recording sooner. Several
 sessions read as one stream in time order, each command tagged with its

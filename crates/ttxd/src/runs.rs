@@ -33,6 +33,9 @@ use ttx_id::Id;
 use ttx_log::tombstone::RUN_LAUNCHER as LAUNCHER;
 use ttx_log::{Rotating, tombstone};
 
+use crate::live::Image;
+use crate::server::run_activity::{Activity, Member, RunKey, Shared};
+
 /// The marker a sealed run carries: nothing more is written to it.
 pub(crate) const CLOSED: &str = ttx_log::tombstone::RUN_CLOSED;
 /// A run is sealed at this age, so the unit a user deletes to remove one line is a day.
@@ -50,6 +53,23 @@ const ROTATE_AT: usize = RUN_COMMANDS - RUN_COMMANDS / 100;
 const OPENED_PER_SYNC: usize = 8;
 /// Launchers with an open run, per user: past it, commands go to the user's catch-all run.
 const RUNS_PER_UID: usize = 64;
+
+// Keep at most 1.6 MiB of filtered argument text across all live runs.
+const PREVIEW_COMMANDS: usize = 4096;
+const PREVIEW_BYTES: usize = 400;
+
+fn preview(argv: &[String]) -> Option<std::sync::Arc<str>> {
+    let mut line = ttx_model::shell_words(argv);
+    if line.len() > PREVIEW_BYTES {
+        let mut end = PREVIEW_BYTES - '…'.len_utf8();
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
+        line.push('…');
+    }
+    (!line.is_empty()).then(|| line.into())
+}
 
 /// Whose session, and which launcher: its pid and its start in nanoseconds since boot. The
 /// catch-all of a user is launcher `(0, 0)`.
@@ -86,8 +106,6 @@ pub(crate) struct Runs {
     open: HashMap<Key, Run>,
     /// Retired for new commands, still accepting exits and outstanding writes.
     draining: HashMap<Id, (Key, Run)>,
-    /// Both sets, shared for listings.
-    listed: crate::server::OpenRuns,
     /// Commands still running, by tgid: where each one's exit is to be recorded.
     commands: Commands,
     /// The run each launcher last had sealed under it and when, for its next to name.
@@ -124,7 +142,7 @@ struct Commands {
     of: HashMap<u32, (Key, Id)>,
     /// Number of distinct live processes in each run, including draining runs.
     live: HashMap<Id, usize>,
-    shared: crate::server::RunMembers,
+    shared: Shared,
     /// Where each one's first argument frame is, with its kernel id and its run's directory: a
     /// rule found at a later exec in place keeps the command out of search from its start.
     starts: HashMap<u32, Start>,
@@ -146,7 +164,15 @@ impl Commands {
 
     /// Command `tgid` has an argument frame, `start`, in the run `key` names. Returns the
     /// command's first: an exec in place is the command it was.
-    fn insert(&mut self, tgid: u32, key: Key, run: Id, start: Start) -> Start {
+    fn insert(
+        &mut self,
+        tgid: u32,
+        key: Key,
+        run: Id,
+        image: Image,
+        start: Start,
+        argv: &[String],
+    ) -> Start {
         let previous = self.of.insert(tgid, (key, run));
         if previous != Some((key, run)) {
             if let Some((_, old)) = previous {
@@ -154,7 +180,29 @@ impl Commands {
                 self.starts.remove(&tgid);
             }
             *self.live.entry(run).or_default() += 1;
-            self.shared().insert(tgid, (key.0, run));
+            let preview = if image != Image::Unknown && self.of.len() <= PREVIEW_COMMANDS {
+                preview(argv)
+            } else {
+                None
+            };
+            self.shared().members.insert(
+                tgid,
+                Member {
+                    run: RunKey {
+                        uid: key.0,
+                        id: run,
+                    },
+                    image,
+                    preview,
+                    last: 0,
+                },
+            );
+        } else if let Some(member) = self.shared().members.get_mut(&tgid) {
+            // An exec in place preserves activity but changes the image.
+            member.image = image;
+            if image == Image::Unknown {
+                member.preview = None;
+            }
         }
         self.starts.entry(tgid).or_insert(start).clone()
     }
@@ -163,7 +211,7 @@ impl Commands {
         let removed = self.of.remove(&tgid)?;
         self.leave(removed.1);
         self.starts.remove(&tgid);
-        self.shared().remove(&tgid);
+        self.shared().members.remove(&tgid);
         Some(removed)
     }
 
@@ -179,7 +227,7 @@ impl Commands {
         self.of.clear();
         self.live.clear();
         self.starts.clear();
-        self.shared().clear();
+        self.shared().members.clear();
     }
 
     /// Forget only this generation of the launcher.
@@ -190,11 +238,13 @@ impl Commands {
         self.of.retain(|_, (_, of)| *of != id);
         let of = &self.of;
         self.starts.retain(|tgid, _| of.contains_key(tgid));
-        self.shared().retain(|tgid, _| of.contains_key(tgid));
+        self.shared()
+            .members
+            .retain(|tgid, _| of.contains_key(tgid));
     }
 
     /// The shared map, locked; a panic while it was held left it whole.
-    fn shared(&self) -> std::sync::MutexGuard<'_, HashMap<u32, (u32, Id)>> {
+    fn shared(&self) -> std::sync::MutexGuard<'_, Activity> {
         self.shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -206,20 +256,36 @@ impl Commands {
 pub(crate) type Launcher = Option<(v1::TtyRef, Option<Id>)>;
 
 impl Runs {
-    /// Each running recorded command's run, by tgid, as it changes.
-    pub(crate) fn members(&self) -> crate::server::RunMembers {
+    /// Open and draining runs, with the commands currently in each.
+    pub(crate) fn activity(&self) -> Shared {
         std::sync::Arc::clone(&self.commands.shared)
     }
 
-    /// The runs held open, each its uid and id, as they open and are sealed.
-    pub(crate) fn opened(&self) -> crate::server::OpenRuns {
-        std::sync::Arc::clone(&self.listed)
+    /// Late chunks can still update a draining run. They cannot resurrect
+    /// a closed run or follow a reused PID to its new command.
+    pub(crate) fn wrote(&self, writes: HashMap<u64, crate::piped::Output>) {
+        if writes.is_empty() {
+            return;
+        }
+        let mut activity = self.commands.shared();
+        for output in writes.into_values() {
+            let Some(last) = activity.open.get_mut(&output.run) else {
+                continue;
+            };
+            *last = (*last).max(output.at);
+            if let Some(tgid) = output.tgid
+                && let Some(member) = activity.members.get_mut(&tgid)
+                && member.run == output.run
+            {
+                member.last = member.last.max(output.at);
+            }
+        }
     }
 
     #[cfg(test)]
     fn open(root: &Path, boot_id: String) -> io::Result<Runs> {
         let mut runs = Runs::new(root, boot_id);
-        runs.recover(None)?;
+        runs.recover(None, &Default::default())?;
         Ok(runs)
     }
 
@@ -231,7 +297,6 @@ impl Runs {
             boot_id,
             open: HashMap::new(),
             draining: HashMap::new(),
-            listed: Default::default(),
             commands: Commands::default(),
             last: HashMap::new(),
             opened: HashMap::new(),
@@ -407,12 +472,24 @@ impl Runs {
         let at = append(run, &frame)?;
         run.commands += 1;
         let dir = self.dir(key.0, run_id);
-        let (cid, start, start_dir) =
-            self.commands
-                .insert(h.tgid, key, run_id, (h.cid, at, dir.clone()));
+        let Some(Body::Args(args)) = &frame.body else {
+            unreachable!("built an argument frame above")
+        };
+        let (cid, start, start_dir) = self.commands.insert(
+            h.tgid,
+            key,
+            run_id,
+            if not_searchable {
+                Image::Unknown
+            } else {
+                Image::Exec(h.ts_ns)
+            },
+            (h.cid, at, dir.clone()),
+            &args.argv,
+        );
         // Output first: a note that cannot be written leaves nothing kept that a rule drops.
         let mut packed = Ok(());
-        if let (Some(piped), Some(Body::Args(args))) = (&mut self.piped, frame.body) {
+        if let Some(piped) = &mut self.piped {
             if no_output {
                 // Held at an exec in place: the kernel ended the command it was, with a kernel
                 // id of its own, whose kept output goes too, as the rule says of the command.
@@ -423,7 +500,19 @@ impl Runs {
                     packed = forget_packed(&start_dir, cid, start, time.unix_ns);
                 }
             } else {
-                piped.follow(h.cid, (h.tgid, key.0), dir, &args.stdio, held);
+                piped.follow(
+                    h.cid,
+                    (
+                        h.tgid,
+                        RunKey {
+                            uid: key.0,
+                            id: run_id,
+                        },
+                    ),
+                    dir,
+                    &args.stdio,
+                    held,
+                );
             }
         }
         // Beside the frame it starts at. An exec in place is one command with a kernel id for
@@ -529,10 +618,13 @@ impl Runs {
             format!("{launcher}\n{on}\n{exe}\n{} {}\n", self.boot_id, key.2),
         )?;
         self.owed.pop();
-        self.listed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((key.0, run.id));
+        self.commands.shared().open.insert(
+            RunKey {
+                uid: key.0,
+                id: run.id,
+            },
+            0,
+        );
         self.open.insert(key, run);
         Ok(())
     }
@@ -670,10 +762,10 @@ impl Runs {
     }
 
     fn finish_run(&mut self, key: Key, mut run: Run) -> io::Result<()> {
-        self.listed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(key.0, run.id));
+        self.commands.shared().open.remove(&RunKey {
+            uid: key.0,
+            id: run.id,
+        });
         self.commands.forget_run(run.id);
         let dir = self.dir(key.0, run.id);
         // A run deleted while open has its tombstone and nothing else; one removed by hand
@@ -1276,7 +1368,7 @@ mod tests {
         let h = piped_command(std::process::id(), 89, 0);
         runs.args(time(89), &h, b"sh\0", false, None).unwrap();
         runs.piped.as_mut().unwrap().data(90, 89, 0, 0, b"abcdefgh");
-        runs.pause(Some((11, 7))).unwrap();
+        runs.pause(Some((11, 7)), &Default::default()).unwrap();
         runs.sync().unwrap();
         run_dirs(root, 1000).pop().unwrap()
     }
@@ -1286,10 +1378,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut runs = Runs::new(root.path(), "boot".into());
         fs::write(root.path().join("command-handoff-v1"), b"previous").unwrap();
-        assert!(runs.pause(None).is_err());
-        assert!(runs.pause(Some((11, 7))).is_err());
+        assert!(runs.pause(None, &Default::default()).is_err());
+        assert!(runs.pause(Some((11, 7)), &Default::default()).is_err());
         runs.piped = Some(crate::piped::Piped::new(8));
-        assert!(runs.pause(Some((11, 7))).is_err());
+        assert!(runs.pause(Some((11, 7)), &Default::default()).is_err());
     }
 
     #[test]
@@ -1304,7 +1396,9 @@ mod tests {
         runs.args(time(89), &h, b"sh\0", false, None).unwrap();
         runs.piped.as_mut().unwrap().data(90, 89, 0, 0, b"abcdefgh");
         assert_eq!(
-            runs.pause(Some((11, 7))).unwrap_err().kind(),
+            runs.pause(Some((11, 7)), &Default::default())
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::AlreadyExists
         );
         runs.sync().unwrap();
@@ -1313,6 +1407,49 @@ mod tests {
         let kept = piped::read(&piped::path(&dir, 89, 0)).unwrap();
         assert_eq!(kept.text(|_| panic!("unexpected gap")), b"abcdefgh");
         assert_eq!(kept.end.unwrap().kind, Kind::Cut);
+    }
+
+    #[test]
+    fn handoff_lists_only_fields_that_were_visible_before_the_pause() {
+        let pid = std::process::id();
+        let start = crate::live::start_ticks(pid).unwrap();
+        let census = |name: &str| {
+            let mut live = crate::live::Live::default();
+            let line =
+                format!("{pid} ({name}) S 1 7 7 34817 -1 0 0 0 0 0 0 0 0 0 0 0 0 88 {start} 111");
+            live.learn(pid, &line);
+            live
+        };
+        for (hidden, current, expected) in [
+            (false, "old", Image::Census(start)),
+            (false, "other", Image::Unknown),
+            (true, "old", Image::Unknown),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let new = || {
+                let mut runs = Runs::new(root.path(), "boot".into());
+                runs.piped = Some(crate::piped::Piped::new(8));
+                runs
+            };
+            let mut runs = new();
+            let h = piped_command(pid, 89, if hidden { RULE_NOT_SEARCHABLE } else { 0 });
+            runs.args(time(89), &h, b"command\0", false, None).unwrap();
+            if !hidden {
+                runs.commands.shared().members.get_mut(&pid).unwrap().image = Image::Census(start);
+            }
+            let live = std::sync::Arc::new(std::sync::Mutex::new(census("old")));
+            runs.pause(Some((11, 7)), &live).unwrap();
+            runs.sync().unwrap();
+            drop(runs);
+
+            let mut runs = new();
+            assert_eq!(
+                runs.recover(Some((11, 7)), &census(current)).unwrap(),
+                (1, 1)
+            );
+            assert_eq!(runs.commands.shared().members[&pid].image, expected);
+            assert_eq!(runs.first_command(pid), Some(89));
+        }
     }
 
     #[test]
@@ -1327,7 +1464,10 @@ mod tests {
         for repeat in [true, false] {
             let mut runs = Runs::new(root.path(), "boot".into());
             runs.piped = Some(crate::piped::Piped::new(8));
-            assert_eq!(runs.recover(Some((11, 7))).unwrap(), (1, 1));
+            assert_eq!(
+                runs.recover(Some((11, 7)), &Default::default()).unwrap(),
+                (1, 1)
+            );
             assert!(!root.path().join("command-handoff-v1").exists());
             assert_eq!(
                 fs::read(&file).unwrap(),
@@ -1344,7 +1484,7 @@ mod tests {
                 1
             );
             if repeat {
-                runs.pause(Some((11, 7))).unwrap();
+                runs.pause(Some((11, 7)), &Default::default()).unwrap();
                 runs.sync().unwrap();
                 continue;
             }
@@ -1382,7 +1522,10 @@ mod tests {
             let dir = paused_command(root.path());
             let mut runs = Runs::new(root.path(), boot.into());
             runs.piped = Some(crate::piped::Piped::new(limit));
-            assert_eq!(runs.recover(generation).unwrap(), (0, 1));
+            assert_eq!(
+                runs.recover(generation, &Default::default()).unwrap(),
+                (0, 1)
+            );
             let p = piped::read(&piped::path(&dir, 89, 0)).unwrap();
             assert_eq!(p.text(|_| panic!("unexpected gap")), b"abcdefgh");
             assert_eq!(p.end.unwrap().kind, Kind::Cut);
@@ -1407,7 +1550,11 @@ mod tests {
             let before = fs::read(&file).ok();
             let mut runs = Runs::new(root.path(), "boot".into());
             runs.piped = Some(crate::piped::Piped::new(8));
-            assert_eq!(runs.recover(Some((11, 7))).unwrap().0, 0, "{reason}");
+            assert_eq!(
+                runs.recover(Some((11, 7)), &Default::default()).unwrap().0,
+                0,
+                "{reason}"
+            );
             runs.piped.as_mut().unwrap().data(91, 89, 0, 8, b"ij");
             assert_eq!(fs::read(&file).ok(), before, "{reason}");
         }
@@ -1419,7 +1566,10 @@ mod tests {
         let dir = paused_command(root.path());
         let mut runs = Runs::new(root.path(), "boot".into());
         runs.piped = Some(crate::piped::Piped::new(8));
-        assert_eq!(runs.recover(Some((11, 7))).unwrap(), (1, 1));
+        assert_eq!(
+            runs.recover(Some((11, 7)), &Default::default()).unwrap(),
+            (1, 1)
+        );
         let first = runs.commands.starts[&std::process::id()].1;
         let h = piped_command(std::process::id(), 90, RULE_NO_OUTPUT | RULE_NOT_SEARCHABLE);
         runs.args(time(90), &h, b"held\0", false, None).unwrap();
@@ -1700,6 +1850,82 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_can_hide_a_running_command_without_losing_its_exit_route() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runs = Runs::open(root.path(), "boot".into()).unwrap();
+        let mut command = piped_command(10, 100, RULE_NO_OUTPUT);
+        command.ts_ns = 100;
+        runs.args(
+            time(1),
+            &command,
+            b"ordinary\0--token\0private-value\0",
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(runs.commands.shared().members[&10].image, Image::Exec(100));
+        assert_eq!(
+            runs.commands.shared().members[&10].preview.as_deref(),
+            Some("ordinary --token '(hidden)'")
+        );
+        command.ts_ns = 101;
+        command.rules = RULE_NOT_SEARCHABLE;
+        runs.args(time(2), &command, b"held\0", false, None)
+            .unwrap();
+        assert_eq!(runs.commands.shared().members[&10].image, Image::Unknown);
+        assert!(runs.commands.shared().members[&10].preview.is_none());
+        assert_eq!(runs.exit(time(3), &process(10), 0).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_preview_never_splits_a_code_point_or_exceeds_its_budget() {
+        assert_eq!(
+            preview(&["echo".into(), "a b".into(), "".into()]).as_deref(),
+            Some("echo 'a b' ''")
+        );
+        let prefix = "x".repeat(PREVIEW_BYTES - 3);
+        let args = [prefix.clone(), "東京".into(), "more".into()];
+        assert_eq!(&*preview(&args).unwrap(), format!("{prefix}…"));
+        let wide = preview(&["東京".repeat(150)]).unwrap();
+        assert!(wide.ends_with('…') && wide.len() <= PREVIEW_BYTES);
+        assert_eq!(preview(&[]), None);
+    }
+
+    #[test]
+    fn activity_survives_exit_only_until_its_run_finishes() {
+        use crate::piped::Output;
+        let root = tempfile::tempdir().unwrap();
+        let mut runs = Runs::open(root.path(), "boot".into()).unwrap();
+        let mut h = header(10, 5, 77);
+        runs.args(time(1), &h, b"sh\0", false, None).unwrap();
+        let run = runs.commands.shared().members[&10].run;
+        let write = |at| {
+            HashMap::from([(
+                1,
+                Output {
+                    run,
+                    tgid: Some(10),
+                    at,
+                },
+            )])
+        };
+        runs.wrote(write(9));
+        runs.wrote(write(7));
+        h.ts_ns = 20;
+        runs.args(time(2), &h, b"cat\0", false, None).unwrap();
+        assert_eq!(runs.commands.shared().members[&10].last, 9);
+        assert_eq!(runs.commands.shared().members[&10].image, Image::Exec(20));
+        runs.exit(time(3), &process(10), 0).unwrap();
+        runs.wrote(write(11));
+        assert!(runs.commands.shared().members.is_empty());
+        assert_eq!(runs.commands.shared().open[&run], 11);
+
+        runs.gone(5).unwrap();
+        runs.wrote(write(12));
+        assert!(runs.commands.shared().open.is_empty());
+    }
+
+    #[test]
     fn reassigning_a_pid_releases_only_its_old_run() {
         let root = tempfile::tempdir().unwrap();
         let mut runs = Runs::open(root.path(), "boot".into()).unwrap();
@@ -1707,15 +1933,27 @@ mod tests {
         runs.args(time(1), &h, b"sh\0", false, None).unwrap();
         runs.args(time(2), &h, b"cat\0", false, None).unwrap();
         let original = runs.open[&(1000, 5, 77)].dir.clone();
+        let old = runs.commands.shared().members[&10].run;
         runs.gone(5).unwrap();
 
         // A reused PID recorded under a different owner takes a new route.
         // Neither the exec nor the reassignment can pin the old run open.
         h.uid = 1001;
         runs.args(time(3), &h, b"new\0", false, None).unwrap();
+        runs.wrote(HashMap::from([(
+            1,
+            crate::piped::Output {
+                run: old,
+                tgid: Some(10),
+                at: 9,
+            },
+        )]));
+        assert_eq!(runs.commands.shared().open[&old], 9);
+        assert_eq!(runs.commands.shared().members[&10].last, 0);
         runs.sync().unwrap();
+        assert!(!runs.commands.shared().open.contains_key(&old));
         assert!(original.join(CLOSED).is_file());
-        assert_eq!(runs.commands.shared()[&10].0, 1001);
+        assert_eq!(runs.commands.shared().members[&10].run.uid, 1001);
         assert_eq!(runs.exit(time(4), &process(10), 0).unwrap(), 1);
         assert!(runs.commands.live.is_empty());
     }
@@ -2149,13 +2387,19 @@ mod tests {
     fn members_follow_the_runs_their_commands_are_recorded_in() {
         let root = tempfile::tempdir().expect("tempdir");
         let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
-        let shared = runs.members();
+        let shared = runs.activity();
         let run_of = |tgid| {
-            let (uid, id) = shared.lock().expect("members")[&tgid];
+            let RunKey { uid, id } = shared.lock().expect("members").members[&tgid].run;
             root.path().join(format!("runs/{uid}/{id}"))
         };
         let members = || {
-            let mut tgids: Vec<u32> = shared.lock().expect("members").keys().copied().collect();
+            let mut tgids: Vec<u32> = shared
+                .lock()
+                .expect("members")
+                .members
+                .keys()
+                .copied()
+                .collect();
             tgids.sort_unstable();
             tgids
         };
@@ -2170,13 +2414,13 @@ mod tests {
             .expect("args")
         };
         // The runs listed as open are exactly those on disk with no seal.
-        let listed = runs.opened();
         let listed_matches_disk = || {
-            let mut listed: Vec<_> = listed
+            let mut listed: Vec<_> = shared
                 .lock()
                 .expect("open runs")
-                .iter()
-                .map(|(uid, id)| root.path().join(format!("runs/{uid}/{id}")))
+                .open
+                .keys()
+                .map(|RunKey { uid, id }| root.path().join(format!("runs/{uid}/{id}")))
                 .collect();
             listed.sort();
             let mut unsealed: Vec<_> = directories(&root.path().join("runs"))

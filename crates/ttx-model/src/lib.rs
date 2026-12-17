@@ -839,7 +839,7 @@ impl Deriver {
 
 /// An argv as a shell would need it typed: words with anything special
 /// single-quoted.
-fn shell_words(argv: &[String]) -> String {
+pub fn shell_words(argv: &[String]) -> String {
     let cap: usize = argv.iter().map(|a| a.len() + 3).sum();
     let mut out = String::with_capacity(cap);
     for (i, a) in argv.iter().enumerate() {

@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::retention_policy::FOLLOW_LIMIT;
+use crate::server::run_activity::RunKey;
 use ttx_frame::v1;
 use ttx_log::piped::{self, Kind, Record};
 use ttx_log::tombstone;
@@ -52,10 +53,18 @@ pub(crate) struct Piped {
     pub(crate) failed: u64,
 }
 
+/// Output remains part of its run after the process exits or execs again.
+#[derive(Clone, Copy)]
+pub(crate) struct Output {
+    pub run: RunKey,
+    pub tgid: Option<u32>,
+    pub at: u64,
+}
+
 struct Cmd {
     dir: PathBuf,
-    /// The login user whose run it is: a file is read back only if it is theirs.
-    uid: u32,
+    /// A file is read back only if it belongs to the run owner.
+    run: RunKey,
     tgid: u32,
     slots: [Option<Dest>; 2],
     since: Instant,
@@ -228,7 +237,7 @@ impl Piped {
     pub(crate) fn follow(
         &mut self,
         cid: u64,
-        (tgid, uid): (u32, u32),
+        (tgid, run): (u32, RunKey),
         dir: PathBuf,
         stdio: &[v1::Stdio],
         mut held: [Option<File>; 2],
@@ -264,7 +273,7 @@ impl Piped {
                 cid,
                 Cmd {
                     dir,
-                    uid,
+                    run,
                     tgid,
                     slots,
                     since: Instant::now(),
@@ -310,11 +319,18 @@ impl Piped {
     }
 
     /// A chunk the kernel sent: kept in the head as it comes, or held for the tail.
-    pub(crate) fn data(&mut self, ts_unix_ns: u64, cid: u64, slot: u8, offset: u64, bytes: &[u8]) {
+    pub(crate) fn data(
+        &mut self,
+        ts_unix_ns: u64,
+        cid: u64,
+        slot: u8,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Option<Output> {
         let half = self.max / 2;
         let Some(cmd) = self.cmds.get_mut(&cid) else {
             self.strays += 1;
-            return;
+            return None;
         };
         let Some(dest) = cmd
             .slots
@@ -322,7 +338,12 @@ impl Piped {
             .and_then(Option::as_mut)
         else {
             self.strays += 1;
-            return;
+            return None;
+        };
+        let output = Output {
+            run: cmd.run,
+            tgid: cmd.exited.is_none().then_some(cmd.tgid),
+            at: ts_unix_ns,
         };
         let len = bytes.len() as u64;
         // Two writers given one place in the stream: the second goes after what is known, so
@@ -354,27 +375,23 @@ impl Piped {
                 self.tail_held -= dest.charge();
                 cmd.slots[usize::from(slot)] = None;
                 self.forget_if_done(cid);
-                return;
+                return None;
             }
             at += n as u64;
             rest = &rest[n..];
         }
         if rest.is_empty() {
-            return;
+            return Some(output);
         }
         self.tail_held -= dest.charge();
         dest.keep_tail(ts_unix_ns, offset, at, rest, half);
         dest.fit(TAIL_HELD - self.tail_held);
         self.tail_held += dest.charge();
+        Some(output)
     }
 
     pub(crate) fn active_dirs(&self) -> impl Iterator<Item = &std::path::Path> {
         self.cmds.values().map(|cmd| cmd.dir.as_path())
-    }
-
-    /// The run directory command `cid`'s output goes to, and the command, while it is followed.
-    pub(crate) fn run_of(&self, cid: u64) -> Option<(&std::path::Path, u32)> {
-        self.cmds.get(&cid).map(|cmd| (cmd.dir.as_path(), cmd.tgid))
     }
 
     /// The kernel's end of a destination: its command ended, having written `seen` bytes there.
@@ -386,7 +403,7 @@ impl Piped {
         let Some(dest) = cmd.slots.get_mut(usize::from(slot)).and_then(Option::take) else {
             return;
         };
-        let (dir, uid) = (cmd.dir.clone(), cmd.uid);
+        let (dir, uid) = (cmd.dir.clone(), cmd.run.uid);
         self.finish(
             ts_unix_ns,
             (&dir, uid),
@@ -478,7 +495,7 @@ impl Piped {
                 } else {
                     self.finish(
                         now_unix_ns,
-                        (&cmd.dir, cmd.uid),
+                        (&cmd.dir, cmd.run.uid),
                         cid,
                         slot,
                         dest,
@@ -818,7 +835,7 @@ impl Piped {
         &mut self,
         pending: Pending,
         dir: &std::path::Path,
-        uid: u32,
+        run: RunKey,
         tgid: u32,
         pack: Option<&ttx_log::packs::Pack>,
         resume: bool,
@@ -854,7 +871,7 @@ impl Piped {
             cid,
             Cmd {
                 dir: dir.to_owned(),
-                uid,
+                run,
                 tgid,
                 slots,
                 since: Instant::now() - age.min(FOLLOW_LIMIT),
@@ -1022,9 +1039,12 @@ mod tests {
     use super::*;
     use ttx_log::piped::Found;
 
-    fn own() -> u32 {
-        // SAFETY: getuid cannot fail.
-        unsafe { libc::getuid() }
+    fn own() -> RunKey {
+        RunKey {
+            // SAFETY: getuid cannot fail.
+            uid: unsafe { libc::getuid() },
+            id: ttx_id::Id::from_u128(1),
+        }
     }
 
     fn stdio(fd: u32, kind: v1::stdio::Kind) -> v1::Stdio {
@@ -1398,7 +1418,13 @@ mod tests {
             .expect("hold");
         piped.follow(
             7,
-            (70, own() + 1),
+            (
+                70,
+                RunKey {
+                    uid: own().uid + 1,
+                    ..own()
+                },
+            ),
             run.path().into(),
             std::slice::from_ref(&file),
             [Some(held), None],
@@ -1578,8 +1604,14 @@ mod tests {
             piped.data(1, cid, 0, 0, b"hi");
         }
 
+        // Output for the old image cannot mark its replacement as writing.
+        let late = piped.data(2, 1, 0, 2, b"!").unwrap();
+        assert_eq!(late.run, own());
+        assert_eq!(late.tgid, None);
+        assert_eq!(piped.data(2, 3, 0, 2, b"!").unwrap().tgid, Some(tgid));
+
         // One end comes late, one is lost. The third program is still running.
-        piped.end(2, 1, 0, 2);
+        piped.end(2, 1, 0, 3);
         let wait = |piped: &mut Piped| {
             for cmd in piped.cmds.values_mut() {
                 if let Some(at) = &mut cmd.exited {
@@ -1589,7 +1621,7 @@ mod tests {
             piped.sync(3);
         };
         wait(&mut piped);
-        assert!(piped.run_of(3).is_some());
+        assert!(piped.cmds.contains_key(&3));
         piped.exited(tgid);
         wait(&mut piped);
         assert!(piped.active_dirs().next().is_none());
@@ -1610,7 +1642,7 @@ mod tests {
         for slot in 0..2 {
             fs::create_dir(piped::path(run.path(), 1, slot)).expect("block write");
             piped.data(1, 1, slot, 0, b"hi");
-            assert_eq!(piped.run_of(1).is_some(), slot == 0);
+            assert_eq!(piped.cmds.contains_key(&1), slot == 0);
         }
         assert_eq!(piped.failed, 2);
     }

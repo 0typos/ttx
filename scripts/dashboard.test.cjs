@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { chromium } = require("playwright-core");
 
-function fixture({ manage = false, empty = false, multiple = false, sizes = null, notices = [], signins = null, activity = [] }) {
+function fixture({ manage = false, empty = false, multiple = false, sizes = null, notices = [], signins = null, activity = [], paused = false }) {
   sessionStorage.setItem("ttx-access", "fixture");
   const now = Date.now();
   const recording = "0195a83d-678b-7043-87ac-000000254102";
@@ -26,6 +26,7 @@ function fixture({ manage = false, empty = false, multiple = false, sizes = null
   }
   const report = { history: true, sessions: [], commands, running: [], notices,
     storage: { data_dir: "/fixture", level: "pipes", raw_bytes: "12345", text_bytes: "456", raw_cap_bytes: "102400", text_cap_bytes: "409600" } };
+  if (paused) report.sessions.push({ recording, tty: 3, paused: true, procs: [], processes: 0 });
   window.WebSocket = class extends EventTarget {
     constructor() { super(); setTimeout(() => this.dispatchEvent(new Event("open")), 20); }
     send() { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ report, manage }) })); }
@@ -48,7 +49,7 @@ function fixture({ manage = false, empty = false, multiple = false, sizes = null
       if (window.sample) return new Response(window.sample.text, { status: window.sample.status });
       return new Response(JSON.stringify({ version: 2, width: 80, height: 24, ttx_start_ms: now - 7000 }) + '\n[1,"o","é 東京 👩‍💻"]\n');
     }
-    const result = { status: report, recordings: { recordings: [row], limit: 100 }, history: { commands },
+    const result = { status: report, terminals: { recording, tty: 3 }, recordings: { recordings: [row], limit: 100 }, history: { commands },
       commands: commands.find(c => c.id === url.split("/")[3]) ?? item, groups: { groups: [] }, access: { keys: [], tokens: [], rules: [], signins }, activity: { events: activity }, search: { hits: [] } };
     return Response.json(result[endpoint] ?? {});
   };
@@ -357,6 +358,19 @@ test("a short recording leaves at least half the phone screen for command output
   await session.getByText("About this session").click();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   assert.ok(await output.evaluate(el => el.clientHeight > 0 && el.closest(".tape-scroll").clientHeight > 0));
+  assert.deepEqual(errors, []);
+});
+
+test("a paused session never falls back to its saved shell in either process view", async t => {
+  const { page, errors } = await dashboard(t, { paused: true });
+  await page.goto("http://127.0.0.1/");
+  await page.locator("#sessions .session-row").filter({ hasText: "Paused" }).first().evaluate(row => row.click());
+  await page.locator("#session-state").filter({ hasText: "paused" }).waitFor({ state: "attached" });
+  await page.locator("#about-label").filter({ hasText: "Build log" }).waitFor({ state: "attached" });
+  for (const id of ["about-process", "about-tree", "session-facts"]) {
+    assert.doesNotMatch(await page.locator("#" + id).textContent(), /bash/);
+  }
+  assert.match(await page.locator("#about-process").textContent(), /paused/i);
   assert.deepEqual(errors, []);
 });
 

@@ -1399,7 +1399,11 @@ message ListTerminalsReply {
   repeated Terminal terminals = 1;
 }
 
-message ListRunsRequest {}
+message ListRunsRequest {
+  // Root only. Request a bounded preview of each listed command's
+  // recorded arguments with the same filtering as the command log.
+  bool include_previews = 1;
+}
 
 message ListRunsReply {
   repeated Run runs = 1;
@@ -1422,6 +1426,9 @@ message Run {
   // When any of its commands last wrote output, exited ones too; zero for none
   // since the daemon started.
   uint64 last_output_unix_ns = 7;
+  // Available for up to the first 32 commands, subject to a global limit.
+  // Missing when unavailable, including after a restart.
+  map<uint32, string> preview_by_pid = 8;
 }
 
 message Process {

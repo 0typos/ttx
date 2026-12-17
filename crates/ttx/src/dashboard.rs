@@ -1595,7 +1595,9 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
                 resolve_managed: include_history,
                 ..Default::default()
             }),
-            runs_client.list_runs(ListRunsRequest {}),
+            runs_client.list_runs(ListRunsRequest {
+                include_previews: true
+            }),
             async {
                 if include_history {
                     let _turn = history::turn().await;
@@ -1617,40 +1619,11 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
         let terminals = sessions?.into_inner().terminals;
         // The runs still going: a run's launcher, and those of its commands that have not ended.
         // A daemon that cannot list them leaves the page saying of none that it is running.
-        let runs = running.map(|reply| reply.into_inner().runs).unwrap_or_default();
-        // Command lines are read from `/proc`, off the one thread everything else is served on:
-        // a read of a process that is stuck waits for it.
-        let (sessions, running) = tokio::task::spawn_blocking(move || {
-            let sessions: Vec<_> = terminals
-                .iter()
-                .map(|t| {
-                    json!({
-                        "tty": t.index, "foreground": crate::client::foreground(t).map(|p| &p.comm),
-                        "recording": id_string(&t.id), "managed": t.managed_recording,
-                        "session": t.session_leader.as_ref().map(|p| &p.comm),
-                        "owner": t.owner_uid, "processes": t.processes.len(), "paused": t.untracked,
-                        "label": t.label, "procs": terminal_processes(t),
-                    })
-                })
-                .collect();
-            let running: Vec<_> = runs
-                .iter()
-                .map(|run| {
-                    json!({
-                        "recording": run.recording,
-                        "launcher": run.launcher.as_ref().map(|launcher| &launcher.comm),
-                        "commands": run.commands.iter().map(|command| &command.comm).collect::<Vec<_>>(),
-                        "last_output_ms": run.last_output_unix_ns / 1_000_000,
-                        // The launcher and the commands still going; enough of them to read, not all 256.
-                        "procs": run.launcher.iter().map(|p| process_json("launcher", p.pid, Some(p.ppid), Some(&p.comm)))
-                            .chain(run.commands.iter().take(32).map(|p| process_json("command", p.pid, Some(p.ppid), Some(&p.comm))))
-                            .collect::<Vec<_>>(),
-                    })
-                })
-                .collect();
-            (sessions, running)
-        })
-        .await?;
+        let runs = running
+            .map(|reply| reply.into_inner().runs)
+            .unwrap_or_default();
+        let sessions: Vec<_> = terminals.iter().map(terminal_json).collect();
+        let running: Vec<_> = runs.iter().map(run_json).collect();
         let mut report = json!({ "storage": storage, "sessions": sessions, "running": running });
         if let Some(history) = history {
             let (commands, history_error) = match history {
@@ -1741,43 +1714,63 @@ async fn terminal(Path(id): Path<String>) -> Reply {
         let key = terminal.managed_recording.as_deref().unwrap_or(&id);
         Ok(json!({
             "tty": terminal.index, "recording": key,
-            "foreground": crate::client::foreground(&terminal).map(|p| &p.comm),
+            "foreground": visible_foreground(&terminal),
         }))
     })
     .await
 }
 
-/// The start of one of a process's files in `/proc`: a command line is as long as its owner
-/// made it, and only its start is shown.
-fn proc_text(pid: u32, file: &str) -> Option<String> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    let file = std::fs::File::open(format!("/proc/{pid}/{file}")).ok()?;
-    file.take(1600).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+// Process IDs can be reused or exec into a private program between the
+// daemon snapshot and the page refresh. Use only the snapshot's evidence.
+fn process_json(role: &str, p: &ttx_api::v1::Process, preview: Option<&String>) -> Value {
+    json!({
+        "role": role, "pid": p.pid, "ppid": (p.ppid != 0).then_some(p.ppid),
+        "name": (!p.comm.is_empty()).then_some(&p.comm),
+        "command": preview.map(|line| crate::client::clean(line))
+    })
 }
 
-/// A process as a session's page lists it. Its command line is read from `/proc` while it
-/// lives: the daemon passes a pid and a name only.
-fn process_json(role: &str, pid: u32, ppid: Option<u32>, comm: Option<&str>) -> Value {
-    let command = proc_text(pid, "cmdline")
-        .map(|line| {
-            let words: Vec<_> = line.split('\0').filter(|word| !word.is_empty()).collect();
-            crate::client::clean(&words.join(" "))
-                .chars()
-                .take(400)
-                .collect::<String>()
-        })
-        .filter(|line| !line.is_empty());
-    let name = comm
-        .map(str::to_owned)
-        .or_else(|| proc_text(pid, "comm").map(|name| crate::client::clean(name.trim_end())));
-    json!({ "role": role, "pid": pid, "ppid": ppid, "name": name, "command": command })
+fn run_json(run: &ttx_api::v1::Run) -> Value {
+    let procs = run
+        .launcher
+        .iter()
+        .map(|p| process_json("launcher", p, None))
+        .chain(
+            run.commands
+                .iter()
+                .take(32)
+                .map(|p| process_json("command", p, run.preview_by_pid.get(&p.pid))),
+        )
+        .collect::<Vec<_>>();
+    json!({
+        "recording": run.recording,
+        "launcher": run.launcher.as_ref().map(|p| &p.comm),
+        "commands": run.commands.iter().map(|p| &p.comm).collect::<Vec<_>>(),
+        "last_output_ms": run.last_output_unix_ns / 1_000_000,
+        "procs": procs,
+    })
 }
 
-/// A live terminal's processes for its page: what started its session, the session's leader,
-/// and what is in front where that is another process. None for a terminal whose capture is
-/// paused: what runs there is not shown.
+fn visible_foreground(t: &ttx_api::v1::Terminal) -> Option<&str> {
+    if t.untracked || t.id.is_empty() {
+        return None;
+    }
+    crate::client::foreground(t).map(|p| p.comm.as_str())
+}
+
+fn terminal_json(t: &ttx_api::v1::Terminal) -> Value {
+    let visible = !t.untracked && !t.id.is_empty();
+    json!({
+        "tty": t.index, "foreground": visible_foreground(t),
+        "recording": id_string(&t.id), "managed": t.managed_recording,
+        "session": t.session_leader.as_ref().filter(|_| visible).map(|p| &p.comm),
+        "owner": t.owner_uid, "processes": if visible { t.processes.len() } else { 0 },
+        "paused": t.untracked, "label": t.label, "procs": terminal_processes(t),
+    })
+}
+
+/// Only the daemon can connect a live process to this terminal. A parent
+/// outside the listing is known by the leader's recorded parent PID alone.
 fn terminal_processes(t: &ttx_api::v1::Terminal) -> Vec<Value> {
     let Some(leader) = t
         .session_leader
@@ -1786,30 +1779,19 @@ fn terminal_processes(t: &ttx_api::v1::Terminal) -> Vec<Value> {
     else {
         return Vec::new();
     };
-    let front = crate::client::foreground(t).filter(|p| p.pid != leader.pid);
-    // The leader's parent as the kernel has it now: the daemon's is from when it was started,
-    // and a pid is used again.
-    let parent = proc_text(leader.pid, "stat")
-        .and_then(|stat| {
-            stat.rsplit_once(')')?
-                .1
-                .split_whitespace()
-                .nth(1)?
-                .parse::<u32>()
-                .ok()
-        })
-        .filter(|pid| *pid > 0);
-    parent
-        .map(|pid| process_json("parent", pid, None, None))
-        .into_iter()
-        .chain([process_json(
-            "session",
-            leader.pid,
-            parent,
-            Some(&leader.comm),
-        )])
-        .chain(front.map(|p| process_json("foreground", p.pid, Some(p.ppid), Some(&p.comm))))
-        .collect()
+    let mut rows = Vec::with_capacity(3);
+    if leader.ppid != 0 && leader.ppid != leader.pid {
+        let parent = ttx_api::v1::Process {
+            pid: leader.ppid,
+            ..Default::default()
+        };
+        rows.push(process_json("parent", &parent, None));
+    }
+    rows.push(process_json("session", leader, None));
+    if let Some(front) = crate::client::foreground(t).filter(|p| p.pid != leader.pid) {
+        rows.push(process_json("foreground", front, None));
+    }
+    rows
 }
 
 /// Retrieve one invocation, with the daemon's indexed output preview.
@@ -2630,36 +2612,66 @@ mod tests {
     }
 
     #[test]
-    fn a_process_has_its_command_line_while_it_lives() {
-        let own = process_json("session", std::process::id(), None, None);
-        assert!(own["command"].as_str().is_some_and(|line| !line.is_empty()));
-        assert!(own["name"].is_string());
-        let gone = process_json("launcher", u32::MAX, Some(1), Some("claude"));
-        assert!(gone["command"].is_null());
-        assert_eq!(gone["name"], "claude");
+    fn live_process_details_use_only_filtered_evidence_from_the_daemon() {
+        let pid = std::process::id();
+        let mut run = ttx_api::v1::Run {
+            launcher: Some(ttx_api::v1::Process {
+                pid: 1,
+                comm: "launcher".into(),
+                ..Default::default()
+            }),
+            commands: vec![ttx_api::v1::Process {
+                pid,
+                comm: "cmd".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let old = run_json(&run);
+        assert!(
+            old["procs"][1]["command"].is_null(),
+            "never read the current PID"
+        );
+        run.preview_by_pid
+            .insert(pid, "tool --key (hidden)\nx".into());
+        let json = run_json(&run);
+        assert!(json["procs"][0]["command"].is_null());
+        assert_eq!(json["procs"][1]["command"], "tool --key (hidden)?x");
+        assert_eq!(json["procs"][1]["name"], "cmd");
     }
 
     #[test]
-    fn a_paused_terminal_lists_no_processes() {
+    fn a_paused_or_unbound_terminal_lists_no_processes() {
         let leader = ttx_api::v1::Process {
-            pid: std::process::id(),
+            pid: 2,
+            ppid: 1,
+            pgid: 2,
             comm: "fish".into(),
             ..Default::default()
         };
         let mut terminal = ttx_api::v1::Terminal {
             id: vec![1; 16],
-            session_leader: Some(leader),
+            session_leader: Some(leader.clone()),
+            foreground_pgrp: 2,
+            processes: vec![leader],
             ..Default::default()
         };
-        let listed = terminal_processes(&terminal);
-        assert!(
-            listed
-                .iter()
-                .any(|p| p["role"] == "session" && p["command"].is_string())
-        );
-        assert_eq!(listed[0]["role"], "parent");
-        terminal.untracked = true;
-        assert!(terminal_processes(&terminal).is_empty());
+        let listed = terminal_json(&terminal);
+        assert_eq!(listed["procs"][0]["role"], "parent");
+        assert!(listed["procs"][0]["name"].is_null());
+        assert_eq!(listed["procs"][1]["name"], "fish");
+        assert_eq!(listed["foreground"], "fish");
+        for paused in [true, false] {
+            terminal.untracked = paused;
+            if !paused {
+                terminal.id.clear();
+            }
+            let hidden = terminal_json(&terminal);
+            assert_eq!(hidden["procs"], json!([]));
+            assert_eq!(hidden["processes"], 0);
+            assert!(hidden["foreground"].is_null());
+            assert!(hidden["session"].is_null());
+        }
     }
 
     use axum::body::Body;

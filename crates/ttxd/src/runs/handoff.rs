@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use super::{
     CLOSED, HashMap, Id, Instant, Key, Path, Run, Runs, close, directories, fs, io, tombstone,
 };
+use crate::live::{Image, Live};
 use crate::piped::Pending;
+use crate::server::SharedLive;
+use crate::server::run_activity::RunKey;
 
 const HANDOFF: &str = "command-handoff-v1";
 // At most 4096 commands with two recent-offset windows of 256 entries
@@ -38,9 +41,26 @@ struct SavedRun {
 struct Member {
     tgid: u32,
     start_ticks: Option<u64>,
+    // A handoff without this evidence still routes output and exits.
+    #[serde(default)]
+    display: Option<[u8; 32]>,
     // The first exec in the chain, for stricter rules on a later exec.
     first: (u64, u128, u64),
     output: Pending,
+}
+
+// Exec can change the image without changing the PID or start time. Only
+// show census fields that were already visible before a clean restart.
+fn display_digest(live: &Live, pid: u32, image: Image) -> Option<[u8; 32]> {
+    if !live.matches_image(pid, image) {
+        return None;
+    }
+    let p = live.process(pid)?;
+    let mut hash = blake3::Hasher::new();
+    for field in [p.pid, p.ppid, p.pgid, p.sid] {
+        hash.update(&field.to_le_bytes());
+    }
+    Some(*hash.update(p.comm.as_bytes()).finalize().as_bytes())
 }
 
 impl Handoff {
@@ -99,10 +119,14 @@ impl Runs {
 
     /// A clean-stop marker must never authorize a checkpoint from an older
     /// stop, even when this generation has no live commands to hand over.
-    pub(crate) fn pause(&mut self, generation: Option<(u32, u64)>) -> io::Result<()> {
+    pub(crate) fn pause(
+        &mut self,
+        generation: Option<(u32, u64)>,
+        live: &SharedLive,
+    ) -> io::Result<()> {
         let path = self.root.with_file_name(HANDOFF);
         if let Some((map, dropped)) = generation
-            && self.save_handoff(&path, map, dropped)
+            && self.save_handoff(&path, map, dropped, live)
         {
             return Ok(());
         }
@@ -115,7 +139,13 @@ impl Runs {
 
     /// Save only the current command of each live process. Anything else
     /// (including exited commands awaiting a missing end) is cut as usual.
-    fn save_handoff(&mut self, path: &Path, map: u32, args_dropped: u64) -> bool {
+    fn save_handoff(
+        &mut self,
+        path: &Path,
+        map: u32,
+        args_dropped: u64,
+        live: &SharedLive,
+    ) -> bool {
         let Some(piped) = &mut self.piped else {
             return false;
         };
@@ -149,9 +179,14 @@ impl Runs {
                 commands: run.commands,
                 members: Vec::new(),
             });
+            let display = live.lock().ok().and_then(|live| {
+                let image = self.commands.shared().members.get(&tgid)?.image;
+                display_digest(&live, tgid, image)
+            });
             saved.members.push(Member {
                 tgid,
                 start_ticks: crate::live::start_ticks(tgid),
+                display,
                 first: (first, segment.as_u128(), offset),
                 output,
             });
@@ -170,7 +205,7 @@ impl Runs {
             eprintln!("ttxd: cannot save command handoff: {e}");
             for run in saved.runs {
                 let dir = self.dir(run.key.0, Id::from_u128(run.id));
-                self.restore_run(run, &dir, false);
+                self.restore_run(run, &dir, None);
             }
             return false;
         }
@@ -180,7 +215,11 @@ impl Runs {
     /// Decide which unclosed runs can drain before publishing any closure
     /// to retention, search or the server. Only visit real child directories.
     /// Returns command counts (resumed, offered), without any private names.
-    pub(crate) fn recover(&mut self, generation: Option<(u32, u64)>) -> io::Result<(usize, usize)> {
+    pub(crate) fn recover(
+        &mut self,
+        generation: Option<(u32, u64)>,
+        live: &Live,
+    ) -> io::Result<(usize, usize)> {
         let mut offered = 0;
         let mut pending = HashMap::new();
         let mut resume = false;
@@ -213,7 +252,7 @@ impl Runs {
                     continue;
                 }
                 if let Some(saved) = pending.remove(&dir) {
-                    let count = self.restore_run(saved, &dir, resume);
+                    let count = self.restore_run(saved, &dir, resume.then_some(live));
                     if count > 0 {
                         resumed += count;
                         continue;
@@ -225,7 +264,7 @@ impl Runs {
         Ok((resumed, offered))
     }
 
-    fn restore_run(&mut self, saved: SavedRun, dir: &Path, resume: bool) -> usize {
+    fn restore_run(&mut self, saved: SavedRun, dir: &Path, live: Option<&Live>) -> usize {
         let Some(piped) = &mut self.piped else {
             return 0;
         };
@@ -243,19 +282,36 @@ impl Runs {
             let tgid = member.tgid;
             // An exit may itself be waiting in the pinned rings. A different
             // process already occupying this pid cannot inherit the command.
-            let same = resume
+            let mut image = Image::Unknown;
+            let same = live.is_some()
                 && match fs::read_to_string(format!("/proc/{tgid}/stat")) {
-                    Ok(stat) => crate::live::start_ticks_in(&stat)
-                        .is_some_and(|start| Some(start) == member.start_ticks),
+                    Ok(stat) => crate::live::start_ticks_in(&stat).is_some_and(|start| {
+                        image = Image::Census(start);
+                        Some(start) == member.start_ticks
+                    }),
                     Err(error) => error.kind() == io::ErrorKind::NotFound,
                 };
-            if piped.restore(member.output, dir, key.0, tgid, pack.as_ref(), same) {
+            if piped.restore(
+                member.output,
+                dir,
+                RunKey { uid: key.0, id },
+                tgid,
+                pack.as_ref(),
+                same,
+            ) {
                 let (first, segment, offset) = member.first;
+                if member.display.is_none()
+                    || member.display != live.and_then(|live| display_digest(live, tgid, image))
+                {
+                    image = Image::Unknown;
+                }
                 self.commands.insert(
                     tgid,
                     key,
                     id,
+                    image,
                     (first, (Id::from_u128(segment), offset), dir.to_owned()),
+                    &[],
                 );
                 count += 1;
             }
@@ -273,10 +329,10 @@ impl Runs {
                 commands: saved.commands,
             };
             self.draining.insert(id, (key, run));
-            self.listed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert((key.0, id));
+            self.commands
+                .shared()
+                .open
+                .insert(RunKey { uid: key.0, id }, 0);
         }
         count
     }

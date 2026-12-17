@@ -1441,7 +1441,11 @@ impl Store {
     /// What a recorded command wrote, or the end of it, as the kernel sent it. Returns,
     /// for output of a command followed, when it was written, the run it went to, and the
     /// command whose output it is (the writer may be a process it started).
-    pub fn out(&mut self, h: &ttx_bpf_event::OutHeader, data: &[u8]) -> Option<(u64, &Path, u32)> {
+    pub fn out(
+        &mut self,
+        h: &ttx_bpf_event::OutHeader,
+        data: &[u8],
+    ) -> Option<crate::piped::Output> {
         let piped = self.runs.piped.as_mut()?;
         let at = self.clock.time(h.ts_ns).unix_ns;
         // A held program wrote, or may, as this command: its files are not read back.
@@ -1455,8 +1459,7 @@ impl Store {
             piped.end(at, h.cid, h.slot, h.offset);
             return None;
         }
-        piped.data(at, h.cid, h.slot, h.offset, data);
-        piped.run_of(h.cid).map(|(dir, command)| (at, dir, command))
+        piped.data(at, h.cid, h.slot, h.offset, data)
     }
 
     /// Processes the kernel holds to a terminal rule (`rule_tasks`: tgid and bits, from its
@@ -4716,7 +4719,13 @@ mod tests {
         let follow = |store: &mut Store, cid| {
             store.runs.piped.as_mut().unwrap().follow(
                 cid,
-                (50, uid),
+                (
+                    50,
+                    crate::server::run_activity::RunKey {
+                        uid,
+                        id: Id::from_u128(1),
+                    },
+                ),
                 run.path().into(),
                 &[v1::Stdio {
                     fd: 1,
@@ -4776,7 +4785,13 @@ mod tests {
         let uid = unsafe { libc::getuid() };
         piped.follow(
             5,
-            (50, uid),
+            (
+                50,
+                crate::server::run_activity::RunKey {
+                    uid,
+                    id: Id::from_u128(1),
+                },
+            ),
             run.path().into(),
             std::slice::from_ref(&pipe),
             [None, None],
