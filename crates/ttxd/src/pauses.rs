@@ -1,0 +1,786 @@
+//! Pause ownership lives for a terminal, a client process or a private shell.
+//! The kernel only knows whether to capture. A recovered client can prevent
+//! recording but can never authorize automatically resuming a display.
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::Context;
+
+use crate::{live, server::TrackRequest};
+
+#[derive(Default)]
+pub(super) struct Pauses {
+    holds: HashMap<u64, Hold>,
+    /// Each untracked target's relay partners, to bring back with it.
+    pub(super) groups: HashMap<u64, Vec<(u64, i32)>>,
+    pub(super) timed: Vec<TimedPause>,
+    /// Beside the lock for this pin set, in the boot's runtime directory.
+    path: Option<PathBuf>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClientHold {
+    tty: u64,
+    pid: u32,
+    start: u64,
+}
+
+impl Pauses {
+    pub(super) fn open(path: Option<PathBuf>, dark: &HashSet<u64>) -> anyhow::Result<Self> {
+        let mut pauses = Self {
+            path,
+            ..Self::default()
+        };
+        let Some(path) = &pauses.path else {
+            return Ok(pauses);
+        };
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(pauses),
+            Err(e) => return Err(e).context("read attached display holds"),
+        };
+        let saved: Vec<ClientHold> =
+            serde_json::from_slice(&bytes).context("decode attached display holds")?;
+        for ClientHold { tty, pid, start } in saved {
+            let hold = pauses.holds.entry(tty).or_default();
+            if !hold.holders.contains(&(pid, start)) {
+                hold.holders.push((pid, start));
+            }
+        }
+        pauses.reset(dark);
+        Ok(pauses)
+    }
+
+    /// A successful hold lets the proxy show sensitive bytes. Publish its
+    /// identity before acknowledging it. A rename on /run survives a daemon
+    /// crash, and the identities have no meaning across machine boots.
+    fn publish(&self) -> anyhow::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let rows: Vec<_> = self
+            .holds
+            .iter()
+            .flat_map(|(&tty, h)| {
+                h.holders
+                    .iter()
+                    .map(move |&(pid, start)| ClientHold { tty, pid, start })
+            })
+            .collect();
+        let next = path.with_extension("holds.next");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&next)?;
+        file.write_all(&serde_json::to_vec(&rows)?)?;
+        fs::rename(next, path)?;
+        Ok(())
+    }
+
+    /// Keep only client vetoes supported by surviving pins and lifetimes.
+    /// A gap loses the evidence needed to restore any display automatically.
+    pub(super) fn reset(&mut self, dark: &HashSet<u64>) {
+        self.timed.clear();
+        self.groups.clear();
+        self.holds.retain(|ptr, hold| {
+            hold.private.clear();
+            hold.restore = false;
+            dark.contains(ptr) && hold.live()
+        });
+    }
+
+    /// After a restart there may be no controlling-tty event for this
+    /// already-running client. It can still withdraw its own holds. Leave
+    /// every kernel mark in place for an explicit track.
+    pub(super) fn release_restored(&mut self, client: (u32, u64)) -> anyhow::Result<bool> {
+        let mut found = false;
+        for h in self.holds.values().filter(|h| h.holders.contains(&client)) {
+            if h.restore {
+                return Ok(false);
+            }
+            found = true;
+        }
+        if found {
+            self.commit(&HoldStep::LetGo, client, &[], &[])?;
+        }
+        Ok(found)
+    }
+
+    pub(super) fn step(
+        &mut self,
+        req: &TrackRequest,
+        caller: (u32, u64),
+        targets: &[(u64, i32)],
+        dark: bool,
+    ) -> HoldStep {
+        if req.private {
+            return HoldStep::Private;
+        }
+        hold_step(
+            &mut self.holds,
+            req.hold,
+            req.tracked,
+            req.expected_terminal.is_some(),
+            caller,
+            targets,
+            dark,
+        )
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        step: &HoldStep,
+        caller: (u32, u64),
+        targets: &[(u64, i32)],
+        dark: &[bool],
+    ) -> anyhow::Result<()> {
+        hold_done(&mut self.holds, step, caller, targets, dark);
+        if matches!(step, HoldStep::Take | HoldStep::Release | HoldStep::LetGo) {
+            self.publish()
+                .context("preserve attached displays across restart")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn retire(&mut self, released: Vec<u64>) -> Vec<u64> {
+        retired_displays(&mut self.holds, &mut self.groups, &mut self.timed, released)
+    }
+
+    pub(super) fn supersede(&mut self, targets: &[(u64, i32)]) {
+        supersede(&mut self.timed, &mut self.groups, targets);
+    }
+}
+
+/// No request may track a display until its last private shell or client
+/// has let go. The first hold remembers if the display was already dark.
+#[derive(Default)]
+struct Hold {
+    /// Each holder by pid and start: one that has exited holds nothing.
+    holders: Vec<(u32, u64)>,
+    /// Private shells by kernel object. These end at release, even if
+    /// the initial shell has already exited.
+    private: Vec<u64>,
+    /// Losing the last client without a release cancels automatic
+    /// restoration, including a timer or relay that predated the hold.
+    abandoned: bool,
+    /// Track it again when the last lets go: the first hold darkened it, and nothing has
+    /// asked for it dark since.
+    restore: bool,
+}
+
+/// What holds make of a tracking request, decided before it changes anything; what it
+/// does to the holds is done only once the change is (see [`hold_done`]), so a request
+/// that fails (busy capture, a refused attestation) can be asked again.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HoldStep {
+    /// No hold is involved: change the terminals as asked.
+    Proceed,
+    /// Take a hold on every target, once they are dark.
+    Take,
+    /// Hold every display for the lifetime of a private terminal.
+    Private,
+    /// A holder letting go, and the last: track the targets again, then forget its holds.
+    Release,
+    /// A holder letting go that leaves them dark: forget its holds, change nothing.
+    LetGo,
+    /// Someone else asked for them dark: once they are, the holds leave them dark.
+    Darkened,
+    Refused(String),
+}
+
+/// Holds and a tracking request on `targets` (the caller's terminal first, then the
+/// terminals relaying it). A holder letting go tracks them again only as the last on
+/// every one, and only if every one of its holds darkened its terminal; anyone else's
+/// track waits for every live holder (a timed pause's end is deferred to it); anyone
+/// else's untrack means they stay dark. `first_dark`: whether the caller's terminal is
+/// untracked now. Only exited holders are dropped here.
+fn hold_step(
+    holds: &mut HashMap<u64, Hold>,
+    hold: bool,
+    tracked: bool,
+    timed: bool,
+    caller: (u32, u64),
+    targets: &[(u64, i32)],
+    first_dark: bool,
+) -> HoldStep {
+    let mut any_held = false;
+    for &(p, index) in targets {
+        let Some(h) = holds.get_mut(&p) else { continue };
+        let live = h.live();
+        if timed && h.abandoned {
+            return HoldStep::Refused(format!(
+                "the client on pts{index} exited; use `ttx capture track`"
+            ));
+        }
+        if live {
+            any_held = true;
+        } else if !h.abandoned || (tracked && !hold && !timed) {
+            holds.remove(&p);
+        }
+    }
+    if hold && tracked {
+        let first = targets[0].0;
+        if !holds
+            .get(&first)
+            .is_some_and(|h| h.holders.contains(&caller))
+        {
+            return if first_dark {
+                HoldStep::Refused(
+                    "the daemon holds nothing of this client here (it restarted, or lost track \
+                     of terminals): `ttx capture track` records this terminal again"
+                        .into(),
+                )
+            } else {
+                HoldStep::LetGo
+            };
+        }
+        let last = targets.iter().all(|&(p, _)| {
+            holds.get(&p).is_none_or(|h| {
+                h.restore && h.private.is_empty() && h.holders.iter().all(|c| *c == caller)
+            })
+        });
+        return if last {
+            HoldStep::Release
+        } else {
+            HoldStep::LetGo
+        };
+    }
+    if hold {
+        return HoldStep::Take;
+    }
+
+    // Retry a timer for its entire relay group after the last hold.
+    // Transferring just one partner to a hold strands the other displays.
+    match (tracked, any_held) {
+        (_, false) => HoldStep::Proceed,
+        (false, true) => HoldStep::Darkened,
+        (true, true) if timed => HoldStep::Refused(crate::BUSY.into()),
+        (true, true) => {
+            if let Some((_, i)) = targets
+                .iter()
+                .find(|(p, _)| holds.get(p).is_some_and(|h| !h.private.is_empty()))
+            {
+                return HoldStep::Refused(format!(
+                    "pts{i} is showing a private session; wait for it to end"
+                ));
+            }
+            let i = targets
+                .iter()
+                .find(|&&(p, _)| holds.contains_key(&p))
+                .map_or(-1, |&(_, i)| i);
+            HoldStep::Refused(format!(
+                "pts{i} is held dark by a `ttx attach` on it while its session is not \
+                 recorded: it is tracked again when that session is, or when it leaves"
+            ))
+        }
+    }
+}
+
+/// What `step` does to the holds on `targets`, once its change (if any) is done.
+/// `was_dark`: each target's state before a [`HoldStep::Take`]'s untrack.
+fn hold_done(
+    holds: &mut HashMap<u64, Hold>,
+    step: &HoldStep,
+    caller: (u32, u64),
+    targets: &[(u64, i32)],
+    was_dark: &[bool],
+) {
+    // Letting go is of every hold the caller has, those on terminals this request does not
+    // name (a relay partner dark before the hold) among them.
+    if matches!(step, HoldStep::Release | HoldStep::LetGo) {
+        // When a private shell still covers a relay partner, defer the
+        // whole group's restoration until its last private shell exits.
+        let children: HashSet<_> = targets
+            .iter()
+            .filter_map(|(p, _)| holds.get(p))
+            .flat_map(|h| h.private.iter().copied())
+            .collect();
+        if !children.is_empty() {
+            for &(ptr, _) in targets {
+                if let Some(h) = holds.get_mut(&ptr)
+                    && h.holders.contains(&caller)
+                {
+                    h.private = children.iter().copied().collect();
+                }
+            }
+        }
+        holds.retain(|_, h| {
+            h.holders.retain(|c| *c != caller);
+            h.abandoned || !h.holders.is_empty() || !h.private.is_empty()
+        });
+        return;
+    }
+    for (n, &(p, _)) in targets.iter().enumerate() {
+        match step {
+            HoldStep::Take | HoldStep::Private => {
+                let h = holds.entry(p).or_insert_with(|| Hold {
+                    restore: !was_dark.get(n).copied().unwrap_or(true),
+                    ..Default::default()
+                });
+                if *step == HoldStep::Private {
+                    h.live();
+                    if !h.private.contains(&targets[0].0) {
+                        h.private.push(targets[0].0);
+                    }
+                } else if !h.holders.contains(&caller) {
+                    h.holders.push(caller);
+                }
+            }
+            HoldStep::Darkened => {
+                if let Some(h) = holds.get_mut(&p) {
+                    h.restore = false;
+                }
+            }
+            HoldStep::Release | HoldStep::LetGo | HoldStep::Proceed | HoldStep::Refused(_) => {}
+        }
+    }
+}
+
+impl Hold {
+    /// Whether a holder still runs.
+    fn live(&mut self) -> bool {
+        let had_clients = !self.holders.is_empty();
+        self.holders
+            .retain(|&(pid, start)| !matches!(live::lifetime_ended(pid, start), Ok(true)));
+        if had_clients && self.holders.is_empty() {
+            // A vanished client never acknowledged the end of its dark
+            // interval. Only an explicit track may lift it now.
+            self.restore = false;
+            self.abandoned = true;
+        }
+        !self.holders.is_empty() || !self.private.is_empty()
+    }
+}
+
+/// A later manual request takes priority over old timers and over the
+/// restoration of a partner when its former relay ends.
+fn supersede(
+    timed: &mut Vec<TimedPause>,
+    groups: &mut HashMap<u64, Vec<(u64, i32)>>,
+    targets: &[(u64, i32)],
+) {
+    let changed = |ptr| targets.iter().any(|&(p, _)| p == ptr);
+    timed.retain(|t| !changed(t.tty));
+    for (&owner, partners) in groups {
+        if owner != targets[0].0 {
+            partners.retain(|(p, _)| !changed(*p));
+        }
+    }
+}
+
+/// Retire an entire batch before offering any surviving display for
+/// restoration. A released address may already name a new private tty.
+fn retired_displays(
+    holds: &mut HashMap<u64, Hold>,
+    groups: &mut HashMap<u64, Vec<(u64, i32)>>,
+    timed: &mut Vec<TimedPause>,
+    released: Vec<u64>,
+) -> Vec<u64> {
+    let gone: HashSet<_> = released.iter().copied().collect();
+    timed.retain(|t| !gone.contains(&t.tty));
+    for partners in groups.values_mut() {
+        partners.retain(|(p, _)| !gone.contains(p));
+    }
+    let mut ready = Vec::new();
+    for ptr in released {
+        holds.remove(&ptr);
+        for (p, _) in groups.remove(&ptr).unwrap_or_default() {
+            if let Some(hold) = holds.get_mut(&p) {
+                if hold.live() && !hold.abandoned {
+                    hold.restore = true;
+                }
+            } else {
+                ready.push(p);
+            }
+        }
+    }
+
+    holds.retain(|&ptr, h| {
+        if h.private.is_empty() {
+            return h.abandoned || !h.holders.is_empty();
+        }
+        h.private.retain(|child| !gone.contains(child));
+        if !h.private.is_empty() || h.live() || h.abandoned {
+            return true;
+        }
+        if h.restore {
+            groups.remove(&ptr);
+            ready.push(ptr);
+        }
+        false
+    });
+    ready
+}
+
+/// A timed pause: the terminal paused (by kernel object), when it resumes, and who paused it.
+#[derive(Clone, Copy)]
+pub(super) struct TimedPause {
+    pub(super) tty: u64,
+    pub(super) index: i32,
+    pub(super) due: Instant,
+    pub(super) uid: u32,
+    pub(super) first_seen: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn me() -> (u32, u64) {
+        let pid = std::process::id();
+        (pid, crate::live::start_ticks(pid).expect("start"))
+    }
+
+    /// Take a hold as the daemon would: decided, then done.
+    fn take(
+        holds: &mut HashMap<u64, super::Hold>,
+        who: (u32, u64),
+        t: &[(u64, i32)],
+        dark: &[bool],
+    ) {
+        let step = hold_step(holds, true, false, false, who, t, dark[0]);
+        assert_eq!(step, HoldStep::Take);
+        hold_done(holds, &step, who, t, dark);
+    }
+
+    #[test]
+    fn recovered_client_holds_can_only_inhibit_recording() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins.holds");
+        let who = me();
+        let mut first = Pauses::open(Some(path.clone()), &HashSet::new()).unwrap();
+        let targets = [(10, 1), (11, 2)];
+        first
+            .commit(&HoldStep::Take, who, &targets, &[false, false])
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let dark = HashSet::from([10]);
+        let mut next = Pauses::open(Some(path.clone()), &dark).unwrap();
+        assert_eq!(next.holds.len(), 1);
+        assert_eq!(next.holds[&10].holders, [who]);
+        assert!(!next.holds[&10].restore);
+        assert!(!next.release_restored((who.0, who.1 + 1)).unwrap());
+        assert!(next.release_restored(who).unwrap());
+        assert!(
+            Pauses::open(Some(path.clone()), &dark)
+                .unwrap()
+                .holds
+                .is_empty()
+        );
+        fs::write(&path, b"[{").unwrap();
+        assert!(Pauses::open(Some(path), &dark).is_err());
+    }
+
+    #[test]
+    fn a_failed_save_cannot_acknowledge_a_hold_or_overwrite_the_previous_roster() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins.holds");
+        let mut state = Pauses::open(Some(path.clone()), &HashSet::new()).unwrap();
+        state
+            .commit(&HoldStep::Take, me(), &[(10, 1)], &[false])
+            .unwrap();
+        let saved = fs::read(&path).unwrap();
+        fs::create_dir(path.with_extension("holds.next")).unwrap();
+        assert!(
+            state
+                .commit(&HoldStep::Take, me(), &[(11, 2)], &[false])
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_timed_group_waits_for_a_held_partner_then_resumes_as_one_group() {
+        let mut holds = HashMap::new();
+        let group = [(10, 1), (11, 2)];
+        let who = me();
+        take(&mut holds, who, &group[1..], &[true]);
+        let expire = |h: &mut HashMap<_, _>| hold_step(h, false, true, true, (0, 0), &group, true);
+        assert_eq!(expire(&mut holds), HoldStep::Refused(crate::BUSY.into()));
+        hold_done(&mut holds, &HoldStep::LetGo, who, &group[1..], &[]);
+        assert_eq!(expire(&mut holds), HoldStep::Proceed);
+    }
+
+    #[test]
+    fn a_dead_client_vetoes_automatic_relay_and_timer_resumption() {
+        for releases in [
+            vec![vec![1, 20]],
+            vec![vec![1], vec![20]],
+            vec![vec![20], vec![1]],
+        ] {
+            let mut state = Pauses::default();
+            let screen = [(10, 1)];
+            state.groups.insert(1, screen.to_vec());
+            take(&mut state.holds, (u32::MAX, 1), &screen, &[true]);
+            state
+                .commit(
+                    &HoldStep::Private,
+                    (0, 0),
+                    &[(20, 2), (10, 1)],
+                    &[false, true],
+                )
+                .unwrap();
+            for released in releases {
+                assert!(state.retire(released).is_empty());
+            }
+            assert!(
+                matches!(hold_step(&mut state.holds, false, true, true, (0,0), &screen, true),
+                HoldStep::Refused(reason) if reason != crate::BUSY)
+            );
+            assert_eq!(
+                hold_step(&mut state.holds, false, true, false, (0, 0), &screen, true),
+                HoldStep::Proceed
+            );
+        }
+    }
+
+    #[test]
+    fn a_killed_client_leaves_its_display_dark_when_a_private_shell_ends() {
+        let mut state = Pauses::default();
+        take(&mut state.holds, (u32::MAX, 1), &[(10, 1)], &[false]);
+        state
+            .commit(
+                &HoldStep::Private,
+                (0, 0),
+                &[(20, 2), (10, 1)],
+                &[false, true],
+            )
+            .unwrap();
+        assert!(state.retire(vec![20]).is_empty());
+    }
+
+    #[test]
+    fn a_client_with_a_private_relay_restores_both_displays_when_the_last_hold_ends() {
+        let mut state = Pauses::default();
+        let who = me();
+        let group = [(10, 1), (11, 2)];
+        take(&mut state.holds, who, &group, &[false, false]);
+        state.groups.insert(10, vec![(11, 2)]);
+        state
+            .commit(
+                &HoldStep::Private,
+                (0, 0),
+                &[(20, 3), (11, 2)],
+                &[false, true],
+            )
+            .unwrap();
+        let step = hold_step(&mut state.holds, true, true, false, who, &group, true);
+        assert_eq!(step, HoldStep::LetGo);
+        state.commit(&step, who, &group, &[]).unwrap();
+        let mut ready = state.retire(vec![20]);
+        ready.sort_unstable();
+        assert_eq!(ready, [10, 11]);
+        assert!(state.groups.is_empty());
+    }
+
+    #[test]
+    fn a_display_waits_for_its_last_private_shell_or_client_in_either_order() {
+        let display = [(10, 1)];
+        let private = [(20, 2), (10, 1)];
+        let who = me();
+        for client_first in [false, true] {
+            let mut holds = HashMap::new();
+            take(&mut holds, who, &display, &[false]);
+            take(&mut holds, who, &display, &[true]);
+            assert_eq!(holds[&10].holders, [who]);
+            hold_done(
+                &mut holds,
+                &HoldStep::Private,
+                (0, 0),
+                &private,
+                &[false, true],
+            );
+            let release = |h: &mut HashMap<_, _>| {
+                super::retired_displays(h, &mut HashMap::new(), &mut Vec::new(), vec![20])
+            };
+            if client_first {
+                let step = hold_step(&mut holds, true, true, false, who, &display, true);
+                assert_eq!(step, HoldStep::LetGo);
+                hold_done(&mut holds, &step, who, &display, &[]);
+                assert!(matches!(
+                    hold_step(&mut holds, false, true, false, (0, 0), &display, true),
+                    HoldStep::Refused(_)
+                ));
+                assert_eq!(release(&mut holds), [10]);
+            } else {
+                assert!(release(&mut holds).is_empty());
+                let step = hold_step(&mut holds, true, true, false, who, &display, true);
+                assert_eq!(step, HoldStep::Release);
+                hold_done(&mut holds, &step, who, &display, &[]);
+            }
+            assert!(holds.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_older_relay_cannot_lift_a_new_pause_or_a_private_claim() {
+        for manual in [false, true] {
+            let mut holds = HashMap::new();
+            let mut groups = HashMap::from([(1, vec![(10, 1), (11, 2)])]);
+            let mut timed = Vec::new();
+            let screens = [(20, 3), (10, 1)];
+            hold_done(
+                &mut holds,
+                &HoldStep::Private,
+                (0, 0),
+                &screens,
+                &[false, true],
+            );
+            if manual {
+                let secondary = [(10, 1)];
+                hold_done(&mut holds, &HoldStep::Darkened, (0, 0), &secondary, &[]);
+                super::supersede(&mut timed, &mut groups, &secondary);
+            }
+
+            // A different address in the group is released in the same
+            // pass. Never include it in the restoration, even if reused.
+            assert!(
+                super::retired_displays(&mut holds, &mut groups, &mut timed, vec![1, 11])
+                    .is_empty()
+            );
+            let ready = super::retired_displays(&mut holds, &mut groups, &mut timed, vec![20]);
+            assert_eq!(ready, if manual { vec![] } else { vec![10] });
+            assert!(groups.is_empty() && holds.is_empty());
+        }
+    }
+
+    #[test]
+    fn private_siblings_release_a_shared_display_only_once() {
+        let mut holds = HashMap::new();
+        for p in [20, 30] {
+            hold_done(
+                &mut holds,
+                &HoldStep::Private,
+                (0, 0),
+                &[(p, 2), (10, 1)],
+                &[false, p == 30],
+            );
+        }
+        let mut release =
+            |p| super::retired_displays(&mut holds, &mut HashMap::new(), &mut Vec::new(), vec![p]);
+        assert!(release(20).is_empty());
+        assert_eq!(release(30), [10]);
+        assert!(release(30).is_empty());
+    }
+
+    #[test]
+    fn a_held_terminal_is_tracked_again_only_by_its_last_holder_and_only_if_it_darkened_it() {
+        // The client's terminal and the one relaying it, both darkened by the hold.
+        let t = [(0xa, 3), (0xb, 4)];
+        let mut holds = HashMap::new();
+        let a = me();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("a second holder");
+        let b = (
+            child.id(),
+            crate::live::start_ticks(child.id()).expect("start"),
+        );
+        take(&mut holds, a, &t, &[false, false]);
+        take(&mut holds, b, &t, &[true, true]);
+        // Root's track of either, the relay partner too: refused while anyone holds it.
+        assert!(matches!(
+            hold_step(&mut holds, false, true, false, (0, 0), &t[1..], true),
+            HoldStep::Refused(_)
+        ));
+        // A timed pause ending meanwhile is deferred to the holds' end.
+        assert_eq!(
+            hold_step(&mut holds, false, true, true, (0, 0), &t, true),
+            HoldStep::Refused(crate::BUSY.into())
+        );
+        // One letting go while another holds: nothing changes.
+        assert_eq!(
+            hold_step(&mut holds, true, true, false, b, &t, true),
+            HoldStep::LetGo
+        );
+        hold_done(&mut holds, &HoldStep::LetGo, b, &t, &[]);
+        // The last lets go: the first hold darkened them, so they are tracked again.
+        assert_eq!(
+            hold_step(&mut holds, true, true, false, a, &t, true),
+            HoldStep::Release
+        );
+        hold_done(&mut holds, &HoldStep::Release, a, &t, &[]);
+        assert!(holds.is_empty());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn a_terminal_dark_before_its_hold_or_asked_dark_meanwhile_stays_dark() {
+        let t = [(0xa, 3)];
+        let a = me();
+        let mut holds = HashMap::new();
+        take(&mut holds, a, &t, &[true]);
+        assert_eq!(
+            hold_step(&mut holds, true, true, false, a, &t, true),
+            HoldStep::LetGo
+        );
+        hold_done(&mut holds, &HoldStep::LetGo, a, &t, &[]);
+        take(&mut holds, a, &t, &[false]);
+        // The person pauses it while it is held: the hold's end leaves it paused.
+        let step = hold_step(&mut holds, false, false, false, (1000, 1), &t, true);
+        assert_eq!(step, HoldStep::Darkened);
+        hold_done(&mut holds, &step, (1000, 1), &t, &[]);
+        assert_eq!(
+            hold_step(&mut holds, true, true, false, a, &t, true),
+            HoldStep::LetGo
+        );
+    }
+
+    #[test]
+    fn a_failed_release_keeps_the_hold_to_be_asked_again() {
+        let t = [(0xa, 3)];
+        let a = me();
+        let mut holds = HashMap::new();
+        take(&mut holds, a, &t, &[false]);
+        // Decided, but the track failed (busy capture): nothing was done to the holds.
+        for _ in 0..2 {
+            assert_eq!(
+                hold_step(&mut holds, true, true, false, a, &t, true),
+                HoldStep::Release
+            );
+        }
+    }
+
+    #[test]
+    fn a_release_the_daemon_has_no_hold_for_says_so_while_the_terminal_is_dark() {
+        let t = [(0xa, 3)];
+        let mut holds = HashMap::new();
+        assert!(matches!(
+            hold_step(&mut holds, true, true, false, me(), &t, true),
+            HoldStep::Refused(_)
+        ));
+        assert_eq!(
+            hold_step(&mut holds, true, true, false, me(), &t, false),
+            HoldStep::LetGo
+        );
+    }
+
+    #[test]
+    fn a_holder_that_has_exited_holds_nothing() {
+        let t = [(0xa, 3)];
+        let mut holds = HashMap::new();
+        take(&mut holds, (u32::MAX, 1), &t, &[false]);
+        assert_eq!(
+            hold_step(&mut holds, false, true, false, (0, 0), &t, true),
+            HoldStep::Proceed
+        );
+        assert!(
+            holds.is_empty(),
+            "the dead hold is gone; the terminal is left as it is"
+        );
+    }
+}

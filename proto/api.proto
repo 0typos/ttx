@@ -13,7 +13,8 @@ service Ttxd {
   rpc GetStorage(GetStorageRequest) returns (StorageStatus);
   // Root only. Persist and apply a retention change if the displayed pair is still current.
   rpc SetRetention(SetRetentionRequest) returns (StorageStatus);
-  // Every terminal the daemon currently knows about.
+  // Root sees every known terminal. Other callers see their own terminals
+  // and their own processes on shared terminals.
   rpc ListTerminals(ListTerminalsRequest) returns (ListTerminalsReply);
   // The runs of commands started without a terminal that are open and whose
   // launcher still runs: the caller's own; root's, every user's. A run is filed
@@ -1440,11 +1441,11 @@ message Process {
 }
 
 message Terminal {
-  // Terminal id as minted by the store (16 bytes), empty if the terminal
-  // has produced no bytes yet.
+  // The recording id (16 bytes), empty before the first recorded byte
+  // or when only the caller's participation is known.
   bytes id = 1;
   int32 index = 2;
-  // Zero for a startup census row without a verified kernel object.
+  // Zero for an unresolved startup session or a participant-only row.
   uint64 tty_ptr = 3;
   // Session leader on this terminal, if known.
   Process session_leader = 4;
@@ -1452,7 +1453,8 @@ message Terminal {
   uint32 foreground_pgrp = 5;
   // Wall-clock time of the last output byte, or 0.
   uint64 last_output_unix_ns = 6;
-  // Processes whose controlling terminal this is.
+  // Visible processes, restricted to the caller's uid unless root.
+  // Untracked terminals omit process details even for root.
   repeated Process processes = 7;
   // The terminal that relays this one (its index), or -1, and the rule
   // that derived it: "ctty" (the master writer's controlling tty) or
@@ -1460,7 +1462,7 @@ message Terminal {
   // writer's tree).
   int32 relayed_by_index = 8;
   string relay_rule = 9;
-  // Pids seen writing the master side (the emulator or relay holder).
+  // Visible pids writing the master side, returned only to root.
   repeated uint32 master_writers = 10;
   // The foreground command's name when it is on the daemon's relay list
   // (ssh and the like): a weak relay whose far side is not observed here.

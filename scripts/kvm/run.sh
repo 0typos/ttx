@@ -8,7 +8,7 @@ repo=$(cd "$here/../.." && pwd)
 bin=${TTX_KVM_BIN:-$repo/target/release}
 kernel=${TTX_KVM_KERNEL:-/boot/vmlinuz-$(uname -r)}
 scenarios=("$@")
-[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control restart loss mix rules levels)
+[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy restart loss mix rules levels)
 for needed in "$bin/ttxd" "$bin/ttx" "$kernel"; do
     [[ -r "$needed" ]] || { echo "missing $needed" >&2; exit 2; }
 done
@@ -35,8 +35,10 @@ done
 ln -s bash "$root/bin/sh"
 install_program "$bin/ttxd"
 install_program "$bin/ttx"
-if [[ " ${scenarios[*]} " == *" restart "* || " ${scenarios[*]} " == *" upgrade "* ]]; then
+if [[ " ${scenarios[*]} " =~ " "(restart|upgrade|control|privacy)" " ]]; then
     install_program "$(command -v jq)"
+fi
+if [[ " ${scenarios[*]} " =~ " "(restart|upgrade)" " ]]; then
     cp "$repo/scripts/deploy-capture.sh" "$root/bin/"
 fi
 if [[ " ${scenarios[*]} " == *" upgrade "* ]]; then

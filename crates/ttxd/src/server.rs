@@ -85,6 +85,24 @@ use history::{newest_of_each, segments_held, shell_seen};
 
 pub type SharedLive = Arc<Mutex<Live>>;
 
+/// Validate the mode before the request can reach the capture loop.
+fn tracking_mode(req: &SetTrackingRequest) -> Result<(), Status> {
+    if req.index < -1 {
+        return Err(Status::invalid_argument("expected a pts index or -1"));
+    }
+    if (req.private || req.hold) && (req.index != -1 || req.pause)
+        || req.private && (req.hold || req.tracked)
+    {
+        return Err(Status::invalid_argument(
+            "private and hold are separate actions on the caller's own terminal",
+        ));
+    }
+    if req.for_secs > 0 && (!req.pause || req.tracked) {
+        return Err(Status::invalid_argument("only a pause can have a duration"));
+    }
+    Ok(())
+}
+
 /// A tracking change for the drain loop, which alone touches the kernel's
 /// untracked set: there it is ordered against the bytes around it.
 pub struct TrackRequest {
@@ -114,8 +132,6 @@ pub struct TrackRequest {
     pub done: tokio::sync::oneshot::Sender<Result<Vec<i32>, String>>,
 }
 
-/// What `SetTracking` reaches: the drain loop, and a mirror of the set for
-/// listings.
 /// Why a request to type did not end with keys typed and on record.
 pub enum TypeError {
     /// Nothing was typed.
@@ -164,7 +180,6 @@ pub struct LevelState {
 pub struct Tracking {
     /// Effective caps and the last completed retention sample.
     pub storage: Arc<Mutex<StorageStatus>>,
-    pub untracked: Arc<Mutex<std::collections::HashSet<u64>>>,
     /// Read-only creation evidence for terminal listings.
     pub owners: Option<ttx_bpf::loader::PtyOwners>,
     pub requests: Rung<std::sync::mpsc::Sender<TrackRequest>>,
@@ -1517,43 +1532,43 @@ impl Ttxd for Service {
             None
         };
         let resolve = selected.is_some() || request.resolve_managed;
-        // Read /proc and the socket dump before taking the lock the drain
-        // loop needs.
-        let sockets = self.sockets().await?;
-        let untracked = self.untracked_set();
+        // Only root sees relay topology. A user listing their own
+        // processes never needs to scan the host's socket descriptors.
+        let sockets = if uid == 0 {
+            self.sockets().await?
+        } else {
+            Arc::default()
+        };
         let owners = self.tracking.as_ref().and_then(|t| t.owners.as_ref());
-        let (mut terminals, seen, proxies) = {
+        let (rows, proxies) = {
             let live = self
                 .live
                 .lock()
                 .map_err(|_| Status::internal("live model poisoned"))?;
-            let mut terminals = live.list(&sockets, uid);
+            let mut rows = live.listing(&sockets, uid);
             if let Some(id) = selected {
-                terminals.retain(|t| t.id == id.to_bytes());
+                rows.retain(|r| r.terminal.id == id.to_bytes());
             }
             let proxies = if resolve {
-                terminals
-                    .iter()
-                    .filter_map(|t| {
-                        let proxy = live.recording_proxy(t.tty_ptr)?;
-                        Some((t.tty_ptr, proxy))
+                rows.iter()
+                    .filter_map(|r| {
+                        let ptr = r.terminal.tty_ptr;
+                        Some((ptr, live.recording_proxy(ptr)?))
                     })
                     .collect::<Vec<_>>()
             } else {
                 Vec::new()
             };
-            let seen: Vec<_> = terminals
-                .iter()
-                .map(|t| live.first_seen(t.tty_ptr))
-                .collect();
-            (terminals, seen, proxies)
+            (rows, proxies)
         };
-        for (t, first_seen) in terminals.iter_mut().zip(seen) {
-            t.untracked = untracked.contains(&t.tty_ptr);
-            t.owner_uid = owners
-                .and_then(|map| map.observed(t.tty_ptr, first_seen))
-                .filter(|owner| uid == 0 || uid == *owner);
-        }
+        let mut terminals: Vec<_> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let owner =
+                    owners.and_then(|map| map.observed(row.terminal.tty_ptr, row.first_seen));
+                row.visible(uid, owner)
+            })
+            .collect();
         let ids: Vec<Option<Id>> = terminals
             .iter()
             .map(|t| {
@@ -1608,6 +1623,7 @@ impl Ttxd for Service {
         let (uid, pid) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
+        tracking_mode(&req)?;
         let binary = tracking.proxy_binary().ok();
         // Authorization happens in the drain loop, after it has seen the
         // caller's own exec, and with the live model it changes.
@@ -3827,7 +3843,11 @@ impl Service {
             .live
             .lock()
             .map_err(|_| Status::internal("live model poisoned"))?;
+        let hidden = live.hidden_terminals();
         for (t, &id) in terminals.iter_mut().zip(ids) {
+            if hidden.contains(&t.tty_ptr) {
+                crate::live::mask_processes(t);
+            }
             let unchanged = id.is_some_and(|id| live.has_recording(t.tty_ptr, id));
             let proxy = live.recording_proxy(t.tty_ptr);
             if let Some((expected, key)) = resolved.remove(&t.tty_ptr)
@@ -3884,13 +3904,6 @@ impl Service {
             }
         }
         Ok(resolved)
-    }
-
-    fn untracked_set(&self) -> std::collections::HashSet<u64> {
-        self.tracking
-            .as_ref()
-            .and_then(|t| t.untracked.lock().ok().map(|s| s.clone()))
-            .unwrap_or_default()
     }
 }
 
@@ -4963,6 +4976,29 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_distinct_tracking_modes_can_reach_the_capture_loop() {
+        for index in [-2, -1, 0, 1] {
+            for flags in 0..32 {
+                let req = SetTrackingRequest {
+                    index,
+                    tracked: flags & 1 != 0,
+                    private: flags & 2 != 0,
+                    pause: flags & 4 != 0,
+                    hold: flags & 8 != 0,
+                    for_secs: if flags & 16 != 0 { 30 } else { 0 },
+                    ..Default::default()
+                };
+                let valid = match flags {
+                    0 | 1 | 4 | 5 | 20 => index >= -1,
+                    2 | 8 | 9 => index == -1,
+                    _ => false,
+                };
+                assert_eq!(tracking_mode(&req).is_ok(), valid, "{req:?}");
+            }
+        }
+    }
+
     #[test]
     fn only_sudo_running_the_relay_as_a_user_stands_for_that_user() {
         use Standing::{Own, Unknown, User};

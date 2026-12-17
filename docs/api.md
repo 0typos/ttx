@@ -15,6 +15,13 @@ caller's uid and pid from the socket (`SO_PEERCRED`, and a pidfd where it is
 available), and answers each call for that uid: a user sees their own
 terminals, runs, tokens and issuers, and root sees everyone's.
 
+`ListTerminals` shows a recording ID and last output time to root, the
+terminal's creator and its single verified session leader's uid. A user on
+someone else's terminal sees only their own processes. A pts number alone
+cannot establish ownership. Only root sees the relay topology and master
+writers. Paused, untracked and private terminals omit process details for
+everyone.
+
 Each RPC needs one of the following. The comment on each RPC in the proto
 file has the details.
 
@@ -204,9 +211,9 @@ are illustrative. The tests check that each command's output has exactly
 the keys of its example.
 
 `ttx list --json`: the terminals (`items`) and the runs of commands that
-have no terminal (`runs`). Processes are always included. `--tree` changes
-only the text output. `writing` lists the pids that wrote output in the
-last 10 s.
+have no terminal (`runs`). The `processes` array includes visible processes
+and is empty while untracked. `--tree` changes only the text output.
+`writing` lists the pids that wrote output in the last 10 s.
 
 ```json
 {

@@ -19,7 +19,7 @@
 //!    a weak relay of an unknown far side, marked on A, never used to
 //!    suppress observation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -134,6 +134,44 @@ pub struct Terminal {
     pub master_writers: Vec<u32>,
 }
 
+/// The process snapshot and its generation travel together while the
+/// kernel's creation evidence is checked outside the capture lock.
+pub(crate) struct Listed {
+    pub terminal: api::Terminal,
+    pub first_seen: u64,
+    login: bool,
+}
+
+impl Listed {
+    pub fn visible(mut self, uid: u32, creator: Option<u32>) -> Option<api::Terminal> {
+        let t = &mut self.terminal;
+        t.owner_uid = creator.filter(|&owner| uid == 0 || uid == owner);
+        if uid != 0 && t.owner_uid.is_none() && !self.login {
+            // A participant can see their own processes. A pts number
+            // alone never authorizes a link to the observed recording.
+            if t.processes.is_empty() {
+                return None;
+            }
+            t.tty_ptr = 0;
+            t.id.clear();
+            t.last_output_unix_ns = 0;
+            t.relay_foreground.clear();
+        }
+        Some(self.terminal)
+    }
+}
+
+pub(crate) fn mask_processes(row: &mut api::Terminal) {
+    row.untracked = true;
+    row.processes.clear();
+    row.session_leader = None;
+    row.foreground_pgrp = 0;
+    row.master_writers.clear();
+    row.relayed_by_index = -1;
+    row.relay_rule.clear();
+    row.relay_foreground.clear();
+}
+
 #[derive(Debug)]
 pub struct Live {
     /// Process events read but not yet applied: they wait for the bytes
@@ -141,6 +179,12 @@ pub struct Live {
     pub held: std::collections::VecDeque<MetaEvent>,
     /// Bytes and process evidence no newer than this cannot be joined safely.
     pub uncertain_through: u64,
+    /// Changes with the terminal itself, including an inherited private
+    /// claim followed by a release or address reuse in the same pass.
+    pub untracked: HashSet<u64>,
+    /// Pins identify which terminals were private, but not which other
+    /// paused terminals were displaying them before a restart or gap.
+    recovered: HashMap<u64, bool>,
     processes: HashMap<u32, Process>,
     terminals: crate::addr_map::AddrMap<Terminal>,
     relay_commands: Vec<String>,
@@ -161,6 +205,8 @@ impl Live {
         Live {
             held: std::collections::VecDeque::new(),
             uncertain_through: 0,
+            untracked: HashSet::new(),
+            recovered: HashMap::new(),
             processes: HashMap::new(),
             terminals: Default::default(),
             relay_commands,
@@ -176,6 +222,18 @@ impl Live {
         self.master_writer_pids.clear();
         self.released.clear();
         self.held.retain(|event| event.ts_ns > through);
+    }
+
+    pub(crate) fn restore_pauses(&mut self, mut recovered: HashMap<u64, bool>) {
+        self.untracked = recovered.keys().copied().collect();
+        if !recovered.values().any(|&private| private) {
+            recovered.clear();
+        }
+        self.recovered = recovered;
+    }
+
+    pub(crate) fn may_display_private(&self, ptr: u64) -> bool {
+        self.recovered.contains_key(&ptr)
     }
 
     /// Seed from `/proc` (or a directory shaped like it): every process's
@@ -215,6 +273,10 @@ impl Live {
             // A ctty event describes its caller the way an exec does, with
             // the tty it has just taken.
             ttx_bpf_event::KIND_EXEC | ttx_bpf_event::KIND_CTTY => {
+                if ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 && ev.tty_ptr != 0 {
+                    self.untracked.insert(ev.tty_ptr);
+                }
+
                 // Exec leaves the leader as the only thread; a ctty ioctl
                 // can come from any, and only leaders report an exit.
                 let pid = if ev.kind == ttx_bpf_event::KIND_CTTY {
@@ -283,7 +345,25 @@ impl Live {
                 }
             }
             ttx_bpf_event::KIND_RELEASE => {
-                self.terminals.remove(&ev.tty_ptr);
+                self.untracked.remove(&ev.tty_ptr);
+                if self.recovered.remove(&ev.tty_ptr) == Some(true)
+                    && !self.recovered.values().any(|&private| private)
+                {
+                    self.recovered.clear();
+                }
+                if self.terminals.remove(&ev.tty_ptr).is_some() {
+                    // A surviving process can have relinquished its
+                    // terminal. It must never own the address's next use.
+                    for p in self
+                        .processes
+                        .values_mut()
+                        .filter(|p| p.tty_ptr == ev.tty_ptr)
+                    {
+                        p.tty_ptr = 0;
+                        p.tty_index = -1;
+                        p.tpgid = 0;
+                    }
+                }
                 self.released.push(ev.tty_ptr);
             }
             _ => {}
@@ -320,7 +400,10 @@ impl Live {
     /// Both sides must name the same image, even when an exec or exit is
     /// still queued and has not reached the other ring's snapshot yet.
     pub(crate) fn matches_image(&self, pid: u32, image: Image) -> bool {
-        image != Image::Unknown && self.processes.get(&pid).is_some_and(|p| p.image == image)
+        image != Image::Unknown
+            && self.processes.get(&pid).is_some_and(|p| {
+                p.image == image && (p.tty_ptr == 0 || !self.untracked.contains(&p.tty_ptr))
+            })
     }
 
     /// What the model knows of process `pid`.
@@ -331,6 +414,21 @@ impl Live {
     /// First kernel sighting of a terminal, or zero for census-only rows.
     pub fn first_seen(&self, tty_ptr: u64) -> u64 {
         self.terminals.get(&tty_ptr).map_or(0, |t| t.first_seen_ns)
+    }
+
+    /// Every target must still name the object we authorized before a drain.
+    pub fn same_terminals(&self, targets: &[(u64, i32)], seen: &[u64]) -> bool {
+        targets.len() == seen.len()
+            && !self.held.iter().any(|ev| {
+                (ev.kind == ttx_bpf_event::KIND_RELEASE
+                    || (ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1))
+                    && targets.iter().any(|&(ptr, _)| ptr == ev.tty_ptr)
+            })
+            && targets.iter().zip(seen).all(|(&(ptr, index), &then)| {
+                self.terminals
+                    .get(&ptr)
+                    .is_some_and(|t| t.index == index && t.first_seen_ns == then)
+            })
     }
 
     /// Verify a recording is still bound to the tty after a blocking lookup.
@@ -439,10 +537,48 @@ impl Live {
         self.processes.get(&pid).is_some_and(|p| p.sid == pid)
     }
 
+    #[cfg(test)]
+    fn list(&self, sockets: &Sockets, uid: u32) -> Vec<api::Terminal> {
+        self.listing(sockets, uid)
+            .into_iter()
+            .filter_map(|t| t.visible(uid, None))
+            .collect()
+    }
+
+    /// Include private claims already read from the kernel but still
+    /// waiting for their turn in timestamp order.
+    pub(crate) fn hidden_terminals(&self) -> HashSet<u64> {
+        let mut dark = self.untracked.clone();
+        dark.extend(
+            self.held
+                .iter()
+                .filter(|ev| ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 && ev.tty_ptr != 0)
+                .map(|ev| ev.tty_ptr),
+        );
+        dark
+    }
+
     /// The listing, sorted by pts index, including unresolved startup sessions.
-    pub fn list(&self, sockets: &Sockets, uid: u32) -> Vec<api::Terminal> {
+    pub(crate) fn listing(&self, sockets: &Sockets, uid: u32) -> Vec<Listed> {
+        let dark = self.hidden_terminals();
+        let claiming: HashSet<_> = self
+            .held
+            .iter()
+            .filter(|ev| ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1)
+            .map(|ev| ev.tgid)
+            .collect();
+        let unresolved_dark = dark.iter().any(|ptr| !self.terminals.contains_key(ptr));
+        let dark_indices: HashSet<i32> = dark
+            .iter()
+            .filter_map(|ptr| self.terminals.get(ptr).map(|t| t.index))
+            .collect();
+        let mut unique = HashMap::new();
+        for (&ptr, t) in &self.terminals {
+            unique.entry(t.index).and_modify(|p| *p = 0).or_insert(ptr);
+        }
         let mut sessions = HashMap::new();
         let mut confirmed = HashMap::new();
+        let mut logins = HashMap::new();
         for p in self
             .processes
             .values()
@@ -461,6 +597,14 @@ impl Live {
                 .get(&p.tty_ptr)
                 .is_some_and(|t| t.index == p.tty_index)
             {
+                // Check ambiguity before filtering by caller. Two different
+                // leaders on the same object cannot each attest ownership.
+                if uid != 0 && p.pid == p.sid && p.tty_ptr != 0 {
+                    logins
+                        .entry(p.tty_ptr)
+                        .and_modify(|owner| *owner = None)
+                        .or_insert(p.uid);
+                }
                 confirmed
                     .entry((p.tty_index, p.sid))
                     .and_modify(|ptr| {
@@ -478,42 +622,49 @@ impl Live {
             .map(|(&ptr, t)| ((t.index, ptr, 0), Vec::new()))
             .collect();
         for p in self.processes.values() {
+            if (uid != 0 && p.uid != Some(uid)) || claiming.contains(&p.pid) {
+                continue;
+            }
             let key = if p.tty_ptr != 0 {
                 let Some(t) = self.terminals.get(&p.tty_ptr) else {
                     continue;
                 };
                 (t.index, p.tty_ptr, 0)
             } else {
-                if p.tty_index < 0 || p.sid == 0 || (uid != 0 && p.uid != Some(uid)) {
+                if p.tty_index < 0 || p.sid == 0 {
                     continue;
                 }
-                // A lone index match is a display fallback until an event names the object.
-                let ptr = confirmed
-                    .get(&(p.tty_index, p.sid))
-                    .copied()
-                    .or_else(|| {
-                        if sessions.get(&p.tty_index) == Some(&p.sid) {
-                            self.unique(p.tty_index)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0);
+
+                // A census session without an exact peer may itself be
+                // the paused session, including after a pinned restart.
+                let ptr = confirmed.get(&(p.tty_index, p.sid)).copied().unwrap_or(0);
+                if ptr == 0 && (unresolved_dark || dark_indices.contains(&p.tty_index)) {
+                    continue;
+                }
+                let ptr = if ptr == 0 && sessions.get(&p.tty_index) == Some(&p.sid) {
+                    unique.get(&p.tty_index).copied().unwrap_or(0)
+                } else {
+                    ptr
+                };
                 (p.tty_index, ptr, if ptr == 0 { p.sid } else { 0 })
             };
             rows.entry(key).or_default().push(p);
+        }
+        for procs in rows.values_mut() {
+            procs.sort_by_key(|p| p.pid);
         }
 
         // Rule 2's inputs, once per listing: which terminals each pid
         // writes the master of, and the socket peers of each foreground.
         let mut writers: HashMap<u32, Vec<u64>> = HashMap::new();
-        for (&ptr, t) in &self.terminals {
+        for (&ptr, t) in self.terminals.iter().filter(|_| uid == 0) {
             for &pid in &t.master_writers {
                 writers.entry(pid).or_default().push(ptr);
             }
         }
         let fg_peers: Vec<_> = rows
             .iter()
+            .filter(|_| uid == 0)
             .filter_map(|(&(index, ptr, _), procs)| {
                 let t = self.terminals.get(&ptr)?;
                 let pgid = foreground_pgrp(Some(t), procs);
@@ -526,25 +677,44 @@ impl Live {
             })
             .collect();
         rows.into_iter()
-            .map(|((index, ptr, _), mut procs)| {
-                procs.sort_by_key(|p| p.pid);
+            .map(|((index, ptr, _), procs)| {
                 let t = self.terminals.get(&ptr);
-                let pgid = foreground_pgrp(t, &procs);
+                let mut pgid = foreground_pgrp(t, &procs);
+                if (uid != 0 || claiming.contains(&pgid)) && !procs.iter().any(|p| p.pgid == pgid) {
+                    pgid = 0;
+                }
+                let leader = procs.iter().find(|p| p.pid == p.sid);
+                let login = logins.get(&ptr) == Some(&Some(uid));
                 let mut row = api::Terminal {
                     index,
                     tty_ptr: ptr,
-                    session_leader: procs.iter().find(|p| p.pid == p.sid).map(|p| to_api(p)),
+                    session_leader: leader.map(|p| to_api(p)),
                     foreground_pgrp: pgid,
                     processes: procs.iter().map(|p| to_api(p)).collect(),
                     relayed_by_index: -1,
                     ..Default::default()
                 };
                 if let Some(t) = t {
-                    (row.relayed_by_index, row.relay_rule) =
-                        self.relay(ptr, t, &writers, &fg_peers);
+                    if uid == 0 && !dark.contains(&ptr) {
+                        let (by, rule) = self.relay(ptr, t, &writers, &fg_peers);
+                        if !dark_indices.contains(&by) {
+                            row.relayed_by_index = by;
+                            row.relay_rule = rule;
+                        }
+                        row.master_writers
+                            .extend(t.master_writers.iter().copied().filter(|pid| {
+                                !claiming.contains(pid)
+                                    && !self.processes.get(pid).is_some_and(|p| {
+                                        dark.contains(&p.tty_ptr)
+                                            || (p.tty_ptr == 0
+                                                && p.tty_index >= 0
+                                                && (unresolved_dark
+                                                    || dark_indices.contains(&p.tty_index)))
+                                    })
+                            }));
+                    }
                     row.id = t.id.map(|i| i.to_bytes().to_vec()).unwrap_or_default();
                     row.last_output_unix_ns = t.last_output_unix_ns;
-                    row.master_writers.clone_from(&t.master_writers);
                     row.relay_foreground = procs
                         .iter()
                         .find(|p| {
@@ -553,7 +723,14 @@ impl Live {
                         .map(|p| p.comm.clone())
                         .unwrap_or_default();
                 }
-                row
+                if dark.contains(&ptr) {
+                    mask_processes(&mut row);
+                }
+                Listed {
+                    terminal: row,
+                    first_seen: t.map_or(0, |t| t.first_seen_ns),
+                    login,
+                }
             })
             .collect()
     }
@@ -1351,9 +1528,202 @@ mod tests {
         live.bytes(&bytes(0xa, 11, PTY_TYPE_SLAVE, 42), 1, None);
         let rows = live.list(&Sockets::default(), 1001);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].tty_ptr, 0xa);
+        // A pts-number guess alone cannot grant another recording's identity.
+        assert_eq!(rows[0].tty_ptr, 0);
         assert_eq!(rows[0].session_leader.as_ref().map(|p| p.pid), Some(42));
-        assert!(live.list(&Sockets::default(), 1002)[0].processes.is_empty());
+        assert!(live.list(&Sockets::default(), 1002).is_empty());
+    }
+
+    #[test]
+    fn an_observed_terminal_only_shows_the_callers_processes() {
+        let mut live = Live::default();
+        let id = Id::from_u128(5);
+        live.meta(&MetaEvent {
+            uid: 101,
+            ..meta(KIND_EXEC, 10, 1, 10, 10, 40, 3)
+        });
+        live.meta(&MetaEvent {
+            uid: 202,
+            ..meta(KIND_EXEC, 11, 10, 11, 10, 40, 3)
+        });
+        live.bytes(&bytes(40, 3, PTY_TYPE_SLAVE, 10), 123, Some(id));
+        live.bytes(&bytes(40, 3, PTY_TYPE_MASTER, 55), 124, Some(id));
+        live.terminals.get_mut(&40).unwrap().foreground_pgrp = 11;
+        let list = |uid| live.list(&Sockets::default(), uid);
+        assert!(list(303).is_empty());
+        let owner = &list(101)[0];
+        assert_eq!(owner.id, id.to_bytes());
+        assert_eq!(owner.processes.len(), 1);
+        assert_eq!(owner.session_leader.as_ref().unwrap().pid, 10);
+        assert_eq!(owner.foreground_pgrp, 0);
+        assert!(owner.master_writers.is_empty());
+        let participant = &list(202)[0];
+        assert_eq!(participant.processes.len(), 1);
+        assert_eq!(participant.processes[0].pid, 11);
+        assert!(participant.session_leader.is_none());
+        assert_eq!(participant.foreground_pgrp, 11);
+        assert!(participant.id.is_empty());
+        assert_eq!(participant.tty_ptr, 0);
+        assert_eq!(participant.last_output_unix_ns, 0);
+        let root = &list(0)[0];
+        assert_eq!(root.processes.len(), 2);
+        assert_eq!(root.master_writers, [55]);
+        assert_eq!(root.last_output_unix_ns, 123);
+    }
+
+    #[test]
+    fn only_a_unique_observed_leader_or_creator_can_see_a_shared_recording() {
+        let mut live = Live::default();
+        let id = Id::from_u128(42);
+        live.bytes(&bytes(40, 3, PTY_TYPE_SLAVE, 1), 123, Some(id));
+        let listing = |l: &Live, uid, creator| {
+            l.listing(&Sockets::default(), uid)
+                .into_iter()
+                .filter_map(|row| row.visible(uid, Some(creator)))
+                .collect::<Vec<_>>()
+        };
+        assert!(listing(&live, 1001, 1000).is_empty());
+        let owned = listing(&live, 1000, 1000);
+        assert!(owned[0].processes.is_empty());
+        assert_eq!(owned[0].id, id.to_bytes());
+        live.meta(&MetaEvent {
+            uid: 1001,
+            ..meta(KIND_EXEC, 7, 1, 7, 7, 40, 3)
+        });
+        let login = listing(&live, 1001, 0);
+        assert_eq!(login[0].id, id.to_bytes());
+        assert_eq!(login[0].owner_uid, None);
+        live.meta(&MetaEvent {
+            uid: 1002,
+            ..meta(KIND_EXEC, 9, 1, 9, 9, 40, 3)
+        });
+        for uid in [1001, 1002] {
+            let row = &listing(&live, uid, 0)[0];
+            assert_eq!(row.processes.len(), 1);
+            assert!(row.id.is_empty());
+            assert_eq!(row.tty_ptr, 0);
+            assert_eq!(row.last_output_unix_ns, 0);
+        }
+        live.untracked.insert(40);
+        assert!(listing(&live, 1001, 0).is_empty());
+        assert!(listing(&live, 1000, 1000)[0].untracked);
+    }
+
+    #[test]
+    fn recovery_only_protects_prior_displays_until_the_last_private_terminal_ends() {
+        let mut live = Live::default();
+        live.restore_pauses(HashMap::from([(1, false)]));
+        assert!(!live.may_display_private(1));
+        live.restore_pauses(HashMap::from([
+            (1, false),
+            (2, true),
+            (3, true),
+            (4, false),
+        ]));
+        assert!(live.may_display_private(1));
+        live.untracked.insert(5);
+        assert!(!live.may_display_private(5));
+        live.meta(&meta(KIND_RELEASE, 1, 1, 1, 1, 2, 2));
+        assert!(live.may_display_private(1));
+        live.meta(&meta(KIND_RELEASE, 1, 1, 1, 1, 4, 4));
+        live.untracked.insert(4);
+        assert!(!live.may_display_private(4));
+        live.meta(&meta(KIND_RELEASE, 1, 1, 1, 1, 3, 3));
+        assert!(!live.may_display_private(1));
+        assert!(live.untracked.contains(&1));
+    }
+
+    #[test]
+    fn an_unresolved_pinned_pause_cannot_expose_a_census_session_by_index() {
+        let mut live = Live::default();
+        live.learn(10, "10 (sh) S 1 10 10 34819 10");
+        live.learn(20, "20 (sh) S 1 20 20 34820 20");
+        live.untracked.insert(40);
+        let list = |l: &Live| l.list(&Sockets::default(), 0);
+        assert!(list(&live).is_empty());
+        live.bytes(&bytes(40, 3, PTY_TYPE_SLAVE, 10), 10, None);
+        let rows = list(&live);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].untracked && rows[0].processes.is_empty());
+        assert_eq!(rows[1].processes[0].pid, 20);
+
+        // Even another object with the same pts number must not pick up
+        // the hidden shell. An exact session match still works.
+        live.meta(&meta(KIND_EXEC, 30, 1, 30, 30, 50, 3));
+        live.learn(31, "31 (job) S 30 31 30 34819 31");
+        let rows = list(&live);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[1].processes.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            [30, 31]
+        );
+    }
+
+    #[test]
+    fn a_replacement_at_the_same_address_is_not_an_authorized_partner() {
+        let mut live = Live::default();
+        live.meta(&meta(KIND_EXEC, 1, 1, 1, 1, 40, 3));
+        live.meta(&meta(KIND_EXEC, 2, 1, 2, 2, 41, 4));
+        let targets = [(40, 3), (41, 4)];
+        assert!(live.same_terminals(&targets, &[1, 1]));
+        let release = meta(KIND_RELEASE, 2, 1, 2, 2, 41, 4);
+        let claim = MetaEvent {
+            ts_ns: 2,
+            ret: 1,
+            ..meta(ttx_bpf_event::KIND_CTTY, 3, 1, 3, 3, 41, 4)
+        };
+        for pending in [release, claim] {
+            live.held.push_back(pending);
+            assert!(!live.same_terminals(&targets, &[1, 1]));
+            live.held.clear();
+        }
+        live.meta(&release);
+        assert!(!live.same_terminals(&targets, &[1, 1]));
+        live.meta(&claim);
+        assert!(!live.same_terminals(&targets, &[1, 1]));
+        assert!(live.same_terminals(&targets, &[1, 2]));
+        assert!(live.list(&Sockets::default(), 0)[1].untracked);
+        assert_eq!(live.ctty_of(2), None);
+    }
+
+    #[test]
+    fn a_private_claim_hides_process_details_even_before_the_marker_is_applied() {
+        let mut live = Live::default();
+        let id = Id::from_u128(5);
+        live.bytes(&bytes(40, 3, PTY_TYPE_SLAVE, 10), 123, Some(id));
+        live.meta(&MetaEvent {
+            uid: 101,
+            ..meta(KIND_EXEC, 10, 1, 10, 10, 40, 3)
+        });
+        let claim = MetaEvent {
+            ret: 1,
+            uid: 101,
+            ..meta(ttx_bpf_event::KIND_CTTY, 10, 1, 10, 10, 40, 3)
+        };
+        live.held.push_back(claim);
+        for applied in [false, true] {
+            if applied {
+                live.held.clear();
+                live.meta(&claim);
+            }
+            for uid in [0, 101] {
+                let row = &live.list(&Sockets::default(), uid)[0];
+                assert!(row.untracked);
+                assert_eq!(row.id, id.to_bytes());
+                assert!(row.processes.is_empty());
+                assert!(row.session_leader.is_none());
+                assert_eq!(row.foreground_pgrp, 0);
+            }
+            assert!(live.list(&Sockets::default(), 202).is_empty());
+        }
+        live.meta(&meta(KIND_RELEASE, 1, 1, 1, 1, 40, 3));
+        live.bytes(
+            &bytes(40, 3, PTY_TYPE_SLAVE, 12),
+            126,
+            Some(Id::from_u128(6)),
+        );
+        assert!(!live.list(&Sockets::default(), 0)[0].untracked);
+        assert!(live.list(&Sockets::default(), 101).is_empty());
     }
 
     #[test]
@@ -1431,6 +1801,15 @@ mod tests {
         assert_eq!(inner.relayed_by_index, 11);
         assert_eq!(inner.relay_rule, "ctty");
         assert_eq!(inner.master_writers, vec![300]);
+
+        // A sibling listing must not reveal the hidden display by PID.
+        live.untracked.insert(0xa);
+        let list = live.list(&Sockets::default(), 0);
+        let inner = list.iter().find(|t| t.index == 16).unwrap();
+        assert!(inner.master_writers.is_empty());
+        assert_eq!(inner.relayed_by_index, -1);
+        assert!(inner.relay_rule.is_empty());
+        assert_eq!(live.outer_relays(0xb), [(0xa, 300)]);
     }
     /// tmux: emulator 200 (no tty) holds pts11 and pts12; server 400 (no
     /// tty) holds pts16 with shell 401 on it; client 300 is on pts11 and

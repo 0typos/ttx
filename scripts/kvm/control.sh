@@ -100,6 +100,13 @@ HOME=/tmp/home setpriv --reuid 1000 --regid 1000 --clear-groups script -qfc 'bas
 exec 8>/tmp/b.in
 settle 0.5
 b 'echo USER-ONE'; kept 'USER-ONE'
+list_as() {
+    HOME=/tmp/home setpriv --reuid "$1" --regid "$1" --clear-groups ttx list --json
+}
+list_as 1000 | jq -e '[.items[].tty] == ["pts1"] and .items[0].owner_uid == 1000 and
+    .items[0].session_leader != null and .items[0].recording != null' >/dev/null ||
+    fail "terminal owner cannot see their own session in isolation"
+list_as 1001 | jq -e '.items == []' >/dev/null || fail "another user can see a terminal"
 b 'ttx capture untrack pts0 >/tmp/home/other 2>&1'
 grep -qF 'only the terminal you run in can be changed' /tmp/home/other || fail "another terminal: $(cat /tmp/home/other)"
 b 'ttx capture untrack >/tmp/home/bg 2>&1 & wait'
@@ -107,11 +114,19 @@ grep -qF 'run it in the foreground of pts1' /tmp/home/bg || fail "background: $(
 b 'ttx capture untrack mine >/tmp/home/own 2>&1'
 grep -qF 'pts1 untracked' /tmp/home/own || fail "own terminal: $(cat /tmp/home/own)"
 b 'echo USER-DARK'; dark 'USER-DARK'
+for uid in 0 1000; do
+    list_as "$uid" | jq -e 'any(.items[]; .tty == "pts1" and .untracked and .processes == [] and
+        .session_leader == null and .foreground == null and .relayed_by == null)' >/dev/null ||
+        fail "paused process details visible to uid $uid"
+done
+list_as 1001 | jq -e '.items == []' >/dev/null || fail "another user can see a paused terminal"
 count 'marker   untracked pts1 ' 1
 host; grep -F 'marker   untracked pts1' /tmp/host.txt | grep -qF 'by uid 1000 mine' || fail "the marker does not name its user"
 b 'ttx capture track >/tmp/home/track 2>&1'
 grep -qF 'pts1 tracked again' /tmp/home/track || fail "own track: $(cat /tmp/home/track)"
 b 'echo USER-TWO'; kept 'USER-TWO'
+list_as 1000 | jq -e 'any(.items[]; .tty == "pts1" and (.untracked | not) and
+    .session_leader != null)' >/dev/null || fail "owner cannot see the resumed session"
 # Timed pauses end for the user who asked and for root on another's terminal.
 b 'ttx capture pause --for 1s >/tmp/home/pause 2>&1'
 grep -qF 'pts1 paused' /tmp/home/pause || fail "own pause: $(cat /tmp/home/pause)"

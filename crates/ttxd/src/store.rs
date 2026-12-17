@@ -292,8 +292,6 @@ pub struct Store {
     discard_terminals: HashSet<Id>,
     committed_discard: Option<Id>,
     legacy_metadata: bool,
-    /// Terminals the kernel made private since the mirror last heard.
-    inherited: Vec<u64>,
     /// Terminals first seen since the drain loop last asked.
     fresh: Vec<u64>,
 }
@@ -427,7 +425,6 @@ impl Store {
             discard_terminals: HashSet::new(),
             committed_discard: None,
             legacy_metadata: false,
-            inherited: Vec::new(),
             fresh: Vec::new(),
             known,
         })
@@ -1169,16 +1166,6 @@ impl Store {
         !self.terminals.contains_key(&tty)
     }
 
-    /// A terminal the kernel made private, for the daemon's mirror of its
-    /// set.
-    pub fn note_inherited(&mut self, tty_ptr: u64) {
-        self.inherited.push(tty_ptr);
-    }
-
-    pub fn take_inherited(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.inherited)
-    }
-
     /// Whether a terminal is marked private.
     pub fn is_private(&self, tty_ptr: u64) -> bool {
         self.private.contains(&tty_ptr)
@@ -1200,7 +1187,6 @@ impl Store {
     pub fn reconcile_dark(&mut self, dark: Vec<u64>) {
         self.private = dark.into_iter().collect();
         self.ownerless.extend(self.private.iter().copied());
-        self.inherited.clear();
     }
 
     /// The `ttx` proxy that owns a terminal about to be released, as the
@@ -3835,11 +3821,9 @@ mod tests {
         store.set_private(0xdef, false);
         store.meta(&exec(10, 0xdef, 4), &mut w).expect("lit again");
         store.set_private(0xdef, true);
-        store.note_inherited(0xdef);
-        assert_eq!(store.take_inherited(), [0xdef]);
-        store.note_inherited(0xdef);
         store.reconcile_dark(vec![0xabc]);
-        assert!(store.take_inherited().is_empty());
+        assert!(store.is_private(0xabc));
+        assert!(!store.is_private(0xdef));
         store.meta(&exec(11, 0xabc, 3), &mut w).expect("still dark");
         store
             .meta(&exec(12, 0xdef, 4), &mut w)

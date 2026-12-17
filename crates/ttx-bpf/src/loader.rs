@@ -435,14 +435,17 @@ impl PtyOwners {
 pub struct Untracked(HashMap<MapData, u64, u8>);
 
 impl Untracked {
+    /// Never overwrite a private claim that arrived after the caller's lookup.
     pub fn insert(&mut self, tty_ptr: u64) -> Result<(), aya::maps::MapError> {
-        self.0.insert(tty_ptr, 1, 0)
+        self.0
+            .insert(tty_ptr, 1, u64::from(aya_obj::generated::BPF_NOEXIST))
     }
 
     /// Untracked for `ttx private`: the kernel makes a terminal opened and
     /// led from it private too.
     pub fn insert_private(&mut self, tty_ptr: u64) -> Result<(), aya::maps::MapError> {
-        self.0.insert(tty_ptr, 2, 0)
+        self.0
+            .insert(tty_ptr, 2, u64::from(aya_obj::generated::BPF_NOEXIST))
     }
 
     /// Remove a terminal's untracked entry if it is present.
@@ -459,11 +462,41 @@ impl Untracked {
     }
 
     pub fn contains(&self, tty_ptr: u64) -> bool {
-        self.0.get(&tty_ptr, 0).is_ok()
+        // A failed lookup must not authorize typing into a private tty.
+        self.try_contains(tty_ptr).unwrap_or(true)
     }
 
-    pub fn all(&self) -> Vec<u64> {
-        self.0.keys().filter_map(Result::ok).collect()
+    pub fn try_contains(&self, tty_ptr: u64) -> Result<bool, MapError> {
+        Ok(self.state(tty_ptr)?.is_some())
+    }
+
+    /// A terminal that passes privacy on to its children cannot be
+    /// restored as though it were merely paused.
+    pub fn is_private(&self, tty_ptr: u64) -> Result<bool, MapError> {
+        Ok(self.state(tty_ptr)?.is_some_and(|value| value != 1))
+    }
+
+    /// Recheck the kernel mark after marker I/O. An absent or changed
+    /// entry cannot be restored on the strength of a previous lookup.
+    pub fn remove_matching(&mut self, tty_ptr: u64, private: bool) -> Result<bool, MapError> {
+        if self.state(tty_ptr)? != Some(if private { 2 } else { 1 }) {
+            return Ok(false);
+        }
+        self.remove(tty_ptr)?;
+        Ok(true)
+    }
+
+    fn state(&self, tty_ptr: u64) -> Result<Option<u8>, MapError> {
+        match self.0.get(&tty_ptr, 0) {
+            Ok(value) => Ok(Some(value)),
+            Err(MapError::KeyNotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Never restore a partial privacy mask after a failed map walk.
+    pub fn all(&self) -> Result<Vec<u64>, MapError> {
+        self.0.keys().collect()
     }
 }
 
@@ -1015,7 +1048,7 @@ impl Capture {
                 None
             },
             stats,
-            untracked: Capture::pinned_untracked(pins),
+            untracked: Capture::pinned_untracked(pins)?,
             owners: link_pin(pins, OWNER_HOOK.0)
                 .exists()
                 .then(|| pinned_map(pins, OWNERS_MAP).ok())
@@ -1051,11 +1084,28 @@ impl Capture {
             .map_err(|e| LoadError::Map(LIVE_MAP, e))
     }
 
-    /// The untracked set pinned under `pins`, if there is one (a set from
-    /// an older build has none).
-    pub fn pinned_untracked(pins: &Path) -> Option<Untracked> {
-        let map = pinned_map(pins, UNTRACKED_MAP).ok()?;
-        HashMap::try_from(map).ok().map(Untracked)
+    /// Only a capture that predates untracking can safely lack this pin.
+    /// A running hook can still have private terminals in an unpinned map.
+    pub fn pinned_untracked(pins: &Path) -> Result<Option<Untracked>, LoadError> {
+        let path = pins.join(UNTRACKED_MAP);
+        if !path.try_exists().map_err(|e| LoadError::PinDir(path, e))? {
+            for name in [
+                PROBE_MAP,
+                PRIVATE_TASKS_MAP,
+                DARK_TASKS_MAP,
+                PRIVACY_STOP_MAP,
+                RULE_TASKS_MAP,
+            ] {
+                let path = pins.join(name);
+                if path.try_exists().map_err(|e| LoadError::PinDir(path, e))? {
+                    return Err(LoadError::MissingMap(UNTRACKED_MAP));
+                }
+            }
+            return Ok(None);
+        }
+        HashMap::try_from(pinned_map(pins, UNTRACKED_MAP)?)
+            .map(|map| Some(Untracked(map)))
+            .map_err(|e| LoadError::Map(UNTRACKED_MAP, e))
     }
 
     /// Whether the core pins are complete enough to drain, including legacy builds.
@@ -1069,7 +1119,8 @@ impl Capture {
 
     /// Pins added after the core set, with optional splice hooks installed in pairs.
     pub fn current_pins(pins: &Path) -> bool {
-        pins.join(OWNERS_MAP).exists()
+        pins.join(UNTRACKED_MAP).exists()
+            && pins.join(OWNERS_MAP).exists()
             && pins.join(PROBE_MAP).exists()
             && pins.join(ARGS_MAP).exists()
             && pins.join(OUT_MAP).exists()
@@ -1105,6 +1156,9 @@ impl Capture {
         rules: &[RuleFile],
         dispatcher: Option<&[u8]>,
     ) -> Result<Capture, LoadError> {
+        // Check even a partial set before removing any of its evidence.
+        Self::pinned_untracked(pins)?;
+
         // Keep inheriting privacy and retiring released keys while the
         // old programs are unpinned and their replacements attach.
         let mut tables = Vec::new();
@@ -1679,14 +1733,44 @@ mod tests {
     }
 
     #[test]
+    fn missing_privacy_pin_is_only_valid_for_a_legacy_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(Capture::pinned_untracked(dir.path()), Ok(None)));
+        for map in [
+            PROBE_MAP,
+            PRIVATE_TASKS_MAP,
+            PRIVACY_STOP_MAP,
+            UNTRACKED_MAP,
+        ] {
+            let path = dir.path().join(map);
+            fs::write(&path, b"").unwrap();
+            assert!(Capture::pinned_untracked(dir.path()).is_err(), "{map}");
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     #[ignore = "requires permission to create BPF maps"]
     fn removing_an_untracked_terminal_is_idempotent() {
         let mut set = Untracked(HashMap::create(1, 0).expect("untracked map"));
         let terminal = 42;
         set.insert_private(terminal).expect("mark the terminal");
         assert!(set.contains(terminal));
-        set.remove(terminal).expect("remove the terminal");
+        assert!(
+            set.insert(terminal).is_err(),
+            "cannot replace a private claim"
+        );
+        assert!(set.is_private(terminal).unwrap());
+        assert!(!set.remove_matching(terminal, false).unwrap());
+        assert_eq!(set.all().unwrap(), [terminal]);
+        assert!(set.remove_matching(terminal, true).unwrap());
         assert!(!set.contains(terminal));
+        assert!(!set.is_private(terminal).unwrap());
+        set.insert(terminal).unwrap();
+        assert!(!set.is_private(terminal).unwrap());
+        assert!(!set.remove_matching(terminal, true).unwrap());
+        assert!(set.remove_matching(terminal, false).unwrap());
+        assert!(!set.remove_matching(terminal, false).unwrap());
         set.remove(terminal)
             .expect("remove an already absent terminal");
 
@@ -1838,6 +1922,8 @@ mod tests {
         fs::write(dir.path().join(RULE_TASKS_MAP), b"").unwrap();
         assert!(!Capture::current_pins(dir.path()));
         fs::write(dir.path().join(PROBE_MAP), b"").unwrap();
+        assert!(!Capture::current_pins(dir.path()));
+        fs::write(dir.path().join(UNTRACKED_MAP), b"").unwrap();
         assert!(Capture::current_pins(dir.path()));
         for (entry, exit, _) in SPLICE_HOOKS {
             let entry = link_pin(dir.path(), entry);
@@ -1852,6 +1938,7 @@ mod tests {
             assert!(Capture::current_pins(dir.path()));
         }
         for path in [
+            UNTRACKED_MAP,
             OWNERS_MAP,
             PROBE_MAP,
             ARGS_MAP,

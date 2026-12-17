@@ -25,6 +25,7 @@ mod marks;
 mod mute;
 mod observed;
 mod owned;
+mod pauses;
 mod piped;
 mod program;
 mod proxyctl;
@@ -39,7 +40,7 @@ mod settings;
 mod sockets;
 mod store;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::fs::{self, DirBuilder};
 use std::os::fd::AsRawFd;
@@ -59,6 +60,7 @@ use ttx_bpf_event::{
 
 use bell::Rung;
 use live::Live;
+use pauses::{HoldStep, Pauses, TimedPause};
 use server::SharedLive;
 use store::{Clock, Store, Written};
 
@@ -519,20 +521,15 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let settings = Arc::new(Mutex::new(settings));
     let (level_tx, levels) = std::sync::mpsc::channel::<server::LevelRequest>();
     let typing = probe.is_some().then(|| Rung::new(type_tx, &bell));
-    let mirror: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(
-        untracked
-            .as_ref()
-            .map(|u| u.all())
-            .unwrap_or_default()
-            .into_iter()
-            .collect(),
-    ));
-    // Untracked ones carried across a restart are all treated as private
-    // until they end or are tracked (fail closed: an older build's private
-    // ones are not told apart).
-    for &p in lock_mirror(&mirror)?.iter() {
-        store.set_private(p, true);
+    // A private terminal carried across a restart stays private until
+    // tracking resumes. Older builds did not distinguish kinds of pause.
+    if let Some(set) = &untracked {
+        recover_pauses(&mut *lock(&live)?, &mut store, set)?;
     }
+    let pauses = Pauses::open(
+        _pins_lock.as_ref().map(|pin| pin.holds.clone()),
+        &lock(&live)?.untracked,
+    )?;
     let (request_tx, requests) = std::sync::mpsc::channel();
     let (observe_tx, observations) =
         std::sync::mpsc::sync_channel::<observed::Request>(server::LIVE_STREAMS);
@@ -551,7 +548,6 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         Arc::clone(&live),
         Some(server::Tracking {
             storage: Arc::clone(&storage),
-            untracked: Arc::clone(&mirror),
             owners,
             requests: Rung::new(request_tx, &bell),
             typing,
@@ -755,14 +751,11 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             bad_version,
             meta_drops,
             untracked,
-            holds: HashMap::new(),
+            pauses,
         },
-        timed: Vec::new(),
-        groups: HashMap::new(),
         audits,
         observations,
         requests,
-        mirror,
         levels,
         settings,
         typings,
@@ -990,18 +983,12 @@ struct Daemon {
     evidence: Evidence,
     /// The rings, store, and live model.
     run: Loop,
-    /// Timed pauses still running.
-    timed: Vec<TimedPause>,
-    /// Each untracked target's relay partners, to bring back with it.
-    groups: HashMap<u64, Vec<(u64, i32)>>,
     /// Markers the server and health notices want recorded.
     audits: Receiver<ttx_frame::v1::Marker>,
     /// Requests to watch a terminal's output live.
     observations: Receiver<observed::Request>,
     /// Track, untrack, and pause requests.
     requests: Receiver<server::TrackRequest>,
-    /// The server's copy of the kernel's untracked set.
-    mirror: Arc<Mutex<HashSet<u64>>>,
     /// Recording-level changes.
     levels: Receiver<server::LevelRequest>,
     /// The saved capture settings.
@@ -1197,10 +1184,6 @@ impl Daemon {
         // Here, in order, so the kernel, the store and the saved settings agree.
         self.apply_levels()?;
         self.apply_tracking();
-        if self.run.meta_drops != self.told_meta {
-            self.timed.clear();
-            self.groups.clear();
-        }
         self.end_timed_pauses()?;
         // Items, not frames: a writer's pieces are joined into a few.
         let before = self.run.totals.byte_items;
@@ -1229,7 +1212,7 @@ impl Daemon {
             }
             Err(_) => false,
         };
-        self.follow_releases()?;
+        self.run.follow_releases()?;
         self.tell_drops()?;
         self.answer_observers()?;
         self.health.flush();
@@ -1288,6 +1271,8 @@ impl Daemon {
             // process events have, would let pipes sleep too.
             piped: self.run.store.record_commands || self.piped_seen.elapsed() < PIPED_RECENT,
             timed: self
+                .run
+                .pauses
                 .timed
                 .iter()
                 .map(|t| t.due.saturating_duration_since(Instant::now()))
@@ -1314,7 +1299,14 @@ impl Daemon {
                 // Retire old holds only once the pre-shell bytes have drained.
                 // Any hold starting during hook attachment queues its own exec.
                 while self.run.drain()? == Drain::TerminalPending {}
-                lock(&self.run.live)?.lose_metadata(monotonic_ns());
+                {
+                    let mut live = lock(&self.run.live)?;
+                    live.lose_metadata(monotonic_ns());
+                    if let Some(set) = &self.run.untracked {
+                        recover_pauses(&mut live, &mut self.run.store, set)?;
+                    }
+                }
+                self.run.pauses.reset(&lock(&self.run.live)?.untracked);
                 self.run.cap.arm_resume(true)?;
                 let held = self.run.cap.rule_tasks()?;
                 self.run
@@ -1347,42 +1339,11 @@ impl Daemon {
     /// Apply the queued tracking requests, answer each, and set or end its terminal's timer.
     fn apply_tracking(&mut self) {
         while let Ok(req) = self.requests.try_recv() {
-            let result = self.run.set_tracking(&req, &self.mirror, &mut self.groups);
+            let result = self.run.set_tracking(&req);
             let reply = match result {
                 Ok(r) => r,
                 Err(e) => Err(format!("{e:#}")),
             };
-            // Any change to a terminal ends its timer (a later pause, a
-            // resume, an untrack: the newest word holds). A timed pause:
-            // the terminal paused, by kernel object, to resume when its time
-            // is up (if it is still that terminal, and still its owner's).
-            let target = match &reply {
-                Ok(changed) => changed.first().and_then(|&index| {
-                    let model = lock(&self.run.live).ok()?;
-                    let ptr = model.unique(index)?;
-                    Some((ptr, index, model.first_seen(ptr)))
-                }),
-                Err(_) => None,
-            };
-            // A hold is not the person's word on the terminal: their timed pause stands.
-            if let Some((ptr, _, _)) = target
-                && !req.hold
-            {
-                self.timed.retain(|t| t.tty != ptr);
-            }
-            if req.pause
-                && !req.tracked
-                && req.for_secs > 0
-                && let Some((ptr, index, first_seen)) = target
-            {
-                self.timed.push(TimedPause {
-                    tty: ptr,
-                    index,
-                    due: Instant::now() + Duration::from_secs(u64::from(req.for_secs)),
-                    uid: req.uid,
-                    first_seen,
-                });
-            }
             let _ = req.done.send(reply);
         }
     }
@@ -1392,12 +1353,14 @@ impl Daemon {
         let now = Instant::now();
         let timed_evidence = self.run.meta_drops;
         let due: Vec<TimedPause> = self
+            .run
+            .pauses
             .timed
             .iter()
             .filter(|t| t.due <= now)
             .copied()
             .collect();
-        self.timed.retain(|t| t.due > now);
+        self.run.pauses.timed.retain(|t| t.due > now);
         for TimedPause {
             tty: ptr,
             index,
@@ -1436,11 +1399,11 @@ impl Daemon {
                 done,
             };
             // Its timer is gone either way: a pause that stays is said, not left silent.
-            match self.run.set_tracking(&req, &self.mirror, &mut self.groups) {
+            match self.run.set_tracking(&req) {
                 Ok(Ok(_)) => {}
                 // Not a refusal of this terminal: its time comes again shortly.
                 Ok(Err(why)) if why == BUSY => {
-                    self.timed.push(TimedPause {
+                    self.run.pauses.timed.push(TimedPause {
                         tty: ptr,
                         index,
                         due: Instant::now() + RETRY_RESUME,
@@ -1551,67 +1514,6 @@ impl Daemon {
             eprintln!("ttxd: could not note typed input: {error:#}");
         }
         self.spoken = true;
-        Ok(())
-    }
-
-    /// Bring the mirror up to date with inherited and released terminals, and bring back the
-    /// partners a released target took dark.
-    fn follow_releases(&mut self) -> anyhow::Result<()> {
-        if self.run.meta_drops != self.told_meta {
-            self.timed.clear();
-            self.run.reset_mirror(&self.mirror, &mut self.groups)?;
-        }
-        for p in self.run.store.take_inherited() {
-            lock_mirror(&self.mirror)?.insert(p);
-        }
-        // A freed tty object's address can come back as another terminal,
-        // which must not start untracked.
-        // The kernel drops a released tty object from the set itself; the
-        // mirror follows, and partners a released target took dark come
-        // back with a marker.
-        for ptr in live_releases(&self.run.live)? {
-            lock_mirror(&self.mirror)?.remove(&ptr);
-            // Its address may come back as another's terminal: no timer and
-            // no group may still name it.
-            self.timed.retain(|t| t.tty != ptr);
-            self.run.holds.remove(&ptr);
-            for partners in self.groups.values_mut() {
-                partners.retain(|(p, _)| *p != ptr);
-            }
-            for (p, index) in self.groups.remove(&ptr).unwrap_or_default() {
-                // Held dark by a client on it: it stays so, and is lit when they let go.
-                if let Some(hold) = self.run.holds.get_mut(&p)
-                    && hold.live()
-                {
-                    hold.restore = true;
-                    continue;
-                }
-                self.run.store.set_private(p, false);
-                if lock_mirror(&self.mirror)?.remove(&p) {
-                    let m = ttx_frame::v1::Marker {
-                        kind: "tracked".into(),
-                        tty: Some(ttx_frame::v1::TtyRef { tty_ptr: p, index }),
-                        uid: 0,
-                        reason: "the terminal it relayed ended".into(),
-                        private: false,
-                    };
-                    stored(&mut self.run.store, |s| s.marker(&m, &mut self.run.totals))
-                        .context("write marker")?;
-                    if let Some(set) = self.run.untracked.as_mut()
-                        && let Err(e) = set.remove(p)
-                    {
-                        eprintln!("ttxd: untracked set: remove {p:#x}: {e}");
-                    }
-                    // Its owned spool was paused with it.
-                    let proxy = lock(&self.run.live)?.owner_proxy(p);
-                    if let Some(pid) = proxy
-                        && proxyctl::ask(pid, ttx_api::proxy::RESUME, 0) != Some(true)
-                    {
-                        eprintln!("ttxd: pts{index}'s proxy {pid} did not resume its recording");
-                    }
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1996,6 +1898,26 @@ fn command_counters(cap: &Capture) -> anyhow::Result<[u64; 3]> {
     ])
 }
 
+/// Recover both the display mask and the store's exclusions from the
+/// same kernel evidence, without publishing a partial walk.
+fn recover_pauses(
+    live: &mut Live,
+    store: &mut Store,
+    set: &ttx_bpf::Untracked,
+) -> anyhow::Result<()> {
+    let dark = set.all().context("read pinned untracked terminals")?;
+    let mut recovered = HashMap::with_capacity(dark.len());
+    for &ptr in &dark {
+        recovered.insert(
+            ptr,
+            set.is_private(ptr).context("identify private terminals")?,
+        );
+    }
+    live.restore_pauses(recovered);
+    store.reconcile_dark(dark);
+    Ok(())
+}
+
 /// Turn a rise in the kernel's metadata loss counter into a gap, after which the live model
 /// trusts nothing older and the untracked set is marked dark afresh.
 fn account_meta_loss(
@@ -2015,7 +1937,7 @@ fn account_meta_loss(
         let held = cap.rule_tasks()?;
         stored(store, |s| s.reopen_spans(&held, totals))?;
         if let Some(set) = untracked {
-            store.reconcile_dark(set.all());
+            recover_pauses(live, store, set)?;
         }
         *meta_drops = meta;
     }
@@ -2592,7 +2514,6 @@ fn apply_meta(
     // the kernel's set learns it (so `ttx capture track` and `ttx list` see it).
     if ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 {
         store.set_private(ev.tty_ptr, true);
-        store.note_inherited(ev.tty_ptr);
     }
     // In an outage the record is lost, but what a release ends in memory
     // must still end, or the address's next tty inherits it.
@@ -2625,19 +2546,11 @@ impl Loop {
     fn set_tracking(
         &mut self,
         req: &server::TrackRequest,
-        mirror: &Mutex<HashSet<u64>>,
-        groups: &mut HashMap<u64, Vec<(u64, i32)>>,
     ) -> anyhow::Result<Result<Vec<i32>, String>> {
-        if self.untracked.is_none() {
-            return Ok(Err(
-                "no untracked map (the eBPF set predates untracking)".into()
-            ));
-        }
         // What the caller's exec put on the rings is in the model first.
         let before = self.meta_drops;
         let quiet = self.drain_quiet()?;
         if self.meta_drops != before {
-            self.reset_mirror(mirror, groups)?;
             return Ok(Err(
                 "terminal identity changed while draining capture; retry the request".into(),
             ));
@@ -2645,6 +2558,28 @@ impl Loop {
         if !quiet {
             return Ok(Err(BUSY.into()));
         }
+        // A release in this drain may have retired a partner of the
+        // requested terminal, even if the target itself is unchanged.
+        self.follow_releases()?;
+
+        let caller = if req.hold {
+            let Some(start) = live::start_ticks(req.pid) else {
+                return Ok(Err(
+                    "cannot confirm the lifetime of the attaching client".into()
+                ));
+            };
+            let client = (req.pid, start);
+            if req.tracked
+                && req.peer.require_live().is_ok()
+                && self.pauses.release_restored(client)?
+            {
+                return Ok(Ok(Vec::new()));
+            }
+            client
+        } else {
+            (0, 0)
+        };
+
         // Rule 2's sockets, read before the lock: a walk of every process.
         let sockets = ((req.private || req.hold) && !req.tracked).then(sockets::Sockets::snapshot);
         // A detachable `ttx shell`'s proxy (see `Live::darkens_its_clients`), by executable
@@ -2693,7 +2628,14 @@ impl Loop {
             // the two; the first such hop is the terminal it was typed in.
             let mut hops: Vec<(u64, u32)> = Vec::new();
             if req.tracked {
-                targets.extend(groups.get(&ptr).cloned().unwrap_or_default());
+                if let Some(partners) = self.pauses.groups.get(&ptr) {
+                    targets.extend_from_slice(partners);
+                }
+                if let Some((_, i)) = targets.iter().find(|(p, _)| live.may_display_private(*p)) {
+                    return Ok(Err(format!(
+                        "pts{i} may still display a private session from before recovery; wait for it to end"
+                    )));
+                }
             } else {
                 targets.extend(live.relay_partners(ptr));
                 // Held dark for a session, a terminal another program draws through a socket
@@ -2771,12 +2713,10 @@ impl Loop {
             }
             // Each owned terminal's proxy, and whether its spool is paused already: one dark
             // before this request stays so if the request comes to nothing.
-            let owned: Vec<(u32, i32, bool)> = targets
+            let owned: Vec<_> = targets
                 .iter()
-                .filter_map(|&(p, i)| {
-                    let dark = self.untracked.as_ref().is_some_and(|set| set.contains(p));
-                    live.owner_proxy(p).map(|pid| (pid, i, dark))
-                })
+                .enumerate()
+                .filter_map(|(n, &(p, i))| live.owner_proxy(p).map(|pid| (pid, i, n)))
                 .collect();
             // Who each owned terminal's proxy must vouch for: the caller on the
             // target, and on a terminal relaying it, the relay process bridging
@@ -2829,28 +2769,27 @@ impl Loop {
                 return Ok(Err(gone.message().to_owned()));
             }
         }
-        // Holds: what attached clients hold dark stays dark until each lets go.
-        let caller = (req.pid, live::start_ticks(req.pid).unwrap_or(0));
-        let was_dark: Vec<bool> = targets
+        let Some(set) = &self.untracked else {
+            return Ok(Err(
+                "no untracked map (the eBPF set predates untracking)".into()
+            ));
+        };
+        let was_dark = targets
             .iter()
-            .map(|&(p, _)| self.untracked.as_ref().is_some_and(|set| set.contains(p)))
-            .collect();
+            .map(|&(p, _)| set.try_contains(p))
+            .collect::<Result<Vec<_>, _>>()?;
         if req.hold && req.index >= 0 {
             return Ok(Err("a hold is on the caller's own terminal".into()));
         }
-        let step = hold_step(
-            &mut self.holds,
-            req.hold,
-            req.tracked,
-            req.expected_terminal.is_some(),
-            caller,
-            &targets,
-            was_dark[0],
-        );
+        if req.private && was_dark[0] && !set.is_private(targets[0].0)? {
+            return Ok(Err("the new private terminal is already paused".into()));
+        }
+
+        let step = self.pauses.step(req, caller, &targets, was_dark[0]);
         match &step {
             HoldStep::Refused(why) => return Ok(Err(why.clone())),
-            HoldStep::LetGo | HoldStep::Deferred => {
-                hold_done(&mut self.holds, &step, caller, &targets, &was_dark);
+            HoldStep::LetGo => {
+                self.pauses.commit(&step, caller, &targets, &was_dark)?;
                 return Ok(Ok(Vec::new()));
             }
             _ => {}
@@ -2863,30 +2802,21 @@ impl Loop {
             } else {
                 u32::from(req.pause)
             };
-            for &(pid, i, dark) in &owned {
+            for &(pid, i, n) in &owned {
                 if proxyctl::ask(pid, ttx_api::proxy::PAUSE, reason) != Some(true) {
                     resume(&paused);
                     return Ok(Err(format!("pts{i}'s proxy did not stop its recording")));
                 }
-                if !dark {
+                if !was_dark[n] {
                     paused.push(pid);
                 }
             }
         }
         if !attest.is_empty() || !paused.is_empty() {
             let quiet = self.drain_quiet()?;
-            let same = {
-                let current = lock(&self.live)?;
-                targets
-                    .iter()
-                    .zip(seen)
-                    .all(|(&(ptr, _), then)| current.has(ptr) && current.first_seen(ptr) == then)
-            };
+            let same = lock(&self.live)?.same_terminals(&targets, &seen);
             if self.meta_drops != before || !same || !quiet {
-                if self.meta_drops != before {
-                    self.reset_mirror(mirror, groups)?;
-                } else {
-                    // Nothing was untracked: no spool stays dark for it.
+                if self.meta_drops == before && same {
                     resume(&paused);
                 }
                 return Ok(Err(if self.meta_drops == before && same {
@@ -2896,15 +2826,40 @@ impl Loop {
                 }));
             }
         }
-        let result = self.change(req, mirror, groups, &targets);
+        let result = self.change(req, &targets, &seen, &was_dark);
         // An untrack that did not happen leaves no spool dark.
         if !matches!(result, Ok(Ok(()))) && self.meta_drops == before {
-            resume(&paused);
+            // A partial rollback must leave the spools of dark terminals
+            // paused. An unreadable map is not proof of a clean rollback.
+            let rolled_back = self.untracked.as_ref().is_some_and(|set| {
+                targets
+                    .iter()
+                    .zip(&was_dark)
+                    .all(|(&(ptr, _), &dark)| dark || !set.contains(ptr))
+            });
+            if rolled_back && lock(&self.live)?.same_terminals(&targets, &seen) {
+                resume(&paused);
+            }
         }
         if let Err(why) = result? {
             return Ok(Err(why));
         }
-        hold_done(&mut self.holds, &step, caller, &targets, &was_dark);
+        self.pauses.commit(&step, caller, &targets, &was_dark)?;
+
+        // Keep the exact object from authorization. Looking it up by
+        // pts number again could select a different devpts namespace.
+        if !req.hold && !req.private {
+            self.pauses.supersede(&targets);
+            if req.pause && !req.tracked && req.for_secs > 0 {
+                self.pauses.timed.push(TimedPause {
+                    tty: targets[0].0,
+                    index,
+                    due: Instant::now() + Duration::from_secs(u64::from(req.for_secs)),
+                    uid: req.uid,
+                    first_seen: seen[0],
+                });
+            }
+        }
         // Track: the kernel resumed; the owned spools follow. One that does not
         // answer stays paused, which fails closed.
         if req.tracked {
@@ -2929,197 +2884,14 @@ struct Loop {
     meta_drops: u64,
     /// The kernel's untracked set, which this loop alone changes.
     untracked: Option<ttx_bpf::Untracked>,
-    /// Terminals `ttx attach` clients hold dark while their session is, by kernel object.
-    holds: HashMap<u64, Hold>,
-}
-
-/// A terminal held dark by the `ttx attach` clients on it, each until its session is
-/// recorded again or it exits: no other request tracks it meanwhile (a timed pause's end,
-/// root's `ttx capture track`, a relay group's end), or what the session hides would be
-/// recorded here.
-struct Hold {
-    /// Each holder by pid and start: one that has exited holds nothing.
-    holders: Vec<(u32, u64)>,
-    /// Track it again when the last lets go: the first hold darkened it, and nothing has
-    /// asked for it dark since.
-    restore: bool,
-}
-
-/// What holds make of a tracking request, decided before it changes anything; what it
-/// does to the holds is done only once the change is (see [`hold_done`]), so a request
-/// that fails (busy capture, a refused attestation) can be asked again.
-#[derive(Debug, PartialEq, Eq)]
-enum HoldStep {
-    /// No hold is involved: change the terminals as asked.
-    Proceed,
-    /// Take a hold on every target, once they are dark.
-    Take,
-    /// A holder letting go, and the last: track the targets again, then forget its holds.
-    Release,
-    /// A holder letting go that leaves them dark: forget its holds, change nothing.
-    LetGo,
-    /// Someone else asked for them dark: once they are, the holds leave them dark.
-    Darkened,
-    /// A timed pause ending on held terminals: track them when their holds end.
-    Deferred,
-    Refused(String),
-}
-
-/// Holds and a tracking request on `targets` (the caller's terminal first, then the
-/// terminals relaying it). A holder letting go tracks them again only as the last on
-/// every one, and only if every one of its holds darkened its terminal; anyone else's
-/// track waits for every live holder (a timed pause's end is deferred to it); anyone
-/// else's untrack means they stay dark. `first_dark`: whether the caller's terminal is
-/// untracked now. Only exited holders are dropped here.
-fn hold_step(
-    holds: &mut HashMap<u64, Hold>,
-    hold: bool,
-    tracked: bool,
-    timed: bool,
-    caller: (u32, u64),
-    targets: &[(u64, i32)],
-    first_dark: bool,
-) -> HoldStep {
-    let mut held = |p: u64| {
-        let live = holds.get_mut(&p).is_some_and(Hold::live);
-        if !live {
-            holds.remove(&p);
-        }
-        live
-    };
-    if hold && tracked {
-        for &(p, _) in targets {
-            held(p);
-        }
-        let first = targets[0].0;
-        if !holds
-            .get(&first)
-            .is_some_and(|h| h.holders.contains(&caller))
-        {
-            return if first_dark {
-                HoldStep::Refused(
-                    "the daemon holds nothing of this client here (it restarted, or lost track \
-                     of terminals): `ttx capture track` records this terminal again"
-                        .into(),
-                )
-            } else {
-                HoldStep::LetGo
-            };
-        }
-        let last = targets.iter().all(|&(p, _)| {
-            holds
-                .get(&p)
-                .is_none_or(|h| h.restore && h.holders.iter().all(|c| *c == caller))
-        });
-        return if last {
-            HoldStep::Release
-        } else {
-            HoldStep::LetGo
-        };
-    }
-    if hold {
-        return HoldStep::Take;
-    }
-    let any_held = targets.iter().fold(false, |any, &(p, _)| held(p) || any);
-    match (tracked, any_held) {
-        (_, false) => HoldStep::Proceed,
-        (false, true) => HoldStep::Darkened,
-        (true, true) if timed => HoldStep::Deferred,
-        (true, true) => {
-            let i = targets
-                .iter()
-                .find(|&&(p, _)| holds.contains_key(&p))
-                .map_or(-1, |&(_, i)| i);
-            HoldStep::Refused(format!(
-                "pts{i} is held dark by a `ttx attach` on it while its session is not \
-                 recorded: it is tracked again when that session is, or when it leaves"
-            ))
-        }
-    }
-}
-
-/// What `step` does to the holds on `targets`, once its change (if any) is done.
-/// `was_dark`: each target's state before a [`HoldStep::Take`]'s untrack.
-fn hold_done(
-    holds: &mut HashMap<u64, Hold>,
-    step: &HoldStep,
-    caller: (u32, u64),
-    targets: &[(u64, i32)],
-    was_dark: &[bool],
-) {
-    // Letting go is of every hold the caller has, those on terminals this request does not
-    // name (a relay partner dark before the hold) among them.
-    if matches!(step, HoldStep::Release | HoldStep::LetGo) {
-        holds.retain(|_, h| {
-            h.holders.retain(|c| *c != caller);
-            !h.holders.is_empty()
-        });
-        return;
-    }
-    for (n, &(p, _)) in targets.iter().enumerate() {
-        match step {
-            HoldStep::Take => holds
-                .entry(p)
-                .or_insert(Hold {
-                    holders: Vec::new(),
-                    restore: !was_dark.get(n).copied().unwrap_or(true),
-                })
-                .holders
-                .push(caller),
-            HoldStep::Darkened => {
-                if let Some(h) = holds.get_mut(&p) {
-                    h.restore = false;
-                }
-            }
-            HoldStep::Deferred => {
-                if let Some(h) = holds.get_mut(&p) {
-                    h.restore = true;
-                }
-            }
-            HoldStep::Release | HoldStep::LetGo | HoldStep::Proceed | HoldStep::Refused(_) => {}
-        }
-    }
-}
-
-impl Hold {
-    /// Whether a holder still runs.
-    fn live(&mut self) -> bool {
-        self.holders
-            .retain(|&(pid, start)| live::lifetime_ended(pid, start).is_ok_and(|ended| !ended));
-        !self.holders.is_empty()
-    }
-}
-
-/// A timed pause: the terminal paused (by kernel object), when it resumes, and who paused it.
-#[derive(Clone, Copy)]
-struct TimedPause {
-    tty: u64,
-    index: i32,
-    due: Instant,
-    uid: u32,
-    first_seen: u64,
+    pauses: Pauses,
 }
 
 impl Loop {
-    /// Forget every relay group and copy the kernel's untracked set into the mirror afresh.
-    fn reset_mirror(
-        &mut self,
-        mirror: &Mutex<HashSet<u64>>,
-        groups: &mut HashMap<u64, Vec<(u64, i32)>>,
-    ) -> anyhow::Result<()> {
-        groups.clear();
-        // Terminal identities are lost: no hold can say which terminal it names. What they
-        // held stays dark until tracked.
-        self.holds.clear();
-        if let Some(set) = &self.untracked {
-            *lock_mirror(mirror)? = set.all().into_iter().collect();
-        }
-        Ok(())
-    }
-
     /// One pass over the rings: see [`drain`].
     fn drain(&mut self) -> anyhow::Result<Drain> {
-        drain(
+        let before = self.meta_drops;
+        let result = drain(
             &mut self.cap,
             &mut self.store,
             &self.live,
@@ -3127,20 +2899,69 @@ impl Loop {
             &mut self.bad_version,
             &mut self.meta_drops,
             self.untracked.as_ref(),
-        )
+        );
+        if self.meta_drops != before {
+            self.pauses.reset(&lock(&self.live)?.untracked);
+        }
+        result
     }
 
-    /// Passes until the rings are quiet: see [`drain_quiet`].
+    /// Bound the wait for terminal evidence even when a writer floods.
     fn drain_quiet(&mut self) -> anyhow::Result<bool> {
-        drain_quiet(
-            &mut self.cap,
-            &mut self.store,
-            &self.live,
-            &mut self.totals,
-            &mut self.bad_version,
-            &mut self.meta_drops,
-            self.untracked.as_ref(),
-        )
+        for _ in 0..DRAIN_PASSES {
+            if self.drain()? != Drain::TerminalPending {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Restore surviving partners after their last hold ends.
+    fn follow_releases(&mut self) -> anyhow::Result<()> {
+        let released = lock(&self.live)?.take_released();
+        if released.is_empty() {
+            return Ok(());
+        }
+        let ready = self.pauses.retire(released);
+        for p in ready {
+            let Some(set) = self.untracked.as_mut() else {
+                continue;
+            };
+            let (index, proxy) = {
+                let mut live = lock(&self.live)?;
+                let Some(index) = live.index_of(p) else {
+                    continue;
+                };
+                if !live.untracked.contains(&p) || live.may_display_private(p) {
+                    continue;
+                }
+                match set.remove_matching(p, false) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        eprintln!("ttxd: pts{index} remains untracked: {e}");
+                        continue;
+                    }
+                }
+                live.untracked.remove(&p);
+                (index, live.owner_proxy(p))
+            };
+            self.store.set_private(p, false);
+            let m = ttx_frame::v1::Marker {
+                kind: "tracked".into(),
+                tty: Some(ttx_frame::v1::TtyRef { tty_ptr: p, index }),
+                uid: 0,
+                reason: "the terminal it relayed ended".into(),
+                private: false,
+            };
+            stored(&mut self.store, |s| s.marker(&m, &mut self.totals)).context("write marker")?;
+            if let Some(pid) = proxy
+                && proxyctl::ask(pid, ttx_api::proxy::RESUME, 0) != Some(true)
+            {
+                eprintln!("ttxd: pts{index}'s proxy {pid} did not resume its recording");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3151,27 +2972,6 @@ const BUSY_UNDONE: &str =
     "capture is too busy to order the change: it was undone and the moment marked, try again";
 /// What a request is told when they do not.
 const BUSY: &str = "capture is too busy to order the change: nothing changed, try again";
-
-/// Drain until the rings are quiet. False when they stayed busy for [`DRAIN_PASSES`]: the
-/// request waiting on them is refused, not held for as long as a terminal floods.
-fn drain_quiet(
-    cap: &mut Capture,
-    store: &mut Store,
-    live: &SharedLive,
-    totals: &mut Written,
-    bad_version: &mut u64,
-    meta_drops: &mut u64,
-    untracked: Option<&ttx_bpf::Untracked>,
-) -> anyhow::Result<bool> {
-    for _ in 0..DRAIN_PASSES {
-        if drain(cap, store, live, totals, bad_version, meta_drops, untracked)?
-            != Drain::TerminalPending
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
 
 fn resume(proxies: &[u32]) {
     for &p in proxies {
@@ -3186,9 +2986,9 @@ impl Loop {
     fn change(
         &mut self,
         req: &server::TrackRequest,
-        mirror: &Mutex<HashSet<u64>>,
-        groups: &mut HashMap<u64, Vec<(u64, i32)>>,
         targets: &[(u64, i32)],
+        seen: &[u64],
+        was_dark: &[bool],
     ) -> anyhow::Result<Result<(), String>> {
         let Some(set) = self.untracked.as_mut() else {
             return Ok(Err("no untracked map".into()));
@@ -3212,62 +3012,78 @@ impl Loop {
         };
         if req.tracked {
             for &(ptr, index) in targets {
-                if set.contains(ptr) {
+                if set.is_private(ptr)? {
+                    return Ok(Err(format!("pts{index} is a private terminal")));
+                }
+            }
+            for &(ptr, index) in targets {
+                if set.try_contains(ptr)? {
                     stored(&mut self.store, |s| {
                         s.marker(&marker(ptr, index), &mut self.totals)
                     })?;
-                    set.remove(ptr).context("remove from the untracked set")?;
-                    lock_mirror(mirror)?.remove(&ptr);
+                    if !set
+                        .remove_matching(ptr, false)
+                        .context("remove from the untracked set")?
+                    {
+                        return Ok(Err(format!(
+                            "the privacy mark on pts{index} changed while resuming"
+                        )));
+                    }
                 }
+                lock(&self.live)?.untracked.remove(&ptr);
                 self.store.set_private(ptr, false);
             }
-            groups.remove(&targets[0].0);
+            self.pauses.groups.remove(&targets[0].0);
         } else {
-            // Partners dark already stay so when this target ends: an untrack
-            // asked for on its own is not undone by another's.
-            let fresh: Vec<(u64, i32)> = {
-                let m = lock_mirror(mirror)?;
-                targets[1..]
-                    .iter()
-                    .copied()
-                    .filter(|(p, _)| !m.contains(p))
-                    .collect()
-            };
-            // A timed pause ends with a resume: one of a terminal already dark
-            // (untracked, private) would end that too.
-            if req.pause && req.for_secs > 0 && set.contains(targets[0].0) {
+            // A timer can only take ownership of a previously recording terminal.
+            if req.pause && req.for_secs > 0 && was_dark[0] {
                 return Ok(Err(
                     "this terminal is already dark: a timed pause would end that when it ends"
                         .into(),
                 ));
             }
             let mut done = Vec::new();
-            for (n, &(ptr, _)) in targets.iter().enumerate() {
-                // Dark already (untracked, or private and heritable): left as it is.
-                if set.contains(ptr) {
-                    continue;
-                }
-                // Only the private terminal itself is heritable: the terminals
-                // outward that show it go dark plainly.
-                let inserted = if req.private && n == 0 {
-                    set.insert_private(ptr)
-                } else {
-                    set.insert(ptr)
-                };
-                if let Err(e) = inserted {
-                    for &p in &done {
-                        let _ = set.remove(p);
+            {
+                // Publish each pause together with the kernel change.
+                // The following drain takes this lock again.
+                let mut live = lock(&self.live)?;
+                for (n, &(ptr, index)) in targets.iter().enumerate() {
+                    if was_dark[n] {
+                        live.untracked.insert(ptr);
+                        continue;
                     }
-                    return Ok(Err(format!("untracked set full or failing: {e}")));
+                    let inserted = if req.private && n == 0 {
+                        set.insert_private(ptr)
+                    } else {
+                        set.insert(ptr)
+                    };
+                    if let Err(e) = inserted {
+                        for &(p, _) in &done {
+                            if set
+                                .remove_matching(p, private && p == targets[0].0)
+                                .context("undo partial tracking change")?
+                            {
+                                live.untracked.remove(&p);
+                            }
+                        }
+                        return Ok(Err(format!("untracked set full or failing: {e}")));
+                    }
+                    live.untracked.insert(ptr);
+                    done.push((ptr, index));
                 }
-                self.store.cut_observed(ptr);
-                done.push(ptr);
             }
+            for &(ptr, _) in &done {
+                self.store.cut_observed(ptr);
+            }
+
+            // Only entries this request actually inserted may come back
+            // when the target does. A previous pause has its own lifetime.
+            let fresh = done.iter().copied().filter(|&(p, _)| p != targets[0].0);
             // Exactly what this target's release clears. Those this request is first to
             // mark are remembered, to be unmarked if it comes to nothing.
             let mut marked = Vec::new();
             if req.private {
-                for p in std::iter::once(targets[0].0).chain(fresh.iter().map(|&(p, _)| p)) {
+                for p in std::iter::once(targets[0].0).chain(fresh.clone().map(|(p, _)| p)) {
                     if !self.store.is_private(p) {
                         marked.push(p);
                     }
@@ -3275,17 +3091,10 @@ impl Loop {
                 }
             }
             let before = self.meta_drops;
-            let quiet = drain_quiet(
-                &mut self.cap,
-                &mut self.store,
-                &self.live,
-                &mut self.totals,
-                &mut self.bad_version,
-                &mut self.meta_drops,
-                Some(set),
-            )?;
-            if self.meta_drops != before {
-                self.reset_mirror(mirror, groups)?;
+            let quiet = self.drain_quiet()?;
+            if self.meta_drops != before || !lock(&self.live)?.same_terminals(targets, seen) {
+                // No rollback, marker, timer or restore group can safely
+                // be attributed to a replacement object.
                 return Ok(Err(
                     "terminal identity changed while draining capture".into()
                 ));
@@ -3294,14 +3103,20 @@ impl Loop {
                 // The marker cannot be placed after everything recorded before the change:
                 // what this request made dark is lit again, with both ends of the dark
                 // moment on record.
-                for &(ptr, index) in targets {
-                    if !done.contains(&ptr) {
-                        continue;
-                    }
+                let set = self.untracked.as_mut().context("no untracked map")?;
+                for &(ptr, index) in &done {
                     stored(&mut self.store, |s| {
                         s.marker(&marker(ptr, index), &mut self.totals)
                     })?;
-                    let _ = set.remove(ptr);
+                    if !set
+                        .remove_matching(ptr, private && ptr == targets[0].0)
+                        .context("undo busy tracking change")?
+                    {
+                        return Ok(Err(format!(
+                            "the privacy mark on pts{index} changed during rollback"
+                        )));
+                    }
+                    lock(&self.live)?.untracked.remove(&ptr);
                     let undone = ttx_frame::v1::Marker {
                         kind: "tracked".into(),
                         tty: Some(ttx_frame::v1::TtyRef {
@@ -3323,30 +3138,21 @@ impl Loop {
                 stored(&mut self.store, |s| {
                     s.marker(&marker(ptr, index), &mut self.totals)
                 })?;
-                lock_mirror(mirror)?.insert(ptr);
             }
             // Added to what earlier requests on this target darkened with it: a second
             // untrack (a client's hold retried, a pause before it) finds those partners
             // dark already and must not drop them from what the target's track restores.
-            let group = groups.entry(targets[0].0).or_default();
-            for partner in fresh {
-                if !group.contains(&partner) {
-                    group.push(partner);
+            if !req.private {
+                for partner in fresh {
+                    let group = self.pauses.groups.entry(targets[0].0).or_default();
+                    if !group.contains(&partner) {
+                        group.push(partner);
+                    }
                 }
             }
         }
         Ok(Ok(()))
     }
-}
-
-fn lock_mirror(m: &Mutex<HashSet<u64>>) -> anyhow::Result<std::sync::MutexGuard<'_, HashSet<u64>>> {
-    m.lock()
-        .map_err(|_| anyhow::anyhow!("untracked mirror poisoned"))
-}
-
-/// Its own function so the live-model guard ends here, not across a loop body that locks it again.
-fn live_releases(live: &SharedLive) -> anyhow::Result<Vec<u64>> {
-    Ok(lock(live)?.take_released())
 }
 
 /// Sample the kernel drop counters; any advance since the last sample
@@ -3653,9 +3459,9 @@ fn capture(
                 .context("track the old byte ring")?;
             let mut bad_version = 0;
             let mut meta_drops = 0;
-            let legacy_untracked = Capture::pinned_untracked(dir);
+            let legacy_untracked = old.take_untracked();
             if let Some(set) = &legacy_untracked {
-                store.reconcile_dark(set.all());
+                store.reconcile_dark(set.all().context("read old untracked terminals")?);
             }
             store.set_legacy_metadata(true);
             // The old programs stay attached and may keep producing: bounded, as a stop is.
@@ -3729,13 +3535,16 @@ const PIN_LOCK_DIR: &str = "/run/ttx";
 
 /// Exclusive ownership of one pin directory until daemon shutdown.
 #[derive(Debug)]
-struct PinsLock(File);
+struct PinsLock {
+    file: File,
+    holds: PathBuf,
+}
 
 impl Drop for PinsLock {
     fn drop(&mut self) {
         // A child between fork and exec can still share the open file description.
         // SAFETY: flock takes a live descriptor owned by this guard.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -3765,7 +3574,10 @@ fn lock_pins(lock_dir: &Path, pins: &Path) -> anyhow::Result<PinsLock> {
             path.display()
         );
     }
-    Ok(PinsLock(file))
+    Ok(PinsLock {
+        file,
+        holds: path.with_extension("holds"),
+    })
 }
 
 /// Report the kernel's privacy stop and close streams that can no longer be recorded.
@@ -3940,8 +3752,6 @@ mod tests {
         assert!(sample(40, 9).since(&old).is_none());
     }
 
-    use super::{HoldStep, hold_done, hold_step};
-
     #[test]
     fn a_view_store_is_reached_by_the_class_that_matches() {
         use super::searchable_without_capabilities as passes;
@@ -3965,7 +3775,6 @@ mod tests {
             std::path::Path::new("/nonexistent/x.sock")
         ));
     }
-    use std::collections::HashMap;
 
     fn waits() -> super::Waits {
         super::Waits {
@@ -4032,132 +3841,6 @@ mod tests {
         for (what, w, bound) in cases {
             assert_eq!(next_wait(w), bound, "{what} must end the wait by then");
         }
-    }
-
-    fn me() -> (u32, u64) {
-        let pid = std::process::id();
-        (pid, crate::live::start_ticks(pid).expect("start"))
-    }
-
-    /// Take a hold as the daemon would: decided, then done.
-    fn take(
-        holds: &mut HashMap<u64, super::Hold>,
-        who: (u32, u64),
-        t: &[(u64, i32)],
-        dark: &[bool],
-    ) {
-        let step = hold_step(holds, true, false, false, who, t, dark[0]);
-        assert_eq!(step, HoldStep::Take);
-        hold_done(holds, &step, who, t, dark);
-    }
-
-    #[test]
-    fn a_held_terminal_is_tracked_again_only_by_its_last_holder_and_only_if_it_darkened_it() {
-        // The client's terminal and the one relaying it, both darkened by the hold.
-        let t = [(0xa, 3), (0xb, 4)];
-        let mut holds = HashMap::new();
-        let a = me();
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("a second holder");
-        let b = (
-            child.id(),
-            crate::live::start_ticks(child.id()).expect("start"),
-        );
-        take(&mut holds, a, &t, &[false, false]);
-        take(&mut holds, b, &t, &[true, true]);
-        // Root's track of either, the relay partner too: refused while anyone holds it.
-        assert!(matches!(
-            hold_step(&mut holds, false, true, false, (0, 0), &t[1..], true),
-            HoldStep::Refused(_)
-        ));
-        // A timed pause ending meanwhile is deferred to the holds' end.
-        assert_eq!(
-            hold_step(&mut holds, false, true, true, (0, 0), &t, true),
-            HoldStep::Deferred
-        );
-        // One letting go while another holds: nothing changes.
-        assert_eq!(
-            hold_step(&mut holds, true, true, false, b, &t, true),
-            HoldStep::LetGo
-        );
-        hold_done(&mut holds, &HoldStep::LetGo, b, &t, &[]);
-        // The last lets go: the first hold darkened them, so they are tracked again.
-        assert_eq!(
-            hold_step(&mut holds, true, true, false, a, &t, true),
-            HoldStep::Release
-        );
-        hold_done(&mut holds, &HoldStep::Release, a, &t, &[]);
-        assert!(holds.is_empty());
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[test]
-    fn a_terminal_dark_before_its_hold_or_asked_dark_meanwhile_stays_dark() {
-        let t = [(0xa, 3)];
-        let a = me();
-        let mut holds = HashMap::new();
-        take(&mut holds, a, &t, &[true]);
-        assert_eq!(
-            hold_step(&mut holds, true, true, false, a, &t, true),
-            HoldStep::LetGo
-        );
-        hold_done(&mut holds, &HoldStep::LetGo, a, &t, &[]);
-        take(&mut holds, a, &t, &[false]);
-        // The person pauses it while it is held: the hold's end leaves it paused.
-        let step = hold_step(&mut holds, false, false, false, (1000, 1), &t, true);
-        assert_eq!(step, HoldStep::Darkened);
-        hold_done(&mut holds, &step, (1000, 1), &t, &[]);
-        assert_eq!(
-            hold_step(&mut holds, true, true, false, a, &t, true),
-            HoldStep::LetGo
-        );
-    }
-
-    #[test]
-    fn a_failed_release_keeps_the_hold_to_be_asked_again() {
-        let t = [(0xa, 3)];
-        let a = me();
-        let mut holds = HashMap::new();
-        take(&mut holds, a, &t, &[false]);
-        // Decided, but the track failed (busy capture): nothing was done to the holds.
-        for _ in 0..2 {
-            assert_eq!(
-                hold_step(&mut holds, true, true, false, a, &t, true),
-                HoldStep::Release
-            );
-        }
-    }
-
-    #[test]
-    fn a_release_the_daemon_has_no_hold_for_says_so_while_the_terminal_is_dark() {
-        let t = [(0xa, 3)];
-        let mut holds = HashMap::new();
-        assert!(matches!(
-            hold_step(&mut holds, true, true, false, me(), &t, true),
-            HoldStep::Refused(_)
-        ));
-        assert_eq!(
-            hold_step(&mut holds, true, true, false, me(), &t, false),
-            HoldStep::LetGo
-        );
-    }
-
-    #[test]
-    fn a_holder_that_has_exited_holds_nothing() {
-        let t = [(0xa, 3)];
-        let mut holds = HashMap::new();
-        take(&mut holds, (u32::MAX, 1), &t, &[false]);
-        assert_eq!(
-            hold_step(&mut holds, false, true, false, (0, 0), &t, true),
-            HoldStep::Proceed
-        );
-        assert!(
-            holds.is_empty(),
-            "the dead hold is gone; the terminal is left as it is"
-        );
     }
 
     use super::*;
@@ -4408,7 +4091,7 @@ mod tests {
         symlink(&pins, &alias).expect("alias");
         let err = lock_pins(&locks, &alias).expect_err("same directory through an alias");
         assert!(format!("{err:#}").contains("another ttxd"));
-        let inherited = first.0.try_clone().expect("child's descriptor");
+        let inherited = first.file.try_clone().expect("child's descriptor");
         drop(first);
         lock_pins(&locks, &alias).expect("free again");
         drop(inherited);
@@ -5033,13 +4716,13 @@ mod tests {
             ret: 1,
             ..event(KIND_CTTY, 5, 1, 30, "sh")
         });
-        assert_eq!(f.store.take_inherited(), [30]);
+        assert!(f.live.untracked.contains(&30));
         f.apply(&event(KIND_CTTY, 6, 1, 31, "sh"));
         f.apply(&MetaEvent {
             ret: 1,
             ..event(KIND_EXEC, 7, 1, 32, "sh")
         });
-        assert!(f.store.take_inherited().is_empty());
+        assert_eq!(f.live.untracked, std::collections::HashSet::from([30]));
         assert!(f.live.has(31));
         let host = f.host();
         assert!(matches!(&host[0].body, Some(Body::Ctty(_))), "{host:?}");
@@ -5093,8 +4776,9 @@ mod tests {
         lock(&live)
             .expect("lock")
             .meta(&event(KIND_RELEASE, 5, 1, 9, "sh"));
-        assert_eq!(live_releases(&live).expect("releases"), [9]);
-        assert!(live_releases(&live).expect("releases").is_empty());
+        let mut live = lock(&live).unwrap();
+        assert_eq!(live.take_released(), [9]);
+        assert!(live.take_released().is_empty());
     }
 
     #[test]
