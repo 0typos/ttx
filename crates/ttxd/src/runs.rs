@@ -658,7 +658,7 @@ impl Runs {
             mutes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .exited(process.tgid);
+                .exited(process.tgid, time.mono_ns);
         }
         if let Some((key, id)) = self.commands.remove(process.tgid)
             && let Some(run) = self
@@ -700,7 +700,7 @@ impl Runs {
 
     /// A process is gone with no exit to record (a private one's, say): its number names no
     /// command and no launcher any more.
-    pub(crate) fn gone(&mut self, tgid: u32) -> io::Result<()> {
+    pub(crate) fn gone(&mut self, tgid: u32, mono_ns: u64) -> io::Result<()> {
         self.commands.remove(tgid);
         if let Some(piped) = self.piped.as_mut() {
             piped.exited(tgid);
@@ -709,7 +709,7 @@ impl Runs {
             mutes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .exited(tgid);
+                .exited(tgid, mono_ns);
         }
         if !self.open.is_empty() {
             let launched: Vec<Key> = self
@@ -2008,7 +2008,7 @@ mod tests {
         assert!(runs.commands.shared().members.is_empty());
         assert_eq!(runs.commands.shared().open[&run], 11);
 
-        runs.gone(5).unwrap();
+        runs.gone(5, u64::MAX).unwrap();
         runs.wrote(write(12));
         assert!(runs.commands.shared().open.is_empty());
     }
@@ -2022,7 +2022,7 @@ mod tests {
         runs.args(time(2), &h, b"cat\0", false, None).unwrap();
         let original = runs.open[&(1000, 5, 77)].dir.clone();
         let old = runs.commands.shared().members[&10].run;
-        runs.gone(5).unwrap();
+        runs.gone(5, u64::MAX).unwrap();
 
         // A reused PID recorded under a different owner takes a new route.
         // Neither the exec nor the reassignment can pin the old run open.
@@ -2073,7 +2073,7 @@ mod tests {
         assert!(both.iter().all(|dir| !dir.join(CLOSED).exists()));
         assert_eq!(runs.exit(time(3000), &process(1000), 9).unwrap(), 1);
         for n in 1..wrappers {
-            runs.gone(1000 + n).unwrap();
+            runs.gone(1000 + n, u64::MAX).unwrap();
         }
         runs.sync().unwrap();
         assert!(matches!(frames(&both[0]).last(), Some(Body::Exit(e)) if e.exit_code == 9));
@@ -2096,7 +2096,7 @@ mod tests {
         for n in 1..ROTATE_AT as u32 {
             runs.args(time(n.into()), &header(1000 + n, 5, 77), b"", false, None)
                 .unwrap();
-            runs.gone(1000 + n).unwrap();
+            runs.gone(1000 + n, u64::MAX).unwrap();
         }
 
         // The wrapper takes the last ordinary slot. Another launch rotates
@@ -2306,8 +2306,8 @@ mod tests {
             .expect("args");
         runs.sync().expect("sync");
         // The launcher and command are both gone.
-        runs.gone(20).unwrap();
-        runs.gone(6).expect("gone");
+        runs.gone(20, u64::MAX).unwrap();
+        runs.gone(6, u64::MAX).expect("gone");
         let of = |launcher| runs_of(root.path(), 1000, launcher);
         assert!(of((6, 88))[0].join(CLOSED).is_file());
         // Events lost: nothing is written at once, and the next write seals what was open.
@@ -2540,7 +2540,7 @@ mod tests {
         assert_eq!(run_of(20), full);
         assert!(listed_matches_disk(), "a run sealed full and its successor");
         // A launcher's death does not lose its children. Lost events invalidate all routes.
-        runs.gone(5).expect("launcher gone");
+        runs.gone(5, u64::MAX).expect("launcher gone");
         assert!(members().contains(&10));
         assert!(listed_matches_disk(), "a launcher gone");
         runs.interrupt();

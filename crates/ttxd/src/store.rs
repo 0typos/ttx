@@ -1368,7 +1368,7 @@ impl Store {
             })
         {
             if exit.ret == 1 || self.private.contains(&exit.tty_ptr) {
-                self.runs.gone(exit.tgid)?;
+                self.runs.gone(exit.tgid, exit.ts_ns)?;
             } else {
                 w.frames += self.runs.exit(
                     self.clock.time(exit.ts_ns),
@@ -1438,7 +1438,7 @@ impl Store {
                 .is_some_and(|cid| cid > ev.ts_ns);
         if hidden {
             if exit && !old_exit {
-                self.runs.gone(ev.tgid)?;
+                self.runs.gone(ev.tgid, ev.ts_ns)?;
             }
             w.skipped += 1;
             return Ok(());
@@ -4207,6 +4207,54 @@ mod tests {
         let before = w.frames;
         call(store, w);
         w.frames - before
+    }
+
+    #[test]
+    fn an_older_exit_cannot_unmute_a_new_command_at_the_same_pid() {
+        for private in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut store = opened(root.path());
+            store.record_commands = true;
+            let launcher = u32::MAX;
+            let start = 1_000_000_000;
+            fs::write(
+                root.path().join("muted"),
+                format!(
+                    "process boot {launcher} {} fixture\n",
+                    crate::mute::ticks(start)
+                ),
+            )
+            .unwrap();
+            let mutes = crate::mute::Mutes::load(root.path(), "boot");
+            mutes.check_loaded().unwrap();
+            store.runs.mutes = Some(std::sync::Arc::new(std::sync::Mutex::new(mutes)));
+            let mut w = Written::default();
+            let launch = |pid, ppid, at| ttx_bpf_event::ArgsHeader {
+                ts_ns: at,
+                cid: at,
+                ppid,
+                parent_start_ns: start,
+                ..command(pid, 0)
+            };
+            let send = |s: &mut Store, w: &mut Written, h| {
+                wrote(s, w, |s, w| s.args(&h, b"true", false, w).unwrap())
+            };
+            assert!(send(&mut store, &mut w, launch(7, 4, 5)) > 0);
+            let old = MetaEvent {
+                ts_ns: 19,
+                ret: i64::from(private),
+                ..exit(7)
+            };
+            let next = launch(7, launcher, 22);
+            store.before_args(&next, &[old].into(), &mut w).unwrap();
+            assert_eq!(send(&mut store, &mut w, next), 0);
+            store.meta(&old, &mut w).unwrap();
+
+            // The child forked before the kernel received the dark mark.
+            assert_eq!(send(&mut store, &mut w, launch(8, 7, 23)), 0);
+            store.meta(&exit(7), &mut w).unwrap();
+            assert!(send(&mut store, &mut w, launch(9, 7, 101)) > 0);
+        }
     }
 
     #[test]

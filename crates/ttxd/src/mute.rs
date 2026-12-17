@@ -8,7 +8,7 @@
 //! it goes on to start is never read. Kept in `<data>/muted`; a process's mute ends with
 //! its boot.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -66,8 +66,8 @@ pub(crate) struct Mutes {
     unavailable: bool,
     /// Only decisions stable across exec, by PID and start time since boot.
     decided: HashMap<(u32, u64), bool>,
-    /// Commands not recorded for their launcher, by tgid: what they start is not either.
-    muted: HashSet<u32>,
+    /// Latest muted exec by tgid, on the same monotonic clock as exits.
+    muted: HashMap<u32, u64>,
     /// Processes for the kernel to mark dark.
     pub(crate) darken: Vec<u32>,
 }
@@ -111,7 +111,7 @@ impl Mutes {
             programs: Vec::new(),
             unavailable: false,
             decided: HashMap::new(),
-            muted: HashSet::new(),
+            muted: HashMap::new(),
             darken: Vec::new(),
         };
         if let Err(error) = mutes.restore() {
@@ -247,9 +247,10 @@ impl Mutes {
             // hooks. Terminal capture and already-open outputs can continue.
             return true;
         }
-        let muted = self.muted.contains(&h.ppid) || self.launcher_muted(h);
+        let muted = self.muted.contains_key(&h.ppid) || self.launcher_muted(h);
         if muted {
-            self.muted.insert(h.tgid);
+            let latest = self.muted.entry(h.tgid).or_default();
+            *latest = (*latest).max(h.ts_ns);
             self.darken.push(h.tgid);
         }
         muted
@@ -283,9 +284,15 @@ impl Mutes {
         muted
     }
 
-    /// A process has exited: its number is another's from here.
-    pub(crate) fn exited(&mut self, tgid: u32) {
-        self.muted.remove(&tgid);
+    /// Arguments drain ahead of queued exits. A suppressed command has
+    /// no recorded start, so guard its descendants here, including ties.
+    pub(crate) fn exited(&mut self, tgid: u32, mono_ns: u64) {
+        if !self.muted.is_empty()
+            && let std::collections::hash_map::Entry::Occupied(entry) = self.muted.entry(tgid)
+            && *entry.get() < mono_ns
+        {
+            entry.remove();
+        }
     }
 
     /// Mute the running process `pid`, for its life: its name, and its start in ticks.
@@ -580,6 +587,24 @@ mod tests {
     }
 
     #[test]
+    fn an_exit_must_follow_the_latest_muted_exec_even_if_arguments_arrive_out_of_order() {
+        let data = tempfile::tempdir().unwrap();
+        let mut mutes = Mutes::load(data.path(), "boot");
+        mutes.muted.insert(3, 5);
+        for ts_ns in [22, 9] {
+            assert!(mutes.muted(&ArgsHeader {
+                ts_ns,
+                ..header(7, 3, 50)
+            }));
+        }
+        mutes.exited(7, 19);
+        mutes.exited(7, 22);
+        assert!(mutes.muted(&header(8, 7, 60)));
+        mutes.exited(7, 23);
+        assert!(!mutes.muted(&header(9, 7, 70)));
+    }
+
+    #[test]
     fn a_muted_launcher_its_commands_and_theirs_go_unrecorded_and_the_mute_is_kept() {
         let data = tempfile::tempdir().expect("tempdir");
         let me = std::process::id();
@@ -600,7 +625,7 @@ mod tests {
         assert!(mutes.muted(&header(12, 11, 5)));
         // Another process at the number is not.
         assert!(!mutes.muted(&header(13, me, my_start_ns + 1_000_000_000)));
-        mutes.exited(11);
+        mutes.exited(11, 1);
         assert!(!mutes.muted(&header(14, 11, 6)));
         // Kept for this boot, and not past it.
         assert_eq!(Mutes::load(data.path(), "boot").processes.len(), 1);
