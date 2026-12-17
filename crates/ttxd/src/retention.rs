@@ -911,7 +911,7 @@ const STILL: Duration = Duration::from_secs(2);
 /// A pack as it was counted.
 struct Counted {
     /// The pack's stamp then, and when that was.
-    stamp: SystemTime,
+    stamp: FileStamp,
     read: SystemTime,
     /// Each run's directory, the bytes of its records, and when the last of them ended.
     runs: Vec<(PathBuf, u64, u64)>,
@@ -920,32 +920,42 @@ struct Counted {
     compact_after: Option<SystemTime>,
 }
 
-/// A directory change invalidates the list, including a rename over an old path.
-/// Take the stamp before enumeration and leave recent directories uncached so
-/// two changes in one filesystem clock tick cannot conceal a new file.
+/// A replaced pack can have the old modification time and SQLite file
+/// size, but a different set of runs. Directory listings need the same
+/// protection against a rename over an old path.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct RunStamp {
+struct FileStamp {
     dev: u64,
     ino: u64,
+    len: u64,
     modified: SystemTime,
     changed: (i64, i64),
 }
 
-fn run_stamp(dir: &Path) -> Option<RunStamp> {
+impl FileStamp {
+    fn from_meta(m: &fs::Metadata) -> std::io::Result<Self> {
+        Ok(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            modified: m.modified()?,
+            changed: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
+/// Take the stamp before enumeration and leave recent directories uncached so
+/// two changes in one filesystem clock tick cannot conceal a new file.
+fn run_stamp(dir: &Path) -> Option<FileStamp> {
     let m = fs::symlink_metadata(dir).ok()?;
-    let modified = m.modified().ok()?;
-    (m.is_dir() && modified.elapsed().ok()? > STILL).then(|| RunStamp {
-        dev: m.dev(),
-        ino: m.ino(),
-        modified,
-        changed: (m.ctime(), m.ctime_nsec()),
-    })
+    let stamp = FileStamp::from_meta(&m).ok()?;
+    (m.is_dir() && stamp.modified.elapsed().ok()? > STILL).then_some(stamp)
 }
 
 /// Only the names of closed, single-segment runs without loose output or
 /// expiry markers. Never cache a byte count, tombstone or eviction decision.
 #[derive(Default)]
-struct QuietRuns(HashMap<PathBuf, (RunStamp, Option<PathBuf>)>);
+struct QuietRuns(HashMap<PathBuf, (FileStamp, Option<PathBuf>)>);
 
 impl QuietRuns {
     fn unchanged(&self, dir: &Path) -> Option<&[PathBuf]> {
@@ -1046,7 +1056,7 @@ impl Packed {
         if space(parent).is_none_or(|(free, _)| free < 256 * 1024 * 1024) {
             return Ok(());
         }
-        if fs::symlink_metadata(path)?.modified()? != count.stamp {
+        if FileStamp::from_meta(&fs::symlink_metadata(path)?)? != count.stamp {
             return Ok(());
         }
         match ttx_log::packs::compact_expired(path) {
@@ -1072,9 +1082,12 @@ impl Packed {
                     pack.display()
                 )));
             }
-            let stamp = m.modified()?;
+            let stamp = FileStamp::from_meta(&m)?;
             if let Some(held) = self.packs.remove(&pack).filter(|c| {
-                c.stamp == stamp && c.read.duration_since(stamp).is_ok_and(|d| d > STILL)
+                c.stamp == stamp
+                    && c.read
+                        .duration_since(stamp.modified)
+                        .is_ok_and(|d| d > STILL)
             }) {
                 packs.insert(pack, held);
                 return Ok(());
@@ -1096,7 +1109,7 @@ impl Packed {
             }
             let compact_after =
                 if live.is_empty() && ttx_log::packs::COMPACT_BYTES.contains(&m.len()) {
-                    stamp.checked_add(PACK_IDLE)
+                    stamp.modified.checked_add(PACK_IDLE)
                 } else {
                     None
                 };
@@ -3255,6 +3268,10 @@ mod tests {
         let missing = first.with_extension("away");
         fs::rename(&first, &missing).unwrap();
         assert!(packed.compact_one(root, later + PACK_IDLE, room).is_err());
+        assert_eq!(
+            packed.packs[&first].compact_after,
+            Some(later + PACK_IDLE * 2)
+        );
         fs::rename(&missing, &first).unwrap();
         packed.refresh(root).unwrap();
         packed
@@ -3307,6 +3324,65 @@ mod tests {
     }
 
     #[test]
+    fn a_same_time_pack_replacement_cannot_cost_a_run_its_output() {
+        use ttx_log::{packs, piped};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run = |n| root.join("runs/1000").join(Id::from_u128(n).to_string());
+        let older = run(1);
+        let newer = run(2);
+        let (path, first) = packs::place(&older).unwrap();
+        let (_, second) = packs::place(&newer).unwrap();
+        for dir in [&older, &newer] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(crate::runs::CLOSED), b"").unwrap();
+        }
+        let write = |path: &Path, bytes| {
+            let db = packs::writer(path).unwrap();
+            for (id, len, end) in [(first, 52, 10), (second, bytes, 20)] {
+                let mut records = Vec::new();
+                piped::encode_into(
+                    &mut records,
+                    end - 1,
+                    0,
+                    piped::Kind::Data,
+                    &vec![b'x'; len],
+                );
+                piped::encode_into(&mut records, end, len as u64, piped::Kind::End, &[]);
+                packs::insert(&db, &id, 5, 0, end, &records).unwrap();
+            }
+            drop(db);
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(100))
+                .unwrap();
+        };
+        write(&path, 152);
+        let mut packed = Packed::default();
+        packed.refresh(root).unwrap();
+        assert_eq!(packed.runs[&newer].0, 200);
+
+        // Even the SQLite file length may be unchanged when the live bytes differ.
+        let other = root.join("replacement");
+        write(&other, 2);
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            fs::metadata(&other).unwrap().len()
+        );
+        fs::rename(&other, &path).unwrap();
+        packed.refresh(root).unwrap();
+        let mut failed = None;
+        let kept = expire_kept_output(root, 160, 0, 100, &packed, &mut failed).unwrap();
+        assert!(failed.is_none(), "{failed:?}");
+        assert_eq!(kept, (0, 0, 150));
+        for dir in [&older, &newer] {
+            assert!(matches!(piped::find(dir, 5, 0), piped::Found::Piped(_)));
+        }
+    }
+
+    #[test]
     fn a_pack_is_counted_again_only_when_its_stamp_has_moved() {
         use ttx_log::packs;
         let data = tempfile::tempdir().expect("tempdir");
@@ -3335,11 +3411,17 @@ mod tests {
         let mut packed = Packed::default();
         packed.refresh(data.path()).expect("count");
         assert_eq!(packed.runs.get(&run), Some(&(7, 9)));
-        // Not read: it would not be now.
-        fs::write(&pack, b"not a database, and long enough to be read as one").expect("junk");
-        stamp(100);
+        let read = SystemTime::UNIX_EPOCH + Duration::from_secs(120);
+        packed.packs.get_mut(&pack).unwrap().read = read;
         packed.refresh(data.path()).expect("held");
+        assert_eq!(packed.packs[&pack].read, read);
         assert_eq!(packed.runs.get(&run), Some(&(7, 9)));
+        stamp(200);
+        packed.refresh(data.path()).expect("changed mtime");
+        assert_ne!(packed.packs[&pack].read, read);
+
+        // An in-place rewrite can restore the mtime too.
+        fs::write(&pack, b"not a database, and long enough to be read as one").expect("junk");
         stamp(200);
         assert!(packed.refresh(data.path()).is_err());
         assert!(packed.runs.is_empty());
