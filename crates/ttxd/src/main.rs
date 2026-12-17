@@ -20,6 +20,7 @@ mod health;
 mod indexer;
 mod keys;
 mod labels;
+mod levels;
 mod live;
 mod marks;
 mod mute;
@@ -512,8 +513,17 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     }
     // Programs taken over from an earlier start were loaded at another level, perhaps.
     // A previous daemon may have stopped partway through resuming.
+    let previous_level = cap.configured_level()?;
     cap.arm_resume(false)?;
-    match cap.set_level(settings.level) {
+    let restored = cap.set_level(settings.level);
+    let can_continue = took_over
+        && restored.is_ok()
+        && !privacy_stopped
+        && previous_level != Level::Shells
+        && settings.level != Level::Shells;
+    let lower_on_start =
+        can_continue && previous_level == Level::Pipes && settings.level == Level::Ptys;
+    match restored {
         Ok(detached) => settings.detached = detached,
         Err(error) => {
             eprintln!("ttxd: set the recording level: {error}");
@@ -534,8 +544,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     }
     // Rebind only to the same kernel queues after a complete drain. Seed
     // argument loss here so the first pass also detects loss during recovery.
-    let generation = if took_over
-        && store.record_commands
+    let generation = if can_continue
         && let Some((_, meta, _)) = clean
         && cap.stat(STAT_META_DROP)? == meta
     {
@@ -826,6 +835,12 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         rules_watch,
         rules_changed: false,
     };
+    if lower_on_start {
+        // Commands launched during the stop were still admitted at pipes.
+        // Only drain them once handoff, exclusions and receipts are ready.
+        daemon.run.store.record_commands = true;
+        daemon.run.finish_lowering(Level::Ptys, &daemon.health)?;
+    }
     daemon.tell_rules(rules_warnings);
     Ok(daemon)
 }
@@ -1343,53 +1358,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// Drain at most one queue's worth. Any refill since we answered
-    /// the bell has already rung it again, or is about to.
-    fn apply_levels(&mut self) -> anyhow::Result<()> {
-        for req in self.levels.try_iter().take(server::CONTROL_QUEUE) {
-            let resuming = req.level.is_some_and(|l| l != Level::Shells)
-                && self.run.cap.configured_level()? == Level::Shells;
-            if resuming {
-                // Retire old holds only once the pre-shell bytes have drained.
-                // Any hold starting during hook attachment queues its own exec.
-                while self.run.drain()? == Drain::TerminalPending {}
-                {
-                    let mut live = lock(&self.run.live)?;
-                    live.lose_metadata(monotonic_ns());
-                    if let Some(set) = &self.run.untracked {
-                        recover_pauses(&mut live, &mut self.run.store, set)?;
-                    }
-                }
-                self.run.pauses.reset(&lock(&self.run.live)?.untracked);
-                self.run.cap.arm_resume(true)?;
-                let held = self.run.cap.rule_tasks()?;
-                self.run
-                    .store
-                    .resume_spans(&held, &mut self.run.totals)
-                    .context("restore terminal exclusions before resuming recording")?;
-            }
-            let answer = apply_level(
-                &req,
-                &mut self.run.cap,
-                &mut self.run.store,
-                &self.run.live,
-                &self.settings,
-            );
-            if resuming {
-                self.run.cap.arm_resume(false)?;
-                // A missing task may still have bytes queued before its exit.
-                // Open any new spans now, but let the ordered exit close them.
-                let held = self.run.cap.rule_tasks()?;
-                self.run
-                    .store
-                    .reopen_spans(&held, &mut self.run.totals)
-                    .context("recheck terminal exclusions on resume")?;
-            }
-            let _ = req.done.send(answer.map_err(|e| format!("{e:#}")));
-        }
-        Ok(())
-    }
-
     /// Service the pending controls before timers and typed keys.
     fn apply_tracking(&mut self) {
         for req in pending_tracking(&self.requests) {
@@ -1757,6 +1725,33 @@ impl Daemon {
         }
     }
 
+    /// Final counters and evidence that a successor may resume an existing
+    /// writer. The level only needs to allow continuation, even at ptys.
+    fn handoff_generation(&mut self, cut_short: bool) -> anyhow::Result<Option<(u32, u64)>> {
+        account_drops(
+            &self.run.cap,
+            &mut self.run.store,
+            &mut self.run.totals,
+            &mut self.byte_drops,
+            &mut self.output_drops,
+        )?;
+        Ok(
+            if self.pinned
+                && !cut_short
+                && !self.run.store.in_outage()
+                && !self.run.cap.privacy_stopped()?
+                && self.run.cap.configured_level()? != Level::Shells
+            {
+                self.run
+                    .store
+                    .args_dropped()
+                    .map(|dropped| (self.run.cap.byte_map_id(), dropped))
+            } else {
+                None
+            },
+        )
+    }
+
     /// Drain what the rings hold, within [`STOP_DRAIN`], sync, and write the clean-stop counts
     /// unless the store is failing or capture was cut short.
     fn stop(mut self) -> anyhow::Result<()> {
@@ -1766,54 +1761,28 @@ impl Daemon {
 
         // Each pass takes fixed producer snapshots. An exit consumed on a
         // later pass can have its own queued end, beyond the first snapshot.
-        let stop_by = Instant::now() + STOP_DRAIN;
-        let cut_short = loop {
-            let before = self.run.store.piped_consumer();
-            let work = self.run.drain()?;
-            if work == Drain::Quiet {
-                break false;
-            }
-            if Instant::now() >= stop_by {
-                if work == Drain::CommandsPending {
-                    // A command backlog does not invalidate terminal bindings
-                    // or prevent active writers from resuming on pinned maps.
-                    eprintln!(
-                        "ttxd: command drain timed out: exited commands may have incomplete output"
-                    );
-                }
-                break work == Drain::TerminalPending;
-            }
+        let pending = self.run.drain_until(|_, work| work == Drain::Quiet)?;
+        if pending == Some(Drain::CommandsPending) {
+            // A command backlog does not invalidate terminal bindings
+            // or prevent active writers from resuming on pinned maps.
+            eprintln!("ttxd: command drain timed out: exited commands may have incomplete output");
+        }
+        let cut_short = pending == Some(Drain::TerminalPending);
 
-            // A busy reservation must not spin for the entire stop budget.
-            if work == Drain::CommandsPending && self.run.store.piped_consumer() == before {
-                std::thread::sleep(PACE);
-            }
-        };
-        account_drops(
-            &self.run.cap,
-            &mut self.run.store,
-            &mut self.run.totals,
-            &mut self.byte_drops,
-            &mut self.output_drops,
-        )?;
-        let generation = if self.pinned
-            && !cut_short
-            && !self.run.store.in_outage()
-            && self.run.store.record_commands
-        {
-            self.run
-                .store
-                .args_dropped()
-                .map(|dropped| (self.run.cap.byte_map_id(), dropped))
-        } else {
-            None
-        };
-        let handoff = self.run.store.runs.pause(generation, &self.run.live);
+        // Unreadable evidence rules out a handoff. Still retire a stale
+        // checkpoint and sync the output already drained before returning.
+        let generation = self.handoff_generation(cut_short);
+        let handoff = self
+            .run
+            .store
+            .runs
+            .pause(generation.as_ref().copied().unwrap_or(None), &self.run.live);
         if let Some(piped) = self.run.store.runs.piped.as_mut() {
             piped.stop(health::unix_ns());
         }
         stored(&mut self.run.store, Store::sync).context("final sync")?;
         handoff.context("cannot rule out a stale command handoff at shutdown")?;
+        generation.context("check recording state at shutdown")?;
 
         // A stop in an outage is not clean: the next start must not trust a
         // replay whose gap and releases never reached the disk.
@@ -1864,8 +1833,8 @@ fn prepare_store(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Terminal ordering takes priority. Only shutdown needs both sets of
-/// producer snapshots drained before it can finish.
+/// Terminal ordering takes priority. A stop or a switch to shells
+/// also needs command output through the last producer snapshot.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Drain {
     TerminalPending,
@@ -2944,6 +2913,36 @@ impl Loop {
         result
     }
 
+    /// Return the unfinished work on timeout. Busy reservations should
+    /// neither spin for the stop budget nor slow down productive passes.
+    fn drain_until(
+        &mut self,
+        ready: impl Fn(&mut Self, Drain) -> bool,
+    ) -> anyhow::Result<Option<Drain>> {
+        let progress = |run: &Self| {
+            (
+                run.totals.byte_items,
+                run.store.meta_consumer(),
+                run.store.piped_consumer(),
+                run.store.args_positions.as_ref().map(|p| p.consumer.read()),
+            )
+        };
+        let deadline = Instant::now() + STOP_DRAIN;
+        loop {
+            let before = progress(self);
+            let work = self.drain()?;
+            if ready(self, work) {
+                return Ok(None);
+            }
+            if Instant::now() >= deadline {
+                return Ok(Some(work));
+            }
+            if progress(self) == before {
+                std::thread::sleep(PACE);
+            }
+        }
+    }
+
     /// Bound the wait for terminal evidence even when a writer floods.
     fn drain_quiet(&mut self) -> anyhow::Result<bool> {
         for _ in 0..DRAIN_PASSES {
@@ -3645,71 +3644,6 @@ fn stop_recording_for_privacy(
         1,
         "host capture and typing stopped after a privacy mark failed",
     );
-}
-
-/// Put a level, and whether terminals may be typed into, in force and save them.
-fn apply_level(
-    req: &server::LevelRequest,
-    cap: &mut Capture,
-    store: &mut Store,
-    live: &SharedLive,
-    settings: &Mutex<settings::Settings>,
-) -> anyhow::Result<server::LevelState> {
-    if cap.privacy_stopped().context("read kernel privacy stop")? {
-        anyhow::bail!("host capture is stopped after a privacy mark failed");
-    }
-    let was = settings
-        .lock()
-        .map_err(|_| anyhow::anyhow!("settings poisoned"))?
-        .level;
-    // The kernel and the store first, the settings locked only to write: a reader waits on
-    // nothing slow.
-    let moved = req.level.map(|level| {
-        let result = cap.set_level(level);
-        (level, result, cap.detached())
-    });
-    let mut s = settings
-        .lock()
-        .map_err(|_| anyhow::anyhow!("settings poisoned"))?;
-    if let Some((level, result, detached)) = moved {
-        s.detached = detached;
-        let level = if result.is_ok() {
-            level
-        } else {
-            cap.configured_level()
-                .context("read effective kernel level")?
-        };
-        store.record_commands = level == Level::Pipes;
-        if level == Level::Shells && was != Level::Shells {
-            // Nothing followed is heard from again, nor any exit: what each command has is
-            // kept as cut, and the runs' processes are forgotten.
-            if let Some(piped) = store.runs.piped.as_mut() {
-                piped.stop(health::unix_ns());
-            }
-            store.runs.interrupt();
-        } else if level != Level::Shells && was == Level::Shells {
-            // Processes came and went unseen meanwhile: what is running is read again.
-            drop(s);
-            {
-                let mut live = lock(live)?;
-                live.census(Path::new("/proc"));
-            }
-            s = settings
-                .lock()
-                .map_err(|_| anyhow::anyhow!("settings poisoned"))?;
-        }
-        s.level = level;
-        result.context("set the level in the kernel")?;
-    }
-    if let Some(input) = req.input {
-        s.input = input;
-    }
-    s.save().context("in force, but not saved past a restart")?;
-    Ok(server::LevelState {
-        level: s.level,
-        input: s.input,
-        detached: s.detached,
-    })
 }
 
 fn lock(live: &SharedLive) -> anyhow::Result<std::sync::MutexGuard<'_, Live>> {

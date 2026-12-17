@@ -37,7 +37,7 @@ impl<'a> Plan<'a> {
         // A managed service reads the edited configuration even on
         // rollback. If a writer arrived after preflight, the old binary
         // must resume the installed mode instead of converting its hooks.
-        if level == Level::Pipes
+        if level != Level::Shells
             && matches!(action, Pins::Drain(_))
             && (Capture::pinned_destinations(dir).ok() != Some(0)
                 || Runs::handoff_pending(data).unwrap_or(true))

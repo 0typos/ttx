@@ -218,10 +218,18 @@ can preserve that state and prove compatibility under concurrent writes.
 ## Boundaries and decisions
 
 - A clean pinned handoff requires the same boot, kernel map generation,
-  compatible hooks, recording level, output retention limit and uninterrupted
-  process and argument metadata. After a crash or a program replacement,
+  compatible hooks, output retention limit and uninterrupted process and
+  argument metadata. Both recorders must be at `pipes` or `ptys`.
+  After a crash or a program replacement,
   treat unfinished commands as partial. Never associate new output by PID
   alone. The first upgrade from an unpinned installation has no handoff.
+- Reducing capture stops new kernel admissions first. At `ptys`, the recorder
+  drains earlier command arguments and keeps following active writers,
+  including across a clean pinned restart. At `shells`, it drains queued
+  output before cutting unfinished commands. The drain checks a five-second
+  deadline between passes. A timeout during a reduction leaves the lower
+  level in force and emits a health notice. A timeout before resuming
+  from `shells` leaves recording at `shells` until a retry.
 - Checkpoints contain command identities and offsets. Output stays in the
   run's own files. Removed, expired, sealed or changed files are skipped.
   A restored command cannot use the previous daemon's file descriptor to
@@ -530,7 +538,7 @@ are measurements on one host. They are not disk latency guarantees.
 ```bash
 set -euo pipefail
 TTX_KVM_CPUS=12-15 just kvm-acceptance restart bench-restart bench-pressure bench-output mix
-TTX_KVM_TIMEOUT=195 just kvm-acceptance control rules levels loss soak
+TTX_KVM_TIMEOUT=195 just kvm-acceptance control rules levels hooks lowering bench-lowering loss soak
 ```
 
 To compare a previous build, set `TTX_KVM_BIN` to the directory holding

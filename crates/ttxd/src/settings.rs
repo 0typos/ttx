@@ -10,6 +10,7 @@ use ttx_bpf::Level;
 
 const FILE: &str = "settings";
 
+#[derive(Clone)]
 pub struct Settings {
     file: PathBuf,
     pub level: Level,
