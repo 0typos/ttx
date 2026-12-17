@@ -1808,6 +1808,9 @@ type HostSegmentState = (PathBuf, u64, u64, Option<(u64, u64, u64)>);
 #[derive(Default)]
 pub(crate) struct HostReader {
     pub(crate) host: Host,
+    /// Counts invalidations, including those followed by an ordinary
+    /// append or a second read in the same indexing pass.
+    pub(crate) rebuilds: u64,
     /// The owned recordings' proxies, read once each.
     pub(crate) owned: OwnedProxies,
     /// Each segment replayed: path, next frame offset, logical length, and last seen file
@@ -1896,6 +1899,7 @@ impl HostReader {
             );
         if !appended {
             *self = Self {
+                rebuilds: self.rebuilds.saturating_add(1),
                 owned: std::mem::take(&mut self.owned),
                 removals: std::mem::take(&mut self.removals),
                 retry_withdrawals: std::mem::take(&mut self.retry_withdrawals),
@@ -3151,10 +3155,12 @@ mod tests {
         next.sync().expect("sync");
         let (_, spoken) = reader.read(host.path());
         assert_eq!(spoken, HashSet::from([two.to_string()]));
+        assert_eq!(reader.rebuilds, 0);
 
         // Losing the newest segment also loses its release witness.
         fs::remove_file(&second).expect("remove newest segment");
         let _ = reader.read(host.path());
+        assert_eq!(reader.rebuilds, 1);
         assert!(!reader.host.released.contains(&one.to_string()));
         assert_eq!(reader.host.facts[&two.to_string()].len(), 2);
 
@@ -3164,6 +3170,7 @@ mod tests {
         writer.append(&frame(10, exec(17))).expect("new frame");
         writer.sync().expect("sync moved segment");
         let _ = reader.read(host.path());
+        assert_eq!(reader.rebuilds, 2);
         assert_eq!(reader.host.facts[&one.to_string()].len(), 4);
 
         // An equal-size replacement at the same path must also be replayed.
@@ -3183,6 +3190,9 @@ mod tests {
             said(&host_facts(host.path()))
         );
         assert!(!reader.host.facts.contains_key(&zero.to_string()));
+        assert_eq!(reader.rebuilds, 3);
+        let _ = reader.read(host.path());
+        assert_eq!(reader.rebuilds, 3);
 
         fs::remove_file(&replacement).expect("remove remaining segment");
         assert_eq!(

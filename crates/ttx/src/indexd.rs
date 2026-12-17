@@ -89,6 +89,21 @@ fn pauses(elapsed: Duration, startup: bool, watched_sweep: bool) -> (Duration, D
     }
 }
 
+/// A replaced host segment makes an otherwise incremental pass read
+/// the whole history. Give queued recordings one prompt turn. Require
+/// twice the normal rest between such discounts so continuous replay
+/// cannot advance every other pass. A cheap pass never shortens the wait.
+fn after_replay(
+    started: Instant,
+    finished: Instant,
+    rest: Duration,
+    allow: &mut Instant,
+) -> Duration {
+    let quiet = started >= *allow;
+    *allow = (*allow).max(finished + 2 * rest);
+    if quiet { SOONEST } else { rest }
+}
+
 pub fn run(args: &[String]) -> anyhow::Result<()> {
     if args == ["--schema-version"] {
         println!("{}", ttx_index::SCHEMA_VERSION);
@@ -111,6 +126,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     // The recordings the next pass visits; `None` is every one.
     let mut dirty: Option<HashSet<PathBuf>> = None;
     let mut next_sweep = Instant::now();
+    let mut allow_catch_up = next_sweep;
     let mut startup = true;
     let mut recovery = false;
     // What the file says already, so a restart that changed nothing wakes nobody.
@@ -150,6 +166,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             // Watch first, so arrivals during legacy cleanup are queued.
             idx.reclaim_legacy_text()?;
         }
+        let rebuilds = host.rebuilds;
         match pass(
             &data,
             &db,
@@ -174,9 +191,11 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         publish_commands(&idx, &db, &mut head);
         let waiting = Instant::now();
         let elapsed = waiting.duration_since(started);
-        let (rest, delay) = pauses(elapsed, startup, dirty.is_none() && covered);
+        let (mut rest, delay) = pauses(elapsed, startup, dirty.is_none() && covered);
         if dirty.is_none() {
             next_sweep = waiting + delay;
+        } else if host.rebuilds != rebuilds {
+            rest = after_replay(started, waiting, rest, &mut allow_catch_up);
         }
         if recovery && let Some(watch) = &mut watch {
             // Apply the old backoff only to repeated recovery scans.
@@ -1907,6 +1926,36 @@ mod tests {
         assert_eq!(pauses(quick, false, true), (SOONEST, EVERY - quick));
         assert_eq!(pauses(quick, false, false).0, 10 * quick);
         assert_eq!(pauses(cold, false, false).0, EVERY);
+    }
+
+    #[test]
+    fn a_burst_of_host_replays_advances_only_the_first_followup() {
+        let now = Instant::now();
+        let mut allow = now;
+        let slow = Duration::from_secs(4);
+        let usual = pauses(slow, false, false).0;
+        let done = now + slow;
+        assert_eq!(after_replay(now, done, usual, &mut allow), SOONEST);
+        let mut again = done + SOONEST;
+        for _ in 0..5 {
+            let end = again + slow;
+            assert_eq!(after_replay(again, end, usual, &mut allow), usual);
+            again = end + usual;
+        }
+        assert_eq!(allow, again + usual);
+
+        // A replay that was admitted early still pays its own full
+        // backoff even if it runs beyond the previous deadline.
+        let long = Duration::from_secs(67);
+        assert_eq!(after_replay(again, again + long, EVERY, &mut allow), EVERY);
+        let later = again + long + 2 * EVERY;
+        let quick = again + long + EVERY;
+        after_replay(quick, quick + SOONEST, SOONEST, &mut allow);
+        assert_eq!(allow, later);
+        assert_eq!(
+            after_replay(later, later + slow, usual, &mut allow),
+            SOONEST
+        );
     }
 
     #[test]

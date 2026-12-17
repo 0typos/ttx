@@ -1775,7 +1775,10 @@ The first scan can take minutes on a large store. After startup the indexer
 checks for changes after 100 ms. A watched store normally gets a full scan
 every minute. A slow scheduled scan delays the next full scan while changed
 recordings can still be indexed. To limit CPU use, event-driven passes pause
-for ten times their duration, up to one minute.
+for ten times their duration, up to one minute. When a replaced host
+segment forces a full replay during one of those passes, the indexer
+checks for queued recordings after 100 ms. Repeated replays keep their
+normal delay until there has been a quiet interval of twice that delay.
 Use `target/release/ttx index commands --store`
 for recent derived commands. With `TTX_TOKEN` set, both use the token's
 `r` bit and cover its owned recording.
