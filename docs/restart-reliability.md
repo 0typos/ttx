@@ -312,10 +312,16 @@ measured with per-thread `perf stat` over three 1.1 s intervals. Each
 interval contained one query. Most of the work happened before the first
 page could be returned.
 
-For an owner searching across recordings, the sandboxed worker now uses
-the existing `places.key` index to select `runs/<uid>/` and `owned/<uid>/`
-before the page limit. Observed terminals still need explicit evidence of
-sole ownership. The daemon checks returned keys, ownership, live directories,
+For an owner searching across recordings, the sandboxed worker selects
+`runs/<uid>/` and `owned/<uid>/` before the page limit. Broad searches use
+the existing `places.key` index. When fewer than 20,000 matching references
+can be sorted, the worker checks each candidate by place ID instead of
+collecting every recording the user owns. In ten warm calls per direction
+with the same `cargo` query, this reduced median first-page time in the
+daemon from 48 to 37 ms newest first and from 45 to 32 ms oldest first.
+
+Observed terminals still need explicit evidence of sole ownership.
+The daemon checks returned keys, ownership, live directories,
 deletion markers and privacy rules before showing results. A pipes-only
 search skips the host ownership log. Upgrade the worker and daemon together.
 An older worker cannot confirm that it honored the UID.

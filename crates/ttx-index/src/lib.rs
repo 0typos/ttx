@@ -1951,7 +1951,7 @@ impl Index {
         } else {
             ""
         };
-        self.search_where(query, filter, limit, metadata, page)
+        self.search_where(query, filter, filter, limit, metadata, page)
     }
 
     /// Select the user's runs and managed shells by indexed prefix before
@@ -1965,22 +1965,28 @@ impl Index {
         page: &SearchPage,
     ) -> Result<Hits, Error> {
         self.allow_keys(owner.observed)?;
-        let mut places =
-            String::from("SELECT id FROM places WHERE key IN (SELECT key FROM temp.allowed)");
+        let mut terms = vec!["key IN (SELECT key FROM temp.allowed)".to_owned()];
 
         // Only a numeric UID and fixed directory names enter this SQL. The
         // trailing slash distinguishes UIDs that share leading digits.
         for (kind, dir) in [("pipes", "runs"), ("shells", "owned")] {
             if owner.kinds.is_empty() || owner.kinds.iter().any(|k| k == kind) {
-                places.push_str(&format!(
-                    " UNION ALL SELECT id FROM places WHERE key GLOB '{dir}/{}/*'",
-                    owner.uid
-                ));
+                terms.push(format!("key GLOB '{dir}/{}/*'", owner.uid));
             }
         }
+        let places = terms
+            .iter()
+            .map(|term| format!("SELECT id FROM places WHERE {term}"))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        let by_row = format!(
+            "AND EXISTS (SELECT 1 FROM places WHERE id = r.place AND ({}))",
+            terms.join(" OR ")
+        );
         self.search_where(
             query,
             &format!("AND r.place IN ({places})"),
+            &by_row,
             limit,
             metadata,
             page,
@@ -2070,6 +2076,7 @@ impl Index {
         &self,
         query: &str,
         filter: &str,
+        by_row: &str,
         limit: usize,
         metadata: &CommandFilters<'_>,
         page: &SearchPage,
@@ -2315,14 +2322,22 @@ impl Index {
                     .as_ref()
                     .map(|_| "chunk_refs r INDEXED BY chunk_refs_place")
             };
-            let selection = scope.as_deref().unwrap_or(filter);
+
+            // A bounded match set can check each place by primary key.
+            // Avoid materializing every place the user owns for a few hits.
+            let bounded = timed && sorted == Some(BY_MATCH);
+            let selection = if bounded {
+                by_row
+            } else {
+                scope.as_deref().unwrap_or(filter)
+            };
+
             // Even a small match set can touch thousands of cold pages. Give
             // streamed searches one contiguous stretch first. Check metadata
             // before deciding whether that stretch yielded hits. On a miss, keep
             // the bounded sort for the rest instead of walking the whole store.
             const BY_TIME: &str = "chunk_refs r INDEXED BY chunk_refs_time";
-            let leading =
-                timed && first_stream && !prefix && matches > 0 && sorted == Some(BY_MATCH);
+            let leading = bounded && first_stream && !prefix && matches > 0;
             let source = sorted.unwrap_or(BY_TIME);
             // A broad term needs an FTS lookup per reference. With a command
             // predicate, defer it until the command passes. CASE keeps SQLite
@@ -2667,6 +2682,40 @@ mod tests {
             .execute_batch("DROP INDEX chunk_refs_time")
             .expect("an older index");
         assert_eq!(idx.paged("needle", None, 301, false), expected[0]);
+    }
+
+    #[test]
+    fn owner_scope_agrees_for_bounded_matches_and_time_walks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open(&dir.path().join("i.sqlite")).unwrap();
+        let keys = ["runs/10/a", "runs/100/b", "owned/10/c", "sole", "shared"];
+        for (n, key) in keys.iter().enumerate() {
+            idx.replace(key, "s", &chunks(&[(seen(key, n as u64), "needle")]))
+                .unwrap();
+        }
+        for sorted in [SORTED, 1] {
+            idx.sorted = sorted;
+            for oldest_first in [true, false] {
+                let owner = SearchOwner {
+                    uid: 10,
+                    observed: &["sole".to_owned()],
+                    kinds: &[],
+                };
+                let page = SearchPage {
+                    oldest_first,
+                    ..Default::default()
+                };
+                let hits = idx
+                    .search_owner_page("needle", owner, 3, &CommandFilters::default(), &page)
+                    .unwrap();
+                let mut actual: Vec<_> =
+                    hits.hits.iter().map(|h| h.seen.terminal.as_str()).collect();
+                if !oldest_first {
+                    actual.reverse();
+                }
+                assert_eq!(actual, ["runs/10/a", "owned/10/c", "sole"]);
+            }
+        }
     }
 
     #[test]
