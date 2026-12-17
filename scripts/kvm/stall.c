@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdint.h>
+#include <stdatomic.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -12,6 +14,21 @@
 static void delay_ms(long ms) {
     struct timespec delay = { .tv_nsec = ms * 1000000 };
     while (nanosleep(&delay, &delay) == -1 && errno == EINTR) {}
+}
+
+static atomic_int held_bell = -1;
+static _Thread_local int control_bell = -1;
+
+// Hold either the beginning or the middle of a capture pass. Only
+// count RPC wakeups while the main thread cannot service its queues.
+static void control_gate(const char *flag) {
+    if (control_bell < 0 || access(flag, F_OK) != 0) return;
+    atomic_store(&held_bell, control_bell);
+    const char message[] = "TTX-GUEST-HOLDING\n";
+    syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
+    for (int tick = 0; tick < 800 && access(flag, F_OK) == 0; ++tick)
+        delay_ms(5);
+    atomic_store(&held_bell, -1);
 }
 
 // Delay pipe archive writes synchronously in the daemon's drain thread.
@@ -28,6 +45,10 @@ ssize_t write(int fd, const void *buffer, size_t length) {
             errno = saved_errno;
         }
         return written;
+    }
+    if (length == sizeof(uint64_t) && fd == atomic_load(&held_bell)) {
+        const char message[] = "TTX-GUEST-QUEUED\n";
+        syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
     }
     // bench-stop queues one-byte records. Stall once in the second and
     // third drain passes, even if one write contains several records.
@@ -61,7 +82,6 @@ ssize_t write(int fd, const void *buffer, size_t length) {
 }
 
 #include <poll.h>
-#include <stdatomic.h>
 // A PAUSE on the main thread arms one failing ring sample. Observe
 // the matching RESUME on that same thread before allowing a retry.
 static _Thread_local int test_rollback;
@@ -84,6 +104,18 @@ int fixture_poll(struct pollfd *fds, nfds_t count, int timeout) __asm__("poll");
 int fixture_poll(struct pollfd *fds, nfds_t count, int timeout) {
     static atomic_int ring_interrupted, wait_interrupted;
     int saved_errno = errno;
+    if (count == 4 && getenv("TTX_GATE_CONTROL")) {
+        if (control_bell < 0) {
+            char link[64], path[128];
+            snprintf(link, sizeof(link), "/proc/self/fd/%d", fds[0].fd);
+            ssize_t n = readlink(link, path, sizeof(path) - 1);
+            if (n > 0) {
+                path[n] = '\0';
+                if (strstr(path, "bpf-map")) control_bell = fds[2].fd;
+            }
+        }
+        control_gate("/run/ttx/gate");
+    }
     int ring = count == 1 && timeout == 0;
     if (ring && test_rollback == 1) {
         const char text[] = "TTX-ROLLBACK-FAULT\n";
@@ -118,6 +150,7 @@ int fixture_poll(struct pollfd *fds, nfds_t count, int timeout) {
 int socket(int domain, int type, int protocol) {
     int saved_errno = errno;
     if (domain == AF_NETLINK && protocol == NETLINK_SOCK_DIAG) {
+        control_gate("/run/ttx/gate-scan");
         if (access("/run/ttx/fail-peer-dump", F_OK) == 0) {
             const char message[] = "TTX-GUEST-SOCK-DIAG-FAILED\n";
             syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);

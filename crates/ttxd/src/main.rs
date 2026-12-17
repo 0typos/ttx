@@ -62,7 +62,7 @@ use ttx_bpf_event::{
 use bell::Rung;
 use live::Live;
 use pauses::{HoldStep, Pauses, TimedPause};
-use server::SharedLive;
+use server::{BUSY, SharedLive};
 use store::{Clock, Store, Written};
 use tracking::TrackingPlan;
 
@@ -483,7 +483,8 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let bell = bell::Bell::new().context("create the capture loop's bell")?;
     bell.ring_on_signal()
         .context("let a stop signal ring the capture loop's bell")?;
-    let (type_tx, typings) = std::sync::mpsc::channel::<server::TypeRequest>();
+    let (type_tx, typings) =
+        std::sync::mpsc::sync_channel::<server::TypeRequest>(server::CONTROL_QUEUE);
     if settings.input && probe.is_none() {
         eprintln!(
             "ttxd: typing into terminals needs CAP_SYS_ADMIN and the kernel tty identity probe: it is off"
@@ -521,7 +522,8 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         .recover(generation, &*lock(&live)?)
         .context("recover command runs")?;
     let settings = Arc::new(Mutex::new(settings));
-    let (level_tx, levels) = std::sync::mpsc::channel::<server::LevelRequest>();
+    let (level_tx, levels) =
+        std::sync::mpsc::sync_channel::<server::LevelRequest>(server::CONTROL_QUEUE);
     let typing = probe.is_some().then(|| Rung::new(type_tx, &bell));
     // A private terminal carried across a restart stays private until
     // tracking resumes. Older builds did not distinguish kinds of pause.
@@ -532,7 +534,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         _pins_lock.as_ref().map(|pin| pin.holds.clone()),
         &lock(&live)?.untracked,
     )?;
-    let (request_tx, requests) = std::sync::mpsc::channel();
+    let (request_tx, requests) = std::sync::mpsc::sync_channel(server::CONTROL_QUEUE);
     let (observe_tx, observations) =
         std::sync::mpsc::sync_channel::<observed::Request>(server::LIVE_STREAMS);
     let (audit_tx, audits) = std::sync::mpsc::channel::<ttx_frame::v1::Marker>();
@@ -1177,16 +1179,35 @@ impl Evidence {
     }
 }
 
+/// Skip disconnected callers only at RPC dequeue. Internal timed
+/// resumes deliberately have no receiver. Cancellations count against
+/// the pass budget so continuous refills cannot starve the rings.
+fn pending_tracking(
+    requests: &Receiver<server::TrackRequest>,
+) -> impl Iterator<Item = server::TrackRequest> {
+    requests
+        .try_iter()
+        .take(server::CONTROL_QUEUE)
+        .filter(|req| !req.done.is_closed())
+}
+
 impl Daemon {
     /// One pass of the capture loop: wait for the rings, answer what the server queued, drain,
     /// account for losses, and flush and sync when due.
     fn pass(&mut self) -> anyhow::Result<()> {
         let ready = self.wait()?;
         self.write_audits()?;
-        // Here, in order, so the kernel, the store and the saved settings agree.
+
+        // Take one request before servicing controls. Keys arriving
+        // during a slow scan must wait behind any earlier disable or
+        // pause. Likewise, a timer expiring during the tracking batch
+        // may have already been superseded by a newly queued pause.
+        let typing = self.typings.try_recv().ok();
         self.apply_levels()?;
+        let cutoff = Instant::now();
         self.apply_tracking();
-        self.end_timed_pauses()?;
+        self.end_timed_pauses(cutoff)?;
+
         // Items, not frames: a writer's pieces are joined into a few.
         let before = self.run.totals.byte_items;
         let meta_before = self.run.store.meta_consumer();
@@ -1204,16 +1225,14 @@ impl Daemon {
         self.pending = work == Drain::TerminalPending;
         self.paced = self.pending && self.run.totals.byte_items - before < PACE_BELOW;
         self.notice_privacy_stop()?;
+
         // Keys are typed only once everything the terminal already said is
         // written, and one request a pass, so each one's echo is written
         // before the next request is recorded.
-        self.typed = match self.typings.try_recv() {
-            Ok(req) => {
-                self.type_request(req)?;
-                true
-            }
-            Err(_) => false,
-        };
+        self.typed = typing.is_some();
+        if let Some(req) = typing {
+            self.type_request(req)?;
+        }
         self.run.follow_releases()?;
         self.tell_drops()?;
         self.answer_observers()?;
@@ -1292,9 +1311,10 @@ impl Daemon {
         Ok(())
     }
 
-    /// Apply the queued recording-level changes and answer each.
+    /// Drain at most one queue's worth. Any refill since we answered
+    /// the bell has already rung it again, or is about to.
     fn apply_levels(&mut self) -> anyhow::Result<()> {
-        while let Ok(req) = self.levels.try_recv() {
+        for req in self.levels.try_iter().take(server::CONTROL_QUEUE) {
             let resuming = req.level.is_some_and(|l| l != Level::Shells)
                 && self.run.cap.configured_level()? == Level::Shells;
             if resuming {
@@ -1338,21 +1358,19 @@ impl Daemon {
         Ok(())
     }
 
-    /// Apply the queued tracking requests, answer each, and set or end its terminal's timer.
+    /// Service the pending controls before timers and typed keys.
     fn apply_tracking(&mut self) {
-        while let Ok(req) = self.requests.try_recv() {
-            let result = self.run.set_tracking(&req);
-            let reply = match result {
-                Ok(r) => r,
-                Err(e) => Err(format!("{e:#}")),
-            };
+        for req in pending_tracking(&self.requests) {
+            let reply = self
+                .run
+                .set_tracking(&req)
+                .unwrap_or_else(|e| Err(format!("{e:#}")));
             let _ = req.done.send(reply);
         }
     }
 
     /// Timed pauses whose time is up resume, as root would ask.
-    fn end_timed_pauses(&mut self) -> anyhow::Result<()> {
-        let now = Instant::now();
+    fn end_timed_pauses(&mut self, now: Instant) -> anyhow::Result<()> {
         let timed_evidence = self.run.meta_drops;
         let due: Vec<TimedPause> = self
             .run
@@ -1455,6 +1473,9 @@ impl Daemon {
             Err(server::TypeError::Refused(
                 "host capture is stopped after a privacy mark failed".into(),
             ))
+        } else if !self.settings.lock().is_ok_and(|s| s.input) {
+            // An administrator may have disabled input since admission.
+            Err(server::TypeError::Refused(server::INPUT_DISABLED.into()))
         } else if passes >= DRAIN_PASSES {
             Err(server::TypeError::Refused(
                 "capture is too busy to place the keys: nothing typed".into(),
@@ -2910,8 +2931,6 @@ const DRAIN_PASSES: u32 = 64;
 /// What an untrack is told when it was begun and taken back for the same reason.
 const BUSY_UNDONE: &str =
     "capture is too busy to order the change: it was undone and the moment marked, try again";
-/// What a request is told when they do not.
-const BUSY: &str = "capture is too busy to order the change: nothing changed, try again";
 
 impl Loop {
     /// The kernel set, the drain, and the markers, once authorized.
@@ -4149,15 +4168,9 @@ mod tests {
     use ttx_bpf_event::{KIND_CTTY, KIND_EXEC, KIND_RELEASE, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
     use ttx_frame::v1::frame::Body;
 
-    #[test]
-    fn a_hold_rechecks_the_caller_and_proxy_even_when_the_terminal_survives() {
-        let mut live = Live::default();
-        let me = std::process::id();
-        let caller = (me, live::start_ticks(me).unwrap());
-        live.meta(&event(KIND_EXEC, me, 1, 41, "client"));
-        let pauses = Pauses::default();
-        let mut req = server::TrackRequest {
-            pid: me,
+    fn hold_request(pid: u32) -> server::TrackRequest {
+        server::TrackRequest {
+            pid,
             uid: 0,
             peer: server::PeerPin::Unsupported,
             index: -1,
@@ -4170,7 +4183,43 @@ mod tests {
             binary: None,
             expected_terminal: None,
             done: tokio::sync::oneshot::channel().0,
-        };
+        }
+    }
+
+    #[test]
+    fn cancelled_tracking_is_skipped_and_still_counts_toward_the_pass_budget() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(server::CONTROL_QUEUE);
+        let mut replies = Vec::new();
+        for i in 0..server::CONTROL_QUEUE {
+            let mut req = hold_request(i as u32);
+            if i != 0 {
+                let (done, reply) = tokio::sync::oneshot::channel();
+                req.done = done;
+                replies.push(reply);
+            }
+            tx.try_send(req).unwrap();
+        }
+        let mut pending = pending_tracking(&rx);
+        assert_eq!(pending.next().unwrap().pid, 1);
+        let (done, reply) = tokio::sync::oneshot::channel();
+        tx.try_send(server::TrackRequest {
+            done,
+            ..hold_request(99)
+        })
+        .unwrap();
+        assert_eq!(pending.count(), server::CONTROL_QUEUE - 2);
+        assert_eq!(pending_tracking(&rx).next().unwrap().pid, 99);
+        drop(reply);
+    }
+
+    #[test]
+    fn a_hold_rechecks_the_caller_and_proxy_even_when_the_terminal_survives() {
+        let mut live = Live::default();
+        let me = std::process::id();
+        let caller = (me, live::start_ticks(me).unwrap());
+        live.meta(&event(KIND_EXEC, me, 1, 41, "client"));
+        let pauses = Pauses::default();
+        let mut req = hold_request(me);
         let first = TrackingPlan::resolve(&live, &pauses, &req).unwrap();
         let s = sockets::Sockets::default();
         let check = |plan: &TrackingPlan, live: &Live, req: &server::TrackRequest| {

@@ -85,6 +85,19 @@ use history::{newest_of_each, segments_held, shell_seen};
 
 pub type SharedLive = Arc<Mutex<Live>>;
 
+/// A full queue and an unfinished drain are both safe to retry.
+pub const BUSY: &str = "capture is too busy to order the change: nothing changed, try again";
+
+fn control_queue_error<T>(err: std::sync::mpsc::TrySendError<T>) -> Status {
+    match err {
+        // Attaching clients retry an explicitly busy response.
+        std::sync::mpsc::TrySendError::Full(_) => Status::resource_exhausted(BUSY),
+        std::sync::mpsc::TrySendError::Disconnected(_) => {
+            Status::unavailable("the capture loop has stopped")
+        }
+    }
+}
+
 /// Validate the mode before the request can reach the capture loop.
 fn tracking_mode(req: &SetTrackingRequest) -> Result<(), Status> {
     if req.index < -1 {
@@ -182,9 +195,9 @@ pub struct Tracking {
     pub storage: Arc<Mutex<StorageStatus>>,
     /// Read-only creation evidence for terminal listings.
     pub owners: Option<ttx_bpf::loader::PtyOwners>,
-    pub requests: Rung<std::sync::mpsc::Sender<TrackRequest>>,
+    pub requests: Rung<std::sync::mpsc::SyncSender<TrackRequest>>,
     /// Keys for the capture loop to type into observed terminals, where the daemon allows it.
-    pub typing: Option<Rung<std::sync::mpsc::Sender<TypeRequest>>>,
+    pub typing: Option<Rung<std::sync::mpsc::SyncSender<TypeRequest>>>,
     pub observe: Rung<std::sync::mpsc::SyncSender<crate::observed::Request>>,
     /// Grant issues and revocations, for the host segment.
     pub audit: Rung<std::sync::mpsc::Sender<frame::Marker>>,
@@ -209,7 +222,7 @@ pub struct Tracking {
     /// The recording level and whether terminals may be typed into, as root last set them.
     pub settings: Arc<Mutex<crate::settings::Settings>>,
     /// Level changes, for the capture loop, which holds the kernel programs.
-    pub levels: Rung<std::sync::mpsc::Sender<LevelRequest>>,
+    pub levels: Rung<std::sync::mpsc::SyncSender<LevelRequest>>,
     /// Capture-health notices.
     pub health: Arc<crate::health::Health>,
     /// The `ttx` binary searches run in, and the store; none, no search.
@@ -251,6 +264,10 @@ const HISTORY_PER_UID: usize = 2;
 const HISTORY_CHILDREN: usize = 6;
 const LIVE_PER_UID: usize = 2;
 pub const LIVE_STREAMS: usize = 16;
+
+/// Per queue. Eight private scans at the 250 ms budget use two of the
+/// attaching client's five seconds, leaving time for drains and proxies.
+pub const CONTROL_QUEUE: usize = 8;
 /// Private spool commits and finishes: one per uid, a few at once in all.
 const PRIVATE_PER_UID: usize = 1;
 const PRIVATE_COMMITS: usize = 4;
@@ -1630,7 +1647,7 @@ impl Ttxd for Service {
         let (done, result) = tokio::sync::oneshot::channel();
         tracking
             .requests
-            .send(TrackRequest {
+            .try_send(TrackRequest {
                 pid,
                 peer,
                 uid,
@@ -1645,7 +1662,7 @@ impl Ttxd for Service {
                 hold: req.hold,
                 done,
             })
-            .map_err(|_| Status::unavailable("the capture loop has stopped"))?;
+            .map_err(control_queue_error)?;
         let changed = result
             .await
             .map_err(|_| Status::unavailable("the capture loop has stopped"))?
@@ -2927,12 +2944,12 @@ impl Ttxd for Service {
         let (done, answer) = tokio::sync::oneshot::channel();
         tracking
             .levels
-            .send(crate::server::LevelRequest {
+            .try_send(crate::server::LevelRequest {
                 level,
                 input: req.input,
                 done,
             })
-            .map_err(|_| Status::unavailable("the capture loop has stopped"))?;
+            .map_err(control_queue_error)?;
         let audit = tracking.audit.clone();
         let started_unix_ns = tracking.health.started_unix_ns;
         let input = req.input;
@@ -3506,7 +3523,7 @@ impl InputTarget {
 fn type_unproxied(
     call: InputCall,
     target: InputTarget,
-    typing: Option<Rung<std::sync::mpsc::Sender<TypeRequest>>>,
+    typing: Option<Rung<std::sync::mpsc::SyncSender<TypeRequest>>>,
     data: Vec<u8>,
 ) -> Result<u32, Status> {
     if target.owned {
@@ -3515,9 +3532,7 @@ fn type_unproxied(
         ));
     }
     let Some(typing) = typing else {
-        return Err(Status::failed_precondition(
-            "typing into terminals that are not a ttx shell is off: root turns it on with `ttx capture level --input on`, and ttxd needs CAP_SYS_ADMIN and the kernel tty identity probe",
-        ));
+        return Err(Status::failed_precondition(INPUT_DISABLED));
     };
     let refuse = |why: &str| {
         call.note(
@@ -3562,7 +3577,7 @@ fn type_unproxied(
     };
     let (done, typed) = std::sync::mpsc::channel();
     typing
-        .send(TypeRequest {
+        .try_send(TypeRequest {
             id: call.id,
             tty: target.tty,
             index,
@@ -3575,7 +3590,20 @@ fn type_unproxied(
             deadline: Instant::now() + Duration::from_secs(4),
             done,
         })
-        .map_err(|_| Status::unavailable("the capture loop has stopped"))?;
+        .map_err(|error| {
+            if let std::sync::mpsc::TrySendError::Full(req) = &error {
+                mark(
+                    &call.audit,
+                    "input-refused",
+                    req.uid,
+                    format!(
+                        "{}: capture too busy, nothing typed (from {})",
+                        req.id, req.who
+                    ),
+                );
+            }
+            control_queue_error(error)
+        })?;
     // The loop records what it did, typed or refused.
     match typed.recv_timeout(Duration::from_secs(6)) {
         Ok(Ok(queued)) => Ok(queued),
@@ -3725,6 +3753,8 @@ pub(crate) fn not_for_a_shell(index: i32, binary: &Path) -> Option<String> {
         same_file(Path::new(&format!("/proc/{pid}/exe")), binary)
     })
 }
+
+pub const INPUT_DISABLED: &str = "typing into terminals that are not a ttx shell is off: root turns it on with `ttx capture level --input on`, and ttxd needs CAP_SYS_ADMIN and the kernel tty identity probe";
 
 /// The most input one request types.
 const MAX_INPUT: usize = 1024;
@@ -5179,6 +5209,22 @@ mod tests {
                 assert_eq!(status.message(), "private spool access refused");
             }
         }
+    }
+
+    #[test]
+    fn full_control_queues_let_a_client_retry_without_waiting_for_the_recorder() {
+        let bell = crate::bell::Bell::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let queue = Rung::new(tx, &bell);
+        queue.try_send(1).unwrap();
+        let busy = control_queue_error(queue.try_send(2).unwrap_err());
+        assert_eq!(busy.code(), tonic::Code::ResourceExhausted);
+        assert!(busy.message().contains("too busy"));
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        queue.try_send(3).unwrap();
+        drop(rx);
+        let stopped = control_queue_error(queue.try_send(4).unwrap_err());
+        assert_eq!(stopped.code(), tonic::Code::Unavailable);
     }
 
     #[test]
