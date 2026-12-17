@@ -28,9 +28,12 @@ use ttx_model::{Assert, Coord, Deriver, Fact};
 
 use crate::client::clean;
 
+mod proxy;
 mod session;
 pub(crate) mod stamp;
 
+use proxy::owned_proxies;
+pub(crate) use proxy::{OwnedProxies, ProxyPids, WriterScan, first_master_writer};
 pub(crate) use session::{Session, stdio_words};
 
 /// `ttx index build`'s arguments, also the old `ttx index DIR...` form's.
@@ -1542,7 +1545,7 @@ fn ingest(
     idx: &mut Index,
     dir: &Path,
     host: &Host,
-    owned: &std::collections::HashSet<(String, u32)>,
+    owned: &ProxyPids,
     assertions: &Assertions,
 ) -> anyhow::Result<bool> {
     let terminal = dir
@@ -1619,9 +1622,9 @@ fn ingest(
     // proxy's own spool is indexed too, the spool is the recording (it has
     // input sources and survives a daemon outage) and this copy is left out.
     if !same_input
-        && let Some(boot) = host.boots.get(&terminal)
+        && let Some(pids) = host.boots.get(&terminal).and_then(|boot| owned.get(boot))
         && let Some(writer) = first_master_writer(&segments)
-        && owned.contains(&(boot.clone(), writer))
+        && pids.contains(&writer)
     {
         idx.replace(&terminal, &source, &Derived::default())
             .with_context(|| format!("index terminal {terminal}"))?;
@@ -1709,92 +1712,6 @@ pub(crate) struct Host {
     pub(crate) boots: HashMap<String, String>,
     /// Terminals whose tty object was released: ended.
     pub(crate) released: std::collections::HashSet<String>,
-}
-
-/// (boot id, proxy pid) of every owned recording among `dirs`.
-pub(crate) fn owned_proxies(dirs: &[String]) -> std::collections::HashSet<(String, u32)> {
-    OwnedProxies::default().read(dirs)
-}
-
-/// What [`owned_proxies`] found, kept by recording directory between reads: a recording's
-/// terminal frame is its first and is never rewritten, so each is opened once, not at every
-/// pass of an indexer that stays up. A recording stays in the answer while its directory
-/// does, so also once it is deleted or its first segment has expired, where a fresh read
-/// would no longer find it: the answer only ever leaves more observed copies out.
-#[derive(Default)]
-pub(crate) struct OwnedProxies {
-    /// By directory: the proxy, or none where the first frame names none.
-    seen: HashMap<PathBuf, Option<(String, u32)>>,
-}
-
-impl OwnedProxies {
-    /// (boot id, proxy pid) of every owned recording among `dirs` now: one no longer listed
-    /// is forgotten, and one whose first frame could not be read yet is tried again.
-    pub(crate) fn read(&mut self, dirs: &[String]) -> std::collections::HashSet<(String, u32)> {
-        let mut listed = std::collections::HashSet::new();
-        for dir in dirs {
-            if Path::new(dir).is_symlink() {
-                continue;
-            }
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    continue;
-                }
-                let t = entry.path();
-                if !self.seen.contains_key(&t)
-                    && let Some(proxy) = owned_proxy(&t)
-                {
-                    self.seen.insert(t.clone(), proxy);
-                }
-                listed.insert(t);
-            }
-        }
-        self.seen.retain(|dir, _| listed.contains(dir));
-        self.seen.values().flatten().cloned().collect()
-    }
-}
-
-/// The boot id and proxy pid in an owned recording's terminal frame, the first frame of its
-/// first segment: none inside where that frame is something else or names no proxy, and
-/// none at all while there is no frame to read.
-fn owned_proxy(recording: &Path) -> Option<Option<(String, u32)>> {
-    let first = fs::read_dir(recording)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "seg"))
-        .min()?;
-    let payload = Reader::open(&first).ok()?.next()?.ok()?;
-    Some(match ttx_frame::decode(&payload).ok()? {
-        v1::Frame {
-            body: Some(Body::Terminal(term)),
-            ..
-        } if term.proxy_pid != 0 => Some((term.boot_id, term.proxy_pid)),
-        _ => None,
-    })
-}
-
-/// The process that first wrote this observed terminal's master.
-pub(crate) fn first_master_writer(segments: &[PathBuf]) -> Option<u32> {
-    for seg in segments {
-        let Ok(reader) = Reader::open(seg) else {
-            continue;
-        };
-        for payload in reader {
-            let Ok(payload) = payload else { break };
-            if let Ok(v1::Frame {
-                body: Some(Body::Input(i)),
-                ..
-            }) = ttx_frame::decode(&payload)
-                && let Some(w) = i.writer
-            {
-                return Some(w.tgid);
-            }
-        }
-    }
-    None
 }
 
 /// The daemon's host segments in replay order.
@@ -2548,14 +2465,15 @@ mod tests {
         assert!(host_segments(linked.path()).is_empty());
         assert!(host_segments(&linked.path().join("alias")).is_empty());
         let dirs = [root.path().display().to_string()];
-        assert_eq!(owned_proxies(&dirs), HashSet::from([expected.clone()]));
+        let expected = ProxyPids::from([(expected.0, HashSet::from([expected.1]))]);
+        assert_eq!(owned_proxies(&dirs), expected);
         // Read once and remembered: its segments are not opened again, and a recording
         // that is gone is forgotten.
         let mut remembered = OwnedProxies::default();
         // One with no frame yet is tried again at the next read.
         let late = root.path().join("late");
         fs::create_dir(&late).unwrap();
-        assert_eq!(remembered.read(&dirs), HashSet::from([expected.clone()]));
+        assert_eq!(remembered.read(&dirs), expected);
         let id = Id::from_u128(7);
         let mut segment = ttx_log::Writer::create(&late.join(format!("{id}.seg")), id).unwrap();
         segment
@@ -2569,11 +2487,11 @@ mod tests {
             }))
             .unwrap();
         segment.sync().unwrap();
-        assert!(remembered.read(&dirs).contains(&("boot-c".to_owned(), 789)));
+        assert!(remembered.read(&dirs)["boot-c"].contains(&789));
         fs::remove_dir_all(&late).unwrap();
-        assert_eq!(remembered.read(&dirs), HashSet::from([expected.clone()]));
+        assert_eq!(remembered.read(&dirs), expected);
         fs::remove_file(recording.join(format!("{}.seg", Id::from_u128(1)))).unwrap();
-        assert_eq!(remembered.read(&dirs), HashSet::from([expected]));
+        assert_eq!(remembered.read(&dirs), expected);
         fs::remove_dir_all(&recording).unwrap();
         assert!(remembered.read(&dirs).is_empty());
     }
@@ -3511,14 +3429,14 @@ mod tests {
         host.boots.insert(id.clone(), "boot".into());
         let mut idx = open(&data.path().join("index.sqlite")).unwrap();
         let update = |idx: &mut Index, host: &Host| {
-            ingest(idx, &dir, host, &HashSet::new(), &Assertions::default()).unwrap()
+            ingest(idx, &dir, host, &ProxyPids::new(), &Assertions::default()).unwrap()
         };
         assert!(update(&mut idx, &host));
         assert_eq!(idx.commands(10).unwrap()[0].end_ns, None);
         host.released.insert(id);
 
         // A later proxy happens to have reused the writer's PID.
-        let owned = HashSet::from([("boot".to_owned(), 91)]);
+        let owned = ProxyPids::from([("boot".to_owned(), HashSet::from([91]))]);
         assert!(ingest(&mut idx, &dir, &host, &owned, &Assertions::default()).unwrap());
         let done = idx.commands(10).unwrap();
         assert_eq!(done[0].end_ns, Some(3));

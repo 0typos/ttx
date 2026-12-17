@@ -32,7 +32,7 @@ use ttx_id::Id;
 use ttx_index::{Derived, Index};
 use ttx_log::segment_id;
 
-use crate::ingest::{self, Session};
+use crate::ingest::{self, ProxyPids, Session, WriterScan};
 use crate::textlog::{ChunkMode, TextLog};
 
 /// The longest wait between passes, when no recording has grown.
@@ -71,6 +71,7 @@ struct Open {
     raw_expired: usize,
     indexed_prefix: Option<ttx_index::LivePrefix>,
     rendered: Option<String>,
+    writer: Option<WriterScan>,
 }
 
 /// Time until we can take a change, and until another full scan is due.
@@ -560,12 +561,7 @@ const PREVIEW_QUEUE: usize = 256;
 /// Show fresh PTY text before process replay can establish command boundaries.
 /// Use a disposable renderer and never advance a retention watermark. A
 /// partial archive or a possible copy of an owned shell needs the full pass.
-fn preview(
-    data: &Path,
-    dir: &Path,
-    owned: &HashSet<(String, u32)>,
-    idx: &mut Index,
-) -> anyhow::Result<()> {
+fn preview(data: &Path, dir: &Path, owned: &ProxyPids, idx: &mut Index) -> anyhow::Result<()> {
     let Some((id, key)) = recording_key(data, dir) else {
         return Ok(());
     };
@@ -599,8 +595,9 @@ fn preview(
     };
     if !ingest::expired_raw(dir)?.is_empty()
         || (dir.starts_with(data.join("terminals"))
+            && !owned.is_empty()
             && ingest::first_master_writer(&segments[..1])
-                .is_some_and(|writer| owned.iter().any(|(_, pid)| *pid == writer)))
+                .is_some_and(|writer| owned.values().any(|pids| pids.contains(&writer))))
     {
         return Ok(());
     }
@@ -723,7 +720,7 @@ fn include_spoken(data: &Path, dirs: &mut HashSet<PathBuf>, spoken: HashSet<Stri
 }
 
 /// Refresh the proxy list before checking observed terminals for owned copies.
-fn proxies(data: &Path, cache: &mut ingest::OwnedProxies) -> HashSet<(String, u32)> {
+fn proxies(data: &Path, cache: &mut ingest::OwnedProxies) -> ProxyPids {
     cache.read(
         &subdirs(&data.join("owned"))
             .iter()
@@ -795,7 +792,7 @@ fn pass(
                             data,
                             &dir,
                             &ingest::Host::default(),
-                            &HashSet::new(),
+                            &ProxyPids::new(),
                             assertions,
                             &owed,
                             idx,
@@ -1065,7 +1062,7 @@ fn one(
     data: &Path,
     dir: &Path,
     host: &ingest::Host,
-    owned: &std::collections::HashSet<(String, u32)>,
+    owned: &ProxyPids,
     assertions: &ingest::Assertions,
     owed: &Path,
     idx: &mut Index,
@@ -1287,13 +1284,17 @@ fn one(
     // records of who owned the terminal. A release alone is no reason
     // to match a previously indexed writer against a possibly reused PID.
     let committed_copy = ingested.as_deref() == Some(COPY);
-    let matches_proxy = || {
-        host.boots.get(&id).is_some_and(|boot| {
-            ingest::first_master_writer(&segments[..segments.len().min(1)])
-                .is_some_and(|writer| owned.contains(&(boot.clone(), writer)))
-        })
-    };
-    if observed && (committed_copy || (!same_input && matches_proxy())) {
+    let mut writer = open.get_mut(dir).and_then(|o| o.writer.take());
+    let new_copy = observed
+        && !same_input
+        && !committed_copy
+        && host
+            .boots
+            .get(&id)
+            .and_then(|boot| owned.get(boot))
+            .zip(segments.first())
+            .is_some_and(|(pids, first)| WriterScan::matches(&mut writer, first, pids));
+    if observed && (committed_copy || new_copy) {
         open.remove(dir);
         fs::create_dir_all(&text)?;
 
@@ -1326,6 +1327,8 @@ fn one(
     // There is no raw prefix to resume, so do not retain idle renderers.
     if observed && segments.is_empty() {
         open.remove(dir);
+    } else if let Some(o) = open.get_mut(dir) {
+        o.writer = writer;
     }
     result
 }
@@ -1363,6 +1366,7 @@ fn index_one(
                 raw_expired: expired.len(),
                 indexed_prefix: None,
                 rendered: None,
+                writer: None,
             },
         );
     }
@@ -1783,7 +1787,7 @@ mod tests {
                 data,
                 &dir,
                 &ingest::Host::default(),
-                &HashSet::new(),
+                &ProxyPids::new(),
                 &ingest::Assertions::default(),
                 &db.with_extension("scrub-owed"),
                 idx,
@@ -1828,7 +1832,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         segment(&dir, 1, "earlierword");
         segment(&dir, 2, "newword");
-        preview(data, &dir, &HashSet::new(), &mut idx).unwrap();
+        preview(data, &dir, &ProxyPids::new(), &mut idx).unwrap();
         assert!(hits(&idx, "newword") > 0);
         assert!(
             !text.exists(),
@@ -1846,7 +1850,7 @@ mod tests {
         // A partial replay may not displace the archived text.
         fs::write(dir.join(format!("{}.expired", Id::from_u128(1))), b"").unwrap();
         segment(&dir, 3, "deferredword");
-        preview(data, &dir, &HashSet::new(), &mut idx).unwrap();
+        preview(data, &dir, &ProxyPids::new(), &mut idx).unwrap();
         assert_eq!(hits(&idx, "deferredword"), 0);
         assert!(hits(&idx, "earlierword") > 0);
     }
@@ -1855,7 +1859,7 @@ mod tests {
         data: &Path,
         dir: &Path,
         host: &ingest::Host,
-        owned: &HashSet<(String, u32)>,
+        owned: &ProxyPids,
         idx: &mut Index,
     ) -> anyhow::Result<()> {
         one(
@@ -1893,10 +1897,10 @@ mod tests {
         w.append(&output(1, b"copiedword\r\n")).unwrap();
         w.sync().unwrap();
         let mut idx = ingest::open(&data.join("index.sqlite")).unwrap();
-        let owned = HashSet::from([("boot".to_owned(), 91)]);
+        let owned = ProxyPids::from([("boot".to_owned(), HashSet::from([91]))]);
         preview(data, &dir, &owned, &mut idx).unwrap();
         assert_eq!(hits(&idx, "copiedword"), 0);
-        preview(data, &dir, &HashSet::new(), &mut idx).unwrap();
+        preview(data, &dir, &ProxyPids::new(), &mut idx).unwrap();
         assert!(hits(&idx, "copiedword") > 0);
 
         // If replay then proves it was a copy, a failed index transaction
@@ -1921,7 +1925,7 @@ mod tests {
         // Simulate a stop after the transaction, before marker publication.
         // Even the startup preview may no longer know the matching proxy.
         fs::remove_file(&marker).unwrap();
-        preview(data, &dir, &HashSet::new(), &mut idx).unwrap();
+        preview(data, &dir, &ProxyPids::new(), &mut idx).unwrap();
         assert_eq!(hits(&idx, "copiedword"), 0);
 
         // A failed retry after text expiry must not forget the copy decision.
@@ -1946,7 +1950,7 @@ mod tests {
             Some(COPY)
         );
         host.released.insert(recording_key(data, &dir).unwrap().0);
-        index_after_restart(data, &dir, &host, &HashSet::new(), &mut idx).unwrap();
+        index_after_restart(data, &dir, &host, &ProxyPids::new(), &mut idx).unwrap();
         assert!(marker.exists());
         assert!(!rendered.exists());
         assert_eq!(hits(&idx, "copiedword"), 0);
@@ -1969,7 +1973,7 @@ mod tests {
         let mut host = ingest::Host::default();
         host.released.insert(key);
         let index = |idx: &mut Index, host: &ingest::Host| {
-            index_after_restart(data, &dir, host, &HashSet::new(), idx)
+            index_after_restart(data, &dir, host, &ProxyPids::new(), idx)
         };
         index(&mut idx, &host).unwrap();
         let marker = text_dir(data, &dir).unwrap().join(RENDERED);
@@ -1981,6 +1985,60 @@ mod tests {
         assert!(!marker.exists());
         index(&mut idx, &host).unwrap();
         assert_eq!(idx.commands(1).unwrap()[0].end_ns, None);
+    }
+
+    #[test]
+    fn only_a_matching_boot_starts_a_scan_and_a_late_writer_finishes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let (dir, _, _) = observed(data);
+        let id = Id::from_u128(1);
+        let mut raw = ttx_log::Writer::create(&dir.join(format!("{id}.seg")), id).unwrap();
+        let db = data.join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        let mut host = ingest::Host::default();
+        host.boots
+            .insert(recording_key(data, &dir).unwrap().0, "now".into());
+        let mut open = HashMap::new();
+        let mut index = |idx: &mut Index, boot: &str| {
+            let owned = ProxyPids::from([(boot.to_owned(), HashSet::from([91]))]);
+            one(
+                data,
+                &dir,
+                &host,
+                &owned,
+                &ingest::Assertions::default(),
+                &db.with_extension("scrub-owed"),
+                idx,
+                &mut open,
+                &mut HashMap::new(),
+            )
+            .unwrap();
+            open.get(&dir).map(|s| s.writer.is_some())
+        };
+        raw.append(&output(1, b"observedword\r\n")).unwrap();
+        raw.sync().unwrap();
+        assert_eq!(index(&mut idx, "earlier"), Some(false));
+        raw.append(&output(2, b"secondword\r\n")).unwrap();
+        raw.sync().unwrap();
+        assert_eq!(index(&mut idx, "now"), Some(true));
+        assert!(hits(&idx, "observedword") > 0);
+
+        raw.append(&ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Input(v1::Input {
+                writer: Some(v1::Writer {
+                    tgid: 91,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .unwrap();
+        raw.sync().unwrap();
+        assert_eq!(index(&mut idx, "now"), None);
+        assert!(text_dir(data, &dir).unwrap().join(COPY).exists());
+        assert_eq!(hits(&idx, "observedword"), 0);
     }
 
     #[test]
@@ -2008,12 +2066,12 @@ mod tests {
         let key = recording_key(data, &dir).unwrap().0;
         let mut host = ingest::Host::default();
         host.boots.insert(key.clone(), "boot".into());
-        index_after_restart(data, &dir, &host, &HashSet::new(), &mut idx).unwrap();
+        index_after_restart(data, &dir, &host, &ProxyPids::new(), &mut idx).unwrap();
         assert!(hits(&idx, "recognizedword") > 0);
 
         // An unrelated shell acquired the writer's old PID in the same boot.
         host.released.insert(key);
-        let owned = HashSet::from([("boot".to_owned(), 91)]);
+        let owned = ProxyPids::from([("boot".to_owned(), HashSet::from([91]))]);
         index_after_restart(data, &dir, &host, &owned, &mut idx).unwrap();
         let text = text_dir(data, &dir).unwrap();
         assert!(!text.join(COPY).exists());
@@ -2694,6 +2752,7 @@ mod tests {
                 raw_expired: 0,
                 indexed_prefix: None,
                 rendered: None,
+                writer: None,
             },
         )]);
         super::pass(
@@ -2730,7 +2789,7 @@ mod tests {
                 data.path(),
                 &recording,
                 &ingest::Host::default(),
-                &HashSet::new(),
+                &ProxyPids::new(),
                 &ingest::Assertions::default(),
                 &owed,
                 idx,
@@ -3168,7 +3227,7 @@ mod tests {
         w.sync().expect("sync");
         let db = data.path().join("index.sqlite");
         let mut idx = ingest::open(&db).expect("index");
-        preview(data.path(), &dir, &HashSet::new(), &mut idx).unwrap();
+        preview(data.path(), &dir, &ProxyPids::new(), &mut idx).unwrap();
         assert!(hits(&idx, "afterword") > 0);
         assert_eq!(hits(&idx, "secretword"), 0);
         assert_eq!(hits(&idx, "lastsecretword"), 0);
