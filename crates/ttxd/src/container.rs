@@ -1,10 +1,10 @@
 //! Display-only attribution of an already visible process. A runtime's
 //! cgroup name never authorizes access or changes what we capture.
+use rustix::fs::{Mode, OFlags, openat};
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::ffi::CStr;
+use std::fs::File;
 use std::io::Read;
-use std::os::fd::AsRawFd;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ttx_api::v1::Process;
@@ -12,7 +12,32 @@ use ttx_bpf_event::ArgsHeader;
 
 use crate::live::{self, Image, Live};
 
-const MAX_MEMBERSHIP: u64 = 8192;
+const MAX_RECORD: u64 = 8192;
+
+fn proc_file(dir: &File, name: &CStr) -> Option<File> {
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    Some(File::from(openat(dir, name, flags, Mode::empty()).ok()?))
+}
+
+/// Reuse one bounded buffer for a listing. Resolve each leaf relative to
+/// the same open process directory even if the numeric PID has been reused.
+fn record<'a>(dir: &File, name: &CStr, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+    buf.clear();
+    proc_file(dir, name)?
+        .take(MAX_RECORD + 1)
+        .read_to_end(buf)
+        .ok()?;
+    (buf.len() as u64 <= MAX_RECORD).then_some(buf)
+}
+
+fn real_uid(dir: &File) -> Option<u32> {
+    // Uid precedes the unbounded supplementary group list. Only consider
+    // complete lines so a shortened read cannot turn 1001 into 100.
+    let mut prefix = [0u8; 512];
+    let n = proc_file(dir, c"status")?.read(&mut prefix).ok()?;
+    let end = prefix[..n].iter().rposition(|&b| b == b'\n')?;
+    ttx_api::procfs::real_uid(&prefix[..end])
+}
 
 /// The unified hierarchy names a scope or a runtime directory and ID.
 /// Bare hex names, monitor processes and conflicting nested scopes are ambiguous.
@@ -56,16 +81,7 @@ fn membership(data: &[u8]) -> Option<String> {
 /// The caller has already selected a specific open process directory.
 /// Read at most one membership file, even for a deeply nested hierarchy.
 pub(super) fn from_directory(dir: &File) -> Option<String> {
-    let mut buf = Vec::with_capacity(256);
-    File::open(format!("/proc/self/fd/{}/cgroup", dir.as_raw_fd()))
-        .ok()?
-        .take(MAX_MEMBERSHIP + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > MAX_MEMBERSHIP {
-        return None;
-    }
-    membership(&buf)
+    membership(record(dir, c"cgroup", &mut Vec::with_capacity(256))?)
 }
 
 /// A census reports the exact start tick. Exec stamps are monotonic, so
@@ -89,16 +105,15 @@ fn identify(
     pid: u32,
     image: Image,
     uid: u32,
+    buf: &mut Vec<u8>,
     matches: impl FnOnce(&live::Process) -> bool,
 ) -> Option<String> {
     // Most tasks have no label. Only a candidate needs further procfs reads.
-    let container = from_directory(dir)?;
-    let root = format!("/proc/self/fd/{}", dir.as_raw_fd());
-    let root = Path::new(&root);
-    let stat = fs::read(root.join("stat")).ok()?;
-    if !same_lifetime(image, ttx_api::procfs::start_ticks(&stat)?)
-        || !matches(&live::parse_stat(pid, &stat)?)
-        || live::read_uid(&root.join("status")) != Some(uid)
+    let container = membership(record(dir, c"cgroup", buf)?)?;
+    let current = live::parse_stat(pid, record(dir, c"stat", buf)?)?;
+    if !same_lifetime(image, current.census_ticks()?)
+        || !matches(&current)
+        || real_uid(dir) != Some(uid)
     {
         return None;
     }
@@ -107,9 +122,14 @@ fn identify(
 
 pub(super) fn command(h: &ArgsHeader) -> Option<String> {
     let dir = File::open(format!("/proc/{}", h.tgid)).ok()?;
-    identify(&dir, h.tgid, Image::Exec(h.ts_ns), h.uid, |p| {
-        p.ppid == h.ppid && p.pgid == h.pgid && p.sid == h.sid && p.tty_index < 0
-    })
+    identify(
+        &dir,
+        h.tgid,
+        Image::Exec(h.ts_ns),
+        h.uid,
+        &mut Vec::with_capacity(256),
+        |p| p.ppid == h.ppid && p.pgid == h.pgid && p.sid == h.sid && p.tty_index < 0,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -139,6 +159,7 @@ impl Lookup {
         // A large process tree must not turn a list request into an
         // unbounded scan. Missing evidence is always an unlabeled row.
         let deadline = Instant::now() + Duration::from_millis(10);
+        let mut buf = Vec::with_capacity(512);
         for p in processes {
             if Instant::now() >= deadline {
                 break;
@@ -149,7 +170,7 @@ impl Lookup {
             let Ok(dir) = File::open(format!("/proc/{}", p.pid)) else {
                 continue;
             };
-            p.container = identify(&dir, p.pid, image, uid, |current| {
+            p.container = identify(&dir, p.pid, image, uid, &mut buf, |current| {
                 current.tty_index == tty_index
                     && p.pgid == current.pgid
                     && p.sid == current.sid
@@ -164,6 +185,7 @@ impl Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn cgroup_scopes_and_directories_have_one_canonical_container() {
@@ -217,7 +239,7 @@ mod tests {
         )
         .unwrap();
         let dir = File::open(root).unwrap();
-        let lookup = |image, uid| identify(&dir, 57, image, uid, |p| p.sid == 57);
+        let lookup = |image, uid| identify(&dir, 57, image, uid, &mut Vec::new(), |p| p.sid == 57);
         assert_eq!(
             lookup(Image::Census(770), 1000),
             Some(format!("docker:{id}"))
@@ -225,6 +247,20 @@ mod tests {
         assert_eq!(lookup(Image::Census(771), 1000), None);
         assert_eq!(lookup(Image::Census(770), 1001), None);
         assert_eq!(lookup(Image::Unknown, 1000), None);
+        fs::write(root.join("status"), b"Name:\ttest\nUid:\t1000").unwrap();
+        assert_eq!(lookup(Image::Census(770), 1000), None);
+        fs::write(
+            root.join("status"),
+            format!(
+                "Uid:\t1000 1000 1000 1000\nGroups:\t{}\n",
+                "42 ".repeat(4096)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            lookup(Image::Census(770), 1000),
+            Some(format!("docker:{id}"))
+        );
         assert!(!same_lifetime(Image::Exec(1), u64::MAX));
         assert!(!same_lifetime(Image::Exec(u64::MAX), 770));
         fs::write(

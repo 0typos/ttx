@@ -123,6 +123,13 @@ pub struct Process {
 }
 
 impl Process {
+    pub(crate) fn census_ticks(&self) -> Option<u64> {
+        match self.image {
+            Image::Census(ticks) => Some(ticks),
+            _ => None,
+        }
+    }
+
     fn membership(&self) -> (bool, u32) {
         (self.pid == self.sid, self.pid)
     }
