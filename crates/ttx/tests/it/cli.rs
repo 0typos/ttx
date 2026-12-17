@@ -216,10 +216,109 @@ fn an_expired_segment_says_so() {
     }
 }
 
-#[test]
-fn the_search_child_answers_only_for_the_keys_it_is_given() {
+fn search_worker(
+    db: &std::path::Path,
+    req: &ttx_api::v1::SearchChildRequest,
+) -> ttx_api::v1::SearchStoreReply {
     use std::io::Write;
     use ttx_frame::Message;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
+        .args(["__search", &db.display().to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(&req.encode_to_vec())
+        .expect("request");
+    let out = child.wait_with_output().expect("reply");
+    assert!(out.status.success());
+    ttx_api::v1::SearchStoreReply::decode(out.stdout.as_slice()).expect("decode")
+}
+
+#[test]
+fn owner_search_scopes_both_directions_before_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite");
+    let mut idx = ttx_index::Index::open(&db).unwrap();
+    let id = ttx_id::Id::from_u128(1).to_string();
+    let run = format!("runs/10/{id}");
+    let shell = format!("owned/10/{id}");
+    let other = format!("runs/100/{id}");
+    let foreign_shell = format!("owned/1/{id}");
+    let shared = ttx_id::Id::from_u128(2).to_string();
+    for (n, key) in [&other, &run, &shared, &id, &shell, &foreign_shell]
+        .into_iter()
+        .enumerate()
+    {
+        let hit = ttx_index::Seen {
+            terminal: key.clone(),
+            kind: "committed".into(),
+            first_unix_ns: n as u64,
+            last_unix_ns: n as u64,
+            from: None,
+            to: None,
+        };
+        idx.replace(
+            key,
+            "s",
+            &ttx_index::Derived {
+                chunks: vec![(hit, "needle".into())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    drop(idx);
+    for oldest_first in [false, true] {
+        let mut req = ttx_api::v1::SearchChildRequest {
+            owner_uid: Some(10),
+            keys: vec![id.clone()],
+            oldest_first,
+            query: "needle".into(),
+            limit: 1,
+            ..Default::default()
+        };
+        let mut expected = [&shell, &id, &run];
+        if oldest_first {
+            expected.reverse();
+        }
+        for key in expected {
+            let reply = search_worker(&db, &req);
+            assert!(reply.owner_applied, "worker ignored the owner's UID");
+            assert_eq!(reply.hits.len(), 1);
+            assert_eq!(&reply.hits[0].recording, key);
+            assert!(!reply.next_cursor.is_empty());
+            req.search_cursor = reply.next_cursor;
+        }
+        assert!(search_worker(&db, &req).hits.is_empty());
+    }
+
+    // No explicit terminal IDs are needed to search the UID's directories.
+    for (kind, key) in [("pipes", run), ("shells", shell)] {
+        let req = ttx_api::v1::SearchChildRequest {
+            owner_uid: Some(10),
+            query: "nee*".into(),
+            limit: 10,
+            filters: Some(ttx_api::v1::CommandFilters {
+                kinds: vec![kind.into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let reply = search_worker(&db, &req);
+        assert_eq!(reply.hits.len(), 1);
+        assert_eq!(reply.hits[0].recording, key);
+    }
+}
+
+#[test]
+fn the_search_child_answers_only_for_the_keys_it_is_given() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("index.sqlite");
     let mut idx = ttx_index::Index::open(&db).expect("index");
@@ -277,23 +376,7 @@ fn the_search_child_answers_only_for_the_keys_it_is_given() {
         filters: Some(ttx_api::v1::CommandFilters::default()),
         ..Default::default()
     };
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .env("XDG_STATE_HOME", common::state_home())
-        .env_remove("TTX_SPOOL")
-        .args(["__search", &db.display().to_string()])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(&req.encode_to_vec())
-        .expect("request");
-    let out = child.wait_with_output().expect("reply");
-    assert!(out.status.success());
-    let reply = ttx_api::v1::SearchStoreReply::decode(out.stdout.as_slice()).expect("decode");
+    let reply = search_worker(&db, &req);
     assert!(reply.filters_applied);
     assert_eq!(reply.hits.len(), 2);
     for hit in &reply.hits {

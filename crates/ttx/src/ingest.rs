@@ -1219,7 +1219,6 @@ pub fn search_child(args: &[String]) -> anyhow::Result<()> {
     let (idx, req) = history_request(args)?;
     let limit = usize::try_from(req.limit).unwrap_or(50);
     let filters = index_filters(req.filters.as_ref())?;
-    let keys = (!req.all).then_some(req.keys.as_slice());
     let page = ttx_index::SearchPage {
         after: Some(req.search_cursor).filter(|cursor| !cursor.is_empty()),
         oldest_first: req.oldest_first,
@@ -1227,10 +1226,21 @@ pub fn search_child(args: &[String]) -> anyhow::Result<()> {
         // how far it got and not killed with nothing.
         budget: Some(Duration::from_secs(1)),
     };
-    let found = idx
-        .search_page(&req.query, keys, limit, &filters, &page)
-        .context("search")?;
+    let found = if let Some(uid) = req.owner_uid {
+        anyhow::ensure!(!req.all, "conflicting search scopes");
+        let owner = ttx_index::SearchOwner {
+            uid,
+            observed: &req.keys,
+            kinds: req.filters.as_ref().map_or(&[], |f| &f.kinds),
+        };
+        idx.search_owner_page(&req.query, owner, limit, &filters, &page)
+    } else {
+        let keys = (!req.all).then_some(req.keys.as_slice());
+        idx.search_page(&req.query, keys, limit, &filters, &page)
+    }
+    .context("search")?;
     let reply = ttx_api::v1::SearchStoreReply {
+        owner_applied: req.owner_uid.is_some(),
         next_cursor: found.next.unwrap_or_default(),
         paged: true,
         hits: found

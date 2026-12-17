@@ -345,6 +345,13 @@ pub struct Hit {
 /// sighting and its row.
 type SearchCursor = (i64, i64);
 
+/// A login user's search. Only observed terminals need individual owner evidence.
+pub struct SearchOwner<'a> {
+    pub uid: u32,
+    pub observed: &'a [String],
+    pub kinds: &'a [String],
+}
+
 /// How one page of a search is taken.
 #[derive(Default)]
 pub struct SearchPage {
@@ -1938,10 +1945,46 @@ impl Index {
         metadata: &CommandFilters<'_>,
         page: &SearchPage,
     ) -> Result<Hits, Error> {
-        if let Some(keys) = keys {
+        let filter = if let Some(keys) = keys {
             self.allow_keys(keys)?;
+            "AND r.place IN (SELECT id FROM places WHERE key IN (SELECT key FROM temp.allowed))"
+        } else {
+            ""
+        };
+        self.search_where(query, filter, limit, metadata, page)
+    }
+
+    /// Select the user's runs and managed shells by indexed prefix before
+    /// the page limit. The daemon checks the actual directories on return.
+    pub fn search_owner_page(
+        &self,
+        query: &str,
+        owner: SearchOwner<'_>,
+        limit: usize,
+        metadata: &CommandFilters<'_>,
+        page: &SearchPage,
+    ) -> Result<Hits, Error> {
+        self.allow_keys(owner.observed)?;
+        let mut places =
+            String::from("SELECT id FROM places WHERE key IN (SELECT key FROM temp.allowed)");
+
+        // Only a numeric UID and fixed directory names enter this SQL. The
+        // trailing slash distinguishes UIDs that share leading digits.
+        for (kind, dir) in [("pipes", "runs"), ("shells", "owned")] {
+            if owner.kinds.is_empty() || owner.kinds.iter().any(|k| k == kind) {
+                places.push_str(&format!(
+                    " UNION ALL SELECT id FROM places WHERE key GLOB '{dir}/{}/*'",
+                    owner.uid
+                ));
+            }
         }
-        self.search_where(query, keys.is_some(), limit, metadata, page)
+        self.search_where(
+            query,
+            &format!("AND r.place IN ({places})"),
+            limit,
+            metadata,
+            page,
+        )
     }
 
     /// Set the recording allowlist for a scoped query.
@@ -2026,16 +2069,11 @@ impl Index {
     fn search_where(
         &self,
         query: &str,
-        only_allowed: bool,
+        filter: &str,
         limit: usize,
         metadata: &CommandFilters<'_>,
         page: &SearchPage,
     ) -> Result<Hits, Error> {
-        let filter = if only_allowed {
-            "AND r.place IN (SELECT id FROM places WHERE key IN (SELECT key FROM temp.allowed))"
-        } else {
-            ""
-        };
         // Committed text is timestamped when lines scroll away. Its
         // inferred command cannot satisfy an exact metadata predicate.
         let exact = *metadata != CommandFilters::default();
@@ -2279,15 +2317,12 @@ impl Index {
             };
             let selection = scope.as_deref().unwrap_or(filter);
             // Even a small match set can touch thousands of cold pages. Give
-            // streamed searches one contiguous stretch first. On a miss, keep
+            // streamed searches one contiguous stretch first. Check metadata
+            // before deciding whether that stretch yielded hits. On a miss, keep
             // the bounded sort for the rest instead of walking the whole store.
             const BY_TIME: &str = "chunk_refs r INDEXED BY chunk_refs_time";
-            let leading = timed
-                && first_stream
-                && !prefix
-                && !exact
-                && matches > 0
-                && sorted == Some(BY_MATCH);
+            let leading =
+                timed && first_stream && !prefix && matches > 0 && sorted == Some(BY_MATCH);
             let source = sorted.unwrap_or(BY_TIME);
             // A broad term needs an FTS lookup per reference. With a command
             // predicate, defer it until the command passes. CASE keeps SQLite
@@ -2783,7 +2818,7 @@ mod tests {
     }
 
     #[test]
-    fn a_filtered_prefix_streams_the_first_stretch_before_later_matches() {
+    fn filtered_searches_stream_the_first_stretch_before_later_matches() {
         let dir = tempfile::tempdir().unwrap();
         let mut idx = Index::open(&dir.path().join("index.sqlite")).unwrap();
         let filler = "x".repeat(1024);
@@ -2813,23 +2848,31 @@ mod tests {
                 ..Default::default()
             };
             for oldest_first in [false, true] {
-                let mut page = SearchPage {
-                    oldest_first,
-                    budget: Some(Duration::from_secs(60)),
-                    after: None,
-                };
                 let expected = if oldest_first {
                     [near, far]
                 } else {
                     [far, near]
                 };
-                for at in expected {
-                    let result = idx.search_page("res*", None, 10, &filters, &page).unwrap();
-                    assert_eq!(result.hits.len(), 1, "dense={dense}");
-                    assert_eq!(result.hits[0].seen.last_unix_ns, at);
-                    page.after = result.next;
+
+                // The dense fixture fits in one time stretch. Only the
+                // prefix's smaller text sample can split it across pages.
+                for query in ["res*", "result"]
+                    .into_iter()
+                    .filter(|q| !dense || *q == "res*")
+                {
+                    let mut page = SearchPage {
+                        oldest_first,
+                        budget: Some(Duration::from_secs(60)),
+                        after: None,
+                    };
+                    for at in expected {
+                        let result = idx.search_page(query, None, 10, &filters, &page).unwrap();
+                        assert_eq!(result.hits.len(), 1, "{query} dense={dense}");
+                        assert_eq!(result.hits[0].seen.last_unix_ns, at);
+                        page.after = result.next;
+                    }
+                    assert!(page.after.is_none());
                 }
-                assert!(page.after.is_none());
             }
         }
     }

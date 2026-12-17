@@ -19,7 +19,7 @@ use crate::labels::Labels;
 
 use super::{
     RecordingKey, allowed_keys, canonical_uid, history_child, matches_kind, owners_cached,
-    recording_filter, resolve_store_hit, run_keys,
+    recording_filter, resolve_store_hit, run_keys, sole_owner,
 };
 
 /// What root's rules keep out of search in each recording a reply names, read once a reply:
@@ -101,8 +101,7 @@ impl HistoryScope {
         filters: Option<&CommandFilters>,
     ) -> Result<Option<Vec<String>>, Status> {
         if let Self::Owner(uid) = self {
-            let pipes_only = filters
-                .is_some_and(|f| !f.kinds.is_empty() && f.kinds.iter().all(|kind| kind == "pipes"));
+            let pipes_only = pipes_only(filters);
             if let Some(name) = recording {
                 let key = RecordingKey::parse(&name)
                     .ok_or_else(|| Status::invalid_argument("invalid recording key"))?;
@@ -120,6 +119,61 @@ impl HistoryScope {
         restrict_recording(data, &mut keys, recording)?;
         Ok(keys)
     }
+}
+
+/// Pipe recordings never need ownership evidence from the host log.
+fn pipes_only(filters: Option<&CommandFilters>) -> bool {
+    filters.is_some_and(|f| !f.kinds.is_empty() && f.kinds.iter().all(|kind| kind == "pipes"))
+}
+
+/// Observed terminals have no UID in their keys. Send their exact names
+/// and defer directory and deletion checks to the hits the index returns.
+fn observed_keys(data: &Path, uid: u32, filters: Option<&CommandFilters>) -> Vec<String> {
+    if pipes_only(filters) {
+        return Vec::new();
+    }
+    owners_cached(data)
+        .iter()
+        .filter(|(_, records)| sole_owner(records, uid))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Owner records outlive their directories. Only probe the whole list when
+/// it might crowd out a 44-byte continuation plus its protobuf tag and length.
+fn fit_observed_keys(data: &Path, request: &mut SearchChildRequest, max_input: usize) {
+    if request.owner_uid.is_some() && request.encoded_len() + 46 > max_input {
+        request.keys.retain(|key| {
+            Id::parse_canonical(key)
+                .is_some_and(|id| recording_available(data, &RecordingKey::Observed(id).dir(data)))
+        });
+    }
+}
+
+/// Check the worker's claims before reading even the recording's privacy notes.
+/// Refresh observed ownership once per page in case it changed during the query.
+fn retain_owner_hits(
+    data: &Path,
+    uid: u32,
+    observed: &HashSet<String>,
+    reply: &mut SearchStoreReply,
+) {
+    let owners = LazyLock::new(|| owners_cached(data));
+    reply.hits.retain(|hit| {
+        let Some(key) = RecordingKey::parse(&hit.recording) else {
+            return false;
+        };
+        let authorized = match key {
+            RecordingKey::Run(owner, _) | RecordingKey::Owned(owner, _) => owner == uid,
+            RecordingKey::Observed(_) => {
+                observed.contains(&hit.recording)
+                    && owners
+                        .get(&hit.recording)
+                        .is_some_and(|records| sole_owner(records, uid))
+            }
+        };
+        authorized && recording_available(data, &key.dir(data))
+    });
 }
 
 /// Intersect a request's recording with its already authorized scope.
@@ -188,9 +242,16 @@ pub(super) fn search_child(
     }
     let filtered = filters.is_some();
     let requires_root = !matches!(scope, HistoryScope::All);
-    let mut keys = scope.query_keys(data, recording, filters.as_ref())?;
     let window = (started_since_unix_ns, started_before_unix_ns);
     let windowed = window != (None, None);
+    let (owner_uid, mut keys) = match scope {
+        HistoryScope::Owner(uid)
+            if recording.is_none() && !windowed && data.join("index/index.sqlite").is_file() =>
+        {
+            (Some(uid), Some(observed_keys(data, uid, filters.as_ref())))
+        }
+        _ => (None, scope.query_keys(data, recording, filters.as_ref())?),
+    };
     if windowed {
         let keys = keys.get_or_insert_with(|| recording_keys(data, false));
         retain_window(data, keys, window, true);
@@ -199,13 +260,14 @@ pub(super) fn search_child(
         && let Some(filters) = filters.as_ref().filter(|f| f.on_recordings())
     {
         retain_kinds(data, keys, &filters.kinds);
-        if let [only] = keys.as_slice()
+        if owner_uid.is_none()
+            && let [only] = keys.as_slice()
             && !recording_filter(data, filters)(only)
         {
             keys.clear();
         }
     }
-    if keys.as_ref().is_some_and(Vec::is_empty) {
+    if owner_uid.is_none() && keys.as_ref().is_some_and(Vec::is_empty) {
         return Ok(SearchStoreReply {
             filters_applied: filtered || windowed,
             paged: true,
@@ -215,7 +277,8 @@ pub(super) fn search_child(
     let all = keys.is_none();
     let mut request = ttx_api::v1::SearchChildRequest {
         query,
-        keys: keys.clone().unwrap_or_default(),
+        keys: keys.unwrap_or_default(),
+        owner_uid,
         limit: limit.clamp(1, 250),
         all,
         filters,
@@ -223,16 +286,18 @@ pub(super) fn search_child(
         oldest_first,
         ..Default::default()
     };
-    let keys: Option<std::collections::HashSet<_>> = keys.map(|keys| keys.into_iter().collect());
+    fit_observed_keys(data, &mut request, super::HISTORY_INPUT);
+    let keys: Option<HashSet<_>> = (!all).then(|| request.keys.iter().cloned().collect());
 
     // Measuring a recording can require opening its pack. Check only recordings
     // with authorized hits. A single recording was checked in full above.
     let matches = request
         .filters
         .as_ref()
-        .filter(|f| f.on_recordings() && request.keys.len() != 1)
+        .filter(|f| f.on_recordings() && (owner_uid.is_some() || request.keys.len() != 1))
         .map(|filters| recording_filter(data, filters));
     let mut checked = HashMap::new();
+    let mut can_narrow = true;
     let mut unsearchable = Unsearchables::default();
     let refill_until = Instant::now() + REFILL_BUDGET;
     // The page before, where it held nothing to show: what the caller gets if the
@@ -251,6 +316,10 @@ pub(super) fn search_child(
             Ok(reply) => reply,
             Err(error) => return reached.ok_or(error),
         };
+        if request.owner_uid.is_some() && !reply.owner_applied {
+            return Err(Status::failed_precondition("update ttx to search by owner"));
+        }
+        reply.owner_applied = false;
         if filtered && !reply.filters_applied {
             return Err(Status::failed_precondition(
                 "update ttx to apply output search metadata filters",
@@ -260,7 +329,9 @@ pub(super) fn search_child(
             return Err(Status::failed_precondition("update ttx to page a search"));
         }
         reply.filters_applied = filtered || windowed;
-        if let Some(keys) = &keys {
+        if let (Some(uid), Some(observed)) = (owner_uid, &keys) {
+            retain_owner_hits(data, uid, observed, &mut reply);
+        } else if let Some(keys) = &keys {
             reply.hits.retain(|h| keys.contains(&h.recording));
         }
         reply.hits.retain_mut(|hit| {
@@ -285,10 +356,19 @@ pub(super) fn search_child(
         // A common word can fill thousands of pages from a rejected run.
         // Narrow the remaining search once we know that is possible. The
         // cursor is a position in time, independent of the recording list.
-        if checked.len() > before
+        request.search_cursor.clone_from(&reply.next_cursor);
+        if can_narrow
+            && checked.len() > before
             && let Some(filters) = &request.filters
         {
-            if request.all {
+            let mut compact = None;
+            if let Some(uid) = request.owner_uid.take() {
+                let mut explicit = HistoryScope::Owner(uid)
+                    .query_keys(data, None, Some(filters))?
+                    .expect("owner scope always has explicit keys");
+                retain_kinds(data, &mut explicit, &filters.kinds);
+                compact = Some((uid, std::mem::replace(&mut request.keys, explicit)));
+            } else if request.all {
                 request.keys = recording_keys(data, false);
                 retain_kinds(data, &mut request.keys, &filters.kinds);
                 request.all = false;
@@ -298,8 +378,17 @@ pub(super) fn search_child(
                 reply.next_cursor.clear();
                 return Ok(reply);
             }
+
+            // A large owner scope may only fit as a UID. Keep advancing by
+            // cursor in that case, without rebuilding the list on every page.
+            if let Some((uid, observed)) = compact
+                && request.encoded_len() > super::HISTORY_INPUT
+            {
+                request.owner_uid = Some(uid);
+                request.keys = observed;
+                can_narrow = false;
+            }
         }
-        request.search_cursor.clone_from(&reply.next_cursor);
         reached = Some(reply);
     }
 }
@@ -1352,6 +1441,160 @@ exec /bin/cat "$index/reply-next"
     }
 
     #[test]
+    fn expired_observed_names_make_room_for_the_search_cursor() {
+        let store = tempfile::tempdir().unwrap();
+        let live = Id::from_u128(1).to_string();
+        std::fs::create_dir_all(store.path().join("terminals").join(&live)).unwrap();
+        let mut request = SearchChildRequest {
+            owner_uid: Some(10),
+            keys: vec![live.clone(), Id::from_u128(2).to_string()],
+            ..Default::default()
+        };
+        let budget = request.encoded_len() + 45;
+        fit_observed_keys(store.path(), &mut request, budget);
+        assert_eq!(request.keys, [live]);
+        request.search_cursor = vec![0; 44];
+        assert!(request.encoded_len() <= budget);
+    }
+
+    #[test]
+    fn owner_search_rechecks_the_recording_before_reading_its_notes() {
+        let store = tempfile::tempdir().unwrap();
+        let data = store.path();
+        let id = |n| Id::from_u128(n).to_string();
+        let run = format!("runs/10/{}", id(1));
+        let deleted = format!("runs/10/{}", id(2));
+        let linked = format!("runs/10/{}", id(3));
+        let other = format!("runs/100/{}", id(4));
+        let shell = format!("owned/10/{}", id(5));
+        let missing = format!("owned/10/{}", id(6));
+        for key in [&run, &deleted, &other, &shell] {
+            std::fs::create_dir_all(data.join(key)).unwrap();
+        }
+        ttx_log::tombstone::bury(&data.join(&deleted), "removed").unwrap();
+        std::os::unix::fs::symlink(data.join(&other), data.join(&linked)).unwrap();
+        let host = data.join("host");
+        std::fs::create_dir(&host).unwrap();
+        for (n, uids) in [(7, vec![10]), (8, vec![10, 100]), (9, vec![10])] {
+            std::fs::create_dir_all(data.join("terminals").join(id(n))).unwrap();
+            let terminal = Id::from_u128(n);
+            write_segment(
+                &host,
+                terminal,
+                Body::Owner(v1::Owner {
+                    id: terminal.to_bytes().to_vec(),
+                    uids,
+                    ..Default::default()
+                }),
+            );
+        }
+        let allowed = observed_keys(data, 10, None)
+            .into_iter()
+            .collect::<HashSet<_>>();
+        assert_eq!(allowed, HashSet::from([id(7), id(9)]));
+
+        // The ninth terminal acquired a second owner while the worker ran.
+        write_segment(
+            &host,
+            Id::from_u128(10),
+            Body::Owner(v1::Owner {
+                id: Id::from_u128(9).to_bytes().to_vec(),
+                uids: vec![100],
+                ..Default::default()
+            }),
+        );
+        let mut reply = SearchStoreReply {
+            hits: [
+                run.clone(),
+                deleted,
+                linked,
+                other,
+                shell.clone(),
+                missing,
+                id(7),
+                id(8),
+                id(9),
+                "../bad".into(),
+            ]
+            .into_iter()
+            .map(|recording| StoreHit {
+                recording,
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        };
+        retain_owner_hits(data, 10, &allowed, &mut reply);
+        let visible: Vec<_> = reply.hits.into_iter().map(|hit| hit.recording).collect();
+        assert_eq!(visible, [run, shell, id(7)]);
+    }
+
+    #[test]
+    #[ignore = "runs the production history sandbox inside a disposable user namespace"]
+    fn sandboxed_owner_search_refills_without_losing_its_scope() {
+        with_history_runtime(|| {
+            let store = tempfile::tempdir().unwrap();
+            let data = store.path();
+            let small = format!("runs/10/{}", Id::from_u128(1));
+            let large = format!("runs/10/{}", Id::from_u128(2));
+            let other = format!("runs/100/{}", Id::from_u128(3));
+            for (key, size) in [(&small, 9), (&large, 10), (&other, 9)] {
+                let dir = data.join(key);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("one.out"), vec![0; size]).unwrap();
+            }
+            let mut request = SearchChildRequest {
+                query: "match".into(),
+                owner_uid: Some(10),
+                limit: 1,
+                filters: Some(CommandFilters {
+                    kinds: vec!["pipes".into()],
+                    smaller_than_bytes: Some(10),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let asked = ttx_api::v1::SearchStoreRequest {
+                query: request.query.clone(),
+                limit: 1,
+                filters: request.filters.clone(),
+                ..Default::default()
+            };
+            let hit = |recording| StoreHit {
+                recording,
+                ..Default::default()
+            };
+            let mut reply = SearchStoreReply {
+                hits: vec![hit(large)],
+                filters_applied: true,
+                paged: true,
+                next_cursor: vec![1; 44],
+                ..Default::default()
+            };
+            let worker = history_worker(data, "__search", &request, &reply);
+            std::fs::write(data.join("index/index.sqlite"), []).unwrap();
+            let query = || search_child(&worker, data, HistoryScope::Owner(10), asked.clone());
+            assert_eq!(query().unwrap_err().code(), tonic::Code::FailedPrecondition);
+
+            // The first page failed the size filter. Only the smaller run
+            // may be searched past the original page's exclusive cursor.
+            reply.owner_applied = true;
+            history_worker(data, "__search", &request, &reply);
+            request.owner_uid = None;
+            request.keys = vec![small.clone()];
+            request.search_cursor = reply.next_cursor;
+            reply.owner_applied = false;
+            reply.next_cursor = Vec::new();
+            reply.hits = vec![hit(other), hit(small.clone())];
+            std::fs::write(data.join("index/expected-next"), request.encode_to_vec()).unwrap();
+            std::fs::write(data.join("index/reply-next"), reply.encode_to_vec()).unwrap();
+            let results = query().unwrap();
+            assert_eq!(results.hits.len(), 1);
+            assert_eq!(results.hits[0].recording, small);
+        });
+    }
+
+    #[test]
     fn search_validates_a_query_even_when_the_scope_is_empty() {
         let store = tempfile::tempdir().expect("store");
         let search = |query, filters| {
@@ -2121,6 +2364,7 @@ exec /bin/cat "$index/reply-next"
                 ..Default::default()
             };
             let mut reply = SearchStoreReply {
+                owner_applied: false,
                 hits: vec![hit(owned), hit(large)],
                 filters_applied: true,
                 paged: true,
@@ -2181,6 +2425,7 @@ exec /bin/cat "$index/reply-next"
                 ..Default::default()
             };
             let mut reply = SearchStoreReply {
+                owner_applied: false,
                 hits: vec![
                     StoreHit {
                         recording: own.clone(),

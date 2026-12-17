@@ -935,6 +935,8 @@ message SearchStoreReply {
   bytes next_cursor = 3;
   // The request's `cursor` and `oldest_first` were followed.
   bool paged = 4;
+  // Internal acknowledgement from the search child, consumed by ttxd.
+  bool owner_applied = 5;
 }
 
 // What ttxd asks its sandboxed history child, on stdin. The worker
@@ -964,6 +966,9 @@ message SearchChildRequest {
   // For the search worker: a search request's `cursor` and `oldest_first`.
   bytes search_cursor = 14;
   bool oldest_first = 15;
+  // Output search only. Include this user's runs and managed shells by
+  // key prefix. In this mode keys lists only authorized observed terminals.
+  optional uint32 owner_uid = 16;
 }
 
 message WatchCommandsRequest {

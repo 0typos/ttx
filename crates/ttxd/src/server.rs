@@ -454,6 +454,11 @@ fn run_keys(data: &Path, uid: u32) -> impl Iterator<Item = String> {
         .map(move |id| format!("runs/{uid}/{id}"))
 }
 
+/// Only a complete, unanimous set of owner records grants observed access.
+fn sole_owner(records: &[frame::Owner], uid: u32) -> bool {
+    !records.is_empty() && records.iter().all(|o| crate::delete::sole(o, uid))
+}
+
 /// The recordings `uid` may search: its owned ones, and the observed ones
 /// every owner record names it alone in; only those still in the store.
 fn allowed_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<String> {
@@ -467,7 +472,7 @@ fn allowed_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<St
         owners
             .iter()
             .filter(|(id, recs)| {
-                recs.iter().all(|o| crate::delete::sole(o, uid))
+                sole_owner(recs, uid)
                     && Id::parse_canonical(id).is_some_and(|id| {
                         recording_available(data, &RecordingKey::Observed(id).dir(data))
                     })
@@ -843,9 +848,7 @@ impl RecordingKey {
             Self::Owned(owner, _) | Self::Run(owner, _) => uid == owner,
             Self::Observed(id) => owners_cached(data)
                 .get(&id.to_string())
-                .is_some_and(|records| {
-                    !records.is_empty() && records.iter().all(|o| crate::delete::sole(o, uid))
-                }),
+                .is_some_and(|records| sole_owner(records, uid)),
         }
     }
 }

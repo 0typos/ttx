@@ -304,6 +304,37 @@ to fill its result, so total lookup time can be longer. The first worker
 still has its own five-second timeout. Neither budget limits time spent
 enumerating directories or waiting for filesystem reads.
 
+### Searching an owner's output
+
+On the test host with about 40,000 runs, even a search for an absent word
+caused about 107,000 `statx` calls on the daemon's worker threads. This was
+measured with per-thread `perf stat` over three 1.1 s intervals. Each
+interval contained one query. Most of the work happened before the first
+page could be returned.
+
+For an owner searching across recordings, the sandboxed worker now uses
+the existing `places.key` index to select `runs/<uid>/` and `owned/<uid>/`
+before the page limit. Observed terminals still need explicit evidence of
+sole ownership. The daemon checks returned keys, ownership, live directories,
+deletion markers and privacy rules before showing results. A pipes-only
+search skips the host ownership log. Upgrade the worker and daemon together.
+An older worker cannot confirm that it honored the UID.
+
+The first page of a filtered word search can also return early. A release
+probe timed the daemon's search function including the sandboxed worker,
+excluding CLI and RPC overhead. With `cargo`, pipes and exit code zero,
+the median of five warm calls fell from 90 ms for 50 hits to 23 ms for
+the first 20 hits after enabling the early return. A caller waiting for
+all 50 pays for another worker. CLI `--pretty` prints pages as they arrive.
+JSON waits for the full result.
+
+Owners with many observed terminals still pay to establish ownership.
+The first unfiltered query with a cold owner cache took 1.82 s in the
+probe. A recording start window still uses explicit keys. A rejected
+page can trigger enumeration to exclude entire recordings on refill.
+If the expanded list exceeds 8 MiB, the search keeps its UID scope and
+continues from the cursor. No index migration is required.
+
 ### Indexing during startup
 
 The test host found new command output 19.271 s earlier while rebuilding
