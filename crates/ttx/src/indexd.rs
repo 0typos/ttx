@@ -112,11 +112,12 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let [data] = args else {
         anyhow::bail!("usage: ttx __indexd <data dir>");
     };
-    let data = PathBuf::from(data);
-    // Its own directory, so a sandbox can leave just it writable.
+    // Resolve the store before the link-free reads under its text directory.
+    // Only the dedicated index and text directories need to be writable.
+    fs::create_dir_all(Path::new(data).join("index"))?;
+    let data = fs::canonicalize(data)?;
     let index = data.join("index");
     let db = index.join("index.sqlite");
-    fs::create_dir_all(&index)?;
     let mut idx = ingest::open(&db)?;
     let mut open: HashMap<PathBuf, Open> = HashMap::new();
     let mut settled: HashMap<PathBuf, Settled> = HashMap::new();
@@ -496,6 +497,7 @@ impl Watch {
 
 /// The marker a sealed run carries (`ttxd`'s `runs::CLOSED`): nothing more is written to it.
 const RUN_CLOSED: &str = "closed";
+const TTY_OPEN: &str = ", tty open";
 
 /// Every recording directory in the store: observed terminals, then each uid's owned ones.
 fn recordings(data: &Path) -> (Vec<PathBuf>, bool) {
@@ -573,6 +575,7 @@ fn preview(
         || !ttx_log::tombstone::no_links(data, &text)
         || ttx_log::tombstone::is_tombstoned(dir)
         || text.join(COPY).exists()
+        || idx.ingested(&key)?.as_deref() == Some(COPY)
         || expired_text(&text)? != 0
     {
         return Ok(());
@@ -1040,6 +1043,11 @@ fn forget_stale(data: &Path, dir: &Path, idx: &mut Index, owed: &Path) -> anyhow
         && !ttx_log::tombstone::is_tombstoned(dir)
         && !newly_removed(Some(&source), &removed_output(dir))
     {
+        // This transaction already cleared the recording. Only the copy
+        // marker awaits publication, regardless of earlier text expiry.
+        if source == COPY {
+            return Ok(());
+        }
         let text = text_dir(data, dir).context("a recording outside the store")?;
         let count = expired_text(&text)?;
         if count == 0 || source.contains(&format!(", text expired {count},")) {
@@ -1183,7 +1191,7 @@ fn one(
     } else {
         ""
     };
-    let source = format!(
+    let mut source = format!(
         "rules {}, facts {} to {}, assertions {}, expired {expired:?}, text expired {text_expired}, output {outputs:?}{without}, {}{closure}{policy}",
         ttx_model::RULE_VERSION,
         facts.len(),
@@ -1200,6 +1208,26 @@ fn one(
             .join(",")
     );
     let ingested = idx.ingested(&key)?.map(ingest::stamp::expand);
+    let same_input = ingested.as_deref().is_some_and(|old| {
+        let old = old.strip_suffix(", pending").unwrap_or(old);
+        old.strip_suffix(TTY_OPEN).unwrap_or(old) == source
+    });
+    if observed && !ended {
+        // A legacy singleton can skip migration unless a prior failed
+        // reopening revoked its marker but left a command closed.
+        if segments.len() == 1
+            && ingested.as_deref() == Some(&source)
+            && fs::symlink_metadata(text.join(RENDERED))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && idx
+                .command_presence_in(Some(std::slice::from_ref(&key)))?
+                .is_empty()
+        {
+            return Ok(());
+        }
+        source.push_str(TTY_OPEN);
+    }
+
     // A torn terminal tail only changes when its source changes. Run
     // destinations, in contrast, have their own time-based deadline.
     if !run
@@ -1211,9 +1239,16 @@ fn one(
     {
         return Ok(());
     }
-    let needs_marker =
-        !segments.is_empty() && (ended || segments.len() > 1) && !text.join(RENDERED).is_file();
-    if ingested.as_deref() == Some(source.as_str()) && !needs_marker {
+    let needs_marker = || {
+        if ended && !segments.is_empty() {
+            // A legacy pass may have missed release because a marker
+            // for an earlier segment already existed.
+            !rendered_through(dir, &text, &segments)
+        } else {
+            segments.len() > 1 && !text.join(RENDERED).is_file()
+        }
+    };
+    if ingested.as_deref() == Some(source.as_str()) && !needs_marker() {
         if !observed
             && let Some(stamp) = stamp
             && [Some(stamp.0), stamp.1]
@@ -1225,6 +1260,18 @@ fn one(
         }
         return Ok(());
     }
+
+    // A replay can lose the release witness. With only one live
+    // segment there is no earlier watermark to replace the old one.
+    if observed
+        && !ended
+        && segments.len() == 1
+        && !open.contains_key(dir)
+        && rendered_through(dir, &text, &segments)
+    {
+        revoke_rendered(&text)?;
+    }
+
     // Once per removal: an open run changes at every command, and a scrub is the whole index.
     let must_scrub = ingested.as_deref() != Some(ttx_index::DELETED)
         && newly_removed(ingested.as_deref(), &without);
@@ -1237,22 +1284,29 @@ fn one(
     // spool is that recording, and this copy is left out of the index. The
     // match here rests on the spool's say-so, so it gives the copy no
     // watermark; retention expires the copy first only on the daemon's own
-    // records of who owned the terminal.
-    if observed
-        && let Some(boot) = host.boots.get(&id)
-        && let Some(writer) = ingest::first_master_writer(&segments[..segments.len().min(1)])
-        && owned.contains(&(boot.clone(), writer))
-    {
+    // records of who owned the terminal. A release alone is no reason
+    // to match a previously indexed writer against a possibly reused PID.
+    let committed_copy = ingested.as_deref() == Some(COPY);
+    let matches_proxy = || {
+        host.boots.get(&id).is_some_and(|boot| {
+            ingest::first_master_writer(&segments[..segments.len().min(1)])
+                .is_some_and(|writer| owned.contains(&(boot.clone(), writer)))
+        })
+    };
+    if observed && (committed_copy || (!same_input && matches_proxy())) {
         open.remove(dir);
         fs::create_dir_all(&text)?;
 
-        // A restart skips a marked copy. Clear any provisional hits before
-        // publishing the marker, so a failed transaction can be retried.
-        idx.replace(&key, &source, &Derived::default())?;
-        fs::write(text.join(COPY), b"")?;
+        // Clear provisional hits and remember the decision together. After
+        // a crash between the commit and the marker, retry only publication.
+        revoke_rendered(&text)?;
+        if !committed_copy {
+            idx.replace(&key, COPY, &Derived::default())?;
+        }
+        write_atomic(&text.join(COPY), b"")?;
         return Ok(());
     }
-    index_one(
+    let result = index_one(
         &key,
         &id,
         dir,
@@ -1266,7 +1320,14 @@ fn one(
         text_expired,
         idx,
         open,
-    )
+    );
+
+    // A sweep can find many archive-only PTYs without a release witness.
+    // There is no raw prefix to resume, so do not retain idle renderers.
+    if observed && segments.is_empty() {
+        open.remove(dir);
+    }
+    result
 }
 
 #[expect(clippy::too_many_arguments, reason = "one terminal's inputs")]
@@ -1367,13 +1428,7 @@ fn index_one(
             ended_log = o.log;
             // The completed log already holds the full screen and seam between
             // segments. Replaying a retained suffix cuts the same lines again.
-            let final_text_logged = text_expired == 0
-                && fs::read_to_string(text.join(RENDERED)).is_ok_and(|watermark| {
-                    segments
-                        .last()
-                        .and_then(|p| p.file_name())
-                        .is_none_or(|name| name <= std::ffi::OsStr::new(watermark.trim()))
-                });
+            let final_text_logged = text_expired == 0 && rendered_through(dir, text, segments);
             ended_log.chunks(
                 &d.chunks,
                 if final_text_logged {
@@ -1512,14 +1567,8 @@ fn index_one(
         },
         asserts,
     );
-    // A closed recording leaves no command open: this reaches the records the evidence no
-    // longer derives (logged before their raw expired) and those an assertion made.
     if ended {
-        let known = all.commands.iter().map(|c| c.end_ns.unwrap_or(c.start_ns));
-        let at = closed_ns.or_else(|| known.max()).unwrap_or(0);
-        for command in all.commands.iter_mut().filter(|c| c.end_ns.is_none()) {
-            command.end_ns = Some(at.max(command.start_ns));
-        }
+        ingest::close_commands(&mut all, closed_ns);
     }
     if incremental {
         let next = idx
@@ -1565,6 +1614,14 @@ fn index_one(
         }
     }
     Ok(())
+}
+
+fn rendered_through(dir: &Path, text: &Path, segments: &[PathBuf]) -> bool {
+    ttx_log::tombstone::rendered(dir, text).is_some_and(|end| {
+        segments
+            .last()
+            .is_none_or(|p| segment_id(p).is_some_and(|id| id <= end))
+    })
 }
 
 fn revoke_rendered(text: &Path) -> std::io::Result<()> {
@@ -1794,6 +1851,26 @@ mod tests {
         assert!(hits(&idx, "earlierword") > 0);
     }
 
+    fn index_after_restart(
+        data: &Path,
+        dir: &Path,
+        host: &ingest::Host,
+        owned: &HashSet<(String, u32)>,
+        idx: &mut Index,
+    ) -> anyhow::Result<()> {
+        one(
+            data,
+            dir,
+            host,
+            owned,
+            &ingest::Assertions::default(),
+            &data.join("index.scrub-owed"),
+            idx,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+    }
+
     #[test]
     fn no_early_text_for_a_possible_owned_copy_before_its_boot_is_known() {
         let root = tempfile::tempdir().unwrap();
@@ -1828,25 +1905,120 @@ mod tests {
         host.boots
             .insert(recording_key(data, &dir).unwrap().0, "boot".into());
         let db = data.join("index.sqlite");
-        let reconcile = |idx: &mut Index| {
-            one(
-                data,
-                &dir,
-                &host,
-                &owned,
-                &ingest::Assertions::default(),
-                &db.with_extension("scrub-owed"),
-                idx,
-                &mut HashMap::new(),
-                &mut HashMap::new(),
-            )
-        };
-        let marker = text_dir(data, &dir).unwrap().join(COPY);
+        let reconcile = |idx: &mut Index| index_after_restart(data, &dir, &host, &owned, idx);
+        let text = text_dir(data, &dir).unwrap();
+        let marker = text.join(COPY);
+        fs::create_dir_all(&text).unwrap();
+        let rendered = text.join(RENDERED);
+        fs::write(&rendered, format!("{id}.seg")).unwrap();
         assert!(reconcile(&mut Index::open_read(&db).unwrap()).is_err());
         assert!(!marker.exists());
+        assert!(!rendered.exists());
         reconcile(&mut idx).unwrap();
         assert!(marker.exists());
         assert_eq!(hits(&idx, "copiedword"), 0);
+
+        // Simulate a stop after the transaction, before marker publication.
+        // Even the startup preview may no longer know the matching proxy.
+        fs::remove_file(&marker).unwrap();
+        preview(data, &dir, &HashSet::new(), &mut idx).unwrap();
+        assert_eq!(hits(&idx, "copiedword"), 0);
+
+        // A failed retry after text expiry must not forget the copy decision.
+        fs::write(text.join(format!("{id}.expired")), []).unwrap();
+        let blocked = marker.with_extension("tmp");
+        fs::create_dir(&blocked).unwrap();
+        let error = reconcile(&mut idx).unwrap_err();
+        failed_recording(
+            data,
+            &dir,
+            &mut HashMap::new(),
+            &mut idx,
+            &db.with_extension("scrub-owed"),
+            error,
+            &mut HashSet::new(),
+        );
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(
+            idx.ingested(&recording_key(data, &dir).unwrap().0)
+                .unwrap()
+                .as_deref(),
+            Some(COPY)
+        );
+        host.released.insert(recording_key(data, &dir).unwrap().0);
+        index_after_restart(data, &dir, &host, &HashSet::new(), &mut idx).unwrap();
+        assert!(marker.exists());
+        assert!(!rendered.exists());
+        assert_eq!(hits(&idx, "copiedword"), 0);
+    }
+
+    #[test]
+    fn a_failed_index_write_after_revoking_release_retries_on_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let (dir, _, _) = observed(data);
+        let id = Id::from_u128(1);
+        let mut raw = ttx_log::Writer::create(&dir.join(format!("{id}.seg")), id).unwrap();
+        raw.append(&output(1, b"\x1b]133;C;cmdline_url=build\x07"))
+            .unwrap();
+        raw.append(&output(3, b"building\r\n")).unwrap();
+        raw.sync().unwrap();
+        let db = data.join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        let key = recording_key(data, &dir).unwrap().0;
+        let mut host = ingest::Host::default();
+        host.released.insert(key);
+        let index = |idx: &mut Index, host: &ingest::Host| {
+            index_after_restart(data, &dir, host, &HashSet::new(), idx)
+        };
+        index(&mut idx, &host).unwrap();
+        let marker = text_dir(data, &dir).unwrap().join(RENDERED);
+        assert!(marker.exists());
+        assert_eq!(idx.commands(1).unwrap()[0].end_ns, Some(3));
+
+        host.released.clear();
+        assert!(index(&mut Index::open_read(&db).unwrap(), &host).is_err());
+        assert!(!marker.exists());
+        index(&mut idx, &host).unwrap();
+        assert_eq!(idx.commands(1).unwrap()[0].end_ns, None);
+    }
+
+    #[test]
+    fn a_release_alone_does_not_turn_an_indexed_pty_into_a_proxy_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let (dir, _, _) = observed(data);
+        let id = Id::from_u128(1);
+        let mut raw = ttx_log::Writer::create(&dir.join(format!("{id}.seg")), id).unwrap();
+        raw.append(&ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Input(v1::Input {
+                writer: Some(v1::Writer {
+                    tgid: 91,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .unwrap();
+        raw.append(&output(1, b"recognizedword\r\n")).unwrap();
+        raw.sync().unwrap();
+        let db = data.join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        let key = recording_key(data, &dir).unwrap().0;
+        let mut host = ingest::Host::default();
+        host.boots.insert(key.clone(), "boot".into());
+        index_after_restart(data, &dir, &host, &HashSet::new(), &mut idx).unwrap();
+        assert!(hits(&idx, "recognizedword") > 0);
+
+        // An unrelated shell acquired the writer's old PID in the same boot.
+        host.released.insert(key);
+        let owned = HashSet::from([("boot".to_owned(), 91)]);
+        index_after_restart(data, &dir, &host, &owned, &mut idx).unwrap();
+        let text = text_dir(data, &dir).unwrap();
+        assert!(!text.join(COPY).exists());
+        assert!(text.join(RENDERED).exists());
+        assert!(hits(&idx, "recognizedword") > 0);
     }
 
     #[test]
@@ -2323,6 +2495,164 @@ mod tests {
             Some(libc::EISDIR),
         );
         assert!(owed.is_dir());
+    }
+
+    /// A terminal and the boot log that binds it, ready for later host events.
+    fn observed(data: &Path) -> (PathBuf, ttx_log::Writer, v1::TtyRef) {
+        let id = Id::from_u128(100);
+        let dir = data.join("terminals").join(id.to_string());
+        let boot = data.join("host/boot");
+        fs::create_dir_all(&dir).expect("recording");
+        fs::create_dir_all(&boot).expect("boot directory");
+        let segment = Id::from_u128(101);
+        let mut host = ttx_log::Writer::create(&boot.join(format!("{segment}.seg")), segment)
+            .expect("host segment");
+        let tty = v1::TtyRef {
+            tty_ptr: 17,
+            index: 3,
+        };
+        host.append(&ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Terminal(v1::Terminal {
+                id: id.to_bytes().to_vec(),
+                boot_id: "boot".into(),
+                tty: Some(tty),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .expect("bind");
+        host.sync().expect("publish binding");
+        (dir, host, tty)
+    }
+
+    /// Visit just the recordings the new host events name.
+    fn host_pass(
+        data: &Path,
+        idx: &mut Index,
+        open: &mut HashMap<PathBuf, Open>,
+        reader: &mut ingest::HostReader,
+    ) {
+        assert!(
+            super::pass(
+                data,
+                &data.join("index.sqlite"),
+                idx,
+                open,
+                &mut HashMap::new(),
+                reader,
+                Visit::Only(&HashSet::new()),
+            )
+            .expect("host-directed pass")
+        );
+    }
+
+    #[test]
+    fn release_alone_finalizes_an_observed_screen_past_an_earlier_watermark() {
+        let data = tempfile::tempdir().expect("store");
+        let (dir, mut host, tty) = observed(data.path());
+        let first = Id::from_u128(1);
+        let head = dir.join(format!("{first}.seg"));
+        ttx_log::Writer::create(&head, first)
+            .expect("header-only segment")
+            .sync()
+            .expect("publish header");
+        let tail = segment(&dir, 2, "finalobservedword");
+        let mut idx = ingest::open(&data.path().join("index.sqlite")).expect("index");
+        let mut open = HashMap::new();
+        let mut reader = ingest::HostReader::default();
+        host_pass(data.path(), &mut idx, &mut open, &mut reader);
+        let watermark = text_dir(data.path(), &dir).unwrap().join(RENDERED);
+        assert_eq!(
+            fs::read_to_string(&watermark).unwrap(),
+            format!("{first}.seg")
+        );
+
+        host.append(&ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Release(v1::Release { tty: Some(tty) })),
+            ..Default::default()
+        }))
+        .expect("release");
+        host.sync().expect("publish release");
+        host_pass(data.path(), &mut idx, &mut open, &mut reader);
+        assert_eq!(
+            fs::read_to_string(&watermark).unwrap(),
+            tail.file_name().unwrap().to_string_lossy(),
+            "release alone must make the last complete segment eligible for retention"
+        );
+        let before = idx.search("finalobservedword", 100).unwrap();
+        assert!(!before.is_empty());
+
+        // Older indexers could have the final source stamp and still
+        // leave only the previous segment's watermark behind.
+        fs::write(&watermark, format!("{first}.seg")).unwrap();
+        let db = data.path().join("index.sqlite");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&watermark).unwrap(),
+            tail.file_name().unwrap().to_string_lossy()
+        );
+        for raw in [head, tail] {
+            fs::write(ttx_log::tombstone::expired_marker(&raw), "retention").unwrap();
+            fs::remove_file(raw).unwrap();
+        }
+        let db = data.path().join("rebuilt.sqlite");
+        let mut rebuilt = ingest::open(&db).expect("new index");
+        pass(data.path(), &db, &mut rebuilt, &mut HashMap::new()).expect("rebuild");
+        assert_eq!(rebuilt.search("finalobservedword", 100).unwrap(), before);
+    }
+
+    #[test]
+    fn a_released_tail_must_be_covered_even_after_earlier_raw_expired() {
+        let data = tempfile::tempdir().unwrap();
+        let (dir, mut host, tty) = observed(data.path());
+        let old = Id::from_u128(1);
+        fs::write(dir.join(format!("{old}.expired")), "retention").unwrap();
+        let tail = segment(&dir, 2, "retainedtail");
+        host.append(&ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Release(v1::Release { tty: Some(tty) })),
+            ..Default::default()
+        }))
+        .unwrap();
+        host.sync().unwrap();
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        let marker = text_dir(data.path(), &dir).unwrap().join(RENDERED);
+        for stale in [format!("{old}.seg"), "zzzz".into()] {
+            fs::write(&marker, stale).unwrap();
+            pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+            assert_eq!(
+                fs::read_to_string(&marker).unwrap(),
+                tail.file_name().unwrap().to_string_lossy()
+            );
+        }
+    }
+
+    #[test]
+    fn losing_the_only_binding_withdraws_a_live_tails_watermark() {
+        let data = tempfile::tempdir().unwrap();
+        let (dir, mut host, tty) = observed(data.path());
+        segment(&dir, 1, "resumeword");
+        host.append(&ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Release(v1::Release { tty: Some(tty) })),
+            ..Default::default()
+        }))
+        .unwrap();
+        host.sync().unwrap();
+        drop(host);
+        let mut idx = ingest::open(&data.path().join("index.sqlite")).unwrap();
+        let mut open = HashMap::new();
+        let mut reader = ingest::HostReader::default();
+        host_pass(data.path(), &mut idx, &mut open, &mut reader);
+        let marker = text_dir(data.path(), &dir).unwrap().join(RENDERED);
+        assert!(marker.is_file());
+
+        let segment = Id::from_u128(101);
+        fs::remove_file(data.path().join(format!("host/boot/{segment}.seg"))).unwrap();
+        host_pass(data.path(), &mut idx, &mut open, &mut reader);
+        assert!(!marker.exists());
+        assert!(open.contains_key(&dir));
+        assert!(hits(&idx, "resumeword") > 0);
     }
 
     #[test]

@@ -1555,6 +1555,7 @@ fn ingest(
         return Ok(idx.forget(&terminal)?);
     }
     let facts = host.facts.get(&terminal).map_or(&[][..], Vec::as_slice);
+    let released = host.released.contains(&terminal);
     let asserts = assertions
         .in_force
         .get(&terminal)
@@ -1575,7 +1576,7 @@ fn ingest(
         .collect();
     segments.sort();
     // The rule version is part of the key: new rules re-derive everything.
-    let source = std::iter::once(format!(
+    let mut source = std::iter::once(format!(
         "rules {}, facts {} to {}, assertions {}",
         ttx_model::RULE_VERSION,
         facts.len(),
@@ -1592,13 +1593,33 @@ fn ingest(
     .chain(expired.iter().map(|id| format!("{id}.expired")))
     .collect::<Vec<_>>()
     .join(",");
-    if idx.ingested(&terminal)?.as_deref() == Some(source.as_str()) {
+    const RELEASED: &str = ", released";
+    let previous = idx.ingested(&terminal)?;
+    let same_input = previous
+        .as_deref()
+        .is_some_and(|old| old.strip_suffix(RELEASED).unwrap_or(old) == source);
+    if released {
+        source.push_str(RELEASED);
+    }
+    if previous.as_deref() == Some(&source) {
         return Ok(false);
     }
+
+    // A release alone changes only command end times. Preserve an earlier
+    // copy decision and never match the unchanged writer against a reused PID.
+    if same_input
+        && idx
+            .command_presence_in(Some(std::slice::from_ref(&terminal)))?
+            .is_empty()
+    {
+        return Ok(false);
+    }
+
     // The daemon also observes the inner pty of every `ttx shell`; when that
     // proxy's own spool is indexed too, the spool is the recording (it has
     // input sources and survives a daemon outage) and this copy is left out.
-    if let Some(boot) = host.boots.get(&terminal)
+    if !same_input
+        && let Some(boot) = host.boots.get(&terminal)
         && let Some(writer) = first_master_writer(&segments)
         && owned.contains(&(boot.clone(), writer))
     {
@@ -1606,7 +1627,7 @@ fn ingest(
             .with_context(|| format!("index terminal {terminal}"))?;
         return Ok(true);
     }
-    let derived = render(&terminal, &segments, &expired, facts, asserts)
+    let derived = render(&terminal, &segments, &expired, facts, asserts, released)
         .with_context(|| format!("render terminal {}", dir.display()))?;
     idx.replace(&terminal, &source, &derived)
         .with_context(|| format!("index terminal {terminal}"))?;
@@ -1623,11 +1644,20 @@ fn render(
     expired: &[Id],
     facts: &[(u64, Fact)],
     asserts: &[Assert],
+    released: bool,
 ) -> anyhow::Result<Derived> {
     let mut s = Session::new(terminal)?;
     s.feed(segments, expired, facts)?;
-    let d = s.finish(facts)?;
-    Ok(asserted(terminal, d, asserts))
+    let d = if released {
+        s.finish_closed(facts, None)?
+    } else {
+        s.finish(facts)?
+    };
+    let mut all = asserted(terminal, d, asserts);
+    if released {
+        close_commands(&mut all, None);
+    }
+    Ok(all)
 }
 
 /// Read expiry markers after listing raw. Retention publishes the marker
@@ -1656,6 +1686,16 @@ pub(crate) fn asserted(terminal: &str, mut d: Derived, asserts: &[Assert]) -> De
     d.submissions = submissions;
     d.commands = commands;
     d
+}
+
+/// Include commands recovered from the archive or added by assertions,
+/// which were not present when the renderer finished.
+pub(crate) fn close_commands(all: &mut Derived, closed_ns: Option<u64>) {
+    let known = all.commands.iter().map(|c| c.end_ns.unwrap_or(c.start_ns));
+    let at = closed_ns.or_else(|| known.max()).unwrap_or(0);
+    for command in all.commands.iter_mut().filter(|c| c.end_ns.is_none()) {
+        command.end_ns = Some(at.max(command.start_ns));
+    }
 }
 
 /// Each terminal's process facts, by terminal id, in time order.
@@ -1898,7 +1938,10 @@ impl HostReader {
                     }
                 },
             );
+        let mut touched = HashSet::new();
         if !appended {
+            // A vanished binding cannot announce itself in the replay.
+            touched.extend(std::mem::take(&mut self.host.boots).into_keys());
             *self = Self {
                 rebuilds: self.rebuilds.saturating_add(1),
                 owned: std::mem::take(&mut self.owned),
@@ -1923,7 +1966,6 @@ impl HostReader {
             released,
         } = &mut self.host;
         let (bound, orphans) = (&mut self.bound, &mut self.orphans);
-        let mut touched = std::collections::HashSet::new();
         let mut payload = Vec::new();
         let mut frames = 0;
         for (seg, from, len, stamp) in &mut self.read[resume..] {
@@ -2926,6 +2968,7 @@ mod tests {
             &[],
             &[],
             &[],
+            false,
         )
         .expect("complete recording");
         assert!(d.commands[0].output.is_some());
@@ -2939,8 +2982,15 @@ mod tests {
             seen.replay_range(),
             Some((Id::from_u128(2).to_bytes(), Id::from_u128(4).to_bytes()))
         );
-        let partial = render(&terminal, &[before, after], &[Id::from_u128(3)], &[], &[])
-            .expect("recording with expiry");
+        let partial = render(
+            &terminal,
+            &[before, after],
+            &[Id::from_u128(3)],
+            &[],
+            &[],
+            false,
+        )
+        .expect("recording with expiry");
         assert!(
             partial
                 .commands
@@ -3429,6 +3479,54 @@ mod tests {
     }
 
     #[test]
+    fn offline_index_closes_a_command_when_only_the_host_release_changes() {
+        let data = tempfile::tempdir().unwrap();
+        let id = Id::from_u128(100).to_string();
+        let dir = data.path().join(&id);
+        fs::create_dir(&dir).unwrap();
+        let segment = Id::from_u128(1);
+        let mut writer =
+            ttx_log::Writer::create(&dir.join(format!("{segment}.seg")), segment).unwrap();
+        writer
+            .append(&ttx_frame::encode(&v1::Frame {
+                body: Some(Body::Input(v1::Input {
+                    writer: Some(v1::Writer {
+                        tgid: 91,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }))
+            .unwrap();
+        writer
+            .append(&output(
+                1,
+                b"\x1b]133;A\x07$ \x1b]133;B\x07make\r\n\x1b]133;C\x07",
+            ))
+            .unwrap();
+        writer.append(&output(3, b"building\r\n")).unwrap();
+        writer.sync().unwrap();
+        let mut host = Host::default();
+        host.boots.insert(id.clone(), "boot".into());
+        let mut idx = open(&data.path().join("index.sqlite")).unwrap();
+        let update = |idx: &mut Index, host: &Host| {
+            ingest(idx, &dir, host, &HashSet::new(), &Assertions::default()).unwrap()
+        };
+        assert!(update(&mut idx, &host));
+        assert_eq!(idx.commands(10).unwrap()[0].end_ns, None);
+        host.released.insert(id);
+
+        // A later proxy happens to have reused the writer's PID.
+        let owned = HashSet::from([("boot".to_owned(), 91)]);
+        assert!(ingest(&mut idx, &dir, &host, &owned, &Assertions::default()).unwrap());
+        let done = idx.commands(10).unwrap();
+        assert_eq!(done[0].end_ns, Some(3));
+        assert_eq!(done[0].exit, None);
+        assert!(!update(&mut idx, &host));
+    }
+
+    #[test]
     fn a_frame_caught_half_written_is_read_whole_on_the_next_pass() {
         let dir = tempfile::tempdir().expect("tempdir");
         let terminal = Id::now().to_string();
@@ -3458,7 +3556,7 @@ mod tests {
             .expect("feed the finished frame");
         let passes = s.finish(&[]).expect("finish");
 
-        let once = render(&terminal, std::slice::from_ref(&a), &[], &[], &[]).expect("once");
+        let once = render(&terminal, std::slice::from_ref(&a), &[], &[], &[], false).expect("once");
         assert_eq!(passes.commands, once.commands);
         assert_eq!(once.commands.len(), 1);
         assert_eq!(once.commands[0].exit, Some(0));
@@ -3500,7 +3598,7 @@ mod tests {
         s.feed(&both, &[], &[]).expect("nothing new");
         let passes = s.finish(&[]).expect("finish");
 
-        let once = render(&terminal, &both, &[], &[], &[]).expect("once");
+        let once = render(&terminal, &both, &[], &[], &[], false).expect("once");
         assert_eq!(passes.chunks, once.chunks);
         assert_eq!(passes.commands, once.commands);
         let all: String = once.chunks.iter().map(|(_, t)| format!("{t}\n")).collect();
