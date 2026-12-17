@@ -19,7 +19,7 @@
 //!    a weak relay of an unknown far side, marked on A, never used to
 //!    suppress observation.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -29,6 +29,7 @@ use ttx_api::v1 as api;
 use ttx_bpf_event::{ByteHeader, MetaEvent, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
 use ttx_id::Id;
 
+use crate::addr_map::AddrMap;
 use crate::sockets::Sockets;
 
 /// The default of `interactive_programs`: programs someone sits at, by the names the kernel has for them (15 bytes, as at exec or
@@ -121,6 +122,12 @@ pub struct Process {
     pub started_from: Option<i32>,
 }
 
+impl Process {
+    fn membership(&self) -> (bool, u32) {
+        (self.pid == self.sid, self.pid)
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Terminal {
     pub id: Option<Id>,
@@ -132,6 +139,9 @@ pub struct Terminal {
     first_seen_ns: u64,
     /// Pids seen writing the master side.
     pub master_writers: Vec<u32>,
+    /// (session leader, pid) sorted so leader lookups skip other jobs.
+    /// Only kernel evidence can associate a process with this object.
+    members: BTreeSet<(bool, u32)>,
 }
 
 /// The process snapshot and its generation travel together while the
@@ -186,12 +196,13 @@ pub struct Live {
     /// paused terminals were displaying them before a restart or gap.
     recovered: HashMap<u64, bool>,
     processes: HashMap<u32, Process>,
-    terminals: crate::addr_map::AddrMap<Terminal>,
+    terminals: AddrMap<Terminal>,
     relay_commands: Vec<String>,
     /// tty objects released since the daemon last asked.
     released: Vec<u64>,
-    /// Pids currently recorded in any terminal's `master_writers` (avoids O(T) exit scans).
-    master_writer_pids: std::collections::HashSet<u32>,
+    /// Reverse of Terminal::master_writers. A writer can be the shared
+    /// emulator of many terminals. Keep the forward list in original order.
+    written_by: HashMap<u32, AddrMap<()>>,
 }
 
 impl Default for Live {
@@ -211,7 +222,7 @@ impl Live {
             terminals: Default::default(),
             relay_commands,
             released: Vec::new(),
-            master_writer_pids: std::collections::HashSet::new(),
+            written_by: HashMap::new(),
         }
     }
 
@@ -219,7 +230,7 @@ impl Live {
         self.uncertain_through = through;
         self.processes.clear();
         self.terminals.clear();
-        self.master_writer_pids.clear();
+        self.written_by.clear();
         self.released.clear();
         self.held.retain(|event| event.ts_ns > through);
     }
@@ -263,8 +274,31 @@ impl Live {
                 if p.tty_index >= 0 {
                     p.uid = read_uid(&proc_entry.join("status"));
                 }
-                self.processes.insert(pid, p);
+                self.replace_process(p, 0);
             }
+        }
+    }
+
+    fn detach(&mut self, process: &Process) {
+        if process.tty_ptr != 0
+            && let Some(t) = self.terminals.get_mut(&process.tty_ptr)
+        {
+            t.members.remove(&process.membership());
+        }
+    }
+
+    fn replace_process(&mut self, process: Process, seen_ns: u64) {
+        let ptr = process.tty_ptr;
+        let member = process.membership();
+        if ptr != 0 {
+            self.terminal(ptr, process.tty_index, seen_ns)
+                .members
+                .insert(member);
+        }
+        if let Some(old) = self.processes.insert(process.pid, process)
+            && (old.tty_ptr != ptr || old.membership() != member)
+        {
+            self.detach(&old);
         }
     }
 
@@ -309,8 +343,7 @@ impl Live {
                 } else {
                     self.processes.get(&pid).map_or(Image::Unknown, |p| p.image)
                 };
-                self.processes.insert(
-                    pid,
+                self.replace_process(
                     Process {
                         image,
                         pid,
@@ -324,17 +357,20 @@ impl Live {
                         tpgid: 0,
                         started_from,
                     },
+                    ev.ts_ns,
                 );
-                if ev.tty_ptr != 0 {
-                    self.terminal(ev.tty_ptr, ev.tty_index, ev.ts_ns);
-                }
             }
             ttx_bpf_event::KIND_EXIT => {
-                self.processes.remove(&ev.pid);
+                if let Some(process) = self.processes.remove(&ev.pid) {
+                    self.detach(&process);
+                }
+
                 // A reused pid must not inherit the master.
-                if self.master_writer_pids.remove(&ev.pid) {
-                    for t in self.terminals.values_mut() {
-                        t.master_writers.retain(|&w| w != ev.pid);
+                if let Some(written) = self.written_by.remove(&ev.pid) {
+                    for ptr in written.keys() {
+                        if let Some(t) = self.terminals.get_mut(ptr) {
+                            t.master_writers.retain(|&w| w != ev.pid);
+                        }
                     }
                 }
             }
@@ -351,17 +387,26 @@ impl Live {
                 {
                     self.recovered.clear();
                 }
-                if self.terminals.remove(&ev.tty_ptr).is_some() {
+                if let Some(terminal) = self.terminals.remove(&ev.tty_ptr) {
+                    for writer in terminal.master_writers {
+                        if let Some(written) = self.written_by.get_mut(&writer) {
+                            written.remove(&ev.tty_ptr);
+                            if written.is_empty() {
+                                self.written_by.remove(&writer);
+                            }
+                        }
+                    }
+
                     // A surviving process can have relinquished its
                     // terminal. It must never own the address's next use.
-                    for p in self
-                        .processes
-                        .values_mut()
-                        .filter(|p| p.tty_ptr == ev.tty_ptr)
-                    {
-                        p.tty_ptr = 0;
-                        p.tty_index = -1;
-                        p.tpgid = 0;
+                    for (_, pid) in terminal.members {
+                        if let Some(p) = self.processes.get_mut(&pid)
+                            && p.tty_ptr == ev.tty_ptr
+                        {
+                            p.tty_ptr = 0;
+                            p.tty_index = -1;
+                            p.tpgid = 0;
+                        }
                     }
                 }
                 self.released.push(ev.tty_ptr);
@@ -382,7 +427,10 @@ impl Live {
             PTY_TYPE_SLAVE => t.last_output_unix_ns = t.last_output_unix_ns.max(unix_ns),
             PTY_TYPE_MASTER if !t.master_writers.contains(&h.tgid) => {
                 t.master_writers.push(h.tgid);
-                self.master_writer_pids.insert(h.tgid);
+                self.written_by
+                    .entry(h.tgid)
+                    .or_default()
+                    .insert(h.tty_ptr, ());
             }
             _ => {}
         }
@@ -448,14 +496,14 @@ impl Live {
 
     /// The processes whose controlling terminal is `tty`, and its pts index.
     pub fn on_terminal(&self, tty: u64) -> Option<(i32, Vec<u32>)> {
-        let index = self.terminals.get(&tty)?.index;
-        let pids = self
-            .processes
-            .values()
-            .filter(|p| p.tty_ptr == tty && p.tty_index == index)
-            .map(|p| p.pid)
+        let t = self.terminals.get(&tty)?;
+        let pids = t
+            .members
+            .iter()
+            .map(|&(_, pid)| pid)
+            .filter(|pid| self.ctty_of(*pid) == Some((tty, t.index)))
             .collect();
-        Some((index, pids))
+        Some((t.index, pids))
     }
 
     /// Remember the proxy lifetime established when raw capture binds the recording.
@@ -474,16 +522,9 @@ impl Live {
 
     /// Resolve an owner without the pts-index fallback used for display.
     pub fn recording_owner(&self, tty_ptr: u64) -> Option<u32> {
-        let terminal = self.terminals.get(&tty_ptr)?;
-        self.processes
-            .values()
-            .find(|p| {
-                p.tty_ptr == tty_ptr
-                    && p.tty_index == terminal.index
-                    && p.pid == p.sid
-                    && self.is_proxy(p.ppid)
-            })
-            .map(|p| p.ppid)
+        let leader = self.session_leader(tty_ptr)?;
+        let parent = self.processes.get(&leader)?.ppid;
+        self.is_proxy(parent).then_some(parent)
     }
 
     /// Whether capture has seen the named process run as ttx.
@@ -650,32 +691,21 @@ impl Live {
             };
             rows.entry(key).or_default().push(p);
         }
-        for procs in rows.values_mut() {
+        // Relays use a pts number on the wire. Count actual display rows,
+        // including separate census sessions without a kernel object.
+        let mut displays = HashMap::new();
+        for (&(index, _, _), procs) in &mut rows {
+            if uid == 0 && index >= 0 && !dark_indices.contains(&index) {
+                *displays.entry(index).or_insert(0usize) += 1;
+            }
             procs.sort_by_key(|p| p.pid);
         }
 
-        // Rule 2's inputs, once per listing: which terminals each pid
-        // writes the master of, and the socket peers of each foreground.
-        let mut writers: HashMap<u32, Vec<u64>> = HashMap::new();
-        for (&ptr, t) in self.terminals.iter().filter(|_| uid == 0) {
-            for &pid in &t.master_writers {
-                writers.entry(pid).or_default().push(ptr);
-            }
-        }
-        let fg_peers: Vec<_> = rows
-            .iter()
-            .filter(|_| uid == 0)
-            .filter_map(|(&(index, ptr, _), procs)| {
-                let t = self.terminals.get(&ptr)?;
-                let pgid = foreground_pgrp(Some(t), procs);
-                let peers = procs
-                    .iter()
-                    .filter(|p| pgid != 0 && p.pgid == pgid)
-                    .flat_map(|p| sockets.peers_of(p.pid))
-                    .collect();
-                Some((ptr, index, peers))
-            })
-            .collect();
+        let sources = if uid == 0 {
+            self.socket_sources(sockets, &rows)
+        } else {
+            HashMap::new()
+        };
         rows.into_iter()
             .map(|((index, ptr, _), procs)| {
                 let t = self.terminals.get(&ptr);
@@ -696,11 +726,6 @@ impl Live {
                 };
                 if let Some(t) = t {
                     if uid == 0 && !dark.contains(&ptr) {
-                        let (by, rule) = self.relay(ptr, t, &writers, &fg_peers);
-                        if !dark_indices.contains(&by) {
-                            row.relayed_by_index = by;
-                            row.relay_rule = rule;
-                        }
                         row.master_writers
                             .extend(t.master_writers.iter().copied().filter(|pid| {
                                 !claiming.contains(pid)
@@ -712,6 +737,16 @@ impl Live {
                                                     || dark_indices.contains(&p.tty_index)))
                                     })
                             }));
+
+                        // A hidden writer can determine either the display
+                        // itself or whether two candidates conflict.
+                        if row.master_writers.len() == t.master_writers.len()
+                            && let Some((by, rule)) = self.relay(t, &sources)
+                            && displays.get(&by) == Some(&1)
+                        {
+                            row.relayed_by_index = by;
+                            row.relay_rule = rule.into();
+                        }
                     }
                     row.id = t.id.map(|i| i.to_bytes().to_vec()).unwrap_or_default();
                     row.last_output_unix_ns = t.last_output_unix_ns;
@@ -735,67 +770,95 @@ impl Live {
             .collect()
     }
 
+    /// Resolve each foreground peer once. An entry names the single
+    /// display of a writer, or None if several displays claimed it.
+    fn socket_sources(
+        &self,
+        sockets: &Sockets,
+        rows: &BTreeMap<(i32, u64, u32), Vec<&Process>>,
+    ) -> HashMap<u32, Option<u64>> {
+        let mut sources = HashMap::new();
+        if sockets.peer.is_empty() || self.written_by.is_empty() {
+            return sources;
+        }
+        for (&(_, ptr, _), procs) in rows {
+            let Some(t) = self.terminals.get(&ptr) else {
+                continue;
+            };
+            let pgid = foreground_pgrp(Some(t), procs);
+            if pgid == 0 {
+                continue;
+            }
+            for peer in procs
+                .iter()
+                .filter(|p| p.pgid == pgid)
+                .flat_map(|p| sockets.peers_of(p.pid))
+            {
+                if self
+                    .processes
+                    .get(&peer)
+                    .is_some_and(|p| p.tty_index >= 0 || p.tty_ptr != 0)
+                {
+                    continue;
+                }
+                let Some((writer, written)) = self.nearest_writer(peer) else {
+                    continue;
+                };
+
+                // An emulator holding both ends is not a relay. This
+                // excludes the writer from all destinations at once.
+                if written.contains_key(&ptr) {
+                    continue;
+                }
+                sources
+                    .entry(writer)
+                    .and_modify(|source| {
+                        if *source != Some(ptr) {
+                            *source = None;
+                        }
+                    })
+                    .or_insert(Some(ptr));
+            }
+        }
+        sources
+    }
+
     fn relay(
         &self,
-        ptr: u64,
         t: &Terminal,
-        writers: &HashMap<u32, Vec<u64>>,
-        fg_peers: &[(u64, i32, Vec<u32>)],
-    ) -> (i32, String) {
+        sources: &HashMap<u32, Option<u64>>,
+    ) -> Option<(i32, &'static str)> {
         // Rule 1.
         for pid in &t.master_writers {
             if let Some(p) = self.processes.get(pid)
                 && p.tty_index >= 0
                 && p.tty_index != t.index
             {
-                return (p.tty_index, "ctty".into());
+                return Some((p.tty_index, "ctty"));
             }
         }
-        // Rule 2: the peer's nearest master-writing ancestor (itself
-        // included) writes this master and not the candidate's. That
-        // admits a tmux server, zellij server, or conmon, and refuses an
-        // emulator holding both terminals and anything started under it.
-        let mut found: Option<i32> = None;
-        for (aptr, aindex, peers) in fg_peers {
-            if *aptr == ptr {
+        // Rule 2. Every writer with socket evidence must point to the
+        // same kernel object, even across devpts namespaces.
+        let mut found = None;
+        for writer in &t.master_writers {
+            let Some(&source) = sources.get(writer) else {
                 continue;
+            };
+            let ptr = source?;
+            if found.is_some_and(|other| other != ptr) {
+                return None;
             }
-            let relays = peers.iter().any(|&q| {
-                let ttyless = self
-                    .processes
-                    .get(&q)
-                    .is_none_or(|p| p.tty_index < 0 && p.tty_ptr == 0);
-                ttyless
-                    && self
-                        .nearest_writer(q, writers)
-                        .is_some_and(|w| w.contains(&ptr) && !w.contains(aptr))
-            });
-            if relays {
-                if found.is_some_and(|i| i != *aindex) {
-                    // Two candidates (two clients of one server) is no
-                    // answer.
-                    return (-1, String::new());
-                }
-                found = Some(*aindex);
-            }
+            found = Some(ptr);
         }
-        match found {
-            Some(i) => (i, "socket".into()),
-            None => (-1, String::new()),
-        }
+        Some((self.index_of(found?)?, "socket"))
     }
 
-    /// The terminals written by `pid` or its nearest ancestor that writes
-    /// any master, as far as the model knows the ancestry.
-    fn nearest_writer<'a>(
-        &self,
-        mut pid: u32,
-        writers: &'a HashMap<u32, Vec<u64>>,
-    ) -> Option<&'a Vec<u64>> {
+    /// The first process writing a master, starting with the peer itself.
+    fn nearest_writer(&self, mut pid: u32) -> Option<(u32, &AddrMap<()>)> {
         // Bounded: ancestry from /proc and events can disagree into a loop.
         for _ in 0..64 {
-            if let Some(w) = writers.get(&pid) {
-                return Some(w);
+            if let Some(written) = self.written_by.get(&pid) {
+                return Some((pid, written));
             }
             pid = self.processes.get(&pid)?.ppid;
             if pid <= 1 {
@@ -872,11 +935,8 @@ impl Live {
     /// else a proxy seen writing its master. Known from the moment the
     /// command starts, before anyone types.
     pub fn owner_proxy(&self, tty_ptr: u64) -> Option<u32> {
-        if let Some(leader) = self.session_leader(tty_ptr)
-            && let Some(p) = self.processes.get(&leader)
-            && self.is_proxy(p.ppid)
-        {
-            return Some(p.ppid);
+        if let Some(owner) = self.recording_owner(tty_ptr) {
+            return Some(owner);
         }
         self.terminals
             .get(&tty_ptr)?
@@ -901,10 +961,12 @@ impl Live {
     /// The session leader on this terminal, if the model knows it.
     pub fn session_leader(&self, tty_ptr: u64) -> Option<u32> {
         let t = self.terminals.get(&tty_ptr)?;
-        let mut leaders = self.processes.values().filter(|p| {
-            tty_ptr != 0 && p.tty_ptr == tty_ptr && p.tty_index == t.index && p.pid == p.sid
-        });
-        let pid = leaders.next()?.pid;
+        let mut leaders = t
+            .members
+            .range((true, 0)..)
+            .map(|&(_, pid)| pid)
+            .filter(|&pid| self.ctty_of(pid) == Some((tty_ptr, t.index)));
+        let pid = leaders.next()?;
         leaders.next().is_none().then_some(pid)
     }
 
@@ -932,26 +994,27 @@ impl Live {
     /// whose master is written from it, and the one its master writer runs
     /// on.
     pub fn relay_partners(&self, tty_ptr: u64) -> Vec<(u64, i32)> {
-        let on_it = |pid: &u32| {
-            self.processes
-                .get(pid)
-                .is_some_and(|p| p.tty_ptr == tty_ptr && p.tty_ptr != 0)
+        let Some(t) = self.terminals.get(&tty_ptr) else {
+            return Vec::new();
         };
-        let mut out: Vec<(u64, i32)> = self
-            .terminals
-            .iter()
-            .filter(|&(&ptr, t)| ptr != tty_ptr && t.master_writers.iter().any(on_it))
-            .map(|(&ptr, t)| (ptr, t.index))
-            .collect();
-        if let Some(t) = self.terminals.get(&tty_ptr) {
-            for pid in &t.master_writers {
-                if let Some(p) = self.processes.get(pid)
-                    && p.tty_ptr != 0
-                    && p.tty_ptr != tty_ptr
-                    && let Some(outer) = self.terminals.get(&p.tty_ptr)
-                {
-                    out.push((p.tty_ptr, outer.index));
+        let mut out = Vec::new();
+        for (_, pid) in &t.members {
+            if let Some(written) = self.written_by.get(pid) {
+                for &inner in written.keys() {
+                    if inner != tty_ptr
+                        && let Some(child) = self.terminals.get(&inner)
+                    {
+                        out.push((inner, child.index));
+                    }
                 }
+            }
+        }
+        for pid in &t.master_writers {
+            if let Some((outer, _)) = self.ctty_of(*pid)
+                && outer != tty_ptr
+                && let Some(parent) = self.terminals.get(&outer)
+            {
+                out.push((outer, parent.index));
             }
         }
         out.sort_unstable();
@@ -1408,6 +1471,45 @@ mod tests {
         assert_eq!(live.recording_owner(41), None);
         live.meta(&meta(KIND_EXEC, 100, 90, 100, 100, 41, 3));
         assert_eq!(live.recording_owner(41), Some(90));
+
+        // A second leader makes the owner ambiguous even when only one
+        // of the two parents is a proxy.
+        live.meta(&meta(KIND_EXEC, 200, 1, 200, 200, 41, 3));
+        assert_eq!(live.recording_owner(41), None);
+        assert_eq!(live.owner_proxy(41), None);
+        live.meta(&meta(KIND_EXIT, 200, 1, 200, 200, 0, -1));
+        assert_eq!(live.recording_owner(41), Some(90));
+    }
+
+    #[test]
+    fn terminal_members_follow_processes_across_moves_exits_and_reuse() {
+        let mut live = Live::default();
+        let exec = meta(KIND_EXEC, 50, 1, 50, 50, 40, 3);
+        live.meta(&exec);
+        live.meta(&exec);
+        assert_eq!(live.on_terminal(40), Some((3, vec![50])));
+        let mut moved = meta(ttx_bpf_event::KIND_CTTY, 51, 1, 50, 50, 41, 4);
+        moved.tgid = 50;
+        live.meta(&moved);
+        assert_eq!(live.on_terminal(40), Some((3, vec![])));
+        assert_eq!(live.session_leader(41), Some(50));
+        live.meta(&meta(KIND_RELEASE, 1, 1, 1, 1, 40, 3));
+        assert_eq!(live.ctty_of(50), Some((41, 4)));
+        live.meta(&meta(KIND_EXEC, 50, 1, 50, 60, 41, 4));
+        assert_eq!(live.session_leader(41), None);
+        assert_eq!(live.on_terminal(41), Some((4, vec![50])));
+        live.meta(&meta(KIND_EXIT, 50, 1, 50, 60, 0, -1));
+        assert_eq!(live.on_terminal(41), Some((4, vec![])));
+        live.meta(&exec);
+        live.meta(&meta(KIND_RELEASE, 1, 1, 1, 1, 41, 4));
+        assert_eq!(live.ctty_of(50), Some((40, 3)));
+        live.meta(&meta(KIND_EXEC, 50, 1, 50, 50, 0, -1));
+        assert_eq!(live.on_terminal(40), Some((3, vec![])));
+        live.meta(&exec);
+        live.meta(&meta(KIND_RELEASE, 1, 1, 1, 1, 40, 3));
+        assert_eq!(live.ctty_of(50), None);
+        live.bytes(&bytes(40, 3, PTY_TYPE_SLAVE, 100), 2, None);
+        assert_eq!(live.on_terminal(40), Some((3, vec![])));
     }
 
     #[test]
@@ -1855,6 +1957,102 @@ mod tests {
     }
 
     #[test]
+    fn shared_pts_numbers_do_not_collapse_separate_displays_into_one_relay() {
+        let (mut live, mut s) = tmux();
+        live.meta(&meta(KIND_EXEC, 310, 1, 310, 310, 0xd, 11));
+        handoff(&mut live, 310, 0xd, 11, 310);
+        s.add(310, 3);
+        s.add(400, 4);
+        s.peer.insert(3, 4);
+        assert_eq!(relayed_by(&live.list(&s, 0), 16).0, -1);
+
+        // Even with only one client, the wire format cannot tell a
+        // consumer which of the two pts11 rows displays the session.
+        s.peer.remove(&3);
+        assert_eq!(relayed_by(&live.list(&s, 0), 16).0, -1);
+        live.meta(&meta(KIND_RELEASE, 310, 1, 310, 310, 0xd, 11));
+        assert_eq!(relayed_by(&live.list(&s, 0), 16), (11, "socket".into()));
+
+        // A census-only session can also occupy a separate display row.
+        live.learn(900, "900 (sh) S 1 900 900 34827 900");
+        let rows = live.list(&s, 0);
+        assert_eq!(rows.iter().filter(|r| r.index == 11).count(), 2);
+        assert_eq!(relayed_by(&rows, 16), (-1, String::new()));
+    }
+
+    #[test]
+    fn a_display_without_a_known_pts_cannot_be_named_as_a_relay() {
+        let (mut live, s) = tmux();
+        live.meta(&meta(KIND_RELEASE, 1, 1, 1, 1, 0xa, 11));
+        live.meta(&meta(KIND_EXEC, 300, 100, 300, 100, 0xd, -1));
+        handoff(&mut live, 300, 0xd, -1, 300);
+        assert_eq!(relayed_by(&live.list(&s, 0), 16), (-1, String::new()));
+    }
+
+    #[test]
+    fn a_hidden_census_display_cannot_be_named_as_a_relay() {
+        let mut live = Live::default();
+        live.learn(900, "900 (sh) S 1 900 900 34827 900");
+        live.bytes(&bytes(41, 16, PTY_TYPE_MASTER, 900), 1, None);
+        let sockets = Sockets::default();
+        assert_eq!(relayed_by(&live.list(&sockets, 0), 16), (11, "ctty".into()));
+        live.restore_pauses(HashMap::from([(999, true)]));
+        let rows = live.list(&sockets, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(relayed_by(&rows, 16), (-1, String::new()));
+
+        // Even if a different session at the same number is visible,
+        // the hidden writer must not be used to name it.
+        live.meta(&meta(KIND_EXEC, 850, 1, 850, 850, 42, 11));
+        let rows = live.list(&sockets, 0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(relayed_by(&rows, 16), (-1, String::new()));
+    }
+
+    #[test]
+    fn socket_evidence_is_unique_across_writers_and_never_overrides_direct_evidence() {
+        let (mut live, mut s) = tmux();
+        live.meta(&meta(KIND_EXEC, 500, 1, 500, 500, 0, -1));
+        live.meta(&meta(KIND_EXEC, 501, 500, 501, 500, 0, -1));
+        live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 500), 1, None);
+        s.add(300, 3);
+        s.add(501, 4);
+        s.peer.insert(3, 4);
+        assert_eq!(relayed_by(&live.list(&s, 0), 16), (11, "socket".into()));
+        s.add(110, 5);
+        s.add(501, 6);
+        s.peer.insert(5, 6);
+        assert_eq!(relayed_by(&live.list(&s, 0), 16).0, -1);
+        live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 110), 1, None);
+        live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 300), 2, None);
+        assert_eq!(relayed_by(&live.list(&s, 0), 16), (12, "ctty".into()));
+    }
+
+    #[test]
+    fn releasing_a_shared_master_removes_only_its_own_relations() {
+        let (mut live, mut s) = tmux();
+        live.bytes(&bytes(0xd, 18, PTY_TYPE_MASTER, 400), 1, None);
+        live.bytes(&bytes(0xd, 18, PTY_TYPE_MASTER, 400), 2, None);
+        assert_eq!(live.terminals[&0xd].master_writers, [400]);
+        live.meta(&meta(KIND_RELEASE, 1, 1, 1, 1, 0xb, 16));
+        assert_eq!(live.written_by[&400].len(), 1);
+        assert_eq!(relayed_by(&live.list(&s, 0), 18), (11, "socket".into()));
+        live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 450), 3, None);
+        live.meta(&meta(KIND_EXIT, 400, 1, 400, 400, 0, -1));
+        assert!(live.terminals[&0xd].master_writers.is_empty());
+        assert_eq!(live.terminals[&0xb].master_writers, [450]);
+        s.add(450, 2);
+        assert_eq!(relayed_by(&live.list(&s, 0), 16), (11, "socket".into()));
+        live.meta(&meta(KIND_RELEASE, 1, 1, 1, 1, 0xb, 16));
+        assert!(!live.written_by.contains_key(&400));
+        assert!(!live.written_by.contains_key(&450));
+        assert_eq!(live.written_by[&200].len(), 2);
+        live.lose_metadata(10);
+        assert!(live.written_by.is_empty());
+        assert!(live.list(&s, 0).is_empty());
+    }
+
+    #[test]
     fn a_client_in_the_background_relays_nothing() {
         let (mut live, s) = tmux();
         handoff(&mut live, 100, 0xa, 11, 100);
@@ -2075,6 +2273,16 @@ mod tests {
         assert_eq!(live.relay_partners(0xa), vec![(0xb, 16)]);
         assert_eq!(live.ctty_of(300), Some((0xa, 11)));
         assert_eq!(live.ctty_of(200), None);
+
+        // Follow a writer that takes a new terminal, including when
+        // multiple writers and a loop point back to the same partner.
+        live.meta(&meta(KIND_EXEC, 300, 100, 300, 100, 0xc, 12));
+        live.meta(&meta(KIND_EXEC, 301, 100, 300, 100, 0xc, 12));
+        live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 301), 1, None);
+        live.bytes(&bytes(0xc, 12, PTY_TYPE_MASTER, 301), 1, None);
+        assert!(live.relay_partners(0xa).is_empty());
+        assert_eq!(live.relay_partners(0xb), [(0xc, 12)]);
+        assert_eq!(live.relay_partners(0xc), [(0xb, 16)]);
     }
 
     #[test]
