@@ -963,6 +963,22 @@ impl Capture {
         })
     }
 
+    /// Identify the running byte ring without mapping it or claiming a reader.
+    pub fn pinned_byte_map_id(pins: &Path) -> Result<u32, LoadError> {
+        let Map::RingBuf(data) = pinned_map(pins, "BYTES")? else {
+            return Err(LoadError::WrongMapType("BYTES"));
+        };
+        Ok(data.info().map_err(|e| LoadError::Map("BYTES", e))?.id())
+    }
+
+    /// Count followed destinations, including those draining after a level change.
+    /// Never open a second capture for this check: opening clears stale probe requests.
+    pub fn pinned_destinations(pins: &Path) -> Result<u64, LoadError> {
+        Array::<MapData, u64>::try_from(pinned_map(pins, LIVE_MAP)?)
+            .and_then(|live| live.get(&0, 0))
+            .map_err(|e| LoadError::Map(LIVE_MAP, e))
+    }
+
     /// The untracked set pinned under `pins`, if there is one (a set from
     /// an older build has none).
     pub fn pinned_untracked(pins: &Path) -> Option<Untracked> {

@@ -3,11 +3,22 @@
 # temporary daemon keeps its flags (plus TTXD_EXTRA). A temporary dashboard keeps its own
 # port and origin, plus any flags in DASHBOARD_EXTRA.
 # Installed services always restart with their unit configuration.
-# Roll back the whole set if any check fails. Schema upgrades need a separate migration plan.
+# Roll back on service failures. A partial handoff alone returns 3 without a second restart.
 set -euo pipefail
+source scripts/deploy-capture.sh
 bin=$1
 commit=$2
+mode=${3:-}
+[[ $# -le 3 && ( -z $mode || $mode == --check || $mode == --allow-interruption ) ]] || exit 2
 [[ $commit =~ ^[a-f0-9]{12}$ ]]
+if [[ $mode != --check ]]; then
+    # The daemon's own runtime directory disappears during the stop.
+    mask=$(umask)
+    umask 077
+    exec 9>>/run/ttx-deploy.lock
+    umask "$mask"
+    flock -n 9 || { echo "another ttx deployment is running" >&2; exit 75; }
+fi
 cli=/usr/local/bin/ttx
 dest=/usr/local/bin/ttxd
 dir=/usr/local/libexec/ttx/$commit-$(date +%Y%m%d%H%M%S)
@@ -42,7 +53,8 @@ status() {
     ((rc == 2)) || return "$rc"
     timeout "$1" "$cli" storage
 }
-prior=$(status 4 | jq -c "$shape")
+running=$(status 4)
+prior=$(jq -c "$shape" <<<"$running")
 
 data=$(jq -er .data_dir <<<"$prior")
 schema() {
@@ -55,6 +67,24 @@ PY
 }
 target=$("$bin/ttx" __indexd --schema-version)
 [[ $target =~ ^[1-9][0-9]*$ && $(schema) == "$target" ]] || { echo "index needs a separate migration and backup" >&2; exit 1; }
+
+# A daemon-reload can change the next invocation without changing the running one.
+same_recorder() {
+    [[ $(systemctl show ttxd -p MainPID --value) == "$old" ]] || { echo "recorder changed during deployment" >&2; return 1; }
+    jq -e --argjson pid "$old" '.restart == null or .restart.pid == $pid' <<<"$running" >/dev/null ||
+        { echo "storage status belongs to a different recorder" >&2; return 1; }
+    if ! $transient; then
+        busctl --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/ttxd_2eservice \
+            org.freedesktop.systemd1.Service ExecStart |
+            jq -e --arg dest "$dest" --args '(.data | length) == 1 and .data[0][0] == $dest and .data[0][1][1:] == $ARGS.positional' \
+            -- "${args[@]}" >/dev/null || { echo "check the installed ttxd unit: next command differs or cannot be verified" >&2; return 1; }
+    fi
+}
+same_recorder
+plan=$(capture_plan "$running" "$bin/ttxd" "${args[@]}")
+guard_capture "$plan" "$mode"
+if [[ $mode == --check ]]; then exit 0; fi
+
 prior_unit=$(systemctl list-units --type=service --state=active --no-legend --plain 'ttx-dashboard-*' 'ttx-dashboard@*.service' | awk '{print $1}')
 [[ $prior_unit != *$'\n'* ]] || { echo "multiple dashboards active" >&2; exit 1; }
 managed=false
@@ -143,12 +173,22 @@ back() {
 }
 mapfile -d '' -t args_before <"/proc/$old/cmdline"
 args_before=("${args_before[@]:1}")
+running=$(status 4)
+same_recorder
+staged=$(capture_plan "$running" "$bin/ttxd" "${args[@]}")
+if [[ $staged != "$plan" ]]; then guard_capture "$staged" "$mode"; fi
 trap back EXIT
 
 # The daemon runs its indexer from, and trusts shells of, the installed CLI: it goes first.
 place "$bin/ttx" "$cli"
 place "$bin/ttxd" "$dest"
 stopped=$(date +%s.%N)
+# A writer may have started during staging. Check the actual installed
+# binary against the stopped recorder's pins and outstanding handoff before
+# it can replace anything. A late deferral restarts the previous binaries.
+systemctl stop ttxd
+final=$(capture_plan "$running" "$dest" "${args[@]}")
+if [[ $final != "$staged" ]]; then guard_capture "$final" "$mode"; fi
 start_daemon "${args[@]}"
 up
 answered=$(date +%s.%N)
@@ -171,13 +211,19 @@ test "$(schema)" = "$target"
 # Exercise the sandboxed reader without printing or saving any history.
 timeout 20 "$cli" search --store --json "ttxsmoke$commit" | jq -e '.schema == "ttx.search/1" and (.items | type == "array")' >/dev/null
 for ((i = 0; i < 30; i++)); do
-    object=$(status 4 | jq -r '.capture.object // empty')
+    after=$(status 4)
+    object=$(jq -r '.capture.object // empty' <<<"$after")
     [[ $object =~ ^[0-9a-f]{16}$ ]] && break
     sleep .5
 done
 [[ $object =~ ^[0-9a-f]{16}$ ]]
 printf 'commit=%s\nschema=%s\nebpf=%s\n' "$commit" "$target" "$object" >"$dir/versions"
 sha256sum "$cli" "$dest" >"$dir/installed.sha256"
+continuity=0
+if ! verify_capture "$final" "$after" "$new"; then
+    echo "Recorder is running, but capture continuity could not be confirmed. Check storage health." >&2
+    continuity=3
+fi
 printf 'ttxd %s replaced by %s, status API responded after %.1f s\n' "$old" "$new" \
     "$(echo "$answered - $stopped" | bc)"
 
@@ -185,7 +231,7 @@ printf 'ttxd %s replaced by %s, status API responded after %.1f s\n' "$old" "$ne
 if [[ -z $prior_unit ]]; then
     trap - EXIT
     echo "no dashboard unit running: dashboard left alone"
-    exit 0
+    exit "$continuity"
 fi
 # An older ttx served on a bare `ttx dashboard`; this one needs `dashboard serve`.
 new_args=("${dash_args[@]}")
@@ -217,3 +263,4 @@ for file in filters.js widths.js terminal.js dashboard.js; do
 done
 trap - EXIT
 printf 'dashboard %s running on 127.0.0.1:%s\n' "$unit" "$port"
+if ((continuity)); then exit "$continuity"; fi

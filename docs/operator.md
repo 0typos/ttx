@@ -321,10 +321,35 @@ sudo systemctl start ttxd.service
 ttx list
 ```
 
-From a committed checkout, `just deploy` builds both binaries, installs them
-with `sudo`, restarts the running recorder and dashboard, and puts the old
-binaries back if either fails its checks. Installed services keep their
-unit files and configuration. Update those separately. For transient units
+Preview a deployment with `just deploy --check`. It builds both binaries and
+uses `sudo` to inspect the running recorder, the candidate configuration,
+the index schema and the pinned maps. It leaves the services and pins alone.
+The preview reports whether the hooks can stay attached and the number of
+active output destinations. Separate stdout and stderr count twice. A
+terminal-less launcher can itself have active output.
+
+From a committed checkout, `just deploy` repeats the check, installs the
+binaries and restarts the recorder and dashboard. It defers a disruptive
+restart if output is active, its count is unknown (including `--no-pin`),
+or a handoff is waiting. Changing the output limit can interrupt commands
+even when the hooks stay attached. Retry when idle or run
+`just deploy --allow-interruption` to accept partial recordings. The
+override applies only to that risk. It cannot authorize a reset, a changed
+store or pin directory, or an incompatible index.
+
+During the stop, the script checks the installed candidate against the
+remaining pins and any pending handoff. A late deferral restores the old
+release. Commands can still start between this check and hook replacement.
+When recording every command matters, pause new work for a disruptive upgrade.
+
+The script restores the old release on service failure. A failed continuity
+check alone leaves the working release running and returns 3. Check the
+`restart` field in `sudo ttx store status --json` for counts of commands
+offered and resumed. Another restart cannot recover missing bytes.
+
+Installed services keep their unit files and configuration. The deployment
+checks the loaded start command with `busctl`. Update units separately.
+For transient units
 only, `TTXD_EXTRA` and `DASHBOARD_EXTRA` add flags without values to the
 existing command lines. The old binaries are
 kept under `/usr/local/libexec/ttx/<commit>-<time>/`. A daemon from before

@@ -498,6 +498,18 @@ message StorageStatus {
   CaptureWindow capture = 27;
   IndexProgress index_progress = 28;
   ServiceUsage service = 29;
+  // Set once the current daemon can drain capture. Absent on older daemons.
+  RecorderRestart restart = 30;
+}
+
+// Command counts are from the single-use handoff, not a count of output destinations.
+message RecorderRestart {
+  uint32 pid = 1;
+  uint32 byte_map = 2;
+  bool clean_stop = 3;
+  bool took_over = 4;
+  uint64 offered = 5;
+  uint64 resumed = 6;
 }
 
 // A successful full pass is a freshness signal even on a completely idle host.

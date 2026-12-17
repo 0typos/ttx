@@ -84,6 +84,11 @@ impl Handoff {
 }
 
 impl Runs {
+    /// After a stop, a command that already exited may still need its final writes drained.
+    pub(crate) fn handoff_pending(data: &Path) -> io::Result<bool> {
+        data.join(HANDOFF).try_exists()
+    }
+
     /// Save only the current command of each live process. Anything else
     /// (including exited commands awaiting a missing end) is cut as usual.
     pub(crate) fn pause(&mut self, map: u32, args_dropped: u64) {

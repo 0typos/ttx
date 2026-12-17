@@ -118,6 +118,25 @@ and compares every byte. A shared target directory can mask the problem by
 returning the first object twice. Use `just kvm-acceptance restart control
 bench-restart` to check takeover, replacement and concurrent writers.
 
+## Deployments that replace hooks
+
+The restart guest exercises two commands with three output destinations.
+A change to the object fingerprint or per-destination limit defers the
+deployment. The compatible restart resumes both commands. In a second
+case, a writer starts after an idle preview and exits during the stop.
+The live count returns to zero, but its pending handoff still prevents
+the limit change. Forcing that change in the guest resumes zero of one
+commands and fails continuity verification.
+
+Reusing an old output stream across a genuine program replacement would
+require preserving command identity, per-destination offsets and budgets,
+and the queues carrying the final events. The current replacement keeps
+privacy state but removes the output maps. The command and budget tables
+are private to the loaded programs. Keeping the byte ring alone would
+give the new recorder no reliable way to distinguish a resumed stream
+from a reused process ID. Keep deferral as the default until an upgrade
+can preserve that state and prove compatibility under concurrent writes.
+
 ## Boundaries and decisions
 
 - A clean pinned handoff requires the same boot, kernel map generation,

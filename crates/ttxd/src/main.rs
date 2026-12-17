@@ -14,6 +14,7 @@ mod addr_map;
 mod bell;
 mod config;
 mod delete;
+mod deploy;
 mod grants;
 mod health;
 mod indexer;
@@ -101,6 +102,9 @@ fn main() -> anyhow::Result<()> {
     let opts = config::Options::from_env()?;
     for note in &opts.notes {
         eprintln!("ttxd: {note}");
+    }
+    if opts.check_deploy {
+        return deploy::check(&opts);
     }
     config::started(&opts);
     if let Some(annotated) = opts.print_only {
@@ -676,6 +680,18 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
 
     // Report only once the replacement can drain events. The old marker is
     // evidence about the previous process, never a reason to refuse a start.
+    let restart = ttx_api::v1::RecorderRestart {
+        pid: std::process::id(),
+        byte_map: cap.byte_map_id(),
+        clean_stop: clean.is_some(),
+        took_over,
+        offered: commands.1 as u64,
+        resumed: commands.0 as u64,
+    };
+    storage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .restart = Some(restart);
     if had_store {
         health.restarted(
             clean.is_some(),
@@ -3563,25 +3579,14 @@ fn capture(
         let cap = Capture::attach_with_rules(object, None, rules).context("load eBPF object")?;
         return Ok((cap, false));
     };
-    // What the programs are, and what they were told at load: whose commands to read. A
-    // pinned set loaded with another answer is replaced, as one from another build is.
-    let id = ttx_bpf::loader::object_id(object) ^ ttx_bpf::loader::user_slice_id().rotate_left(17);
+    let id = deploy::pin_id(ttx_bpf::loader::object_id(object));
     let id_file = data_dir.join(PINNED_OBJECT_ID);
-    let recorded: Option<u64> = std::fs::read_to_string(&id_file)
-        .ok()
-        .and_then(|s| s.trim().parse().ok());
-    match (Capture::pins_complete(dir), recorded) {
-        // At `shells` the recording hooks are detached, which only programs loaded here can be.
-        (true, Some(recorded))
-            if recorded == id
-                && Capture::current_pins(dir)
-                && dir.join(ttx_bpf::loader::RULE_FILES_MAP).exists()
-                && ttx_bpf::loader::starts_at() != Level::Shells =>
-        {
+    match deploy::pins(dir, &id_file, id, ttx_bpf::loader::starts_at()) {
+        deploy::Pins::Reuse => {
             eprintln!("ttxd: taking over pinned programs under {}", dir.display());
             return Ok((Capture::open(dir).context("open pinned maps")?, true));
         }
-        (true, _) if keep_pinned_evidence => {
+        deploy::Pins::Drain(_) if keep_pinned_evidence => {
             eprintln!(
                 "ttxd: pinned programs are from another build or another setting; draining and \
                  replacing"

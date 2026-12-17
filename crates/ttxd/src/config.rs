@@ -49,6 +49,9 @@ struct Cli {
     /// Capture nothing: serve the store at --data-dir for reading only, to root, on $TTX_SOCKET
     #[arg(long, conflicts_with = "print_config")]
     view: bool,
+    /// Inspect the proposed deployment without starting the recorder.
+    #[arg(long, hide = true, conflicts_with_all = ["view", "print_config"])]
+    check_deploy: bool,
 
     /// What is recorded at first: pipes, ptys or shells [default: ptys]
     #[arg(long, value_name = "LEVEL", value_parser = level, overrides_with = "record_commands",
@@ -327,6 +330,8 @@ pub struct Options {
     pub print_only: Option<bool>,
     /// Capture nothing and serve the store for reading only.
     pub view: bool,
+    /// Print the read-only deployment assessment and exit.
+    pub check_deploy: bool,
     /// The configuration file read, if one was.
     file: Option<PathBuf>,
     /// Each file key's source, before the level and limits the store saved; the settings
@@ -681,6 +686,7 @@ impl Options {
             rules,
             print_only: cli.print_config.then_some(cli.annotated),
             view: cli.view,
+            check_deploy: cli.check_deploy,
             file: path,
             sources: std::mem::take(s),
             notes,

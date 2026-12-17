@@ -91,22 +91,22 @@ kvm-acceptance *scenarios:
     cargo build --release --locked -p ttxd
     TTX_KVM_BIN="{{bin}}" scripts/kvm/run.sh {{scenarios}}
 
-# The root run, scripted where no keyboard is needed: a scratch ttxd (its
-# own socket and store, with no pinned hooks; a running ttxd is left alone) under
-# sudo, then capture, ownership, the indexer's sandbox, and search checked.
-# Prints PASS/FAIL lines and exits unsuccessfully if any check fails.
-# The daemon keeps its flags (TTXD_EXTRA adds more, e.g. --level pipes), the
-# dashboard its port; either is put back if it does not come up.
-# Build ttx and ttxd from this commit and install them over the running ones (sudo).
-deploy:
+# Build and install (sudo). Use --check for a preview or --allow-interruption to accept partial recordings.
+deploy $mode="":
     #!/usr/bin/env bash
     set -euo pipefail
-    test -z "$(git status --porcelain --untracked-files=no)" || { echo "commit first: a deploy is labelled by its commit" >&2; exit 1; }
+    case "$mode" in
+        --check) ;;
+        ""|--allow-interruption)
+            test -z "$(git status --porcelain --untracked-files=no)" || { echo "commit first: a deploy is labelled by its commit" >&2; exit 1; } ;;
+        *) echo "usage: just deploy [--check|--allow-interruption]" >&2; exit 2 ;;
+    esac
     # One package at a time, as each is checked: built together, their features unify.
     cargo build --release --locked -p ttx
     cargo build --release --locked -p ttxd
-    sudo env TTXD_EXTRA="${TTXD_EXTRA:-}" DASHBOARD_EXTRA="${DASHBOARD_EXTRA:-}" bash scripts/deploy.sh "{{bin}}" "$(git rev-parse --short=12 HEAD)"
+    sudo env TTXD_EXTRA="${TTXD_EXTRA:-}" DASHBOARD_EXTRA="${DASHBOARD_EXTRA:-}" bash scripts/deploy.sh "{{bin}}" "$(git rev-parse --short=12 HEAD)" "$mode"
 
+# Check capture, ownership, indexer sandbox and search with a separate unpinned recorder.
 root-smoke:
     #!/usr/bin/env bash
     set -euo pipefail

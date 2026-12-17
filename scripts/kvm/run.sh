@@ -35,6 +35,10 @@ done
 ln -s bash "$root/bin/sh"
 install_program "$bin/ttxd"
 install_program "$bin/ttx"
+if [[ " ${scenarios[*]} " == *" restart "* ]]; then
+    install_program "$(command -v jq)"
+    cp "$repo/scripts/deploy-capture.sh" "$root/bin/"
+fi
 # The bench scenario profiles the daemon when perf is there.
 [[ -z ${TTX_KVM_PERF:-} ]] || install_program "$(command -v perf)"
 helpers=(mix gapcheck handoffs)

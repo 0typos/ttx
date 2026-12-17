@@ -1,9 +1,16 @@
+# shellcheck shell=bash
 # A process that outlives its recorder. Use a real pipe and make stderr a separate,
 # initially empty destination. Synchronize each write with the guest's init.
 set -euo pipefail
 : "${data:?guest store}" "${session:?guest cgroup}"
 options=(--data-dir "$data" --pin-dir /sys/fs/bpf/ttx --level pipes --indexer /bin/ttx)
 start "${options[@]}"
+# shellcheck source=scripts/deploy-capture.sh
+source /bin/deploy-capture.sh
+running=$(ttx store status --json)
+limited=(ttxd "${options[@]}" --output-max 1M)
+idle=$(capture_plan "$running" "${limited[@]}")
+jq -e '.active_destinations == 0 and .risk == "output limit changed" and .defer == false' <<<"$idle" >/dev/null
 mkfifo /tmp/step /tmp/finish
 exec 7<>/tmp/step 8<>/tmp/finish
 (
@@ -30,6 +37,26 @@ for ((i=0; i<100; ++i)); do
 done
 first=$(grep -ralF --include='*.out' before "$data/runs") || fail 'no output before stop'
 third=$(grep -ralF --include='*.out' early "$data/runs") || fail 'finisher did not start'
+deferred() {
+    local rc=0
+    guard_capture "$1" "" || rc=$?
+    [[ $rc == 75 ]] || fail "expected a deferred deployment, got $rc"
+}
+unavailable=$(capture_plan "$(jq '.pin_dir=null' <<<"$running")" ttxd "${options[@]}" --no-pin)
+jq -e '.active_destinations == null' <<<"$unavailable" >/dev/null
+deferred "$unavailable"
+plan=$(capture_plan "$running" ttxd "${options[@]}")
+jq -e '.active_destinations == 3 and .risk == null' <<<"$plan" >/dev/null
+guard_capture "$plan" --check
+deferred "$(capture_plan "$running" "${limited[@]}")"
+marker=$data/pinned-object-id
+original=$(cat "$marker")
+echo 1 >"$marker"
+changed=$(capture_plan "$running" ttxd "${options[@]}")
+deferred "$changed"
+guard_capture "$changed" --allow-interruption
+[[ $(cat "$marker") == 1 ]] || fail 'preflight modified pin identity'
+printf %s "$original" >"$marker"
 stop
 echo finish >&8
 wait "$finisher"
@@ -39,6 +66,9 @@ for ((i=0; i<100; ++i)); do
     settle 0.05
 done
 grep -qF during /tmp/stdout || fail 'writer did not run while stopped'
+final=$(capture_plan "$running" ttxd "${options[@]}")
+jq -e '.handoff_pending and .defer == false' <<<"$final" >/dev/null
+deferred "$(capture_plan "$running" "${limited[@]}")"
 start "${options[@]}"
 said 'taking over pinned programs'
 said 'Resumed output for 2 of 2 active commands.'
@@ -52,7 +82,20 @@ for ((i=0; i<80; ++i)); do
     settle 0.1
 done
 grep -qF TTXRESTARTOUTPUT /tmp/hits || fail 'resumed output missing from search'
-stop
+await_sample() {
+    for ((i=0; i<160; ++i)); do
+        after=$(ttx store status --json)
+        jq -e '.capture != null' <<<"$after" >/dev/null && return
+        settle 0.1
+    done
+    fail 'missing capture sample'
+}
+await_sample
+verify_capture "$final" "$after" "${daemon:?guest daemon}"
+jq -e '.restart.resumed == 2 and .restart.offered == 2' <<<"$after" >/dev/null
+if verify_capture "$final" "$(jq '.restart |= (.offered = 0 | .resumed = 0)' <<<"$after")" "$daemon"; then
+    fail 'unread pending handoff reported as complete'
+fi
 for word in before during after; do
     grep -aqF "$word" "$first" || fail "missing $word in the original stream"
 done
@@ -60,5 +103,34 @@ second=$(grep -ralF --include='*.out' late-error "$data/runs") || fail 'no late 
 grep -aqF 'done-while-down' "$third" || fail 'missing write from a command that exited while stopped'
 gaps=$(gapcheck "$first" "$second" "$third") && fail "$gaps"
 [[ "$gaps" == *'bytes=0 destinations=3 clean_ends=3' ]] || fail "$gaps"
+
+# The preflight was idle, then a writer arrived. Even if it finishes
+# during the stop, changing the limit would discard its pending handoff.
+running=$after
+guard_capture "$(capture_plan "$running" "${limited[@]}")" --check
+(
+    printf '%s\n' "$BASHPID" >"$session/cgroup.procs"
+    exec setsid bash -c 'printf "late-writer\n"; read -r step <&8; printf "final\n"' >/tmp/late
+) &
+late=$!
+for ((i=0; i<100; ++i)); do
+    grep -raqF --include='*.out' late-writer "$data/runs" && break
+    settle 0.05
+done
+grep -raqF --include='*.out' late-writer "$data/runs" || fail 'late writer did not start'
+stop
+echo finish >&8
+wait "$late"
+final=$(capture_plan "$running" "${limited[@]}")
+jq -e '.active_destinations == 0 and .handoff_pending' <<<"$final" >/dev/null
+deferred "$final"
+guard_capture "$final" --allow-interruption
+start "${limited[@]:1}"
+await_sample
+jq -e '.restart.resumed == 0 and .restart.offered == 1' <<<"$after" >/dev/null
+if verify_capture "$final" "$after" "$daemon"; then
+    fail 'partial command handoff reported as complete'
+fi
+stop
 echo TTX-CONTROL-OK
 exit 0

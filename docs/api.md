@@ -342,6 +342,7 @@ as that terminal's `managed_store`.
     "filesystem_available_bytes": null,
     "filesystem_total_bytes": null,
     "capture": null,
+    "restart": null,
     "index_progress": null,
     "service": null,
     "sampled": null,
@@ -402,6 +403,13 @@ ceiling (`output_ceiling_bytes`), then the available rate budget
 Bytes lost during copying or enqueueing contribute to `missing_output_bytes`
 separately.
 
+`restart` identifies the running recorder and its byte ring. It is null
+before the recorder is ready or on older daemons. `clean_stop` describes
+the previous stop. `took_over` means the pinned programs stayed attached.
+`offered` counts commands in the handoff and `resumed` counts commands
+whose output recording resumed. Zero offered means there was no usable
+command list. These counts cannot establish that every byte was recorded.
+
 `index_progress` reports the start time of a full scan in progress and the
 completion time and duration of the last successful full scan, in milliseconds.
 The two timestamps use Unix time. Changes normally reach search between scans.
@@ -457,6 +465,14 @@ kernel objects. A null `memory_high_bytes` means no known soft limit.
     "reclaimable_slab_bytes": 52428800,
     "memory_high_bytes": null,
     "high_events": 0
+  },
+  "restart": {
+    "pid": 1234,
+    "byte_map": 45,
+    "clean_stop": true,
+    "took_over": true,
+    "offered": 3,
+    "resumed": 2
   },
   "capture": {
     "boot": "boot-id",

@@ -557,9 +557,21 @@ pub(crate) fn storage_fields(s: Option<&ttx_api::v1::StorageStatus>) -> serde_js
         "filesystem_available_bytes": o(|s| s.filesystem_available_bytes),
         "filesystem_total_bytes": o(|s| s.filesystem_total_bytes),
         "capture": s.and_then(|s| s.capture.as_ref()).map(capture_json),
+        "restart": s.and_then(|s| s.restart.as_ref()).map(restart_json),
         "index_progress": s.and_then(|s| s.index_progress.as_ref()).map(progress_json),
         "service": s.and_then(|s| s.service.as_ref()).map(service_json),
         "sampled": s.map_or(serde_json::Value::Null, |s| crate::json::time(s.sampled_unix_ns)),
+    })
+}
+
+fn restart_json(r: &ttx_api::v1::RecorderRestart) -> serde_json::Value {
+    serde_json::json!({
+        "pid": r.pid,
+        "byte_map": r.byte_map,
+        "clean_stop": r.clean_stop,
+        "took_over": r.took_over,
+        "offered": r.offered,
+        "resumed": r.resumed,
     })
 }
 
@@ -616,6 +628,7 @@ pub fn storage_json(storage: ttx_api::v1::StorageStatus) -> serde_json::Value {
     serde_json::json!({
         "data_dir": storage.data_dir,
         "capture": storage.capture.as_ref().map(capture_json),
+        "restart": storage.restart.as_ref().map(restart_json),
         "index_progress": storage.index_progress.as_ref().map(progress_json),
         "service": storage.service.as_ref().map(service_json),
         "raw_cap_bytes": storage.raw_cap_bytes.to_string(),
@@ -1950,6 +1963,14 @@ mod tests {
             raw_bytes: Some(3),
             raw_cap_bytes: u64::MAX,
             sampled_unix_ns: now,
+            restart: Some(ttx_api::v1::RecorderRestart {
+                pid: 42,
+                byte_map: 15,
+                clean_stop: true,
+                took_over: true,
+                offered: 3,
+                resumed: 2,
+            }),
             capture: Some(ttx_api::v1::CaptureWindow {
                 missing_output_bytes: 24,
                 limited_output_bytes: 20,
@@ -1972,9 +1993,11 @@ mod tests {
         let full = crate::json::object("ttx.store.status/1", storage_fields(Some(&sampled)));
         crate::contract::assert_documented(&full);
         let dashboard = storage_json(sampled);
-        for key in ["index_progress", "service", "capture"] {
+        for key in ["index_progress", "service", "capture", "restart"] {
             assert_eq!(dashboard[key], full[key]);
         }
+        assert_eq!(full["restart"]["offered"], 3);
+        assert_eq!(full["restart"]["resumed"], 2);
         assert_eq!(full["capture"]["output_rate_bytes"], 6);
         assert_eq!(full["capture"]["output_write_limit_bytes"], 12);
         assert_eq!(full["capture"]["output_ceiling_bytes"], 0);
