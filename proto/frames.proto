@@ -113,6 +113,8 @@ message Args {
   // Root's rules keep it out of search (`not_searchable`): it, and the output it is followed
   // by, are recorded and never indexed. On a process's later exec, its command from the start.
   bool not_searchable = 14;
+  // Runtime and full container ID observed for this exec. Absent without evidence.
+  optional string container = 15;
 }
 
 // Where one of a command's output descriptors pointed.
@@ -228,6 +230,8 @@ message DerivedCommand {
   optional uint64 cid = 19;
   // Bytes it wrote (between its output bounds; a run's, to its destinations), where known.
   optional uint64 output_bytes = 20;
+  // The first exec's container, retained after raw evidence expires.
+  optional string container = 21;
 }
 
 // The task that made a driver write.

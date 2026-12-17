@@ -157,9 +157,12 @@ pub(crate) fn bits(bits: &str) -> String {
     }
 }
 
-/// A process as `{pid, ppid, pgid, sid, comm}`.
+/// A visible process, with its container only when recorded on this image.
 pub(crate) fn process(p: &ttx_api::v1::Process) -> Value {
-    json!({ "pid": p.pid, "ppid": p.ppid, "pgid": p.pgid, "sid": p.sid, "comm": p.comm })
+    json!({
+        "pid": p.pid, "ppid": p.ppid, "pgid": p.pgid, "sid": p.sid, "comm": p.comm,
+        "container": p.container.as_deref().filter(|id| ttx_frame::valid_container(id)),
+    })
 }
 
 #[cfg(test)]

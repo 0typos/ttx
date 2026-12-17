@@ -376,6 +376,7 @@ impl TextLog {
                     stdio: c.stdio.clone(),
                     cid: c.cid,
                     output_bytes: c.output_bytes,
+                    container: c.container.clone(),
                 }))?;
                 self.commands
                     .insert(c.start, (c.clone(), ttx_model::RULE_VERSION));
@@ -552,6 +553,11 @@ fn derived(id: Id) -> Id {
 
 fn command_of(c: &v1::DerivedCommand) -> Option<Command> {
     Some(Command {
+        container: c
+            .container
+            .as_ref()
+            .filter(|s| ttx_frame::valid_container(s))
+            .cloned(),
         output_bytes: c.output_bytes,
         id: derived(id_of(&c.id)?),
         start: coord_of(c.start.as_ref())?,
@@ -608,6 +614,7 @@ mod tests {
     fn command(seg: Id, n: u64, text: &str) -> Command {
         Command {
             output_bytes: None,
+            container: None,
             id: Id::from_parts(0, u128::from(n)),
             start: Coord {
                 segment: seg,
@@ -925,6 +932,23 @@ mod tests {
 
         assert_eq!(log.frozen(&[before, middle]).1, [screen]);
         assert!(log.frozen(&[before, after]).1.is_empty());
+    }
+
+    #[test]
+    fn container_evidence_survives_raw_expiry_and_legacy_records_are_unlabeled() {
+        let dir = tempfile::tempdir().unwrap();
+        let segment = Id::from_u128(123);
+        let mut tagged = command(segment, 1, "make");
+        tagged.container = Some(format!("podman:{}", "e".repeat(64)));
+        let legacy = command(segment, 2, "make");
+        let mut log = TextLog::open(dir.path(), "t").unwrap();
+        log.records(&[], &[tagged.clone(), legacy.clone()]).unwrap();
+        log.sync().unwrap();
+        drop(log);
+        let log = TextLog::open(dir.path(), "t").unwrap();
+        let mut commands = log.frozen(&[segment]).1;
+        commands.sort_by_key(|row| row.start_ns);
+        assert_eq!(commands, [tagged, legacy]);
     }
 
     #[test]

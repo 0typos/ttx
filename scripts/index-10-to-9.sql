@@ -52,6 +52,8 @@ INSERT INTO chunk_refs_v9(rowid, chunk, terminal, kind, first_unix_ns, last_unix
     FROM chunk_refs r JOIN places p ON p.id = r.place ORDER BY r.id;
 DROP VIEW commands;
 DROP TABLE executions;
+-- Schema 9 cannot carry container labels or remove them with their commands.
+DROP TABLE IF EXISTS execution_containers;
 DROP TABLE chunk_refs;
 DROP TABLE command_lines;
 DROP TABLE dirs;

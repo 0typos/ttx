@@ -127,6 +127,11 @@ CREATE TABLE IF NOT EXISTS executions (
     cid INTEGER,
     output_bytes INTEGER
 ) WITHOUT ROWID;
+-- Sparse launch evidence. Version 10 readers can still use their commands view.
+CREATE TABLE IF NOT EXISTS execution_containers (
+    id BLOB PRIMARY KEY,
+    container TEXT NOT NULL
+) WITHOUT ROWID;
 -- A command as one row, as the table of that name held it through version 9.
 CREATE VIEW IF NOT EXISTS commands AS
     SELECT e.id AS id, p.key AS terminal, e.start_segment AS start_segment,
@@ -199,6 +204,10 @@ CREATE INDEX IF NOT EXISTS executions_line ON executions(line, start_ns);
 CREATE TRIGGER IF NOT EXISTS clear_command_bounds_on_delete AFTER DELETE ON executions
 BEGIN
     DELETE FROM command_output_bounds WHERE id = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS clear_execution_container AFTER DELETE ON executions
+BEGIN
+    DELETE FROM execution_containers WHERE id = OLD.id;
 END;
 CREATE TRIGGER IF NOT EXISTS clear_command_bounds_on_insert AFTER INSERT ON executions
 BEGIN
@@ -470,6 +479,8 @@ pub struct CommandRow {
     pub stdio: Option<String>,
     /// A run's command: which it was to the kernel.
     pub cid: Option<u64>,
+    /// The runtime-qualified container ID of the initial launch, when observed.
+    pub container: Option<String>,
     /// Bytes it wrote, where that is known.
     pub output_bytes: Option<u64>,
 }
@@ -789,6 +800,7 @@ impl Index {
                 "DROP TABLE IF EXISTS text_fts; DROP TABLE IF EXISTS chunk_refs;
                  DROP TABLE IF EXISTS text_chunks; DROP TABLE IF EXISTS commands;
                  DROP TABLE IF EXISTS command_output_bounds;
+                 DROP TABLE IF EXISTS execution_containers;
                  DROP TABLE IF EXISTS command_events; DROP TABLE IF EXISTS command_journal;
                  DROP TABLE IF EXISTS command_cursor_key;
                  DROP TABLE IF EXISTS submissions; DROP TABLE IF EXISTS ingested;",
@@ -1003,6 +1015,19 @@ impl Index {
             let mut find_stdio = tx.prepare_cached(FIND_STDIO)?;
             let mut ins_stdio = tx.prepare_cached(INSERT_STDIO)?;
             let mut upsert_cmd = tx.prepare_cached(UPSERT_COMMAND)?;
+            let mut upsert_container = tx.prepare_cached(
+                "INSERT INTO execution_containers(id, container) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET container = excluded.container
+                 WHERE container IS NOT excluded.container",
+            )?;
+
+            // Replacing a live tail already deleted its old executions. For
+            // a full replacement only clear labels the journal actually saw.
+            let clear_containers = prefix.is_none() && tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM temp.previous_commands WHERE container IS NOT NULL)"
+            )?.query_row([], |row| row.get::<_, bool>(0))?;
+            let mut delete_container =
+                tx.prepare_cached("DELETE FROM execution_containers WHERE id = ?1")?;
             let mut delete_bounds =
                 tx.prepare_cached("DELETE FROM command_output_bounds WHERE id = ?1")?;
             let mut upsert_bounds = tx.prepare_cached(UPSERT_BOUNDS)?;
@@ -1076,6 +1101,11 @@ impl Index {
                     c.cid.map(|cid| cid as i64),
                     c.output_bytes.map(sql_u64),
                 ])?;
+                if let Some(container) = &c.container {
+                    upsert_container.execute(params![id_bytes.as_slice(), container])?;
+                } else if clear_containers {
+                    delete_container.execute([id_bytes.as_slice()])?;
+                }
 
                 // The insert trigger clears a new command's bounds; a kept row's are compared here.
                 let Some(bounds) = c.output else {
@@ -1712,6 +1742,17 @@ impl Index {
             "AND :page_ns IS NULL AND :page_id IS NULL"
         };
 
+        // Readers can precede the first writer to add the sparse table.
+        // Check in this snapshot so a later page can see that upgrade.
+        let containers = self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='execution_containers')",
+        )?.query_row([], |row| row.get::<_, bool>(0))?;
+        let container = if containers {
+            "(SELECT container FROM execution_containers WHERE id = cmd.id)"
+        } else {
+            "NULL"
+        };
+
         // A dense page need only touch the executions beside the cursor. The
         // outer query still applies every predicate, including recording scope.
         let read = |from: &str,
@@ -1721,7 +1762,7 @@ impl Index {
          -> Result<Vec<CommandRow>, Error> {
             let sql = format!(
                 "SELECT p.key, cmd.start_ns, cmd.end_ns, cl.text, cmd.exit, cd.path, cmd.method,
-                    cmd.id, cmd.principal, cmd.pid, cmd.ppid, cs.stdio, cmd.cid, cmd.output_bytes
+                    cmd.id, cmd.principal, cmd.pid, cmd.ppid, cs.stdio, cmd.cid, cmd.output_bytes, {container}
              FROM {from} JOIN places p ON p.id = cmd.place
              {COMMAND_PARTS}
              LEFT JOIN stdios cs ON cs.id = cmd.stdio
@@ -1758,6 +1799,7 @@ impl Index {
                     ppid: r.get(10)?,
                     stdio: r.get(11)?,
                     cid: r.get::<_, Option<i64>>(12)?.map(|cid| cid as u64),
+                    container: r.get(14)?,
                     output_bytes: r
                         .get::<_, Option<i64>>(13)?
                         .and_then(|n| u64::try_from(n).ok()),
@@ -3585,6 +3627,7 @@ mod tests {
         )
         .expect("ordered output bounds");
         let cmd = Command {
+            container: None,
             output_bytes: Some(4096),
             id: Id::from_u128(5),
             start: Coord {
@@ -3767,6 +3810,7 @@ mod tests {
         let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
         for (key, time) in [("mine", 1), ("peer", 2)] {
             let row = Command {
+                container: None,
                 output_bytes: None,
                 id: Id::from_u128(u128::from(time)),
                 start: Coord {
@@ -3890,6 +3934,7 @@ mod tests {
             let commands = ids
                 .iter()
                 .map(|id| Command {
+                    container: None,
                     output_bytes: None,
                     id: Id::from_u128(*id),
                     start: Coord {
@@ -4030,6 +4075,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
         let command = |start, exit, cwd: &str, principal: &str, end| Command {
+            container: None,
             output_bytes: None,
             id: Id::from_u128(u128::from(start)),
             start: Coord {
@@ -4140,6 +4186,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
         let invoke = |id, start_ns, text: &str| Command {
+            container: None,
             output_bytes: None,
             id: Id::from_u128(id),
             start: Coord {
@@ -4546,6 +4593,11 @@ mod tests {
         drop(index);
 
         let back = Connection::open(&path).expect("reopen");
+        back.execute(
+            "INSERT INTO execution_containers SELECT id, ?1 FROM executions LIMIT 1",
+            [format!("podman:{}", "a".repeat(64))],
+        )
+        .unwrap();
 
         // The sqlite3 shell's own lines (`.bail on`) are not SQL.
         let script: String = include_str!("../../../scripts/index-10-to-9.sql")
@@ -4554,6 +4606,7 @@ mod tests {
             .map(|line| format!("{line}\n"))
             .collect();
         back.execute_batch(&script).expect("back to version 9");
+        assert!(!back.table_exists(None, "execution_containers").unwrap());
         assert_eq!(
             v9_rows(&back),
             before,
@@ -4747,6 +4800,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
         let row = |n: u128, text: Option<&str>| Command {
+            container: None,
             output_bytes: None,
             id: Id::from_u128(n),
             start: Coord {
@@ -4819,6 +4873,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
         let full = Command {
+            container: None,
             output_bytes: None,
             id: Id::from_u128(1),
             start: Coord {

@@ -1481,6 +1481,46 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20))
 }
 
+/// Keep the container on the process that supplied it. A foreground command
+/// may enter a container without moving the shell that started it.
+fn terminal_containers(t: &Terminal) -> String {
+    if t.untracked || t.id.is_empty() {
+        return String::new();
+    }
+    let session = t
+        .session_leader
+        .as_ref()
+        .and_then(|p| p.container.as_deref());
+    let front = foreground(t).and_then(|p| p.container.as_deref());
+    let mut note = String::new();
+    if let Some(label) = session.and_then(ttx_frame::container_label) {
+        note.push_str(&format!("  session [{label}]"));
+    }
+    if front != session
+        && let Some(label) = front.and_then(ttx_frame::container_label)
+    {
+        note.push_str(&format!("  fg [{label}]"));
+    }
+    note
+}
+
+/// Summarize containers among visible commands without labeling the launcher.
+fn run_containers(r: &Run) -> String {
+    let mut ids = r
+        .commands
+        .iter()
+        .filter_map(|p| p.container.as_deref())
+        .filter(|id| ttx_frame::valid_container(id));
+    let Some(first) = ids.next() else {
+        return String::new();
+    };
+    if ids.any(|id| id != first) {
+        return "  commands [multiple containers]".into();
+    }
+    ttx_frame::container_label(first)
+        .map_or_else(String::new, |label| format!("  commands [{label}]"))
+}
+
 pub fn list() -> anyhow::Result<()> {
     let (terminals, runs) = fetch_live()?;
     let out = std::io::stdout();
@@ -1507,7 +1547,7 @@ pub fn list() -> anyhow::Result<()> {
         };
         writeln!(
             out,
-            "pts{:<3} {:<22} {:<8} {:<10} {:<8} {:<5} {}",
+            "pts{:<3} {:<22} {:<8} {:<10} {:<8} {:<5} {}{}",
             t.index,
             session,
             fg,
@@ -1515,7 +1555,8 @@ pub fn list() -> anyhow::Result<()> {
             relay,
             t.processes.len(),
             t.owner_uid
-                .map_or_else(|| "?".into(), |uid| format!("uid{uid}"))
+                .map_or_else(|| "?".into(), |uid| format!("uid{uid}")),
+            terminal_containers(t)
         )?;
     }
     if runs.is_empty() {
@@ -1536,13 +1577,14 @@ pub fn list() -> anyhow::Result<()> {
     for r in &runs {
         writeln!(
             out,
-            "{:<width$} {:<22} {:<5} {:<7} {:<10} uid{}",
+            "{:<width$} {:<22} {:<5} {:<7} {:<10} uid{}{}",
             r.recording,
             launcher(r),
             procs(r),
             writing(r, now).len(),
             ago(r.last_output_unix_ns),
-            r.uid
+            r.uid,
+            run_containers(r)
         )?;
     }
     Ok(())
@@ -1742,9 +1784,14 @@ fn print_tree(
 ) -> anyhow::Result<()> {
     let tag = mark(p);
     let leader = if p.pid == p.sid { " (session)" } else { "" };
+    let container = p
+        .container
+        .as_deref()
+        .and_then(ttx_frame::container_label)
+        .map_or_else(String::new, |label| format!("  [{label}]"));
     writeln!(
         out,
-        "{}{}[{}]{leader}{tag}",
+        "{}{}[{}]{leader}{tag}{container}",
         "  ".repeat(depth),
         clean(&p.comm),
         p.pid
@@ -1907,6 +1954,7 @@ mod tests {
             pgid: pid,
             sid: ppid,
             comm: comm.into(),
+            container: None,
         };
         let now = 1_000_000_000_123_456_789;
         let terminal = Terminal {
@@ -2069,6 +2117,33 @@ mod tests {
             assert_eq!(json::kind(&error), "usage", "{words:?}");
         }
     }
+    #[test]
+    fn a_run_can_have_commands_in_multiple_containers_and_an_unattributed_launcher() {
+        let command = |pid, runtime: &str| Process {
+            pid,
+            container: Some(format!("{runtime}:{}", "a".repeat(64))),
+            ..Default::default()
+        };
+        let mut run = Run {
+            launcher: Some(Process {
+                pid: 1,
+                ..Default::default()
+            }),
+            commands: vec![command(2, "podman")],
+            ..Default::default()
+        };
+        assert_eq!(run_containers(&run), "  commands [podman · aaaaaaaaaaaa]");
+        run.commands.push(command(3, "docker"));
+        assert!(run_containers(&run).contains("multiple containers"));
+        let list = list_value(&[], &[run], 0);
+        let json = &list["runs"][0];
+        assert!(json["launcher"]["container"].is_null());
+        assert_eq!(
+            json["commands"][1]["container"],
+            format!("docker:{}", "a".repeat(64))
+        );
+    }
+
     #[test]
     fn a_run_tree_shows_only_writers_and_their_parents() {
         let p = |pid, ppid, comm: &str| Process {

@@ -28,6 +28,47 @@ function page(names, overrides = {}) {
 
 const item = { recording: "session", id: "018c256f-0000-7567-8201-410123458920", started_ns: "9000000000" };
 
+test("a paused or unresolved live session never inherits a recorded container", () => {
+  const p = page("sessionContainer");
+  const listed = { container: "docker:" + "a".repeat(64), container_label: "docker · aaaaaaaaaaaa" };
+  const leader = { ...listed, role: "session" };
+  const front = { role: "foreground", container: "containerd:" + "b".repeat(64), container_label: "containerd · bbbbbbbbbbbb" };
+  assert.equal(p.sessionContainer(null, listed), listed);
+  assert.equal(p.sessionContainer({ procs: [front, leader] }, listed), leader);
+  assert.equal(p.sessionContainer({ procs: [front] }, listed), null);
+  assert.equal(p.sessionContainer({ paused: true, procs: [leader] }, listed), null);
+  assert.equal(p.sessionContainer(null, {}), null);
+});
+
+test("live rows distinguish a container foreground command from its host shell", () => {
+  const p = page("liveRow sessionContainer", {
+    labelOf: () => null, liveFacts: () => null, sessionRow: (_id, _title, meta) => meta,
+  });
+  const front = { role: "foreground", container: "podman:" + "b".repeat(64), container_label: "podman · bbbbbbbbbbbb" };
+  const live = { recording: "id", tty: 2, session: "bash", foreground: "make", procs: [front] };
+  assert.match(p.liveRow(live), /foreground podman · bbbbbbbbbbbb/);
+  assert.doesNotMatch(p.liveRow({ ...live, paused: true }), /podman/);
+  const same = p.liveRow({ ...live, procs: [{ ...front, role: "session" }, front] });
+  assert.equal(same.split("podman").length, 2, "show the same container only once");
+});
+
+test("both short and expanded container labels copy the full runtime-ready ID", () => {
+  let copied;
+  const p = page("containerButton", {
+    button: (textContent, onclick) => ({ textContent, onclick }),
+    copy: (_element, id) => { copied = id; },
+  });
+  const id = "cafe".repeat(16);
+  const proc = { container: `docker:${id}`, container_label: "docker · cafecafecafe" };
+  for (const full of [true, false]) {
+    copied = null;
+    const button = p.containerButton(proc, full);
+    assert.equal(button.textContent, full ? proc.container : proc.container_label);
+    button.onclick();
+    assert.equal(copied, id);
+  }
+});
+
 test("the recovery report preserves a crash bound and the journal covers the whole interval", () => {
   const p = page("recoveryTimes investigate");
   const crash = {

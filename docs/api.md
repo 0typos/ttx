@@ -214,6 +214,10 @@ the keys of its example.
 have no terminal (`runs`). The `processes` array includes visible processes
 and is empty while untracked. `--tree` changes only the text output.
 `writing` lists the pids that wrote output in the last 10 s.
+For a visible process, `container` is the detected runtime and full ID,
+for example `podman:` followed by 64 lowercase hexadecimal digits. A null or
+absent value means no reliable association. A single run can include several
+containers. The label gives no additional access to the process or recording.
 
 ```json
 {
@@ -229,13 +233,13 @@ and is empty while untracked. `--tree` changes only the text output.
       "owner_uid": 1000,
       "untracked": false,
       "last_output": "2026-11-25T22:33:11.123456789Z",
-      "session_leader": { "pid": 4100, "ppid": 4090, "pgid": 4100, "sid": 4100, "comm": "fish" },
-      "foreground": { "pid": 4200, "ppid": 4100, "pgid": 4200, "sid": 4100, "comm": "make" },
+      "session_leader": { "pid": 4100, "ppid": 4090, "pgid": 4100, "sid": 4100, "comm": "fish", "container": null },
+      "foreground": { "pid": 4200, "ppid": 4100, "pgid": 4200, "sid": 4100, "comm": "make", "container": null },
       "relayed_by": null,
       "relay_rule": null,
       "relay_foreground": null,
       "processes": [
-        { "pid": 4100, "ppid": 4090, "pgid": 4100, "sid": 4100, "comm": "fish" }
+        { "pid": 4100, "ppid": 4090, "pgid": 4100, "sid": 4100, "comm": "fish", "container": null }
       ]
     }
   ],
@@ -248,7 +252,7 @@ and is empty while untracked. `--tree` changes only the text output.
       "last_output": "2026-11-25T22:33:10.000000000Z",
       "writing": [4300],
       "commands": [
-        { "pid": 4300, "ppid": 4242, "pgid": 4300, "sid": 4300, "comm": "cargo" }
+        { "pid": 4300, "ppid": 4242, "pgid": 4300, "sid": 4300, "comm": "cargo", "container": null }
       ]
     }
   ]

@@ -708,7 +708,11 @@ impl Session {
                     (a.tgid, a.ppid),
                     &a.argv,
                     &a.cwd,
-                    (stdio_words(&a.stdio), a.cid),
+                    (
+                        stdio_words(&a.stdio),
+                        a.cid,
+                        a.container.filter(|id| ttx_frame::valid_container(id)),
+                    ),
                 );
             }
             Some(Body::Input(i)) => {
@@ -1221,6 +1225,39 @@ mod tests {
                 .map(|(_, text)| text.matches(word).count())
                 .sum();
             assert_eq!(count, 1, "{word}");
+        }
+    }
+
+    #[test]
+    fn only_verified_run_launches_supply_container_evidence() {
+        let id = Id::from_u128(1).to_string();
+        let label = format!("docker:{}", "b".repeat(64));
+        for (key, value, expected) in [
+            (
+                format!("runs/1000/{id}"),
+                label.as_str(),
+                Some(label.as_str()),
+            ),
+            (format!("runs/1000/{id}"), "docker:short", None),
+            (format!("owned/1000/{id}"), label.as_str(), None),
+        ] {
+            let mut session = Session::keyed(&key, &id).unwrap();
+            let args = v1::Frame {
+                time: None,
+                body: Some(Body::Args(v1::Args {
+                    argv: vec!["ls".into()],
+                    container: Some(value.to_owned()),
+                    ..v1::Args::default()
+                })),
+            };
+            session.frame(Id::from_u128(2), 48, args, &[]).unwrap();
+            let commands = session.finish(&[]).unwrap().commands;
+            assert_eq!(commands.len(), usize::from(key.starts_with("runs/")));
+            assert_eq!(
+                commands.first().and_then(|c| c.container.as_deref()),
+                expected,
+                "{key} {value}"
+            );
         }
     }
 

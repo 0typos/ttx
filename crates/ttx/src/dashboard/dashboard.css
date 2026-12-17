@@ -157,6 +157,7 @@ details.origin > summary .meta, details.day > summary .meta { font-weight: 400; 
 .session-cols { margin-inline-end: 4.2rem; padding: .15rem .5rem .15rem calc(.5rem + 2px); font: 700 .66rem var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
 .session-cells .session-row-title { max-inline-size: none; }
 .session-row.session-cells > .meta { flex: none; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; font-size: .74rem; }
+.session-row.session-cells > .session-container { grid-column: 1 / -1; color: var(--cyan); }
 /* A heading orders the table by its column; the one in use shows which way. */
 .session-cols button { min-height: 0; padding: 0; overflow: hidden; white-space: nowrap; text-align: start; font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; background: none; border: 0; border-radius: 0; cursor: pointer; }
 .session-cols button:hover, .session-cols button[aria-sort] { color: var(--ink); }
@@ -288,6 +289,7 @@ summary.command-head:hover, .command-fold[open] > .command-head { background: va
 #terminal-commands:not(:has(.command-head:focus)) > .command-entry:first-child .command-head .command-name { white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; }
 [data-state=fail] .command-name { color: var(--magenta); }
 .command-when { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: end; }
+.command-container { display: block; color: var(--cyan); }
 .command-meta { min-inline-size: 5.5em; font-family: var(--mono); white-space: nowrap; text-align: end; color: var(--state); }
 .command-body { margin: 0 0 .5rem 1.8rem; padding: .3rem 0 .1rem .9rem; border-inline-start: 2px solid var(--state); }
 .confirm, .over-target { color: var(--yellow); }
@@ -621,8 +623,8 @@ details.config-list { margin: 0; padding: 0; border: 0; }
 #about-tree { margin: .3rem 0 0; padding: .5rem .7rem; background: var(--surface); border: 1px solid var(--stroke); border-radius: .3rem; font: .78rem/1.7 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .session-marks { display: inline-flex; gap: .25rem; padding-inline-end: .6rem; margin-inline-end: .1rem; border-inline-end: 1px solid var(--stroke); }
 /* A value that is copied by a click on it: it reads as the text it is until pointed at. */
-#about button.copy-value { min-height: 0; padding: 0; font: inherit; font-weight: 400; color: var(--ink); background: none; border: 0; border-radius: 0; text-align: start; overflow-wrap: anywhere; cursor: copy; }
-#about button.copy-value:is(:hover, :focus-visible) { text-decoration: underline; color: var(--cyan); filter: none; }
+:is(#about, .command-facts) button.copy-value { min-height: 0; padding: 0; font: inherit; font-weight: 400; color: var(--ink); background: none; border: 0; border-radius: 0; text-align: start; overflow-wrap: anywhere; cursor: copy; }
+:is(#about, .command-facts) button.copy-value:is(:hover, :focus-visible) { text-decoration: underline; color: var(--cyan); filter: none; }
 .session-marks button[aria-pressed=true] { color: var(--yellow); border-color: var(--yellow); }
 #environment-list dt { color: var(--cyan); }
 

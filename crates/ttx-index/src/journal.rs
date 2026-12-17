@@ -20,8 +20,9 @@ macro_rules! state_sql {
            c.start_ns, c.end_ns, c.text, c.exit, c.cwd, c.method, c.submission, c.principal,
            c.pid, c.ppid, c.stdio, c.cid, c.output_bytes,
            b.from_segment, b.from_offset, b.from_byte, b.to_segment, b.to_offset, b.to_byte,
-           b.first_witness, b.last_witness
-    FROM commands c LEFT JOIN command_output_bounds b ON c.id = b.id"
+           b.first_witness, b.last_witness, x.container
+    FROM commands c LEFT JOIN command_output_bounds b ON c.id = b.id
+    LEFT JOIN execution_containers x ON c.id = x.id"
     };
 }
 const STATE: &str = state_sql!();
@@ -514,6 +515,7 @@ mod tests {
 
     fn command(id: u64, start_ns: u64, text: &str) -> Command {
         Command {
+            container: None,
             output_bytes: None,
             id: Id::from_u128(id.into()),
             start: Coord {
@@ -648,6 +650,74 @@ mod tests {
             more.iter()
                 .all(|r| (r.start_ns, r.id) > (last.start_ns, last.id))
         );
+    }
+
+    #[test]
+    fn container_changes_follow_the_command_across_live_and_full_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let mut index = Index::open(&path).unwrap();
+        let first = format!("docker:{}", "a".repeat(64));
+        let second = format!("podman:{}", "b".repeat(64));
+        let mut d = Derived {
+            commands: vec![command(1, 10, "ls"), command(2, 20, "ls")],
+            ..Default::default()
+        };
+        let prefix = index.replace_live("a", "live", &d, None, 0).unwrap();
+        let cursor = index.command_changes(None, None, 1).unwrap().cursor;
+        d.commands[1].container = Some(first.clone());
+        index
+            .replace_live("a", "live", &d, Some(&prefix), 0)
+            .unwrap();
+        let changes = index.command_changes(Some(cursor), None, 2).unwrap();
+        assert_eq!(changes.changes.len(), 1);
+        assert_eq!(changes.changes[0].command, d.commands[1].id);
+        let reader = Index::open_read(&path).unwrap();
+        let rows = reader.commands_in(&["a".into()], 2).unwrap();
+        assert_eq!(rows[0].container, Some(first));
+        assert_eq!(rows[1].container, None);
+        let mut cursor = changes.cursor;
+        for label in [Some(second.clone()), None, Some(second)] {
+            d.commands[1].container.clone_from(&label);
+            index.replace("a", "sealed", &d).unwrap();
+            let changes = index.command_changes(Some(cursor), None, 2).unwrap();
+            assert_eq!(changes.changes.len(), 1);
+            assert_eq!(reader.commands(1).unwrap()[0].container, label);
+            cursor = changes.cursor;
+        }
+        index.forget("a").unwrap();
+        let left: i64 = reader
+            .conn
+            .query_row("SELECT count(*) FROM execution_containers", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(left, 0, "forgetting a recording must erase container facts");
+    }
+
+    #[test]
+    fn container_table_is_optional_on_older_schema_ten_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let mut index = Index::open(&path).unwrap();
+        replace(&mut index, "a", vec![command(1, 50, "old")]);
+        index
+            .conn
+            .execute_batch(
+                "DROP TRIGGER clear_execution_container;
+             DROP TABLE execution_containers;",
+            )
+            .unwrap();
+        drop(index);
+        let old = Index::open_read(&path).unwrap();
+        let before = old.commands(1).unwrap();
+        assert_eq!(before[0].container, None);
+        let mut index = Index::open(&path).unwrap();
+        assert_eq!(index.commands(1).unwrap(), before);
+        let mut new = command(2, 60, "new");
+        new.container = Some(format!("docker:{}", "f".repeat(64)));
+        replace(&mut index, "b", vec![new.clone()]);
+        assert_eq!(old.commands(1).unwrap()[0].container, new.container);
     }
 
     #[test]
@@ -926,6 +996,7 @@ mod tests {
             ppid: Some(1),
             stdio: Some("pipe".into()),
             cid: Some(77),
+            container: Some(format!("docker:{}", "a".repeat(64))),
             output_bytes: Some(12),
             ..command(1, 10, "first")
         };

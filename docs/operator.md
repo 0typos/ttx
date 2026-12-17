@@ -1781,6 +1781,34 @@ output where a command-screen snapshot was attributed to that invocation.
 Use the replay instructions to inspect the retained terminal output.
 Rebuild `ttx` and `ttxd` together for the browser.
 
+### Identify a container
+
+Look for a label such as `podman · 42ab…` beside a live process or a
+recorded command. In the dashboard, open **About** for the terminal or
+the command details for a launch. Select the full ID to copy the 64 hex
+digits for use with the runtime. A terminal label describes its session
+leader. Check each process when a host shell enters a container or one
+launcher starts commands in several containers.
+
+`ttx list --json` reports current membership in each visible process's
+`container` field. `ttx index commands --store --json` reports the recorded
+launch in `metadata.container`. The first launch supplies the historical
+label even if a wrapper later replaces itself. A recovered live run
+can have a recorded label and no current one.
+
+The recorder recognizes Podman, Docker, containerd and CRI-O cgroup v2
+names with a full ID. It reads process membership locally, without
+contacting a runtime socket. The names are hints and grant no access.
+Existing capture levels, privacy controls and the user slice still apply.
+For example, a service outside the eligible slice can have an observed
+PTY without its non-terminal commands being recorded.
+
+Older recordings have no backfilled ID. A blank label can also mean
+the task exited too quickly, the identity could not be verified, or the
+runtime used an unfamiliar cgroup name. Terminal history depends on
+retained early recording metadata. A downgrade to index schema 9 drops
+the optional command labels from the index.
+
 ### Inspect a recording from the CLI
 
 Use the recording key from search metadata or from the session view.

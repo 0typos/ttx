@@ -1610,6 +1610,25 @@ let processView = "table";
 try { processView = localStorage.getItem("ttx-process-view") === "tree" ? "tree" : "table"; } catch {}
 // A running `ttx shell` is listed, once it ends, under its own key, not the daemon's copy of it.
 const keyOf = recording => activeRecording(recording)?.managed ?? recording;
+
+// A terminal may host commands from several containers. Its own attribution
+// belongs to the session leader, and a paused live row must stay masked.
+function sessionContainer(live, listed) {
+  if (live?.paused) return null;
+  const leader = live ? live.procs?.find(p => p.role === "session") : listed;
+  return leader?.container ? leader : null;
+}
+
+// Display the runtime alongside the ID. Copy the exact ID for use with the runtime CLI.
+function containerButton(item, full = false) {
+  if (!item.container) return "—";
+  const [runtime, id] = item.container.split(":");
+  const value = button(full ? item.container : item.container_label, () => copy(value, id));
+  value.className = "copy-value";
+  value.title = `Copy ${runtime} container ID ${id}`;
+  return value;
+}
+
 function renderMeta() {
   const one = watched.length === 1 ? watched[0].recording : null;
   for (const id of ["session-meta", "about", "session-kind", "session-state", "session-facts"]) byId(id).hidden = !one;
@@ -1621,6 +1640,7 @@ function renderMeta() {
   }
   const listed = recordingByKey.get(metaId) ?? { recording: metaId };
   const live = activeRecording(one);
+  const container = sessionContainer(live, listed);
   const run = openRuns.get(metaId);
   const going = Boolean(live || run);
   const kind = metaId.startsWith("owned/") ? "shells" : isRun(listed) ? "pipes" : "ptys";
@@ -1640,6 +1660,7 @@ function renderMeta() {
   const due = latest && maxAge !== "0" && listed.ended_ms && !going ? dayOf(listed.ended_ms + Number(maxAge) * 1000) : null;
   label("session-facts", [
     live?.paused ? null : isRun(listed) ? launcher && `started by ${launcher}` : live?.session ?? listed.shell,
+    container?.container_label,
     !live?.paused && live?.foreground && live.foreground !== live.session ? `${live.foreground} in front` : null,
     listed.created_ms == null ? null : going ? `since ${ran(listed.created_ms)}` : listed.ended_ms > listed.created_ms ? `ran ${span(listed.ended_ms - listed.created_ms)}` : null,
     listed.commands == null ? null : count(listed.commands, "command"),
@@ -1683,6 +1704,8 @@ function renderMeta() {
     label(id, value);
   }
   label("about-owner", listed.by ?? (live?.owner == null ? "Not listed." : `UID ${live.owner}`));
+  byId("about-container-name").hidden = byId("about-container").hidden = !container;
+  byId("about-container").replaceChildren(...(container ? [containerButton(container, true)] : []));
   label("about-where-name", isRun(listed) ? "Launched from" : "Terminal");
   label("about-where", isRun(listed)
     ? (listed.terminal ? `${labelOf(listed.terminal) ?? `…${listed.terminal.split("/").at(-1).slice(-12)}`}, the terminal session its launcher was in` : "No terminal.")
@@ -1719,12 +1742,14 @@ function renderMeta() {
     : isRun(listed) ? (launcher ? [{ role: "launcher", name: launcher, pid: Number(listed.launcher?.split(" ").find(word => /^\d+$/.test(word))) || null }] : [])
     : listed.shell ? [{ role: "session", name: listed.shell }] : [];
   const none = live?.paused ? "Process details are hidden while capture is paused." : "No process is on record for this session.";
-  rowTable(byId("about-process"), "5.5rem 5rem 7rem minmax(0, 1fr)", ["Role", "Pid", "Name", "Command line"],
-    procs.map(item => ({ cells: [item.role, item.pid ?? "—", item.name ?? "—", item.command ?? "—"] })), none);
+  const containers = procs.some(item => item.container);
+  rowTable(byId("about-process"), "5.5rem 5rem 7rem minmax(0, 1fr)" + (containers ? " minmax(8rem, 14rem)" : ""),
+    ["Role", "Pid", "Name", "Command line", ...(containers ? ["Container"] : [])],
+    procs.map(item => ({ cells: [item.role, item.pid ?? "—", item.name ?? "—", item.command ?? "—", ...(containers ? [containerButton(item)] : [])] })), none);
   // Each under the one that started it; what is in front or still going, started further down, under the first.
   const above = item => procs.find(other => other !== item && other.pid === item.ppid) ?? (["foreground", "command"].includes(item.role) ? procs.find(other => ["session", "launcher"].includes(other.role)) : undefined);
   const depth = (item, seen = 0) => above(item) && seen < 8 ? depth(above(item), seen + 1) + 1 : 0;
-  byId("about-tree").textContent = procs.map(item => `${depth(item) ? `${"   ".repeat(depth(item) - 1)}└─ ` : ""}${item.name ?? "?"} ${item.pid ?? ""}${item.command ? `  ${item.command}` : ""}`).join("\n") || none;
+  byId("about-tree").textContent = procs.map(item => `${depth(item) ? `${"   ".repeat(depth(item) - 1)}└─ ` : ""}${item.name ?? "?"} ${item.pid ?? ""}${item.container_label ? `  [${item.container_label}]` : ""}${item.command ? `  ${item.command}` : ""}`).join("\n") || none;
   byId("about-process").hidden = processView !== "table";
   byId("about-tree").hidden = processView !== "tree";
   for (const choice of byId("process-view").children) choice.setAttribute("aria-pressed", String(choice.dataset.process === processView));
@@ -2093,7 +2118,10 @@ function liveRow(item) {
   const title = `pts${item.tty}`;
   const named = labelOf(item.recording);
   const listed = liveFacts(item);
-  const meta = [named ? title : null, item.session, item.foreground && item.foreground !== item.session ? item.foreground : null,
+  const session = sessionContainer(item);
+  const front = !item.paused && item.procs?.find(p => p.role === "foreground" && p.container && p.container !== session?.container);
+  const meta = [named ? title : null, session?.container_label, front && `foreground ${front.container_label}`,
+    item.session, item.foreground && item.foreground !== item.session ? item.foreground : null,
     listed?.commands == null ? null : count(listed.commands, "command"), listed?.bytes ? `${size(listed.bytes)} log` : null,
     listed?.created_ms ? `since ${ran(listed.created_ms)}` : null,
     listed?.by ?? (item.owner == null ? null : `UID ${item.owner}`)].filter(Boolean).join(" · ");
@@ -2181,6 +2209,10 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
       if (hint) cell.setAttribute("aria-label", `${text} ${hint}`);
       return cell;
     }));
+    if (meta) {
+      details.classList.add("session-container");
+      button.append(details);
+    }
   }
   // Follow it with +, stop with −: markRows keeps the sign and its name in step with what is followed.
   const add = document.createElement("button");
@@ -2476,7 +2508,7 @@ function renderRecordings() {
     ? sessionRow(item.recording, labelOf(item.recording) ?? "",
       [count(item.commands, "matching command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
       stateOf(item), false, false, undefined, ran(item.last_ms))
-    : sessionRow(item.recording, labelOf(item.recording) ?? item.launcher ?? "", "", stateOf(item), false, false, undefined, null, [
+    : sessionRow(item.recording, labelOf(item.recording) ?? item.launcher ?? "", item.container_label, stateOf(item), false, false, undefined, null, [
       [sessionKind(item)], [dated ? hour(item.created_ms) : ran(item.created_ms)],
       [item.ended_ms > item.created_ms ? span(item.ended_ms - item.created_ms) : "—", true],
       [item.commands == null ? "—" : String(item.commands), true],
@@ -2752,6 +2784,8 @@ function commandEntries(id, commands, keepExpanded = false) {
     const output = item.output_bytes > 0 ? `${size(item.output_bytes)} written` : null;
     row.toggleAttribute("data-output", Boolean(output));
     when.textContent = [output, item.ended_ms == null ? null : span(item.ended_ms - item.started_ms), clock(item.started_ms) + fraction].filter(Boolean).join(" · ");
+    if (item.container_label) when.append(Object.assign(document.createElement("span"),
+      { className: "command-container", textContent: item.container_label, title: item.container }));
     const moment = neighbours.some(other => within(item, other, 1000000n));
     when.title = commandTime(item) + (moment ? " · started within a millisecond of its neighbour: their order is not certain" : "");
     if (moment) row.dataset.moment = ""; else delete row.dataset.moment;
@@ -3955,6 +3989,7 @@ function showFacts(panel) {
     ["Output count", [bytes, countSource[item.output_count_source]].filter(Boolean).join(" · ")],
     ["Index", { "indexed-preview": "Text preview available", empty: "No bytes counted", open: "Command still open", unknown: "No indexed preview" }[item.availability]],
     ["Directory", item.directory],
+    ["Container", item.container ? containerButton(item, true) : null],
     ["Session", item.recording],
     ["Command id", item.id],
     ["Found by", item.method],

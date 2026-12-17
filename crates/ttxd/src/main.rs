@@ -13,6 +13,7 @@
 mod addr_map;
 mod bell;
 mod config;
+mod container;
 mod delete;
 mod deploy;
 mod grants;
@@ -61,7 +62,7 @@ use ttx_bpf_event::{
 };
 
 use bell::Rung;
-use live::Live;
+use live::{Live, clock_ns};
 use pauses::{HoldStep, Pauses, TimedPause};
 use server::{BUSY, SharedLive};
 use store::{Clock, Store, Written};
@@ -2497,24 +2498,40 @@ fn write_byte(
     if already_in_outage && output {
         store.lost_output(data.len());
     }
-    // A recording about to begin opens with the environment its shell started in.
-    let environment = (store.opens(h.tty_ptr) && !already_in_outage)
-        .then(|| live.shell_directory(h.tty_ptr).and_then(environment_of))
-        .flatten();
+
+    // Only a confirmed leader on this exact terminal can supply context.
+    // Share its pinned proc directory, including for programs without a shell.
+    let leader = || {
+        let Some((dir, container)) = live.leader_context(h.tty_ptr, h.tty_index) else {
+            return (None, None);
+        };
+        (environment_of(dir), container)
+    };
+    let opening = !already_in_outage && store.opens(h.tty_ptr);
+    let (environment, container) = opening.then(leader).unwrap_or_default();
     stored(store, |s| {
-        s.bytes_from(h, data, environment.as_deref(), totals)
-            .map(|i| id = i)
+        s.bytes_from(
+            h,
+            data,
+            environment.as_deref(),
+            container.as_deref(),
+            totals,
+        )
+        .map(|i| id = i)
     })
     .context("write byte frame")?;
     if !already_in_outage && store.in_outage() && output && !store.output_has_receipt() {
         store.lost_output(data.len());
     }
-    // Begun before its shell was there to ask (a login's banner, a daemon that had only just
-    // started): look again as the terminal speaks.
+
+    // A login banner may precede the session leader. Schedule a retry
+    // on the opening write without reading the same directory twice.
     if !store.in_outage() && store.wants_environment(h.tty_ptr) {
-        let found = live.shell_directory(h.tty_ptr).and_then(environment_of);
-        stored(store, |s| s.environment(h, found.as_deref(), totals))
-            .context("write environment frame")?;
+        let (environment, container) = (!opening).then(leader).unwrap_or_default();
+        stored(store, |s| {
+            s.leader_context(h, environment.as_deref(), container.as_deref(), totals)
+        })
+        .context("write terminal context")?;
     }
     // The live model follows even when storage fails: relays and owners
     // are found from it.
@@ -2566,17 +2583,6 @@ fn write_byte(
 /// `CLOCK_MONOTONIC` now, as `bpf_ktime_get_ns` stamps events.
 fn monotonic_ns() -> u64 {
     clock_ns(libc::CLOCK_MONOTONIC)
-}
-
-/// Kernel time in nanoseconds. Only the boot clock includes suspended time.
-fn clock_ns(clock: libc::clockid_t) -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: clock_gettime writes the timespec it is given.
-    unsafe { libc::clock_gettime(clock, &mut ts) };
-    u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
 }
 
 fn apply_meta(

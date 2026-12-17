@@ -1661,6 +1661,17 @@ fn parse_id(id: &str) -> Result<Vec<u8>, (StatusCode, String)> {
         })
 }
 
+/// Only send a validated runtime and ID. Keep rows without evidence unchanged.
+fn with_container(mut row: Value, container: Option<&str>) -> Value {
+    if let Some(id) = container
+        && let Some(label) = ttx_frame::container_label(id)
+    {
+        row["container"] = id.into();
+        row["container_label"] = label.into();
+    }
+    row
+}
+
 fn command_json(command: &StoreCommand) -> Value {
     let piped = command.method == "kernel-argv";
     // A closure timestamp alone says nothing about the process exit.
@@ -1680,7 +1691,7 @@ fn command_json(command: &StoreCommand) -> Value {
     } else {
         "unknown"
     };
-    json!({
+    let row = json!({
         "id": id_string(&command.id), "recording": command.recording,
         "command": command.text, "directory": command.cwd, "exit": command.exit,
         "started_ms": command.start_ns / 1_000_000,
@@ -1691,7 +1702,8 @@ fn command_json(command: &StoreCommand) -> Value {
         "output_bytes": command.output_bytes,
         "end_reason": end_reason, "availability": availability,
         "output_count_source": command.output_bytes.map(|_| if piped { "destination-ends" } else { "terminal-bounds" }),
-    })
+    });
+    with_container(row, command.container.as_deref())
 }
 
 /// Inspect an exact live generation and return its canonical recording.
@@ -1723,11 +1735,12 @@ async fn terminal(Path(id): Path<String>) -> Reply {
 // Process IDs can be reused or exec into a private program between the
 // daemon snapshot and the page refresh. Use only the snapshot's evidence.
 fn process_json(role: &str, p: &ttx_api::v1::Process, preview: Option<&String>) -> Value {
-    json!({
+    let row = json!({
         "role": role, "pid": p.pid, "ppid": (p.ppid != 0).then_some(p.ppid),
         "name": (!p.comm.is_empty()).then_some(&p.comm),
         "command": preview.map(|line| crate::client::clean(line))
-    })
+    });
+    with_container(row, p.container.as_deref())
 }
 
 fn run_json(run: &ttx_api::v1::Run) -> Value {
@@ -1772,23 +1785,24 @@ fn terminal_json(t: &ttx_api::v1::Terminal) -> Value {
 /// Only the daemon can connect a live process to this terminal. A parent
 /// outside the listing is known by the leader's recorded parent PID alone.
 fn terminal_processes(t: &ttx_api::v1::Terminal) -> Vec<Value> {
-    let Some(leader) = t
-        .session_leader
-        .as_ref()
-        .filter(|_| !t.untracked && !t.id.is_empty())
-    else {
+    if t.untracked || t.id.is_empty() {
         return Vec::new();
-    };
-    let mut rows = Vec::with_capacity(3);
-    if leader.ppid != 0 && leader.ppid != leader.pid {
-        let parent = ttx_api::v1::Process {
-            pid: leader.ppid,
-            ..Default::default()
-        };
-        rows.push(process_json("parent", &parent, None));
     }
-    rows.push(process_json("session", leader, None));
-    if let Some(front) = crate::client::foreground(t).filter(|p| p.pid != leader.pid) {
+    let leader = t.session_leader.as_ref();
+    let mut rows = Vec::with_capacity(3);
+    if let Some(leader) = leader {
+        if leader.ppid != 0 && leader.ppid != leader.pid {
+            let parent = ttx_api::v1::Process {
+                pid: leader.ppid,
+                ..Default::default()
+            };
+            rows.push(process_json("parent", &parent, None));
+        }
+        rows.push(process_json("session", leader, None));
+    }
+    if let Some(front) = crate::client::foreground(t)
+        && leader.is_none_or(|p| p.pid != front.pid)
+    {
         rows.push(process_json("foreground", front, None));
     }
     rows
@@ -2612,6 +2626,22 @@ mod tests {
     }
 
     #[test]
+    fn command_container_is_distinct_from_the_output_key() {
+        let id = format!("podman:{}", "abcd".repeat(16));
+        let mut command = StoreCommand {
+            cid: Some(7),
+            container: Some(id.clone()),
+            ..Default::default()
+        };
+        let row = command_json(&command);
+        assert_eq!(row["cid"], "7");
+        assert_eq!(row["container"], id);
+        assert_eq!(row["container_label"], "podman · abcdabcdabcd");
+        command.container = Some("/private/cgroup/path".into());
+        assert!(command_json(&command)["container"].is_null());
+    }
+
+    #[test]
     fn live_process_details_use_only_filtered_evidence_from_the_daemon() {
         let pid = std::process::id();
         let mut run = ttx_api::v1::Run {
@@ -2623,6 +2653,7 @@ mod tests {
             commands: vec![ttx_api::v1::Process {
                 pid,
                 comm: "cmd".into(),
+                container: Some(format!("docker:{}", "f".repeat(64))),
                 ..Default::default()
             }],
             ..Default::default()
@@ -2636,6 +2667,8 @@ mod tests {
             .insert(pid, "tool --key (hidden)\nx".into());
         let json = run_json(&run);
         assert!(json["procs"][0]["command"].is_null());
+        assert!(json["procs"][0]["container"].is_null());
+        assert_eq!(json["procs"][1]["container_label"], "docker · ffffffffffff");
         assert_eq!(json["procs"][1]["command"], "tool --key (hidden)?x");
         assert_eq!(json["procs"][1]["name"], "cmd");
     }
@@ -2647,6 +2680,7 @@ mod tests {
             ppid: 1,
             pgid: 2,
             comm: "fish".into(),
+            container: Some(format!("docker:{}", "1".repeat(64))),
             ..Default::default()
         };
         let mut terminal = ttx_api::v1::Terminal {
@@ -2660,6 +2694,10 @@ mod tests {
         assert_eq!(listed["procs"][0]["role"], "parent");
         assert!(listed["procs"][0]["name"].is_null());
         assert_eq!(listed["procs"][1]["name"], "fish");
+        assert_eq!(
+            listed["procs"][1]["container_label"],
+            "docker · 111111111111"
+        );
         assert_eq!(listed["foreground"], "fish");
         for paused in [true, false] {
             terminal.untracked = paused;
@@ -2671,7 +2709,27 @@ mod tests {
             assert_eq!(hidden["processes"], 0);
             assert!(hidden["foreground"].is_null());
             assert!(hidden["session"].is_null());
+            assert!(!hidden.to_string().contains("docker"));
         }
+    }
+
+    #[test]
+    fn a_visible_foreground_container_needs_no_guess_about_its_session_leader() {
+        let id = format!("cri-o:{}", "7".repeat(64));
+        let terminal = ttx_api::v1::Terminal {
+            id: vec![1; 16],
+            foreground_pgrp: 5,
+            processes: vec![ttx_api::v1::Process {
+                pid: 5,
+                container: Some(id.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let row = terminal_json(&terminal);
+        assert!(row["session"].is_null());
+        assert_eq!(row["procs"][0]["role"], "foreground");
+        assert_eq!(row["procs"][0]["container"], id);
     }
 
     use axum::body::Body;

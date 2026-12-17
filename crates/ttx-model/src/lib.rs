@@ -189,6 +189,8 @@ pub struct Command {
     pub stdio: Option<String>,
     /// For a run's command: which it was to the kernel, by which what it wrote is found.
     pub cid: Option<u64>,
+    /// The runtime-qualified container ID of the initial launch, when observed.
+    pub container: Option<String>,
     /// Bytes it wrote: a terminal's command, between its output bounds; a run's, to the
     /// destinations followed. None where that is not known.
     pub output_bytes: Option<u64>,
@@ -407,6 +409,7 @@ impl Deriver {
                 let sub = claim.map(|i| &self.submissions[i]);
                 let text = cmdline.or_else(|| sub.and_then(|s| s.text.clone()));
                 self.open = Some(Command {
+                    container: None,
                     output_bytes: None,
                     id: id(b'c', self.terminal, at, unix_ns),
                     start: at,
@@ -471,6 +474,7 @@ impl Deriver {
         self.open_witness = Some(at.segment);
         self.claims.push(None);
         self.open = Some(Command {
+            container: None,
             output_bytes: None,
             id: id(b'c', self.terminal, at, unix_ns),
             start: at,
@@ -500,13 +504,14 @@ impl Deriver {
         (tgid, ppid): (u32, u32),
         argv: &[String],
         cwd: &str,
-        (stdio, cid): (Option<String>, u64),
+        (stdio, cid, container): (Option<String>, u64, Option<String>),
     ) {
         if argv.is_empty() || self.running.contains_key(&tgid) {
             return;
         }
         self.running.insert(tgid, self.launches.len());
         self.launches.push(Command {
+            container,
             output_bytes: None,
             id: id(b'c', self.terminal, at, unix_ns),
             start: at,
@@ -607,6 +612,7 @@ impl Deriver {
         self.lead_exit = None;
         self.left_shell = false;
         self.open = Some(Command {
+            container: None,
             output_bytes: None,
             id: id(b'c', self.terminal, at, unix_ns),
             start: at,
@@ -771,6 +777,7 @@ impl Deriver {
                     None => (next_start, None, None),
                 };
                 let new = Command {
+                    container: None,
                     output_bytes: None,
                     id: id(b'c', self.terminal, at, sub.unix_ns),
                     start: at,
@@ -943,11 +950,34 @@ mod tests {
     }
 
     #[test]
+    fn launch_container_survives_reexec_but_not_pid_reuse() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        let argv = ["ls".to_owned()];
+        let first = format!("docker:{}", "a".repeat(64));
+        let next = format!("podman:{}", "b".repeat(64));
+        d.launched(
+            at(1),
+            10,
+            (7, 1),
+            &argv,
+            "/",
+            (None, 1, Some(first.clone())),
+        );
+        d.launched(at(2), 20, (7, 1), &argv, "/", (None, 2, Some(next)));
+        d.launch_exited(7, 30, 0);
+        d.launched(at(3), 40, (7, 1), &argv, "/", (None, 3, None));
+        let (_, commands) = d.finish();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].container, Some(first));
+        assert_eq!(commands[1].container, None);
+    }
+
+    #[test]
     fn a_closed_recording_leaves_no_command_open() {
         let mut d = Deriver::new(Id::from_u128(1));
         let argv = ["sleep".to_owned(), "30".to_owned()];
-        d.launched(at(1), 10, (7, 1), &argv, "/", (None, 0));
-        d.launched(at(2), 20, (8, 1), &argv, "/", (None, 0));
+        d.launched(at(1), 10, (7, 1), &argv, "/", (None, 0, None));
+        d.launched(at(2), 20, (8, 1), &argv, "/", (None, 0, None));
         d.launch_exited(8, 25, 0);
         d.mark(at(3), 30, Mark::Executed { cmdline: None });
         d.ended(40);

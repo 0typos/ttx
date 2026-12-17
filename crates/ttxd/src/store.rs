@@ -154,6 +154,26 @@ impl Segment {
         Ok(())
     }
 
+    /// Leader metadata belongs to this recording. The host log can outlive deletion.
+    fn leader_marker(
+        &mut self,
+        time: v1::Time,
+        kind: &str,
+        reason: &str,
+        w: &mut Written,
+    ) -> io::Result<()> {
+        self.append(&v1::Frame {
+            time: Some(time),
+            body: Some(Body::Marker(v1::Marker {
+                kind: kind.into(),
+                reason: reason.to_owned(),
+                ..v1::Marker::default()
+            })),
+        })?;
+        w.frames += 1;
+        Ok(())
+    }
+
     /// No frame written yet.
     fn is_fresh(&self) -> bool {
         self.inner.is_fresh()
@@ -191,6 +211,8 @@ struct Terminal {
     state: Option<v1::State>,
     /// What was last recorded as holding it ([`Store::held`]).
     held: Option<v1::Held>,
+    /// The validated session leader's container when this recording began.
+    container: Option<String>,
     /// A password is being read and its marker frame is already written.
     withholding: bool,
     /// An input request can encounter an I/O error during a reopen.
@@ -907,16 +929,16 @@ impl Store {
         data: &[u8],
         w: &mut Written,
     ) -> io::Result<Option<Id>> {
-        self.bytes_from(h, data, None, w)
+        self.bytes_from(h, data, None, None, w)
     }
 
-    /// [`Store::bytes`], with the environment the terminal's shell started
-    /// in, to open the recording with if this write begins one.
+    /// Record a write, including any initial session leader context.
     pub fn bytes_from(
         &mut self,
         h: &ByteHeader,
         data: &[u8],
         environment: Option<&str>,
+        container: Option<&str>,
         w: &mut Written,
     ) -> io::Result<Option<Id>> {
         if h.subtype != PTY_TYPE_SLAVE && h.subtype != PTY_TYPE_MASTER {
@@ -925,7 +947,7 @@ impl Store {
         }
         self.advance_exclusions(h.ts_ns, w)?;
         let time = self.clock.time(h.ts_ns);
-        self.ensure_terminal(h, &time, environment, w)?;
+        self.ensure_terminal(h, &time, environment, container, w)?;
         let terminal = self
             .terminals
             .get_mut(&h.tty_ptr)
@@ -959,6 +981,11 @@ impl Store {
                 body: Some(Body::Held(held.clone())),
             })?;
             w.frames += 1;
+        }
+        if fresh && let Some(container) = &terminal.container {
+            terminal
+                .segment
+                .leader_marker(time, ttx_frame::CONTAINER, container, w)?;
         }
         if repeat {
             return Ok(Some(id));
@@ -1065,7 +1092,7 @@ impl Store {
             cols: 0,
             comm: [0; 16],
         };
-        self.ensure_terminal(&opening, &time, None, w)?;
+        self.ensure_terminal(&opening, &time, None, None, w)?;
         Ok(Ok(time))
     }
 
@@ -1141,38 +1168,44 @@ impl Store {
         Ok(())
     }
 
-    /// What a look found for the recording open on the terminal `h` names: its shell's
-    /// environment, recorded from here on, or nothing yet.
-    pub fn environment(
+    /// A login banner can precede the leader. Accept each fact only once.
+    pub fn leader_context(
         &mut self,
         h: &ByteHeader,
         environment: Option<&str>,
+        container: Option<&str>,
         w: &mut Written,
     ) -> io::Result<()> {
         let time = self.clock.time(h.ts_ns);
         let Some(terminal) = self.terminals.get_mut(&h.tty_ptr) else {
             return Ok(());
         };
+        if terminal.environment_looks == 0 {
+            return Ok(());
+        }
+        if terminal.container.is_none()
+            && let Some(id) = container.filter(|id| ttx_frame::valid_container(id))
+        {
+            if !terminal.segment.is_fresh() {
+                terminal
+                    .segment
+                    .leader_marker(time, ttx_frame::CONTAINER, id, w)?;
+            }
+            terminal.container = Some(id.to_owned());
+        }
         let Some(environment) = environment.filter(|kept| !kept.is_empty()) else {
             terminal.environment_looks = terminal.environment_looks.saturating_sub(1);
             terminal.environment_due = Instant::now() + ENVIRONMENT_EVERY;
             return Ok(());
         };
         // A segment begins with its head state: left for the write that starts one.
-        if terminal.environment_looks == 0 || terminal.segment.is_fresh() {
+        if terminal.segment.is_fresh() {
             return Ok(());
         }
         terminal.environment_looks = 0;
-        terminal.segment.append(&v1::Frame {
-            time: Some(time),
-            body: Some(Body::Marker(v1::Marker {
-                kind: ttx_api::ENVIRONMENT.into(),
-                reason: environment.to_owned(),
-                ..v1::Marker::default()
-            })),
-        })?;
-        w.frames += 1;
-        Ok(())
+        terminal
+            .segment
+            .leader_marker(time, ttx_api::ENVIRONMENT, environment, w)
     }
 
     /// Whether the next byte from `tty` opens a recording rather than adding to an open one.
@@ -1774,6 +1807,7 @@ impl Store {
         h: &ByteHeader,
         time: &v1::Time,
         environment: Option<&str>,
+        container: Option<&str>,
         w: &mut Written,
     ) -> io::Result<()> {
         // A failed index read reports -1. It cannot prove that the
@@ -1819,7 +1853,16 @@ impl Store {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(id);
-                let mut segment = Segment::open(&self.root.join("terminals").join(id.to_string()))?;
+                let dir = self.root.join("terminals").join(id.to_string());
+                let container = if resumed {
+                    // A current leader must never relabel an older recording.
+                    recorded_container(&dir)
+                } else {
+                    container
+                        .filter(|id| ttx_frame::valid_container(id))
+                        .map(str::to_owned)
+                };
+                let mut segment = Segment::open(&dir)?;
                 segment.inner.set_gate(self.journal.gate());
                 self.host.append(&v1::Frame {
                     time: Some(*time),
@@ -1838,20 +1881,13 @@ impl Store {
                 })?;
                 w.frames += 1;
                 w.terminals_seen += 1;
-                // A new recording opens with the environment its shell started in, where a
-                // reader finds it before anything the terminal says. Only there: the host's
-                // own segments outlive a recording that is deleted.
+
+                if let Some(id) = &container {
+                    segment.leader_marker(*time, ttx_frame::CONTAINER, id, w)?;
+                }
                 let environment = environment.filter(|kept| !resumed && !kept.is_empty());
                 if let Some(environment) = environment {
-                    segment.append(&v1::Frame {
-                        time: Some(*time),
-                        body: Some(Body::Marker(v1::Marker {
-                            kind: ttx_api::ENVIRONMENT.into(),
-                            reason: environment.to_owned(),
-                            ..v1::Marker::default()
-                        })),
-                    })?;
-                    w.frames += 1;
+                    segment.leader_marker(*time, ttx_api::ENVIRONMENT, environment, w)?;
                 }
                 if !resumed && let Some(gap) = &self.pending_gap {
                     segment.append(gap)?;
@@ -1867,6 +1903,7 @@ impl Store {
                     last_seen: Instant::now(),
                     state: None,
                     held: None,
+                    container,
                     withholding: false,
                     exclusions_pending: true,
                     environment_looks: if resumed || environment.is_some() {
@@ -1887,6 +1924,40 @@ impl Store {
             .exclusions_pending = false;
         Ok(())
     }
+}
+
+/// Restore only the recording's own evidence after idle close or restart. Look
+/// once on reopen, in the same early frames as history, also bounding bytes
+/// because this runs on the capture thread. A late marker can follow output.
+fn recorded_container(dir: &Path) -> Option<String> {
+    let mut first = None;
+    for entry in fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        if path.extension().is_some_and(|ext| ext == "seg") {
+            let id = ttx_log::segment_id(&path)?;
+            first = Some(first.map_or(id, |old: Id| old.min(id)));
+        }
+    }
+    let id = first?;
+    let retained = ttx_log::retained_segments(dir, &(id..=id)).ok()??;
+    let mut reader = ttx_log::Reader::open_bounded(retained.first()?, 64 << 10).ok()?;
+    if reader.stream() != id {
+        return None;
+    }
+    let mut payload = Vec::new();
+    for _ in 0..400 {
+        reader.next_into(&mut payload)?.ok()?;
+        if let Some(Body::Marker(marker)) = ttx_frame::decode(&payload).ok()?.body {
+            if marker.kind == ttx_frame::CONTAINER {
+                return ttx_frame::valid_container(&marker.reason).then_some(marker.reason);
+            }
+            // A leader's container always precedes its environment.
+            if marker.kind == ttx_api::ENVIRONMENT {
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// Replay the host segments for the tty objects of this boot still bound to
@@ -2269,6 +2340,7 @@ mod tests {
                 &header(10, 1, PTY_TYPE_SLAVE, 1, 1),
                 b"$ ",
                 env,
+                None,
                 &mut written,
             )
             .unwrap()
@@ -2281,6 +2353,7 @@ mod tests {
                 &header(10, 1, PTY_TYPE_SLAVE, 2, 1),
                 b"ls",
                 Some("LATER=1"),
+                None,
                 &mut written,
             )
             .unwrap();
@@ -2294,13 +2367,15 @@ mod tests {
         let late = header(11, 3, PTY_TYPE_SLAVE, 4, 1);
         let later = store.bytes(&late, b"login", &mut written).unwrap().unwrap();
         assert!(store.wants_environment(11));
-        store.environment(&late, None, &mut written).unwrap();
+        store
+            .leader_context(&late, None, None, &mut written)
+            .unwrap();
         assert!(!store.wants_environment(11));
         store
-            .environment(&late, Some("SHELL=/bin/fish"), &mut written)
+            .leader_context(&late, Some("SHELL=/bin/fish"), None, &mut written)
             .unwrap();
         store
-            .environment(&late, Some("AGAIN=1"), &mut written)
+            .leader_context(&late, Some("AGAIN=1"), None, &mut written)
             .unwrap();
         assert!(!store.wants_environment(11));
         store.sync().unwrap();
@@ -2996,6 +3071,119 @@ mod tests {
             .expect("valid payload");
         assert!(matches!(ttx_frame::decode(&frame).expect("decode").body,
             Some(Body::Output(output)) if output.data == b"b"));
+    }
+
+    #[test]
+    fn a_container_follows_its_recording_across_rotation_but_not_a_reused_pty() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+        let label = format!("podman:{}", "a".repeat(64));
+        let h = header(10, 1, PTY_TYPE_SLAVE, 1, 1);
+        let first = store
+            .bytes_from(&h, b"welcome", None, Some(&label), &mut w)
+            .unwrap()
+            .unwrap();
+        store
+            .terminals
+            .get_mut(&10)
+            .unwrap()
+            .segment
+            .inner
+            .rotate()
+            .unwrap();
+        store.bytes(&h, b"hello", &mut w).unwrap();
+        let reused = header(10, 3, PTY_TYPE_SLAVE, 3, 2);
+        let second = store.bytes(&reused, b"login", &mut w).unwrap().unwrap();
+        assert_ne!(first, second);
+        let late = header(11, 3, PTY_TYPE_SLAVE, 4, 3);
+        let third = store.bytes(&late, b"login", &mut w).unwrap().unwrap();
+        store
+            .leader_context(&late, None, Some(&label), &mut w)
+            .unwrap();
+        store
+            .leader_context(&late, Some("SHELL=/bin/sh"), Some(&label), &mut w)
+            .unwrap();
+        store.sync().unwrap();
+        drop(store);
+
+        // On a restart a current leader must never relabel an old recording.
+        let mut resumed = opened(root.path());
+        let other = format!("docker:{}", "1".repeat(64));
+        assert_eq!(
+            resumed
+                .bytes_from(&late, b"resumed", None, Some(&other), &mut w)
+                .unwrap(),
+            Some(third)
+        );
+        resumed
+            .leader_context(&late, None, Some(&other), &mut w)
+            .unwrap();
+        resumed
+            .terminals
+            .get_mut(&11)
+            .unwrap()
+            .segment
+            .inner
+            .rotate()
+            .unwrap();
+        resumed.bytes(&late, b"rotated", &mut w).unwrap();
+        assert_eq!(
+            resumed
+                .bytes_from(&reused, b"unlabeled", None, Some(&other), &mut w)
+                .unwrap(),
+            Some(second)
+        );
+        resumed.sync().unwrap();
+
+        let labels = |dir: PathBuf| {
+            all_frames(&dir)
+                .into_iter()
+                .filter_map(|f| match f.body {
+                    Some(Body::Marker(m)) if m.kind == ttx_frame::CONTAINER => Some(m.reason),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let terminal = |id: Id| root.path().join("terminals").join(id.to_string());
+        assert_eq!(labels(terminal(first)), [label.as_str(), label.as_str()]);
+        assert!(labels(terminal(second)).is_empty());
+        assert_eq!(labels(terminal(third)), vec![label; 3]);
+        assert!(labels(root.path().join("host/boot")).is_empty());
+    }
+
+    #[test]
+    fn container_restore_rejects_invalid_expired_or_unreadable_evidence() {
+        let label = format!("docker:{}", "2".repeat(64));
+        let write = |dir: &Path, reason: &str| {
+            let mut segment = Segment::open(dir).unwrap();
+            segment
+                .leader_marker(
+                    Clock::now().current(),
+                    ttx_frame::CONTAINER,
+                    reason,
+                    &mut Written::default(),
+                )
+                .unwrap();
+            segment.sync().unwrap();
+            fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "seg"))
+                .unwrap()
+        };
+        let invalid = tempfile::tempdir().unwrap();
+        write(invalid.path(), "docker:bad");
+        assert_eq!(recorded_container(invalid.path()), None);
+        let expired = tempfile::tempdir().unwrap();
+        let segment = write(expired.path(), &label);
+        assert_eq!(recorded_container(expired.path()).as_ref(), Some(&label));
+        fs::write(ttx_log::tombstone::expired_marker(&segment), b"").unwrap();
+        assert_eq!(recorded_container(expired.path()), None);
+        let damaged = tempfile::tempdir().unwrap();
+        fs::write(write(damaged.path(), &label), b"damaged").unwrap();
+        assert_eq!(recorded_container(damaged.path()), None);
     }
 
     #[test]
@@ -4191,10 +4379,12 @@ mod tests {
             }
             let h = header(10, 1, PTY_TYPE_SLAVE, 1, 1);
             let count = wrote(&mut store, &mut w, |s, w| {
-                s.bytes_from(&h, b"$ ", environment, w).expect("bytes");
+                s.bytes_from(&h, b"$ ", environment, None, w)
+                    .expect("bytes");
             });
             let late = wrote(&mut store, &mut w, |s, w| {
-                s.environment(&h, Some("LATE=1"), w).expect("late look");
+                s.leader_context(&h, Some("LATE=1"), None, w)
+                    .expect("late look");
             });
             store.sync().expect("sync");
             let kinds: Vec<_> = frames(&terminal_dirs(root.path())[0])

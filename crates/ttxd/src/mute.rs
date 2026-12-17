@@ -53,7 +53,7 @@ pub(crate) struct Mutes {
 }
 
 /// The clock ticks a start in nanoseconds since boot shows as in `/proc/<pid>/stat`.
-fn ticks(start_ns: u64) -> u64 {
+pub(crate) fn ticks(start_ns: u64) -> u64 {
     // SAFETY: sysconf reads a constant.
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
     start_ns / (1_000_000_000 / hz)

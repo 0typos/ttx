@@ -750,6 +750,8 @@ message RecordingFacts {
   // The last of `held_by` is a program someone sits at: a terminal emulator, a multiplexer,
   // or sshd holding a terminal its client asked for.
   bool interactive = 11;
+  // Initial observed terminal session leader only. Does not describe a mixed run.
+  optional string container = 12;
 }
 
 // For the command worker's `matches`: what the index holds of each key it has taken in.
@@ -870,6 +872,8 @@ message StoreCommand {
   // wrote nothing. Absent where that is not known (no markers, output or error not followed
   // or expired, an index from before it was kept).
   optional uint64 output_bytes = 15;
+  // Runtime and complete container ID observed for this command.
+  optional string container = 16;
 }
 
 message ExportStoreRequest {
@@ -1438,6 +1442,8 @@ message Process {
   uint32 pgid = 3;
   uint32 sid = 4;
   string comm = 5;
+  // Runtime and complete container ID when observed for this process.
+  optional string container = 6;
 }
 
 message Terminal {

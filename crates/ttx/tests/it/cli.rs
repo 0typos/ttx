@@ -291,6 +291,7 @@ fn owner_command_pages_restrict_text_ids_and_ties_before_the_limit() {
             stdio: None,
             cid: None,
             output_bytes: None,
+            container: None,
         };
         idx.replace(
             key,
@@ -461,6 +462,7 @@ fn the_search_child_answers_only_for_the_keys_it_is_given() {
             chunks.push((seen(key, start.to_bytes()), "needle on one segment".into()));
             commands.push(ttx_model::Command {
                 output_bytes: None,
+                container: None,
                 id: ttx_id::Id::from_u128(3),
                 start: ttx_model::Coord {
                     segment: start,

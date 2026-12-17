@@ -464,6 +464,31 @@ impl Live {
         self.processes.get(&pid).map(to_api)
     }
 
+    /// Copy only reusable process identity while the model is locked.
+    /// The listing worker checks procfs after releasing the lock.
+    pub(crate) fn container_identity(
+        &self,
+        pid: u32,
+        scope: crate::container::Scope,
+    ) -> Option<(Image, u32, i32)> {
+        let p = self.processes.get(&pid)?;
+        // A recovered run's display digest authorizes its saved process
+        // fields only. Do not augment it with post-restart membership.
+        match scope {
+            crate::container::Scope::Run
+                if p.tty_index >= 0 || !matches!(p.image, Image::Exec(_)) =>
+            {
+                return None;
+            }
+            crate::container::Scope::Terminal if p.tty_index < 0 => return None,
+            _ => {}
+        }
+        if !self.matches_image(pid, p.image) {
+            return None;
+        }
+        Some((p.image, p.uid?, p.tty_index))
+    }
+
     /// First kernel sighting of a terminal, or zero for census-only rows.
     pub fn first_seen(&self, tty_ptr: u64) -> u64 {
         self.terminals.get(&tty_ptr).map_or(0, |t| t.first_seen_ns)
@@ -956,7 +981,7 @@ impl Live {
 
     /// Resolve the leader against a single open proc directory. A display-only
     /// guess by pts number must never supply another recording's environment.
-    pub fn shell_directory(&self, tty: u64) -> Option<fs::File> {
+    pub fn leader_context(&self, tty: u64, index: i32) -> Option<(fs::File, Option<String>)> {
         let pid = self.session_leader(tty)?;
         let p = self.processes.get(&pid)?;
         let dir = fs::File::open(format!("/proc/{pid}")).ok()?;
@@ -968,11 +993,24 @@ impl Live {
         }
         let stat = fs::read(format!("{root}/stat")).ok()?;
         let current = parse_stat(pid, &stat)?;
-        (current.sid == pid
-            && current.tty_index == p.tty_index
-            && current.comm == p.comm
-            && read_uid(&Path::new(&root).join("status"))? == p.uid?)
-            .then_some(dir)
+        if current.sid != pid
+            || current.tty_index != p.tty_index
+            || current.comm != p.comm
+            || read_uid(&Path::new(&root).join("status"))? != p.uid?
+        {
+            return None;
+        }
+        let container = match current.image {
+            Image::Census(start)
+                if index >= 0
+                    && self.index_of(tty) == Some(index)
+                    && crate::container::same_lifetime(p.image, start) =>
+            {
+                crate::container::from_directory(&dir)
+            }
+            _ => None,
+        };
+        Some((dir, container))
     }
 
     pub fn has(&self, tty_ptr: u64) -> bool {
@@ -1168,6 +1206,7 @@ fn foreground_pgrp(t: Option<&Terminal>, procs: &[&Process]) -> u32 {
 
 fn to_api(p: &Process) -> api::Process {
     api::Process {
+        container: None,
         pid: p.pid,
         ppid: p.ppid,
         pgid: p.pgid,
@@ -1220,6 +1259,17 @@ pub(crate) fn read_uid(path: &Path) -> Option<u32> {
     ttx_api::procfs::real_uid(&fs::read(path).ok()?)
 }
 
+/// Kernel time in nanoseconds. Only the boot clock includes suspended time.
+pub(crate) fn clock_ns(clock: libc::clockid_t) -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec it is given.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
+    u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
+}
+
 /// A pts device number encodes the minor across two fields.
 pub(crate) fn pts_index(tty_nr: u32) -> Option<i32> {
     let major = (tty_nr >> 8) & 0xfff;
@@ -1234,7 +1284,7 @@ pub(crate) fn pts_index(tty_nr: u32) -> Option<i32> {
 /// The comm may contain spaces and parentheses, so split after the last
 /// `)`. `tty_nr` encodes major and minor; devpts is major 136..143 and the
 /// index is the minor spread across those majors.
-fn parse_stat(pid: u32, stat: &[u8]) -> Option<Process> {
+pub(crate) fn parse_stat(pid: u32, stat: &[u8]) -> Option<Process> {
     let (comm, mut fields) = ttx_api::procfs::stat_parts(stat)?;
 
     // rest[0] = state, [1] = ppid, [2] = pgrp, [3] = session, [4] = tty_nr,
@@ -1668,6 +1718,26 @@ mod tests {
         // tty_nr 0: no controlling terminal
         let q = parse_stat(8, b"8 (d) S 1 8 8 0 0").expect("parse");
         assert_eq!(q.tty_index, -1);
+    }
+
+    #[test]
+    fn container_lookup_requires_known_credentials_and_excludes_recovered_runs() {
+        use crate::container::Scope::{Run, Terminal};
+
+        let mut live = Live::default();
+        live.learn(7, b"7 (sh) S 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 99");
+        assert_eq!(live.container_identity(7, Run), None);
+        let process = live.processes.get_mut(&7).unwrap();
+        process.uid = Some(1234);
+        assert_eq!(live.container_identity(7, Run), None);
+        live.processes.get_mut(&7).unwrap().tty_index = 3;
+        assert_eq!(
+            live.container_identity(7, Terminal),
+            Some((Image::Census(99), 1234, 3))
+        );
+        assert_eq!(live.container_identity(7, Run), None);
+        live.processes.get_mut(&7).unwrap().uid = None;
+        assert_eq!(live.container_identity(7, Terminal), None);
     }
 
     #[test]

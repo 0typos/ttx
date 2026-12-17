@@ -20,7 +20,10 @@ use ttx_api::v1::{
     ListStoreCommandsRequest, SearchStoreRequest, StoreHit,
 };
 
-use super::{Dashboard, Reply, access, command_json, connect_shared, dashboard_call, parse_id};
+use super::{
+    Dashboard, Reply, access, command_json, connect_shared, dashboard_call, parse_id,
+    with_container,
+};
 use crate::ingest::fts_query;
 
 const PAGE: u32 = 40;
@@ -157,7 +160,7 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
                 let created = created_ms(&key)?;
                 let label = listed.labels.get(&key);
                 let facts = listed.facts.get(&key);
-                Some(json!({
+                let row = json!({
                     "recording": key, "created_ms": created, "label": label,
                     "commands": facts.and_then(|facts| facts.commands),
                     "ended_ms": facts.map(|facts| facts.written_ms).filter(|ms| *ms > 0),
@@ -169,7 +172,8 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
                     "launcher": facts.map(|facts| facts.launcher.as_str()).filter(|l| !l.is_empty()),
                     "terminal": facts.map(|facts| facts.terminal.as_str()).filter(|t| !t.is_empty()),
                     "by": facts.and_then(|facts| facts.uid).map(|uid| user_name(&users, uid)),
-                }))
+                });
+                Some(with_container(row, facts.and_then(|facts| facts.container.as_deref())))
             })
             .collect::<Vec<_>>();
         if whole {

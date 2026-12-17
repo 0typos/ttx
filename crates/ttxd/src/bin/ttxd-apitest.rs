@@ -12,6 +12,9 @@ mod bell;
 #[path = "../config.rs"]
 mod config;
 #[allow(dead_code)]
+#[path = "../container.rs"]
+mod container;
+#[allow(dead_code)]
 #[path = "../delete.rs"]
 mod delete;
 #[allow(dead_code)]

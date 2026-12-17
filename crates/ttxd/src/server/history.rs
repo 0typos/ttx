@@ -486,6 +486,10 @@ pub(super) fn commands_child(
     // make. What it returns is still checked against the store below. An older worker
     // does not know the question and says so by leaving `all_applied` unset.
     // With no index yet there is nothing to ask: the listed path answers an empty store.
+    let owner = match scope {
+        HistoryScope::Owner(uid) => Some(uid),
+        _ => None,
+    };
     let keys = scope.query_keys(data, req.recording.clone(), req.filters.as_ref())?;
     let everything = keys.is_none() && indexed;
     request.all = everything;
@@ -520,6 +524,23 @@ pub(super) fn commands_child(
             limit as usize,
             labels,
         )?;
+
+        // The worker can take time to count. Never use cached container
+        // labels after deletion or an ownership change during that call.
+        let mut attributed = HashSet::new();
+        for (key, facts) in &recordings.facts {
+            if facts.container.is_some() {
+                let available = RecordingKey::parse(key)
+                    .is_some_and(|parsed| recording_available(data, &parsed.dir(data)));
+                if !available {
+                    return Err(Status::aborted("recording changed, retry the listing"));
+                }
+                attributed.insert(key.as_str());
+            }
+        }
+        if let Some(uid) = owner {
+            confirm_observed(data, uid, &attributed)?;
+        }
         return Ok(ListStoreCommandsReply {
             recordings: Some(recordings),
             filters_applied: windowed,
@@ -867,6 +888,7 @@ fn list_recordings(
                 written_ms,
                 bytes,
                 uid,
+                container: seen.container,
                 shell: seen.shell.unwrap_or_default(),
                 typed_by: seen.typed_by.unwrap_or_default(),
                 interactive: seen.held.as_ref().is_some_and(crate::live::interactive),
@@ -1079,6 +1101,8 @@ fn run_seen(key: &str, dir: &Path) -> Option<(String, String)> {
 /// What the early frames of a recording's terminal say of how it was used.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Seen {
+    /// The session leader's runtime and full container ID, when known.
+    pub container: Option<String>,
     /// The first known shell that wrote output to it. A terminal a program opened for itself
     /// has none.
     pub shell: Option<String>,
@@ -1113,11 +1137,13 @@ pub(super) fn terminal_seen(key: &str, dir: &Path, written_ms: u64) -> Seen {
         return known;
     }
     let (mut read, mut found) = (0, known);
-    let all = |found: &Seen| {
+    let all = |found: &Seen, environment: bool| {
         found.shell.is_some()
             && found.typed_by.is_some()
             && found.held.as_ref().is_some_and(|held| held.whole)
+            && (found.container.is_some() || environment)
     };
+    let mut environment = false;
     let frames = earliest_segment(dir).and_then(|segment| ttx_log::Reader::open(&segment).ok());
     for payload in frames
         .into_iter()
@@ -1130,6 +1156,16 @@ pub(super) fn terminal_seen(key: &str, dir: &Path, written_ms: u64) -> Seen {
             .ok()
             .and_then(|frame| frame.body)
         {
+            Some(Body::Marker(marker))
+                if marker.kind == ttx_frame::CONTAINER
+                    && ttx_frame::valid_container(&marker.reason) =>
+            {
+                found.container = Some(marker.reason);
+            }
+            // The leader lookup writes any container before its environment.
+            Some(Body::Marker(marker)) if marker.kind == ttx_api::ENVIRONMENT => {
+                environment = true;
+            }
             Some(Body::Output(output)) if found.shell.is_none() => {
                 found.shell = output
                     .writer
@@ -1146,12 +1182,13 @@ pub(super) fn terminal_seen(key: &str, dir: &Path, written_ms: u64) -> Seen {
             }
             _ => {}
         }
-        if all(&found) {
+        if all(&found, environment) {
             break;
         }
     }
-    let settled =
-        all(&found) || read == FRAMES || recording_is_quiet(SystemTime::now(), written_ms);
+    let settled = all(&found, environment)
+        || read == FRAMES
+        || recording_is_quiet(SystemTime::now(), written_ms);
     if (settled || found != Seen::default())
         && let Ok(mut seen) = SEEN.lock()
     {
@@ -2911,6 +2948,127 @@ exec /bin/cat "$index/reply-next"
     }
 
     #[test]
+    fn container_facts_follow_observed_access_and_ignore_user_supplied_markers() {
+        let store = tempfile::tempdir().expect("store");
+        let data = store.path();
+        let id = Id::now();
+        let observed = data.join("terminals").join(id.to_string());
+        let owned = format!("owned/1000/{id}");
+        let container = format!("podman:{}", "1".repeat(64));
+        let host = data.join("host/boot");
+        std::fs::create_dir_all(&host).unwrap();
+        write_segment(
+            &host,
+            id,
+            Body::Owner(v1::Owner {
+                id: id.to_bytes().to_vec(),
+                uids: vec![1000],
+                ..Default::default()
+            }),
+        );
+        for dir in [&observed, &data.join(&owned)] {
+            std::fs::create_dir_all(dir).unwrap();
+            write_segment(
+                dir,
+                id,
+                Body::Marker(v1::Marker {
+                    kind: ttx_frame::CONTAINER.into(),
+                    reason: container.clone(),
+                    ..Default::default()
+                }),
+            );
+        }
+
+        // Session facts must work without an index or an available count worker.
+        std::fs::write(data.join("index"), b"unavailable").unwrap();
+        let labels = Mutex::new(Labels::load(data));
+        let list = |uid| {
+            commands_child(
+                Path::new("/unused"),
+                data,
+                HistoryScope::Owner(uid),
+                &ListStoreCommandsRequest {
+                    facts: true,
+                    recordings_only: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+                &labels,
+            )
+            .unwrap()
+            .recordings
+            .unwrap()
+            .facts
+        };
+        let facts = list(1000);
+        assert_eq!(facts[&id.to_string()].container.as_ref(), Some(&container));
+        assert!(facts[&owned].container.is_none());
+        assert!(list(1001).is_empty());
+        ttx_log::tombstone::mark(&observed, "removed").unwrap();
+        assert!(!list(1000).contains_key(&id.to_string()));
+    }
+
+    #[test]
+    fn terminal_container_is_validated_even_when_it_arrives_after_the_shell() {
+        let recording = tempfile::tempdir().expect("recording");
+        let key = Id::now().to_string();
+        let segment = Id::from_u128(1);
+        let path = recording.path().join(format!("{segment}.seg"));
+        let mut writer = ttx_log::Writer::create(&path, segment).expect("segment");
+        let append = |writer: &mut ttx_log::Writer, body| {
+            writer
+                .append(&ttx_frame::encode(&v1::Frame {
+                    time: None,
+                    body: Some(body),
+                }))
+                .expect("write frame");
+        };
+        let marker = |reason: &str| {
+            Body::Marker(v1::Marker {
+                kind: ttx_frame::CONTAINER.into(),
+                reason: reason.into(),
+                ..Default::default()
+            })
+        };
+        let who = |comm: &str| {
+            Some(v1::Writer {
+                comm: comm.into(),
+                ..Default::default()
+            })
+        };
+        append(
+            &mut writer,
+            Body::Output(v1::Output {
+                writer: who("bash"),
+                ..Default::default()
+            }),
+        );
+        append(
+            &mut writer,
+            Body::Input(v1::Input {
+                writer: who("tmux"),
+                ..Default::default()
+            }),
+        );
+        append(
+            &mut writer,
+            Body::Held(v1::Held {
+                whole: true,
+                ..Default::default()
+            }),
+        );
+        append(&mut writer, marker("docker:short"));
+        writer.flush().expect("publish initial frames");
+        let seen = || terminal_seen(&key, recording.path(), u64::MAX);
+        assert_eq!(seen().container, None);
+
+        let id = format!("docker:{}", "9".repeat(64));
+        append(&mut writer, marker(&id));
+        writer.flush().expect("publish the container");
+        assert_eq!(seen().container, Some(id));
+    }
+
+    #[test]
     fn who_typed_at_a_terminal_is_the_first_to_write_it_input_and_never_the_daemon() {
         let input = |comm: &str, source: v1::Source| {
             Body::Input(v1::Input {
@@ -2950,6 +3108,7 @@ exec /bin/cat "$index/reply-next"
         assert_eq!(
             terminal_seen(&Id::now().to_string(), recording.path(), u64::MAX),
             Seen {
+                container: None,
                 shell: Some("fish".into()),
                 typed_by: Some("alacritty".into()),
                 held: None,

@@ -1513,16 +1513,21 @@ impl Ttxd for Service {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .keys(owner);
             let found = crate::mute::launchers(&data, &boot_id, owner, open);
-            let joined = {
+            let (joined, containers) = {
                 let model = live
                     .lock()
                     .map_err(|_| Status::internal("live model poisoned"))?;
-                run_activity::join(&activity, &model, found, previews)
+                let joined = run_activity::join(&activity, &model, found, previews);
+                let containers = crate::container::Lookup::snapshot(
+                    &model,
+                    crate::container::Scope::Run,
+                    joined.iter().flat_map(|(r, _)| &r.commands),
+                );
+                (joined, containers)
             };
-            Ok::<_, Status>(run_activity::verify_launchers(
-                joined,
-                crate::live::start_ticks,
-            ))
+            let mut runs = run_activity::verify_launchers(joined, crate::live::start_ticks);
+            containers.label(runs.iter_mut().flat_map(|r| &mut r.commands));
+            Ok::<_, Status>(runs)
         })
         .await
         .map_err(|_| Status::internal("listing runs failed"))??;
@@ -1557,7 +1562,7 @@ impl Ttxd for Service {
             Arc::default()
         };
         let owners = self.tracking.as_ref().and_then(|t| t.owners.as_ref());
-        let (rows, proxies) = {
+        let (rows, proxies, containers) = {
             let live = self
                 .live
                 .lock()
@@ -1576,7 +1581,14 @@ impl Ttxd for Service {
             } else {
                 Vec::new()
             };
-            (rows, proxies)
+            let containers = crate::container::Lookup::snapshot(
+                &live,
+                crate::container::Scope::Terminal,
+                rows.iter()
+                    .filter(|row| !row.terminal.untracked && !row.terminal.id.is_empty())
+                    .flat_map(|row| &row.terminal.processes),
+            );
+            (rows, proxies, containers)
         };
         let mut terminals: Vec<_> = rows
             .into_iter()
@@ -1598,6 +1610,30 @@ impl Ttxd for Service {
             self.resolve_managed(&mut terminals, &ids, proxies, selected.is_some())
                 .await?;
         }
+        if terminals
+            .iter()
+            .any(|t| !t.untracked && !t.id.is_empty() && !t.processes.is_empty())
+        {
+            terminals = tokio::task::spawn_blocking(move || {
+                containers.label(
+                    terminals
+                        .iter_mut()
+                        .filter(|t| !t.untracked && !t.id.is_empty())
+                        .flat_map(|t| &mut t.processes),
+                );
+                for t in &mut terminals {
+                    if let Some(leader) = &mut t.session_leader
+                        && let Some(p) = t.processes.iter().find(|p| p.pid == leader.pid)
+                    {
+                        leader.container.clone_from(&p.container);
+                    }
+                }
+                terminals
+            })
+            .await
+            .map_err(|_| Status::internal("identifying terminal processes failed"))?;
+        }
+
         // A terminal shows its owner and root the name of its recording. A
         // shell's own recording and the daemon's copy of it are one session,
         // noted the first time the two are seen together. A listing never

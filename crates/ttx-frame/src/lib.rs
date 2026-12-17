@@ -9,6 +9,27 @@ pub use prost::Message;
 /// Count of terminal output discarded because tty identity became uncertain.
 pub const OUTPUT_DISCARD_REASON: &str = "output discarded after process events were lost";
 
+/// Recording-local marker for an observed terminal's initial session leader.
+pub const CONTAINER: &str = "container";
+
+/// Only runtime-qualified full IDs cross the recording boundary. Cgroup
+/// paths may contain user-controlled names and unrelated host information.
+pub fn valid_container(value: &str) -> bool {
+    value.split_once(':').is_some_and(|(runtime, id)| {
+        matches!(runtime, "podman" | "docker" | "containerd" | "cri-o")
+            && id.len() == 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
+}
+
+/// Compact display only. Use the full qualified identity for comparisons.
+pub fn container_label(value: &str) -> Option<String> {
+    let (runtime, id) = value.split_once(':')?;
+    valid_container(value).then(|| format!("{runtime} · {}", &id[..12]))
+}
+
 // Generated: a frame is decoded and handed on once, so the size of its largest body is not
 // worth a box on every other.
 #[allow(clippy::large_enum_variant)]
@@ -75,6 +96,24 @@ pub fn kind(frame: &v1::Frame) -> &'static str {
 mod tests {
     use super::*;
     use v1::frame::Body;
+
+    #[test]
+    fn container_labels_require_a_known_runtime_and_the_whole_id() {
+        let id = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            container_label(&format!("podman:{id}")).as_deref(),
+            Some("podman · 0123456789ab")
+        );
+        for malformed in [
+            format!("other:{id}"),
+            format!("docker:{}", id.to_uppercase()),
+            format!("cri-o:{id}\n"),
+            format!("containerd:{}", "é".repeat(32)),
+            "podman:abcdef123456".into(),
+        ] {
+            assert_eq!(container_label(&malformed), None);
+        }
+    }
 
     #[test]
     fn output_frame_round_trips() {

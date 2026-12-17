@@ -467,6 +467,9 @@ impl Runs {
                 sid: h.sid,
                 parent_start_ns: h.parent_start_ns,
                 not_searchable,
+                container: (fresh && prior.is_none() && !not_searchable)
+                    .then(|| crate::container::command(h))
+                    .flatten(),
             })),
         };
         let at = append(run, &frame)?;

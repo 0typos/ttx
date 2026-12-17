@@ -676,7 +676,12 @@ fn cast(
                     }
                     c.gap(out, at, &label)?;
                 }
-                // Not a moment on the timeline: it belongs in the header, if that is still to come.
+
+                // Runtime identifiers are recording metadata. Do not
+                // publish them as captions in a shared terminal export.
+                Some(Body::Marker(m)) if m.kind == ttx_frame::CONTAINER => {}
+
+                // The environment belongs in the header if it is still to come.
                 Some(Body::Marker(m)) if m.kind == ttx_api::ENVIRONMENT => {
                     // Only for a reader who asked (the daemon says so for the dashboard).
                     c.environment(out, at, m.reason)?;

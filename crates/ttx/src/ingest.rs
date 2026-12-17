@@ -623,6 +623,7 @@ fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
                         "directory": c.cwd,
                         "attribution": c.method,
                         "principal": c.principal,
+                        "container": c.container.as_deref().filter(|id| ttx_frame::valid_container(id)),
                         "output_bytes": c.output_bytes,
                     },
                 }))
@@ -655,15 +656,23 @@ fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
                 ppid: c.ppid,
                 stdio: c.stdio,
                 cid: c.cid,
+                container: c.container,
                 output_bytes: c.output_bytes,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     print_commands(&rows, true)?;
     if let Some(output) = output
-        && !rows.is_empty()
+        && let Some(row) = rows.first()
     {
         let mut out = std::io::stdout().lock();
+        if let Some(id) = row
+            .container
+            .as_deref()
+            .filter(|id| ttx_frame::valid_container(id))
+        {
+            writeln!(out, "Container  {id}")?;
+        }
         match output {
             Some(text) => {
                 writeln!(out, "\nCommand output preview")?;
@@ -769,7 +778,7 @@ fn print_commands(rows: &[CommandRow], show_recording: bool) -> anyhow::Result<(
         let exit = c.exit.map_or_else(|| "-".to_owned(), |e| e.to_string());
         writeln!(
             out,
-            "{}  {}  {:>8}  {:>4}  {:<14}  {}{}  {}",
+            "{}  {}  {:>8}  {:>4}  {:<14}  {}{}{}  {}",
             Id::from_bytes(c.id),
             crate::time(c.start_ns),
             took,
@@ -778,6 +787,10 @@ fn print_commands(rows: &[CommandRow], show_recording: bool) -> anyhow::Result<(
             c.principal
                 .as_deref()
                 .map_or_else(String::new, |p| format!("[{}] ", crate::client::clean(p))),
+            c.container
+                .as_deref()
+                .and_then(ttx_frame::container_label)
+                .map_or_else(String::new, |label| format!("[{label}] ")),
             crate::client::clean(c.cwd.as_deref().unwrap_or("?")),
             crate::client::clean(&c.text.as_deref().unwrap_or("?").replace('\n', " ⏎ "))
         )?;
@@ -1440,6 +1453,7 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
                     ppid: c.ppid,
                     stdio: c.stdio.map(cut),
                     cid: c.cid,
+                    container: c.container.filter(|id| ttx_frame::valid_container(id)),
                     output_bytes: c.output_bytes,
                 })
             })
