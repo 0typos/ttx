@@ -119,13 +119,13 @@ pub fn spawn(
             // The first PTY filter otherwise pays for the whole host log.
             // Warm the shared cache off the capture path. Each caller still
             // checks for new evidence and retries any failed reads.
-            let _ = crate::server::try_owners_cached(&data);
+            let _ = crate::server::refresh_owners(&data, true);
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(EVERY);
                 // Read before the lock, from what the last read left off: the host segments only
                 // grow, and a stale read does no more than keep a copy, or a pty's count, a pass
                 // longer.
-                let owners = crate::server::try_owners_cached(&data);
+                let owners = crate::server::refresh_owners(&data, true);
                 // Compressed before the lock, which capture's mirror waits on too.
                 let sealing = compressor
                     .as_mut()

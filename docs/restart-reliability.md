@@ -334,12 +334,43 @@ the first 20 hits after enabling the early return. A caller waiting for
 all 50 pays for another worker. CLI `--pretty` prints pages as they arrive.
 JSON waits for the full result.
 
-Owners with many observed terminals still pay to establish ownership.
-The first unfiltered query with a cold owner cache took 1.82 s in the
-probe. A recording start window still uses explicit keys. A rejected
+A recording start window still uses explicit keys. A rejected
 page can trigger enumeration to exclude entire recordings on refill.
 If the expanded list exceeds 8 MiB, the search keeps its UID scope and
 continues from the cursor. No index migration is required.
+
+### Verifying terminal owners after a restart
+
+The recorder's maintenance thread can leave a private `.owners` summary
+beside a host segment after reading it completely. Searches and
+`ttxd --view` never write these files. They are disposable and share
+the host log's root-only trust boundary. No migration is needed.
+
+On a cold lookup the daemon hashes every physical segment byte together
+with the lengths and ordered owner records. This checks the source even
+when its metadata is unchanged. BLAKE3 detects accidental damage. Anyone
+who can rewrite both files can also rewrite the original host log.
+Missing, oversized, stale or corrupt summaries fall back to frame decoding.
+An unreadable segment or missing header withholds observed access. A
+writer's unfinished final frame is retried from its previous boundary.
+Appending to a live log still requires reading only the new frames once
+the in-memory cache is warm.
+
+On 2026-12-16 a release probe reset the daemon's owner cache before each
+operation on the test host. The filesystem cache was warm. Across five
+trials on 164 host segments (1.82 GiB), median ownership lookup fell from
+1,766 ms to 59 ms. The first page of an unfiltered `cargo` search including
+the sandboxed worker fell from 1,803 ms to 91 ms, excluding CLI and RPC.
+The digest of all 16,820 recording IDs and their ordered owner records
+matched a full scan. Warm ownership checks took about 0.6 ms either way.
+
+The first build cost 1.85 s and wrote 1.14 MiB of summaries for 163 stable
+segments. Verification still reads the log, so cold disk, changed segments
+and a busy host can take longer. On this 64-CPU machine, 6, 12 and 24
+verification threads gave median first-page times of about 133, 86 and
+68 ms in a separate scaling run. Verification uses at most 12 threads,
+full decoding at most 6, and both use at most half the available CPUs
+rounded up. This leaves capacity for capture and bounds frame buffers.
 
 ### Indexing during startup
 

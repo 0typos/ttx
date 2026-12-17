@@ -70,6 +70,8 @@ mod compact;
 mod history;
 #[path = "server/keys.rs"]
 mod key_rpc;
+#[path = "server/owner_cache.rs"]
+mod owner_cache;
 
 use history::{
     HistoryScope, commands_child, live_recording_keys, recording_available, recording_ids,
@@ -302,10 +304,10 @@ impl Drop for UserSlot {
 #[derive(Default)]
 struct OwnerSegment {
     stopped: u64,
-    /// Device, inode and physical size at the last successful read.
-    stamp: Option<(u64, u64, u64)>,
+    stamp: Option<owner_cache::Stamp>,
     logical_len: u64,
     records: Vec<crate::delete::OwnerRecord>,
+    needs_summary: bool,
 }
 
 #[derive(Default)]
@@ -325,12 +327,25 @@ fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
 
 /// Destructive operations must distinguish missing evidence from a failed scan.
 pub(crate) fn try_owners_cached(data: &Path) -> io::Result<Arc<crate::delete::Owners>> {
-    use std::os::unix::fs::MetadataExt;
+    refresh_owners(data, false)
+}
+
+/// Only the recorder's maintenance thread may leave summaries for a restart.
+pub(crate) fn refresh_owners(data: &Path, save: bool) -> io::Result<Arc<crate::delete::Owners>> {
     // Held across the walk: sizes read before another caller advanced the cache would
     // pass for shrunken segments and have them read again from the start.
     let mut cache = OWNERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    read_owners(&mut cache, data, save)
+}
+
+/// Refresh every changed segment before publishing an ownership decision.
+fn read_owners(
+    cache: &mut OwnersCache,
+    data: &Path,
+    save: bool,
+) -> io::Result<Arc<crate::delete::Owners>> {
     let paths = crate::delete::host_segments(data)?;
     let before = cache.read.len();
     cache
@@ -341,23 +356,30 @@ pub(crate) fn try_owners_cached(data: &Path) -> io::Result<Arc<crate::delete::Ow
     }
     let mut pending = Vec::new();
     for path in &paths {
-        let meta = std::fs::metadata(path)?;
-        let file_id = (meta.dev(), meta.ino(), meta.len());
+        let file_id = owner_cache::Stamp::read(path)?;
         let segment = cache.read.entry(path.clone()).or_default();
-        if segment.stamp == Some(file_id) && segment.stopped >= segment.logical_len {
+
+        // The API may have won the startup race with maintenance. Rebuild
+        // its misses from the file before persisting any ownership proof.
+        let rebuild_summary = save && segment.needs_summary && segment.stamp == Some(file_id);
+        if !rebuild_summary
+            && segment.stamp == Some(file_id)
+            && segment.stopped >= segment.logical_len
+        {
             continue;
         }
         let len = ttx_log::logical_len(path)?;
         let replaced = segment
             .stamp
-            .is_some_and(|(dev, ino, _)| (dev, ino) != (file_id.0, file_id.1));
-        let reset = replaced || len < segment.stopped;
+            .is_some_and(|old| old != file_id && !file_id.extends(old));
+        let reset = rebuild_summary || replaced || len < segment.stopped;
         if reset {
             *segment = OwnerSegment::default();
         }
 
-        // Keep an unfinished frame eligible for retry even at the same physical size.
-        if segment.stopped < len {
+        // A zero-length file still needs a valid header. Retry unfinished
+        // frames even when the physical length has not changed.
+        if segment.stamp.is_none() || segment.stopped < len {
             pending.push((path, segment.stopped, (file_id, len), None));
         } else {
             segment.stamp = Some(file_id);
@@ -368,34 +390,30 @@ pub(crate) fn try_owners_cached(data: &Path) -> io::Result<Arc<crate::delete::Ow
         }
     }
 
-    // A cold scan decompresses independent host segments. Leave capacity for
-    // capture and limit simultaneous frame buffers even on a large machine.
-    // The usual single growing tail stays on the caller's thread.
-    if pending.len() > 1 {
-        let readers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get().div_ceil(2))
-            .min(6)
-            .min(pending.len());
-        let queue = Mutex::new(pending.iter_mut());
-        let read = || loop {
-            let next = queue.lock().expect("owner scan queue").next();
-            let Some((path, offset, _, result)) = next else {
-                break;
-            };
-            *result = crate::delete::owners_from(path, *offset).ok();
-        };
-        std::thread::scope(|scope| {
-            for _ in 1..readers {
-                // If a thread cannot start, the caller drains its work too.
-                if std::thread::Builder::new()
-                    .name("ttxd-owners".into())
-                    .spawn_scoped(scope, read)
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            read();
+    // Hash buffers are small. Keep full frame decoding at six readers.
+    let cold = pending
+        .iter_mut()
+        .filter(|(_, offset, ..)| *offset == 0)
+        .collect();
+    owner_cache::parallel(cold, 12, |(path, _, (stamp, len), result)| {
+        *result = stamp.load(path, *len).map(|records| (records, *len));
+    });
+    let multiple = pending.len() > 1;
+    let mut scans = Vec::new();
+    for task in &mut pending {
+        let (path, offset, _, result) = task;
+        cache
+            .read
+            .get_mut(*path)
+            .expect("queued host segment")
+            .needs_summary = !save && *offset == 0 && result.is_none();
+        if multiple && result.is_none() {
+            scans.push(task);
+        }
+    }
+    if scans.len() > 1 {
+        owner_cache::parallel(scans, 6, |(path, offset, (stamp, len), result)| {
+            *result = stamp.scan(path, *offset, *len, save).ok();
         });
     }
 
@@ -408,7 +426,7 @@ pub(crate) fn try_owners_cached(data: &Path) -> io::Result<Arc<crate::delete::Ow
     for (path, offset, (file_id, len), result) in pending {
         let (more, at) = match result {
             Some(read) => read,
-            None => match crate::delete::owners_from(path, offset) {
+            None => match file_id.scan(path, offset, len, save) {
                 Ok(read) => read,
                 Err(error) => {
                     failure.get_or_insert_with(|| {
@@ -425,6 +443,7 @@ pub(crate) fn try_owners_cached(data: &Path) -> io::Result<Arc<crate::delete::Ow
             }
             segment.records.extend(more);
         }
+        segment.needs_summary &= at == len;
         segment.stopped = at;
         segment.logical_len = len;
         segment.stamp = Some(file_id);
