@@ -11,13 +11,83 @@ use super::Host;
 
 #[derive(Default)]
 pub(super) struct Bindings {
-    /// Kernel tty address to terminal id and monotonic time of binding in this boot.
-    bound: HashMap<u64, (String, u64)>,
-    /// Facts about a tty not yet bound: the daemon writes a terminal frame
-    /// at the terminal's first byte, after the session leader's exec and
-    /// ctty facts, so those wait here for the binding (and are dropped by a
-    /// release first).
-    orphans: HashMap<u64, Vec<(u64, Fact)>>,
+    bound: HashMap<u64, Bound>,
+    orphans: HashMap<u64, Vec<Pending>>,
+}
+
+struct Bound {
+    id: String,
+    since: u64,
+    index: i32,
+    /// First contradictory claim awaiting its own recording. Avoid a
+    /// second map lookup for every process on an undisputed terminal.
+    displaced_at: Option<u64>,
+}
+
+/// A delayed release can split the events waiting for their first byte.
+struct Pending {
+    mono: u64,
+    at: u64,
+    index: i32,
+    fact: Fact,
+}
+
+impl Pending {
+    // An exit describes an earlier process and cannot establish a new lifetime.
+    fn claims(&self) -> bool {
+        self.index >= 0 && !matches!(self.fact, Fact::Exit { .. })
+    }
+}
+
+/// Earlier writers could drain metadata before bytes. Of the claims
+/// preceding these bytes, only the last continuous one can own them.
+/// Afterwards, the first conflicting claim starts another lifetime,
+/// even if the index later cycles back. Zero stamps keep file order.
+fn owned(events: &mut [Pending], mono: u64, index: &mut i32) -> std::ops::Range<usize> {
+    let before = if mono != 0 && events.iter().all(|p| p.mono != 0) {
+        events.sort_by_key(|p| p.mono);
+        events.partition_point(|p| p.mono <= mono)
+    } else {
+        events.len()
+    };
+
+    let (mut claim, mut start) = (-1, 0);
+    for (i, p) in events[..before].iter().enumerate() {
+        if p.claims() {
+            if conflicts(claim, p.index) {
+                start = i;
+            }
+            claim = p.index;
+        }
+    }
+    if conflicts(claim, *index) {
+        start = before;
+    } else {
+        *index = (*index).max(claim);
+    }
+
+    for (i, p) in events.iter().enumerate().skip(before) {
+        if p.claims() {
+            if conflicts(*index, p.index) {
+                return start..i;
+            }
+            *index = p.index;
+        }
+    }
+    start..events.len()
+}
+
+fn keep_after(events: &mut Vec<Pending>, boundary: u64) -> bool {
+    events.retain(|p| predates(boundary, p.mono));
+    !events.is_empty()
+}
+
+fn conflicts(a: i32, b: i32) -> bool {
+    a >= 0 && b >= 0 && a != b
+}
+
+fn predates(at: u64, since: u64) -> bool {
+    at != 0 && at < since
 }
 
 impl Bindings {
@@ -28,6 +98,54 @@ impl Bindings {
 
     pub(super) fn has_legacy_zero(&self) -> bool {
         self.bound.contains_key(&0)
+    }
+
+    fn process(
+        &mut self,
+        host: &mut Host,
+        touched: &mut HashSet<String>,
+        (at, mono): (u64, u64),
+        (ptr, index): (u64, i32),
+        fact: Fact,
+    ) {
+        let exit = matches!(fact, Fact::Exit { .. });
+        if let Some(current) = self.bound.get_mut(&ptr)
+            && current
+                .displaced_at
+                .is_none_or(|since| predates(mono, since))
+        {
+            if !conflicts(current.index, index) {
+                if !exit && current.index < 0 {
+                    current.index = index;
+                }
+                let terminal = &current.id;
+                if !touched.contains(terminal) {
+                    touched.insert(terminal.clone());
+                }
+                if let Some(facts) = host.facts.get_mut(terminal) {
+                    facts.push((at, fact));
+                } else {
+                    host.facts.insert(terminal.clone(), vec![(at, fact)]);
+                }
+                return;
+            }
+
+            // An old log may omit a release. Keep the old ID for an
+            // actual close, without attributing the new claim to it.
+            if exit || ptr == 0 || predates(mono, current.since) {
+                return;
+            }
+            current.displaced_at = Some(mono);
+        }
+        if ptr == 0 {
+            return;
+        }
+        self.orphans.entry(ptr).or_default().push(Pending {
+            at,
+            mono,
+            index,
+            fact,
+        });
     }
 
     pub(super) fn apply(
@@ -46,53 +164,77 @@ impl Bindings {
 
         // The byte and metadata rings can reach disk out of order.
         // Legacy frames without a kernel timestamp keep file order.
-        let predates = |since: u64| mono != 0 && mono < since;
-        let tty = |t: Option<&v1::TtyRef>| t.map_or(0, |t| t.tty_ptr);
-        let exec = |p: &v1::Process| Fact::Exec {
+        let tty = |t: Option<v1::TtyRef>| t.map_or((0, -1), |t| (t.tty_ptr, t.index));
+        let exec = |p: v1::Process| Fact::Exec {
             pid: p.tgid,
             ppid: p.ppid,
             pgid: p.pgid,
             sid: p.sid,
-            comm: p.comm.clone(),
+            comm: p.comm,
         };
-        let (ptr, fact) = match frame.body {
+        let (tty, fact) = match frame.body {
             Some(Body::Terminal(t)) => {
                 if let Ok(id) = <[u8; 16]>::try_from(t.id.as_slice()) {
-                    let ptr = tty(t.tty.as_ref());
+                    let (ptr, mut index) = tty(t.tty);
                     let id = Id::from_bytes(id).to_string();
-                    boots.insert(id.clone(), t.boot_id.clone());
+                    if index < 0
+                        && let Some(prior) = bound.get(&ptr).filter(|b| b.id == id)
+                    {
+                        index = prior.index;
+                    }
+                    boots.insert(id.clone(), t.boot_id);
                     touched.insert(id.clone());
-                    if let Some(early) = orphans.remove(&ptr) {
-                        out.entry(id.clone()).or_default().extend(early);
+                    let mut displaced_at = None;
+                    if let Some(mut pending) = orphans.remove(&ptr) {
+                        let owned = owned(&mut pending, mono, &mut index);
+                        let facts = out.entry(id.clone()).or_default();
+                        for event in pending.drain(..owned.end).skip(owned.start) {
+                            if !conflicts(index, event.index) {
+                                facts.push((event.at, event.fact));
+                            }
+                        }
+                        if let Some(next) = pending.first() {
+                            displaced_at = Some(next.mono);
+                            orphans.insert(ptr, pending);
+                        }
                     }
                     released.remove(&id);
-                    bound.insert(ptr, (id, mono));
+                    bound.insert(
+                        ptr,
+                        Bound {
+                            id,
+                            since: mono,
+                            index,
+                            displaced_at,
+                        },
+                    );
                 }
                 return;
             }
             Some(Body::Release(r)) => {
-                let ptr = tty(r.tty.as_ref());
-                if bound.get(&ptr).is_some_and(|&(_, since)| predates(since)) {
-                    return;
+                let (ptr, _) = tty(r.tty);
+                if bound.get(&ptr).is_some_and(|b| !predates(mono, b.since))
+                    && let Some(b) = bound.remove(&ptr)
+                {
+                    touched.insert(b.id.clone());
+                    released.insert(b.id);
                 }
-                if let Some((id, _)) = bound.remove(&ptr) {
-                    touched.insert(id.clone());
-                    released.insert(id);
+                if orphans.get_mut(&ptr).is_some_and(|p| !keep_after(p, mono)) {
+                    orphans.remove(&ptr);
                 }
-                orphans.remove(&ptr);
                 return;
             }
-            Some(Body::Exec(e)) => match &e.process {
-                Some(p) => (tty(e.ctty.as_ref()), exec(p)),
+            Some(Body::Exec(e)) => match e.process {
+                Some(p) => (tty(e.ctty), exec(p)),
                 None => return,
             },
-            Some(Body::Ctty(c)) => match &c.process {
-                Some(p) => (tty(c.tty.as_ref()), exec(p)),
+            Some(Body::Ctty(c)) => match c.process {
+                Some(p) => (tty(c.tty), exec(p)),
                 None => return,
             },
             Some(Body::Exit(e)) => match &e.process {
                 Some(p) => (
-                    tty(e.ctty.as_ref()),
+                    tty(e.ctty),
                     Fact::Exit {
                         pid: p.tgid,
                         status: e.exit_code,
@@ -116,8 +258,9 @@ impl Bindings {
                             | "unclean daemon stop (loss count unknown)"
                             | "unclean daemon stop (measured output loss)"
                     );
-                bound.retain(|_, (terminal, since)| {
-                    if ordered && predates(*since) {
+                bound.retain(|_, b| {
+                    let terminal = &b.id;
+                    if ordered && predates(mono, b.since) {
                         return true;
                     }
                     touched.insert(terminal.clone());
@@ -129,31 +272,22 @@ impl Bindings {
                     }
                     !reset
                 });
-                if reset {
+                if ordered {
+                    orphans.retain(|_, p| keep_after(p, mono));
+                } else if reset {
                     orphans.clear();
                 }
                 return;
             }
             Some(Body::Handoff(h)) if h.ret == 0 && h.target_pgrp > 0 => (
-                tty(h.tty.as_ref()),
+                tty(h.tty),
                 Fact::Handoff {
                     pgrp: h.target_pgrp.unsigned_abs(),
                 },
             ),
             _ => return,
         };
-        if let Some((terminal, _)) = bound.get(&ptr) {
-            if !touched.contains(terminal) {
-                touched.insert(terminal.clone());
-            }
-            if let Some(facts) = out.get_mut(terminal) {
-                facts.push((at, fact));
-            } else {
-                out.insert(terminal.clone(), vec![(at, fact)]);
-            }
-        } else if ptr != 0 {
-            orphans.entry(ptr).or_default().push((at, fact));
-        }
+        self.process(host, touched, (at, mono), tty, fact);
     }
 }
 
@@ -213,6 +347,250 @@ mod tests {
             .flatten()
             .map(|(at, _)| *at)
             .collect()
+    }
+
+    fn exit(index: i32) -> Body {
+        Body::Exit(v1::Exit {
+            ctty: tty(index),
+            process: Some(v1::Process::default()),
+            ..Default::default()
+        })
+    }
+
+    fn gap(reason: &str) -> Body {
+        Body::Gap(v1::Gap {
+            reason: reason.into(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_failed_read_cannot_erase_the_latest_confirmed_index_for_this_id() {
+        for (first, initial) in [(claim(9), -1), (claim(-1), 9)] {
+            let mut bindings = Bindings::default();
+            let mut host = Host::default();
+            apply(
+                &mut bindings,
+                &mut host,
+                [
+                    (1, first),
+                    (10, terminal(1, initial)),
+                    (15, terminal(1, -1)),
+                    (5, exit(3)),
+                    (6, exit(9)),
+                    (7, exit(-1)),
+                    (16, exit(3)),
+                ],
+            );
+            assert_eq!(times(&host, 1), [1, 6, 7]);
+            assert!(host.released.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_pending_replacement_takes_its_own_exits_and_handoffs() {
+        for (last, index, expected) in [
+            (exit(9), 9, vec![15, 16]),
+            (
+                Body::Handoff(v1::Handoff {
+                    tty: tty(-1),
+                    target_pgrp: 8,
+                    ..Default::default()
+                }),
+                9,
+                vec![15, 16],
+            ),
+            (claim(3), 3, vec![16]),
+            (exit(3), 9, vec![15]),
+        ] {
+            let mut bindings = Bindings::default();
+            let mut host = Host::default();
+            apply(
+                &mut bindings,
+                &mut host,
+                [
+                    (10, terminal(1, 3)),
+                    (9, claim(9)),
+                    (11, claim(3)),
+                    (15, claim(9)),
+                    (16, last),
+                    (17, terminal(2, index)),
+                ],
+            );
+            assert_eq!(times(&host, 1), [11]);
+            assert_eq!(times(&host, 2), expected);
+            assert!(
+                host.released.is_empty(),
+                "a contradiction does not authorize archival"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_boundary_after_the_claim_or_a_physical_reset_discards_pending_facts() {
+        for (at, boundary, kept) in [
+            (12, release(3), true),
+            (12, gap("process events lost"), true),
+            (12, gap("storage unavailable"), false),
+            (0, release(3), false),
+            (15, release(9), false),
+            (16, gap("process events lost"), false),
+        ] {
+            let mut bindings = Bindings::default();
+            let mut host = Host::default();
+            apply(
+                &mut bindings,
+                &mut host,
+                [
+                    (10, terminal(1, 3)),
+                    (15, claim(9)),
+                    (at, boundary),
+                    (17, terminal(2, 9)),
+                ],
+            );
+            assert!(host.released.contains(&Id::from_u128(1).to_string()));
+            assert_eq!(times(&host, 2), if kept { vec![15] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn a_past_claim_cannot_turn_a_future_exit_into_a_displacement() {
+        let mut host = Host::default();
+        let mut bindings = Bindings::default();
+        apply(
+            &mut bindings,
+            &mut host,
+            [
+                (11, claim(9)),
+                (15, exit(3)),
+                (12, terminal(1, 3)),
+                (16, claim(3)),
+            ],
+        );
+        assert_eq!(times(&host, 1), [15, 16]);
+    }
+
+    #[test]
+    fn infer_a_missing_byte_index_from_the_claim_at_that_time() {
+        for first in [11, 13] {
+            let mut host = Host::default();
+            let mut bindings = Bindings::default();
+            apply(
+                &mut bindings,
+                &mut host,
+                [
+                    (first, claim(3)),
+                    (15, claim(9)),
+                    (12, terminal(1, -1)),
+                    (16, terminal(2, 9)),
+                ],
+            );
+            assert_eq!(times(&host, 1), [first]);
+            assert_eq!(times(&host, 2), [15]);
+        }
+    }
+
+    #[test]
+    fn delayed_first_bytes_split_a_cycle_of_reused_indices() {
+        for initial in [None, Some((10, terminal(1, 3)))] {
+            let mut bindings = Bindings::default();
+            let mut host = Host::default();
+            apply(
+                &mut bindings,
+                &mut host,
+                initial.into_iter().chain([
+                    (11, claim(3)),
+                    (15, claim(9)),
+                    (19, claim(3)),
+                    (12, terminal(1, 3)),
+                    (16, terminal(2, 9)),
+                    (21, terminal(3, 3)),
+                ]),
+            );
+            assert_eq!(times(&host, 1), [11]);
+            assert_eq!(times(&host, 2), [15]);
+            assert_eq!(times(&host, 3), [19]);
+            assert!(host.released.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_delayed_claim_cannot_replace_a_more_recent_pending_group() {
+        let mut bindings = Bindings::default();
+        let mut host = Host::default();
+        apply(
+            &mut bindings,
+            &mut host,
+            [
+                (10, terminal(1, 3)),
+                (15, claim(9)),
+                (11, claim(3)),
+                (12, claim(7)),
+                (17, terminal(2, 9)),
+            ],
+        );
+        assert_eq!(times(&host, 1), [11]);
+        assert_eq!(times(&host, 2), [15]);
+    }
+
+    #[test]
+    fn delayed_boundaries_split_pending_facts_in_either_arrival_order() {
+        for ordered in [true, false] {
+            for first in [claim(9), claim(-1), exit(3)] {
+                for boundary in [release(3), gap("process events lost")] {
+                    let mut host = Host::default();
+                    let mut bindings = Bindings::default();
+                    let mut facts = [(11, first.clone()), (15, claim(9))];
+                    if !ordered {
+                        facts.reverse();
+                    }
+                    apply(&mut bindings, &mut host, facts);
+                    apply(
+                        &mut bindings,
+                        &mut host,
+                        [(12, boundary), (17, terminal(2, 9))],
+                    );
+                    assert_eq!(times(&host, 2), [15]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keep_only_the_last_confirmed_claim_when_arrival_order_differs() {
+        let mut host = Host::default();
+        let mut bindings = Bindings::default();
+        apply(
+            &mut bindings,
+            &mut host,
+            [
+                (10, claim(-1)),
+                (15, claim(9)),
+                (11, claim(3)),
+                (13, exit(3)),
+                (16, exit(9)),
+                (17, terminal(2, 9)),
+            ],
+        );
+        assert_eq!(times(&host, 2), [15, 16]);
+    }
+
+    #[test]
+    fn an_older_refresh_of_the_previous_id_does_not_consume_a_replacement_claim() {
+        let mut host = Host::default();
+        let mut bindings = Bindings::default();
+        apply(
+            &mut bindings,
+            &mut host,
+            [
+                (10, terminal(1, 3)),
+                (15, claim(9)),
+                (12, terminal(1, 3)),
+                (17, terminal(2, 9)),
+            ],
+        );
+        assert!(times(&host, 1).is_empty());
+        assert_eq!(times(&host, 2), [15]);
     }
 
     #[test]

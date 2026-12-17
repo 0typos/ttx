@@ -3182,6 +3182,68 @@ mod tests {
     }
 
     #[test]
+    fn claims_before_first_output_cannot_cross_a_reused_tty_address() {
+        let tty = |index| Some(v1::TtyRef { tty_ptr: 17, index });
+        let frame = |time, body| {
+            ttx_frame::encode(&v1::Frame {
+                time: Some(v1::Time {
+                    mono_ns: time,
+                    unix_ns: time,
+                }),
+                body: Some(body),
+            })
+        };
+        for (claims, index, expected) in [
+            (&[3][..], 9, &[] as &[u64]),
+            (&[0], 9, &[]),
+            (&[3, 9, 3], 3, &[3]),
+            (&[3, 9, -1], 9, &[2, 3]),
+            (&[-1, 3, -1], 3, &[1, 2, 3]),
+            (&[3], -1, &[1]),
+        ] {
+            let host = tempfile::tempdir().unwrap();
+            let create = |n| {
+                let id = Id::from_u128(n);
+                ttx_log::Writer::create(&host.path().join(format!("{id}.seg")), id).unwrap()
+            };
+            let mut before = create(1);
+            for (n, &index) in claims.iter().enumerate() {
+                let body = Body::Ctty(v1::Ctty {
+                    tty: tty(index),
+                    process: Some(v1::Process::default()),
+                });
+                before.append(&frame(n as u64 + 1, body)).unwrap();
+            }
+            before.sync().unwrap();
+            let mut reader = HostReader::default();
+            assert!(reader.read(host.path()).0.facts.is_empty());
+
+            // A clean restart on the same boot can miss a release while
+            // no recording exists to remember the earlier terminal.
+            let mut after = create(2);
+            let id = Id::from_u128(42);
+            let terminal = Body::Terminal(v1::Terminal {
+                id: id.to_bytes().to_vec(),
+                tty: tty(index),
+                ..Default::default()
+            });
+            after.append(&frame(10, terminal)).unwrap();
+            after.sync().unwrap();
+            let cold = host_facts(host.path());
+            for state in [reader.read(host.path()).0, &cold] {
+                let times: Vec<_> = state
+                    .facts
+                    .get(&id.to_string())
+                    .into_iter()
+                    .flatten()
+                    .map(|(at, _)| *at)
+                    .collect();
+                assert_eq!(times, expected, "claims {claims:?}, terminal {index}");
+            }
+        }
+    }
+
+    #[test]
     fn host_replay_tracks_terminal_handoffs_and_stops_at_crash_boundaries() {
         let dir = tempfile::tempdir().expect("host log");
         let id = Id::from_u128(1);
