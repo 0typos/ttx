@@ -15,6 +15,7 @@
 //! its cap gives up its own oldest logged segments; a store over the raw cap gives up pipes,
 //! then ptys, then shells, and only it has the hard limit past which unlogged text goes too.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -622,14 +623,14 @@ fn expire_kept_output(
         Err(e) => return Err(e),
     };
     // Group packed runs by user directory once: O(|packed.runs|) instead of O(U * |packed.runs|).
-    let mut by_user: HashMap<&Path, Vec<(PathBuf, u64, SystemTime)>> = HashMap::new();
+    let mut by_user: HashMap<&Path, Vec<OutputCandidate<'_>>> = HashMap::new();
     for (run, &(bytes, ended_ns)) in &packed.runs {
         if let Some(parent) = run.parent() {
             let ended = SystemTime::UNIX_EPOCH + Duration::from_nanos(ended_ns);
             by_user
                 .entry(parent)
                 .or_default()
-                .push((run.clone(), bytes, ended));
+                .push((Cow::Borrowed(run), bytes, ended));
         }
     }
     let mut failure = None;
@@ -645,8 +646,7 @@ fn expire_kept_output(
         }
         // A run's directory, for what it has in its pack; else a file.
         let user = user.path();
-        let mut files: Vec<(PathBuf, u64, SystemTime)> =
-            by_user.remove(user.as_path()).unwrap_or_default();
+        let mut files = by_user.remove(user.as_path()).unwrap_or_default();
         if let Err(e) = include_loose_output(&user, &mut files, packed, pack_failed) {
             if e.kind() != ErrorKind::NotFound {
                 failure.get_or_insert(e);
@@ -654,6 +654,12 @@ fn expire_kept_output(
             continue;
         }
         let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+
+        // The cap includes every byte, but an under-budget user only needs
+        // the aged subset in expiry order. Successful expiry only lowers total.
+        if cap == 0 || total <= cap {
+            files.retain(|(_, _, mtime)| oldest.is_some_and(|limit| *mtime < limit));
+        }
         files.sort_by_key(|(_, _, mtime)| *mtime);
         for (path, len, mtime) in files {
             // Oldest first: past the first that is neither too old nor over the cap, none is.
@@ -662,7 +668,7 @@ fn expire_kept_output(
             if !old && (cap == 0 || total <= cap) {
                 break;
             }
-            if packed.runs.contains_key(&path) {
+            if packed.runs.contains_key(path.as_ref()) {
                 if !expire_packed(&path, pack_failed) {
                     continue;
                 }
@@ -690,11 +696,15 @@ fn expire_kept_output(
     failure.map_or(Ok((aged, gone, held)), Err)
 }
 
+/// A run directory borrowed from the pack count or a newly found loose file,
+/// its charge, and when the output last changed.
+type OutputCandidate<'a> = (Cow<'a, Path>, u64, SystemTime);
+
 /// Reconcile this user's packed candidates with the loose files and
 /// markers visible now. On a listing failure skip this user only.
 fn include_loose_output(
     user: &Path,
-    files: &mut Vec<(PathBuf, u64, SystemTime)>,
+    files: &mut Vec<OutputCandidate<'_>>,
     packed: &Packed,
     pack_failed: &mut Option<String>,
 ) -> std::io::Result<()> {
@@ -743,7 +753,7 @@ fn include_loose_output(
                 Err(e) => return Err(e),
             };
             if meta.is_file() {
-                files.push((path, meta.len(), meta.modified()?));
+                files.push((Cow::Owned(path), meta.len(), meta.modified()?));
             }
         }
         if !loose.is_empty() {
@@ -753,7 +763,7 @@ fn include_loose_output(
     }
     if !mixed.is_empty() {
         files.retain_mut(|(run, bytes, ended)| {
-            let Some(kept) = mixed.get(run) else {
+            let Some(kept) = mixed.get(run.as_ref()) else {
                 return true;
             };
             let Some((len, ns)) = *kept else {
@@ -2909,10 +2919,6 @@ mod tests {
         use ttx_log::{packs, piped};
         let data = tempfile::tempdir().expect("tempdir");
         let root = data.path();
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
         let run = |n: u64, ended_ns: u64| {
             let dir = root
                 .join("runs/1000")
@@ -2930,17 +2936,36 @@ mod tests {
             packs::insert(&db, &id, 5, 0, ended_ns, &records).expect("insert");
             (dir, records.len() as u64)
         };
-        let hour = 3_600_000_000_000;
-        let (old, _) = run(1, u64::try_from(now).expect("ns") - 3 * hour);
-        let (new, bytes) = run(2, u64::try_from(now).expect("ns") - hour / 60);
+        let hour = 3_600_000_000_000_u64;
+        let now = 4 * hour;
+        let (old, old_bytes) = run(1, now - 3 * hour);
+        let (new, bytes) = run(2, now - hour / 60);
+        let (edge, edge_bytes) = run(3, now - 2 * hour);
+        let now = u128::from(now);
         let mut packed = Packed::default();
         packed.refresh(root).expect("count");
+        let total = old_bytes + edge_bytes + bytes;
+        assert_eq!(
+            expire_kept_output(root, total, 10_800, now, &packed, &mut None).unwrap(),
+            (0, 0, total)
+        );
+
         // With no cap at all, the age alone asks: the older run's output goes, the newer stays.
         assert_eq!(
             expire_kept_output(root, 0, 7200, now, &packed, &mut None).expect("expire"),
-            (1, 0, bytes)
+            (1, 0, edge_bytes + bytes)
         );
         assert_eq!(piped::find(&old, 5, 0), piped::Found::Expired);
+        assert!(matches!(piped::find(&edge, 5, 0), piped::Found::Piped(_)));
+
+        // Exactly at the age boundary, the run can still go for space.
+        packed.refresh(root).unwrap();
+        assert_eq!(
+            expire_kept_output(root, edge_bytes + bytes - 1, 7200, now, &packed, &mut None)
+                .unwrap(),
+            (0, 1, bytes)
+        );
+        assert_eq!(piped::find(&edge, 5, 0), piped::Found::Expired);
         assert!(matches!(piped::find(&new, 5, 0), piped::Found::Piped(_)));
     }
 
