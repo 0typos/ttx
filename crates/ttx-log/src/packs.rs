@@ -684,7 +684,7 @@ pub fn pack(
         }
         let file = piped::path(run, cid, slot);
         // By its last record alone: most of what is not to be packed is never read whole.
-        if !piped::finished(&file) {
+        if !piped::may_be_finished(&file) {
             continue;
         }
         // Before any is read: a pack that cannot be written costs its run nothing more.

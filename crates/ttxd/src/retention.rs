@@ -687,7 +687,7 @@ fn expire_kept_output(
                 if !expire_packed(&path, pack_failed) {
                     continue;
                 }
-            } else if output_done(&path) {
+            } else if output_ready(&path, len, mtime, Some(&mut total)) {
                 let why = if old {
                     format!("retention at {now_ns}: past the output age of {max_age} seconds\n")
                 } else {
@@ -711,16 +711,23 @@ fn expire_kept_output(
     Ok((aged, gone, held))
 }
 
-/// Whether kept output is finished with: its end recorded, or left without one by a daemon
-/// that stopped a day and more ago.
-fn output_done(path: &Path) -> bool {
-    let abandoned = fs::metadata(path)
-        .and_then(|m| m.modified())
-        .is_ok_and(|at| {
-            at.elapsed()
-                .is_ok_and(|age| age > Duration::from_secs(24 * 3600))
-        });
-    abandoned || ttx_log::piped::finished(path)
+/// A writer can finish or replace an output during sorting. Defer stale
+/// candidates and credit any shrink before the same cap takes a newer file.
+/// Age-only checks leave the accounting for the cap pass.
+fn output_ready(path: &Path, bytes: u64, mtime: SystemTime, cap_total: Option<&mut u64>) -> bool {
+    let done = crate::retention_policy::output_done(path);
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if meta.len() < bytes
+        && let Some(held) = cap_total
+    {
+        *held = held.saturating_sub(bytes - meta.len());
+    }
+    done && meta.len() == bytes && meta.modified().ok() == Some(mtime)
 }
 
 /// How long one pass may spend moving ended output into packs, deletions waiting on it.
@@ -1293,7 +1300,7 @@ fn evict(
             && let Some((bytes, files)) = private.get_mut(user)
             && owned::needs_room(*bytes, *files)
             && c.rendered
-            && may_go(&c, &terminals, open)
+            && may_go(&c, &terminals, open, None)
         {
             let idx = fs::symlink_metadata(c.seg.with_extension("idx")).ok();
             let freed = owned::private_charge(&fs::symlink_metadata(&c.seg)?)
@@ -1358,7 +1365,7 @@ fn evict(
             // Age is never a reason to take text the index has not logged.
             if old(&c)
                 && c.rendered
-                && may_go(&c, &terminals, open)
+                && may_go(&c, &terminals, open, None)
                 && c.expire(
                     &format!(
                         "retention at {now_ns}: older than the {} maximum age of {} seconds\n",
@@ -1454,10 +1461,15 @@ impl Candidate {
 
 /// Whether the protections let `c` go: never a newest segment that could still grow, nor
 /// output still being written.
-fn may_go(c: &Candidate, terminals: &Path, open: &Mutex<HashSet<Id>>) -> bool {
+fn may_go(
+    c: &Candidate,
+    terminals: &Path,
+    open: &Mutex<HashSet<Id>>,
+    output_cap_total: Option<&mut u64>,
+) -> bool {
     if c.output {
         // Only what has ended is packed.
-        return c.packed || output_done(&c.seg);
+        return c.packed || output_ready(&c.seg, c.bytes, c.mtime, output_cap_total);
     }
     !(c.newest
         && c.seg
@@ -1496,7 +1508,11 @@ fn take(
             }
             // Kept output is not raw, and only its kind's cap takes it.
             let other = kind.map_or(c.output, |k| k != c.kind);
-            if other || c.taken || c.rendered == pass_unrendered || !may_go(c, terminals, open) {
+            if other
+                || c.taken
+                || c.rendered == pass_unrendered
+                || !may_go(c, terminals, open, Some(&mut pass.output))
+            {
                 continue;
             }
             let why = if c.copy {
@@ -2387,6 +2403,130 @@ mod tests {
         );
         assert!(t.join("t1.expired").exists() && t.join("t2.expired").exists());
         assert!(t.join("t3.seg").exists());
+    }
+
+    #[test]
+    fn old_unfinished_output_only_expires_after_the_run_is_closed() {
+        use ttx_log::piped;
+        let data = tempfile::tempdir().unwrap();
+        let run = data.path().join("runs/1000").join(Id::now().to_string());
+        fs::create_dir_all(&run).unwrap();
+        let path = piped::path(&run, 1, 0);
+        fs::write(&path, b"unfinished").unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let pass =
+            || expire_kept_output(data.path(), 1, 0, 7, &Packed::default(), &mut None).unwrap();
+        assert_eq!(pass(), (0, 0, 10));
+        fs::write(run.join(crate::runs::CLOSED), b"").unwrap();
+        assert_eq!(pass(), (0, 1, 0));
+        assert_eq!(piped::find(&run, 1, 0), piped::Found::Expired);
+    }
+
+    fn selected_output(seg: PathBuf, bytes: u64, mtime: SystemTime) -> Candidate {
+        Candidate {
+            seg,
+            mtime,
+            bytes,
+            rendered: true,
+            newest: false,
+            copy: false,
+            kind: Kind::Pipes,
+            output: true,
+            packed: false,
+            taken: false,
+        }
+    }
+
+    #[test]
+    fn output_that_finishes_after_it_was_selected_gets_a_fresh_age_and_size() {
+        use ttx_log::piped;
+        let run = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        piped::encode_into(&mut bytes, 1, 0, piped::Kind::Data, b"hi");
+        let mut selected = selected_output(
+            piped::path(run.path(), 1, 0),
+            bytes.len() as u64,
+            SystemTime::UNIX_EPOCH,
+        );
+        let can_expire = |c: &Candidate| may_go(c, run.path(), &Mutex::default(), None);
+        piped::encode_into(&mut bytes, 2, 2, piped::Kind::End, &[]);
+        fs::write(&selected.seg, &bytes).unwrap();
+        assert!(!can_expire(&selected));
+        selected.bytes = bytes.len() as u64;
+        assert!(!can_expire(&selected), "same length, new modification time");
+        selected.mtime = fs::metadata(&selected.seg).unwrap().modified().unwrap();
+        assert!(can_expire(&selected));
+    }
+
+    #[test]
+    fn a_smaller_final_output_does_not_cost_a_newer_recording_its_place() {
+        use ttx_log::piped;
+        let run = tempfile::tempdir().unwrap();
+        let mut outputs = [1, 2].map(|cid| {
+            let mut bytes = Vec::new();
+            piped::encode_into(&mut bytes, 1, 0, piped::Kind::Data, &[0; 52]);
+            piped::encode_into(&mut bytes, 2, 52, piped::Kind::End, &[]);
+            let path = piped::path(run.path(), cid, 0);
+            fs::write(&path, &bytes).unwrap();
+            let time = path.metadata().unwrap().modified().unwrap();
+            selected_output(path, bytes.len() as u64, time)
+        });
+        let mut shorter = Vec::new();
+        piped::encode_into(&mut shorter, 3, 0, piped::Kind::Data, b"hi");
+        piped::encode_into(&mut shorter, 4, 2, piped::Kind::End, &[]);
+        fs::write(&outputs[0].seg, shorter).unwrap();
+        let mut pass = Pass {
+            output: 200,
+            ..Default::default()
+        };
+        take(
+            &mut outputs,
+            Some(Kind::Pipes),
+            160,
+            &mut pass,
+            run.path(),
+            &Mutex::default(),
+            9,
+        )
+        .unwrap();
+        assert!(outputs.iter().all(|c| c.seg.is_file()));
+        assert_eq!(pass.output, 150);
+        assert!(pass.gone.is_empty());
+    }
+
+    #[test]
+    fn output_pressure_does_not_expire_an_end_marker_inside_live_payload() {
+        use ttx_log::piped::{self, Kind, Record};
+        let data = tempfile::tempdir().unwrap();
+        let run = data.path().join("runs/1000").join(Id::now().to_string());
+        fs::create_dir_all(&run).unwrap();
+        let path = piped::path(&run, 1, 0);
+        let pass =
+            || expire_kept_output(data.path(), 1, 0, 7, &Packed::default(), &mut None).unwrap();
+        let end = Record {
+            ts_unix_ns: 2,
+            offset: piped::HEADER as u64,
+            kind: Kind::End,
+            data: Vec::new(),
+        }
+        .encode();
+        let mut bytes = Record {
+            ts_unix_ns: 1,
+            offset: 0,
+            kind: Kind::Data,
+            data: end.clone(),
+        }
+        .encode();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(pass(), (0, 0, bytes.len() as u64));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        bytes.extend(end);
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(pass(), (0, 1, 0));
+        assert_eq!(piped::find(&run, 1, 0), piped::Found::Expired);
     }
 
     #[test]

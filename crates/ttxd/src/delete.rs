@@ -181,16 +181,11 @@ impl Deleter {
         // side keeps nothing more of the command once the ledger has its line.
         let begun = removals::removed_from(&dir, cid);
         // One still written to would be made again by the next of its bytes.
-        let writing = outputs.iter().any(|out| {
-            let abandoned = fs::metadata(out)
-                .and_then(|m| m.modified())
-                .is_ok_and(|at| {
-                    at.elapsed()
-                        .is_ok_and(|age| age > Duration::from_secs(24 * 3600))
-                });
-            out.exists() && !piped::finished(out) && !abandoned
-        });
-        if !begun && writing {
+        if !begun
+            && outputs.iter().any(|out| {
+                out.try_exists().unwrap_or(true) && !crate::retention_policy::output_done(out)
+            })
+        {
             return Err(format!(
                 "command {cid} of {id} is still writing: remove what it wrote once it ends"
             ));
@@ -1430,6 +1425,24 @@ mod tests {
         assert!(!text.exists() && !piped::path(&dir, 5, 0).exists());
         let ledger = fs::read(dir.with_file_name(removals::LEDGER)).expect("read");
         assert_eq!(removals::decode(&ledger).0.len(), 1);
+    }
+
+    #[test]
+    fn backdating_an_open_destination_does_not_authorize_removal() {
+        let data = tempfile::tempdir().unwrap();
+        let deleter = Deleter::new(data.path().to_path_buf());
+        let (id, dir, _) = run_with_output(data.path());
+        let path = piped::path(&dir, 7, 0);
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let remove = || deleter.remove_output(&id, 7, 1000, 1000, 9);
+        assert!(remove().unwrap_err().contains("still writing"));
+        assert!(path.is_file());
+        fs::write(dir.join(tombstone::RUN_CLOSED), b"").unwrap();
+        remove().unwrap();
+        assert_eq!(piped::find(&dir, 7, 0), piped::Found::Removed);
     }
 
     #[test]

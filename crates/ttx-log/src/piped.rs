@@ -13,6 +13,7 @@
 //! as the head was written, then the tail at the end; the last record is an end record,
 //! whose `offset` is every byte the command was seen to write. A file read before its end
 //! record is still being written, or its writer stopped (a torn record ends it).
+//! End and cut records have zero payload bytes.
 //!
 //! When retention takes a file, past its age or its user's cap, an `.expired` marker replaces it. When
 //! its owner removes what one command wrote, the ledger of removals beside the run says so
@@ -28,7 +29,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufReader, Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// The extension of a destination's file.
@@ -168,17 +170,21 @@ impl Piped {
     }
 }
 
+/// Payload length and kind of the record at this boundary.
+fn header(bytes: &[u8]) -> Option<(u32, Kind)> {
+    let header = bytes.get(..HEADER)?;
+    let len = u32::from_le_bytes(header[16..20].try_into().expect("four-byte length"));
+    let kind = Kind::from_u8(header[20])?;
+    (!kind.ends() || len == 0).then_some((len, kind))
+}
+
 /// Decode a destination's file: every whole record, up to a torn one.
 pub fn decode(bytes: &[u8]) -> Piped {
     let mut piped = Piped::default();
     let mut rest = bytes;
-    while rest.len() >= HEADER && piped.end.is_none() {
+    while let Some((len, kind)) = header(rest) {
         let word = |at: usize| u64::from_le_bytes(rest[at..at + 8].try_into().expect("8 bytes"));
-        let len = u32::from_le_bytes(rest[16..20].try_into().expect("4 bytes")) as usize;
-        let Some(kind) = Kind::from_u8(rest[20]) else {
-            break;
-        };
-        let Some(data) = rest.get(HEADER..HEADER + len) else {
+        let Some((data, next)) = rest[HEADER..].split_at_checked(len as usize) else {
             break;
         };
         let record = Record {
@@ -187,7 +193,7 @@ pub fn decode(bytes: &[u8]) -> Piped {
             kind,
             data: data.to_vec(),
         };
-        rest = &rest[HEADER + len..];
+        rest = next;
         if kind.ends() {
             piped.end = rest.is_empty().then_some(record);
             break;
@@ -210,16 +216,11 @@ pub struct EndMeta {
 /// allocating or copying payload bytes. Matches `decode(bytes).end` exactly.
 pub fn end_record(bytes: &[u8]) -> Option<EndMeta> {
     let mut rest = bytes;
-    while rest.len() >= HEADER {
+    while let Some((len, kind)) = header(rest) {
         let word = |at: usize| u64::from_le_bytes(rest[at..at + 8].try_into().expect("8 bytes"));
-        let len = u32::from_le_bytes(rest[16..20].try_into().expect("4 bytes")) as usize;
-        let kind = Kind::from_u8(rest[20])?;
-        if rest.len() < HEADER + len {
-            return None;
-        }
         let ts_unix_ns = word(0);
         let offset = word(8);
-        rest = &rest[HEADER + len..];
+        rest = rest[HEADER..].get(len as usize..)?;
         if kind.ends() {
             return rest.is_empty().then_some(EndMeta {
                 ts_unix_ns,
@@ -231,17 +232,53 @@ pub fn end_record(bytes: &[u8]) -> Option<EndMeta> {
     None
 }
 
-/// Whether a destination's file has its end, read from its last record alone (which
-/// carries no bytes): finished, it changes no more.
-pub fn finished(path: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut last = [0u8; HEADER];
+/// A cheap hint for readers that will still decode the records. Arbitrary
+/// binary payload can end in exactly the same bytes as an end record.
+fn end_trailer(file: &fs::File, len: u64) -> io::Result<bool> {
+    let Some(at) = len.checked_sub(HEADER as u64) else {
+        return Ok(false);
+    };
+    let mut last = [0; HEADER];
+    file.read_exact_at(&mut last, at)?;
+    Ok(header(&last).is_some_and(|(_, kind)| kind.ends()))
+}
+
+/// Skip growing files before packing. The packer verifies the full framing
+/// with [`end_record`] before it records or removes anything.
+pub(crate) fn may_be_finished(path: &Path) -> bool {
     fs::File::open(path)
-        .and_then(|mut f| {
-            f.seek(SeekFrom::End(-(HEADER as i64)))?;
-            f.read_exact(&mut last)
-        })
-        .is_ok_and(|()| last[16..20] == [0; 4] && Kind::from_u8(last[20]).is_some_and(Kind::ends))
+        .and_then(|file| end_trailer(&file, file.metadata()?.len()))
+        .unwrap_or(false)
+}
+
+/// Whether a file can be treated as finished for retention and deletion.
+/// Verify that the trailer is the first end at a record boundary. Skip large
+/// payloads and buffer adjacent short records without loading the whole file.
+pub fn finished(path: &Path) -> bool {
+    fs::File::open(path).and_then(verified_end).unwrap_or(false)
+}
+
+/// Walk headers from byte zero up to the candidate trailer in the same file.
+fn verified_end(file: fs::File) -> io::Result<bool> {
+    let len = file.metadata()?.len();
+    if !end_trailer(&file, len)? {
+        return Ok(false);
+    }
+    let mut remaining = len - HEADER as u64;
+    let mut reader = BufReader::new(file);
+    let mut bytes = [0; HEADER];
+    while remaining != 0 {
+        reader.read_exact(&mut bytes)?;
+        let Some((size, Kind::Data | Kind::File)) = header(&bytes) else {
+            return Ok(false);
+        };
+        let Some(left) = remaining.checked_sub(HEADER as u64 + u64::from(size)) else {
+            return Ok(false);
+        };
+        reader.seek_relative(i64::from(size))?;
+        remaining = left;
+    }
+    Ok(reader.get_ref().metadata()?.len() == len)
 }
 
 /// Read a destination's file.
@@ -278,7 +315,6 @@ pub fn find(run: &Path, cid: u64, slot: u8) -> Found {
 
 /// A destination's own file (only if finished when `only_finished`), or its expiry marker.
 fn find_file(run: &Path, cid: u64, slot: u8, only_finished: bool) -> Found {
-    use std::io::{Read, Seek, SeekFrom};
     let file = path(run, cid, slot);
     let mut handle = match fs::File::open(&file) {
         Ok(handle) => handle,
@@ -290,22 +326,11 @@ fn find_file(run: &Path, cid: u64, slot: u8, only_finished: bool) -> Found {
         Ok(meta) if meta.is_file() => meta,
         _ => return Found::Unreadable,
     };
-    let len = meta.len();
     if only_finished {
-        if len < HEADER as u64 {
-            return Found::Piped(Piped::default());
-        }
-        let mut last = [0u8; HEADER];
-        if handle.seek(SeekFrom::Start(len - HEADER as u64)).is_err()
-            || handle.read_exact(&mut last).is_err()
-        {
-            return Found::Unreadable;
-        }
-        if !(last[16..20] == [0; 4] && Kind::from_u8(last[20]).is_some_and(Kind::ends)) {
-            return Found::Piped(Piped::default());
-        }
-        if handle.seek(SeekFrom::Start(0)).is_err() {
-            return Found::Unreadable;
+        match end_trailer(&handle, meta.len()) {
+            Ok(true) => {}
+            Ok(false) => return Found::Piped(Piped::default()),
+            Err(_) => return Found::Unreadable,
         }
     }
     let mut bytes = Vec::new();
@@ -439,6 +464,51 @@ mod tests {
             offset,
             kind: Kind::Data,
             data: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_malformed_end_cannot_hide_a_payload_from_readers_or_the_packer() {
+        for kind in [Kind::End, Kind::Cut] {
+            let mut bytes = data(0, b"keep").encode();
+            let mut embedded = Vec::new();
+            encode_into(&mut embedded, 1, 4, kind, &[]);
+            encode_into(&mut bytes, 2, 4, kind, &embedded);
+            let partial = decode(&bytes);
+            assert_eq!(partial.records, [data(0, b"keep")]);
+            assert!(partial.end.is_none());
+            assert!(end_record(&bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn a_finished_output_requires_an_end_at_a_record_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path(), 7, 1);
+        let leading = data(0, &vec![1; 64 * 1024 + 7]).encode();
+        for kind in [Kind::End, Kind::Cut] {
+            let end = Record {
+                ts_unix_ns: 11,
+                offset: 70_000,
+                kind,
+                data: Vec::new(),
+            }
+            .encode();
+            let mut bytes = leading.clone();
+            bytes.extend(data(69_976, &end).encode());
+            fs::write(&file, &bytes).unwrap();
+            assert!(!finished(&file), "embedded {kind:?}");
+            bytes.extend(&end);
+            fs::write(&file, &bytes).unwrap();
+            assert!(finished(&file), "complete {kind:?}");
+            bytes.extend(&end);
+            fs::write(&file, &bytes).unwrap();
+            assert!(!finished(&file), "duplicate {kind:?}");
+
+            let mut torn = data(0, &end).encode();
+            torn[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+            fs::write(&file, torn).unwrap();
+            assert!(!finished(&file), "torn payload before {kind:?}");
         }
     }
 

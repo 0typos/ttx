@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ttx_api::v1::{SetRetentionRequest, StorageStatus};
+use ttx_log::{piped, tombstone};
 
 const FILE: &str = "retention-policy";
 
@@ -26,6 +27,26 @@ pub(crate) fn filesystem_bytes(data: &Path) -> Option<(u64, u64)> {
         stats.f_bavail.saturating_mul(stats.f_frsize),
         stats.f_blocks.saturating_mul(stats.f_frsize),
     ))
+}
+
+/// Stop following a command after this long even if its exit went unseen.
+pub(crate) const FOLLOW_LIMIT: Duration = Duration::from_secs(24 * 3600);
+
+/// Retention and explicit removal can take an ended destination immediately.
+/// After a crash, require a closed run too. A clock change or suspend can
+/// age a file without advancing the live writer’s monotonic deadline.
+pub(crate) fn output_done(path: &Path) -> bool {
+    piped::finished(path)
+        || (path.parent().is_some_and(|run| {
+            run.join(tombstone::RUN_CLOSED)
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file())
+        }) && path.symlink_metadata().is_ok_and(|meta| {
+            meta.is_file()
+                && meta
+                    .modified()
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > FOLLOW_LIMIT))
+        }))
 }
 
 /// Let late writes settle before considering an expired pack or retrying a busy one.

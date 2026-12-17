@@ -14,6 +14,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::retention_policy::FOLLOW_LIMIT;
 use ttx_frame::v1;
 use ttx_log::piped::{self, Kind, Record};
 use ttx_log::tombstone;
@@ -25,8 +26,6 @@ const TAIL_HELD: u64 = 64 << 20;
 const FOLLOWED: usize = 4096;
 /// How long a destination waits after its command's exit for the kernel's end of it.
 const END_WAIT: Duration = Duration::from_secs(10);
-/// A command is let go after this long whatever is known of it: its exit went unseen.
-const LONGEST: Duration = Duration::from_secs(24 * 3600);
 /// Filesystems whose files are read back: local ones, which answer without waiting on a
 /// server or a user's process (ext4, btrfs, xfs, tmpfs, overlay, f2fs, zfs).
 const LOCAL: [u32; 7] = [
@@ -434,7 +433,7 @@ impl Piped {
             .filter(|(_, cmd)| {
                 cmd.exited
                     .is_some_and(|at| now.saturating_duration_since(at) >= END_WAIT)
-                    || now.saturating_duration_since(cmd.since) >= LONGEST
+                    || now.saturating_duration_since(cmd.since) >= FOLLOW_LIMIT
                     || (cmd.exited.is_none() && !pid_alive(cmd.tgid))
                     || *tombstoned
                         .entry(cmd.dir.as_path())
@@ -448,7 +447,7 @@ impl Piped {
             };
             // Gone unseen: the end is given its time to come, from here.
             if cmd.exited.is_none()
-                && now.saturating_duration_since(cmd.since) < LONGEST
+                && now.saturating_duration_since(cmd.since) < FOLLOW_LIMIT
                 && !tombstone::is_tombstoned(&cmd.dir)
             {
                 cmd.exited = Some(now);
@@ -699,6 +698,7 @@ impl PendingDest {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let mut dest = Dest {
             next: self.next,
+            max_recent: self.recent.iter().copied().max().unwrap_or_default(),
             recent: self.recent,
             ..Dest::default()
         };
@@ -815,7 +815,7 @@ impl Piped {
             return false;
         }
         let age = Duration::from_nanos(crate::monotonic_ns().saturating_sub(pending.since_ns));
-        let resume = resume && age < LONGEST && self.cmds.len() < FOLLOWED;
+        let resume = resume && age < FOLLOW_LIMIT && self.cmds.len() < FOLLOWED;
         let mut slots = [None, None];
         for (i, saved) in pending.slots.into_iter().enumerate() {
             let Some(saved) = saved else { continue };
@@ -844,7 +844,7 @@ impl Piped {
                 uid,
                 tgid,
                 slots,
-                since: Instant::now() - age.min(LONGEST),
+                since: Instant::now() - age.min(FOLLOW_LIMIT),
                 exited: None,
             },
         );
@@ -1348,6 +1348,27 @@ mod tests {
         let p = kept(run.path(), 7, 0);
         assert!(p.records.iter().all(|r| r.kind == Kind::Data));
         assert_eq!(p.seen(), Some(4));
+    }
+
+    #[test]
+    fn repeated_offsets_across_takeover_keep_both_writers_bytes() {
+        let run = tempfile::tempdir().unwrap();
+        let mut before = Piped::new(64);
+        let out = [stdio(1, v1::stdio::Kind::Pipe)];
+        before.follow(7, (70, own()), run.path().into(), &out, [None, None]);
+        before.data(1, 7, 0, 0, b"ab");
+        before.data(2, 7, 0, 2, b"cd");
+        let pending = before
+            .pause(70, run.path(), crate::monotonic_ns())
+            .unwrap()
+            .unwrap();
+        let mut after = Piped::new(64);
+        assert!(after.restore(pending, run.path(), own(), 70, None, true));
+        after.data(3, 7, 0, 2, b"ef");
+        after.end(4, 7, 0, 6);
+        let output = kept(run.path(), 7, 0);
+        assert_eq!(output.text(|_| b"?".to_vec()), b"abcdef");
+        assert_eq!(output.seen(), Some(6));
     }
 
     #[test]
