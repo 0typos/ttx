@@ -1,7 +1,7 @@
 # The prelude starts this Bash script as PID 1 in an isolated guest.
 set -euo pipefail
 : "${data:?requires the KVM guest prelude}"
-start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+LD_PRELOAD=/lib64/libttx-stall.so start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
 mkfifo /tmp/a.in
 script -qfc 'bash --norc --noprofile -i' /dev/null </tmp/a.in >/tmp/a.out 2>&1 &
 exec 7>/tmp/a.in
@@ -12,14 +12,33 @@ kept BEFORE-PRIVATE
 open_private() {
     a "ttx private bash -c 'mkdir /tmp/$1 && exec bash --norc --noprofile -i'" 0.5
     [[ -d /tmp/$1 ]] || { cat /tmp/a.out; fail "private shell did not start"; }
-    ttx list --json | jq -e '[.items[] | select(.untracked and .processes == [])] | length == 2' >/dev/null ||
-        fail "both the private shell and its display must be dark"
+    local expected=${2:-2}
+    for _ in {1..20}; do
+        if ttx list --json | jq -e --argjson n "$expected" \
+            '[.items[] | select(.untracked and .processes == [])] | length == $n' >/dev/null; then
+            return
+        fi
+        settle 0.05
+    done
+    fail "expected $expected dark terminals, including the private shell and each display"
 }
 private_output() {
     a "echo $1"
     grep -qF "$1" /tmp/a.out || fail "private output missing from screen"
     dark "$1"
 }
+
+# A failed socket census cannot establish that a display is private.
+: >/run/ttx/fail-peer-dump
+a 'ttx private mkdir /tmp/should-not-start' 0.6
+said TTX-GUEST-SOCK-DIAG-FAILED
+[[ ! -d /tmp/should-not-start ]] || fail "started a private command without relay evidence"
+grep -qF 'cannot verify socket relays' /tmp/a.out || { cat /tmp/a.out; fail "missing relay diagnostic"; }
+ask 0 'pts0 paused' ttx capture pause pts0
+ask 0 'pts0 resumed' ttx capture resume pts0
+a 'echo AFTER-PEER-ERROR'
+kept AFTER-PEER-ERROR
+rm /run/ttx/fail-peer-dump
 
 # A timer can expire while the private shell still shows output.
 ask 0 'pts0 paused' ttx capture pause --for 2s pts0
@@ -52,7 +71,7 @@ kept AFTER-PRIVATE
 a '(while [[ ! -d /tmp/resumed ]]; do sleep 0.1; done; exec sleep 40) &'
 open_private takeover
 stop
-start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+LD_PRELOAD=/lib64/libttx-stall.so start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
 mkdir /tmp/resumed
 settle 0.4
 ask 1 'private' ttx capture track pts0 || fail "lost private hold on restart"
@@ -73,6 +92,19 @@ done
 a 'ttx shell --name held bash --norc --noprofile -i' 0.7
 a 'echo HELD-READY'
 kept HELD-READY
+open_private attached 3
+private_output HELD-PRIVATE
+a 'exit' 0.7
+a 'echo HELD-AFTER-PRIVATE'
+kept HELD-AFTER-PRIVATE
+
+# A drain error after a successful PAUSE must undo the proxy pause.
+: >/run/ttx/fail-post-pause
+ask 1 'sample capture ring readiness' ttx capture pause pts1 || fail "expected a ring error"
+said TTX-ROLLBACK-FAULT
+said TTX-ROLLBACK-RESUME
+a 'echo HELD-ROLLBACK'
+kept HELD-ROLLBACK
 ask 0 'pts1 paused' ttx capture pause pts1
 settle 0.5
 private_output HELD-FIRST

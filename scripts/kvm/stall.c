@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
+#include <linux/netlink.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -48,6 +50,22 @@ ssize_t write(int fd, const void *buffer, size_t length) {
 
 #include <poll.h>
 #include <stdatomic.h>
+// A PAUSE on the main thread arms one failing ring sample. Observe
+// the matching RESUME on that same thread before allowing a retry.
+static _Thread_local int test_rollback;
+ssize_t send(int fd, const void *buf, size_t len, int flags) {
+    int saved = errno;
+    int op = len == 5 ? ((const unsigned char *)buf)[0] : 0;
+    if (op == 'p' && unlink("/run/ttx/fail-post-pause") == 0) {
+        test_rollback = 1;
+    } else if (op == 'r' && test_rollback == 2) {
+        test_rollback = 0;
+        const char text[] = "TTX-ROLLBACK-RESUME\n";
+        syscall(SYS_write, STDERR_FILENO, text, sizeof(text) - 1);
+    }
+    errno = saved;
+    return syscall(SYS_sendto, fd, buf, len, flags, NULL, 0);
+}
 
 int fixture_poll(struct pollfd *fds, nfds_t count, int timeout) __asm__("poll");
 
@@ -55,6 +73,13 @@ int fixture_poll(struct pollfd *fds, nfds_t count, int timeout) {
     static atomic_int ring_interrupted, wait_interrupted;
     int saved_errno = errno;
     int ring = count == 1 && timeout == 0;
+    if (ring && test_rollback == 1) {
+        const char text[] = "TTX-ROLLBACK-FAULT\n";
+        syscall(SYS_write, STDERR_FILENO, text, sizeof(text) - 1);
+        test_rollback = 2;
+        errno = EIO;
+        return -1;
+    }
     atomic_int *interrupted = ring ? &ring_interrupted : &wait_interrupted;
     if ((ring || count == 4) && !atomic_load(interrupted)) {
         char link[64], path[128];
@@ -75,4 +100,18 @@ int fixture_poll(struct pollfd *fds, nfds_t count, int timeout) {
     }
     errno = saved_errno;
     return syscall(SYS_poll, fds, count, timeout);
+}
+
+// Simulate a failed kernel peer dump in the isolated privacy guest.
+int socket(int domain, int type, int protocol) {
+    int saved_errno = errno;
+    if (domain == AF_NETLINK && protocol == NETLINK_SOCK_DIAG &&
+        access("/run/ttx/fail-peer-dump", F_OK) == 0) {
+        const char message[] = "TTX-GUEST-SOCK-DIAG-FAILED\n";
+        syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
+        errno = EPERM;
+        return -1;
+    }
+    errno = saved_errno;
+    return syscall(SYS_socket, domain, type, protocol);
 }

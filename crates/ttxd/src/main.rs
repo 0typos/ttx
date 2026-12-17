@@ -39,6 +39,7 @@ mod server;
 mod settings;
 mod sockets;
 mod store;
+mod tracking;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -63,6 +64,7 @@ use live::Live;
 use pauses::{HoldStep, Pauses, TimedPause};
 use server::SharedLive;
 use store::{Clock, Store, Written};
+use tracking::TrackingPlan;
 
 /// Items drained from one ring per poll pass before re-checking signals
 /// and drop counters.
@@ -2580,184 +2582,18 @@ impl Loop {
             (0, 0)
         };
 
-        // Rule 2's sockets, read before the lock: a walk of every process.
-        let sockets = ((req.private || req.hold) && !req.tracked).then(sockets::Sockets::snapshot);
-        // A detachable `ttx shell`'s proxy (see `Live::darkens_its_clients`), by executable
-        // as a grant's proxy is checked.
-        let configured = |pid: u32| {
-            req.binary
-                .as_deref()
-                .is_some_and(|b| server::same_file(Path::new(&format!("/proc/{pid}/exe")), b))
-        };
-        // Decided under the live lock; the proxies are asked after it is
-        // released, so a slow one cannot hold the model the drain loop needs.
-        let (targets, owned, attest, seen, index) = {
+        let plan = {
             let live = lock(&self.live)?;
-            let (ptr, index) = if req.uid == 0 && req.index >= 0 {
-                match live.unique(req.index) {
-                    Some(ptr) => (ptr, req.index),
-                    None => return Ok(Err(format!("no single terminal pts{}", req.index))),
-                }
-            } else {
-                let Some((ptr, index)) = live.ctty_of(req.pid) else {
-                    return Ok(Err("the daemon has not seen your terminal".into()));
-                };
-                if req.index >= 0 && req.index != index {
-                    return Ok(Err(
-                        "only the terminal you run in can be changed (or ask as root)".into(),
-                    ));
-                }
-                (ptr, index)
-            };
-            if !live.has(ptr) {
-                return Ok(Err("the terminal has ended".into()));
+            match TrackingPlan::resolve(&live, &self.pauses, req) {
+                Ok(plan) => plan,
+                Err(why) => return Ok(Err(why)),
             }
-            if req
-                .expected_terminal
-                .is_some_and(|(expected, first_seen, owner)| {
-                    (expected, first_seen) != (ptr, live.first_seen(ptr))
-                        || (owner != 0
-                            && live.session_leader(ptr).and_then(live::uid_of) != Some(owner))
-                })
-            {
-                return Ok(Err("the paused terminal has ended".into()));
-            }
-            let mut targets = vec![(ptr, index)];
-            // `ttx private`: each terminal outward that shows a dark one, by
-            // relaying it or by running its proxy, with the process bridging
-            // the two; the first such hop is the terminal it was typed in.
-            let mut hops: Vec<(u64, u32)> = Vec::new();
-            if req.tracked {
-                if let Some(partners) = self.pauses.groups.get(&ptr) {
-                    targets.extend_from_slice(partners);
-                }
-                if let Some((_, i)) = targets.iter().find(|(p, _)| live.may_display_private(*p)) {
-                    return Ok(Err(format!(
-                        "pts{i} may still display a private session from before recovery; wait for it to end"
-                    )));
-                }
-            } else {
-                targets.extend(live.relay_partners(ptr));
-                // Held dark for a session, a terminal another program draws through a socket
-                // (tmux, screen) would still show and record what the session hides there.
-                // So would one relaying it (a `script` inside a tmux pane).
-                if req.hold
-                    && let Some(&(_, i)) = targets.iter().find(|&&(t, _)| {
-                        sockets.as_ref().is_some_and(|s| {
-                            live.socket_relayed(t, s, &|w| {
-                                live.darkens_its_clients(t, w, s, &configured)
-                            })
-                        })
-                    })
-                {
-                    return Ok(Err(format!(
-                        "pts{i} is drawn through a socket (tmux, screen, zellij, a container): \
-                         this terminal cannot be held dark with the session, which stays \
-                         hidden here"
-                    )));
-                }
-                if req.private {
-                    let Some(found) = live.private_hops(ptr) else {
-                        return Ok(Err(
-                            "the daemon cannot find the terminal `ttx private` was typed in \
-                         (it needs one, and a `ttx` it recognises)"
-                                .into(),
-                        ));
-                    };
-                    hops = found;
-                    for &(t, _) in &hops {
-                        let Some(i) = live.index_of(t) else {
-                            return Ok(Err("a terminal showing this one has ended".into()));
-                        };
-                        if !targets.iter().any(|(p, _)| *p == t) {
-                            targets.push((t, i));
-                        }
-                    }
-                    // A detachable `ttx shell`'s proxy darkens its clients itself before
-                    // showing them a dark session; anything else drawing the terminal
-                    // through a socket is refused as before.
-                    if let Some(&(_, i)) = targets.iter().find(|&&(t, _)| {
-                        sockets.as_ref().is_some_and(|s| {
-                            live.socket_relayed(t, s, &|w| {
-                                live.darkens_its_clients(t, w, s, &configured)
-                            })
-                        })
-                    }) {
-                        return Ok(Err(format!(
-                            "pts{i} is drawn through a socket (tmux, screen, zellij, a container): \
-                         `ttx private` cannot follow it to the keyboard; run it outside"
-                        )));
-                    }
-                }
-            }
-            if req.uid != 0 {
-                if !live::in_foreground(req.pid) {
-                    return Ok(Err(format!("run it in the foreground of pts{index}")));
-                }
-                // Started by the keyboard of the terminal it was typed in, not
-                // from that terminal's background.
-                if let Some(&(_, proxy)) = hops.first()
-                    && !live::in_foreground(proxy)
-                {
-                    return Ok(Err("run `ttx private` in the foreground".into()));
-                }
-                for &(p, i) in &targets {
-                    let owner = live.session_leader(p).and_then(live::uid_of);
-                    if owner != Some(req.uid) {
-                        return Ok(Err(format!(
-                            "pts{i} is not your session (its leader runs as {})",
-                            owner.map_or_else(|| "unknown".into(), |u| format!("uid {u}"))
-                        )));
-                    }
-                }
-            }
-            // Each owned terminal's proxy, and whether its spool is paused already: one dark
-            // before this request stays so if the request comes to nothing.
-            let owned: Vec<_> = targets
-                .iter()
-                .enumerate()
-                .filter_map(|(n, &(p, i))| live.owner_proxy(p).map(|pid| (pid, i, n)))
-                .collect();
-            // Who each owned terminal's proxy must vouch for: the caller on the
-            // target, and on a terminal relaying it, the relay process bridging
-            // the two (that terminal's foreground, not the caller). Terminals
-            // the target relays only follow along.
-            let mut attest: Vec<(u32, u8, u32, i32)> = Vec::new();
-            if let Some(proxy) = live.owner_proxy(ptr) {
-                attest.push((proxy, ttx_api::proxy::ATTEST, req.pid, index));
-            }
-            let relays = live.outer_relays(ptr);
-            for &(outer, relay) in &relays {
-                if let Some(&(_, i)) = targets.iter().find(|(p, _)| *p == outer)
-                    && let Some(proxy) = live.owner_proxy(outer)
-                {
-                    attest.push((proxy, ttx_api::proxy::ATTEST, relay, i));
-                }
-            }
-            // The fresh terminal's own proxy vouches only for its first
-            // command; the terminal it was typed in must vouch, strictly, that
-            // its proxy was typed there, and each further one that the process
-            // bridging it is its foreground.
-            for (n, &(outer, by)) in hops.iter().enumerate() {
-                if let Some(&(_, i)) = targets.iter().find(|(p, _)| *p == outer)
-                    && let Some(proxy) = live.owner_proxy(outer)
-                {
-                    let op = if n == 0 {
-                        ttx_api::proxy::ATTEST_STRICT
-                    } else {
-                        ttx_api::proxy::ATTEST
-                    };
-                    attest.push((proxy, op, by, i));
-                }
-            }
-            let seen: Vec<_> = targets
-                .iter()
-                .map(|&(ptr, _)| live.first_seen(ptr))
-                .collect();
-            (targets, owned, attest, seen, index)
         };
+        let targets = &plan.targets;
+        let seen = &plan.seen;
+        let index = targets[0].1;
         if req.uid != 0 {
-            for &(proxy_pid, op, who, i) in &attest {
+            for &(proxy_pid, op, who, i) in &plan.attest {
                 if proxyctl::ask(proxy_pid, op, who) != Some(true) {
                     return Ok(Err(format!(
                         "pts{i}'s proxy does not attest that this was typed at pts{index}'s keyboard"
@@ -2769,6 +2605,26 @@ impl Loop {
                 return Ok(Err(gone.message().to_owned()));
             }
         }
+
+        // Only a fresh private or client hold needs socket evidence.
+        // Finish caller authorization before scanning the host, and
+        // keep the live model unlocked throughout the scan.
+        let sockets = if plan.needs_sockets() {
+            let sockets = match sockets::Sockets::try_snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    return Ok(Err(format!(
+                        "cannot verify socket relays: {e}; retry before starting a private session"
+                    )));
+                }
+            };
+            if let Err(why) = self.recheck_tracking(before, &plan, req, caller, Some(&sockets))? {
+                return Ok(Err(why));
+            }
+            Some(sockets)
+        } else {
+            None
+        };
         let Some(set) = &self.untracked else {
             return Ok(Err(
                 "no untracked map (the eBPF set predates untracking)".into()
@@ -2785,15 +2641,16 @@ impl Loop {
             return Ok(Err("the new private terminal is already paused".into()));
         }
 
-        let step = self.pauses.step(req, caller, &targets, was_dark[0]);
+        let step = self.pauses.step(req, caller, targets, was_dark[0]);
         match &step {
             HoldStep::Refused(why) => return Ok(Err(why.clone())),
             HoldStep::LetGo => {
-                self.pauses.commit(&step, caller, &targets, &was_dark)?;
+                self.pauses.commit(&step, caller, targets, &was_dark)?;
                 return Ok(Ok(Vec::new()));
             }
             _ => {}
         }
+
         // Untrack: owned spools stop first, all of them or none.
         let mut paused = Vec::new();
         if !req.tracked {
@@ -2802,54 +2659,42 @@ impl Loop {
             } else {
                 u32::from(req.pause)
             };
-            for &(pid, i, n) in &owned {
-                if proxyctl::ask(pid, ttx_api::proxy::PAUSE, reason) != Some(true) {
-                    resume(&paused);
+            for &(proxy, i, n) in &plan.owned {
+                if live::start_ticks(proxy.pid) != Some(proxy.start)
+                    || proxyctl::ask(proxy.pid, ttx_api::proxy::PAUSE, reason) != Some(true)
+                {
+                    self.resume_if_safe(before, &plan, &was_dark, &paused)?;
                     return Ok(Err(format!("pts{i}'s proxy did not stop its recording")));
                 }
                 if !was_dark[n] {
-                    paused.push(pid);
+                    paused.push(proxy);
                 }
             }
         }
-        if !attest.is_empty() || !paused.is_empty() {
-            let quiet = self.drain_quiet()?;
-            let same = lock(&self.live)?.same_terminals(&targets, &seen);
-            if self.meta_drops != before || !same || !quiet {
-                if self.meta_drops == before && same {
-                    resume(&paused);
-                }
-                return Ok(Err(if self.meta_drops == before && same {
-                    BUSY.into()
-                } else {
-                    "terminal identity changed during tracking authorization".into()
-                }));
-            }
-        }
-        let result = self.change(req, &targets, &seen, &was_dark);
-        // An untrack that did not happen leaves no spool dark.
-        if !matches!(result, Ok(Ok(()))) && self.meta_drops == before {
-            // A partial rollback must leave the spools of dark terminals
-            // paused. An unreadable map is not proof of a clean rollback.
-            let rolled_back = self.untracked.as_ref().is_some_and(|set| {
-                targets
-                    .iter()
-                    .zip(&was_dark)
-                    .all(|(&(ptr, _), &dark)| dark || !set.contains(ptr))
-            });
-            if rolled_back && lock(&self.live)?.same_terminals(&targets, &seen) {
-                resume(&paused);
-            }
+
+        // Both a refusal and an I/O error after PAUSE need the same
+        // guarded spool rollback, including errors from the next drain.
+        let ready = if !plan.attest.is_empty() || !plan.owned.is_empty() {
+            self.recheck_tracking(before, &plan, req, caller, sockets.as_ref())
+        } else {
+            Ok(Ok(()))
+        };
+        let result = match ready {
+            Ok(Ok(())) => self.change(req, &plan, &was_dark, caller, sockets.as_ref()),
+            failed => failed,
+        };
+        if !matches!(result, Ok(Ok(()))) {
+            self.resume_if_safe(before, &plan, &was_dark, &paused)?;
         }
         if let Err(why) = result? {
             return Ok(Err(why));
         }
-        self.pauses.commit(&step, caller, &targets, &was_dark)?;
+        self.pauses.commit(&step, caller, targets, &was_dark)?;
 
         // Keep the exact object from authorization. Looking it up by
         // pts number again could select a different devpts namespace.
         if !req.hold && !req.private {
-            self.pauses.supersede(&targets);
+            self.pauses.supersede(targets);
             if req.pause && !req.tracked && req.for_secs > 0 {
                 self.pauses.timed.push(TimedPause {
                     tty: targets[0].0,
@@ -2860,16 +2705,73 @@ impl Loop {
                 });
             }
         }
+
         // Track: the kernel resumed; the owned spools follow. One that does not
         // answer stays paused, which fails closed.
         if req.tracked {
-            for &(pid, i, _) in &owned {
-                if proxyctl::ask(pid, ttx_api::proxy::RESUME, u32::from(req.pause)) != Some(true) {
+            for &(proxy, i, _) in &plan.owned {
+                let pid = proxy.pid;
+                if live::start_ticks(pid) != Some(proxy.start)
+                    || proxyctl::ask(pid, ttx_api::proxy::RESUME, u32::from(req.pause))
+                        != Some(true)
+                {
                     eprintln!("ttxd: pts{i}'s proxy {pid} did not resume its recording");
                 }
             }
         }
         Ok(Ok(targets.iter().map(|&(_, i)| i).collect()))
+    }
+
+    fn recheck_tracking(
+        &mut self,
+        before: u64,
+        plan: &TrackingPlan,
+        req: &server::TrackRequest,
+        caller: (u32, u64),
+        sockets: Option<&sockets::Sockets>,
+    ) -> anyhow::Result<Result<(), String>> {
+        let quiet = self.drain_quiet()?;
+        if self.meta_drops != before {
+            return Ok(Err(
+                "terminal identity changed during tracking authorization".into(),
+            ));
+        }
+        if !quiet {
+            return Ok(Err(BUSY.into()));
+        }
+        let live = lock(&self.live)?;
+        Ok(plan.recheck(&live, &self.pauses, req, caller, sockets))
+    }
+
+    fn resume_if_safe(
+        &self,
+        before: u64,
+        plan: &TrackingPlan,
+        was_dark: &[bool],
+        paused: &[grants::Proxy],
+    ) -> anyhow::Result<()> {
+        if paused.is_empty() || self.meta_drops != before {
+            return Ok(());
+        }
+
+        // An unreadable mark or a partial rollback cannot authorize resume.
+        let rolled_back = self.untracked.as_ref().is_some_and(|set| {
+            plan.targets
+                .iter()
+                .zip(was_dark)
+                .all(|(&(ptr, _), &dark)| dark || !set.contains(ptr))
+        });
+        if !rolled_back || !plan.same_spools(&*lock(&self.live)?) {
+            return Ok(());
+        }
+        for &grants::Proxy { pid, start } in paused {
+            if live::start_ticks(pid) != Some(start)
+                || proxyctl::ask(pid, ttx_api::proxy::RESUME, 0) != Some(true)
+            {
+                eprintln!("ttxd: proxy {pid} did not resume after a failed untrack");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2973,23 +2875,17 @@ const BUSY_UNDONE: &str =
 /// What a request is told when they do not.
 const BUSY: &str = "capture is too busy to order the change: nothing changed, try again";
 
-fn resume(proxies: &[u32]) {
-    for &p in proxies {
-        if proxyctl::ask(p, ttx_api::proxy::RESUME, 0) != Some(true) {
-            eprintln!("ttxd: proxy {p} did not resume after a failed untrack");
-        }
-    }
-}
-
 impl Loop {
     /// The kernel set, the drain, and the markers, once authorized.
     fn change(
         &mut self,
         req: &server::TrackRequest,
-        targets: &[(u64, i32)],
-        seen: &[u64],
+        plan: &TrackingPlan,
         was_dark: &[bool],
+        caller: (u32, u64),
+        sockets: Option<&sockets::Sockets>,
     ) -> anyhow::Result<Result<(), String>> {
+        let targets = plan.targets.as_slice();
         let Some(set) = self.untracked.as_mut() else {
             return Ok(Err("no untracked map".into()));
         };
@@ -3092,12 +2988,21 @@ impl Loop {
             }
             let before = self.meta_drops;
             let quiet = self.drain_quiet()?;
-            if self.meta_drops != before || !lock(&self.live)?.same_terminals(targets, seen) {
-                // No rollback, marker, timer or restore group can safely
-                // be attributed to a replacement object.
-                return Ok(Err(
-                    "terminal identity changed while draining capture".into()
-                ));
+            {
+                let live = lock(&self.live)?;
+                if self.meta_drops != before || !live.same_terminals(targets, &plan.seen) {
+                    // A replacement object cannot inherit this rollback.
+                    return Ok(Err(
+                        "terminal identity changed while draining capture".into()
+                    ));
+                }
+                if plan.needs_sockets()
+                    && let Err(why) = plan.recheck(&live, &self.pauses, req, caller, sockets)
+                {
+                    return Ok(Err(format!(
+                        "{why}. Recording remains paused on the affected terminals"
+                    )));
+                }
             }
             if !quiet {
                 // The marker cannot be placed after everything recorded before the change:
@@ -4205,6 +4110,75 @@ mod tests {
 
     use ttx_bpf_event::{KIND_CTTY, KIND_EXEC, KIND_RELEASE, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
     use ttx_frame::v1::frame::Body;
+
+    #[test]
+    fn a_hold_rechecks_the_caller_and_proxy_even_when_the_terminal_survives() {
+        let mut live = Live::default();
+        let me = std::process::id();
+        let caller = (me, live::start_ticks(me).unwrap());
+        live.meta(&event(KIND_EXEC, me, 1, 41, "client"));
+        let pauses = Pauses::default();
+        let mut req = server::TrackRequest {
+            pid: me,
+            uid: 0,
+            peer: server::PeerPin::Unsupported,
+            index: -1,
+            tracked: false,
+            reason: String::new(),
+            private: false,
+            hold: true,
+            pause: false,
+            for_secs: 0,
+            binary: None,
+            expected_terminal: None,
+            done: tokio::sync::oneshot::channel().0,
+        };
+        let first = TrackingPlan::resolve(&live, &pauses, &req).unwrap();
+        let s = sockets::Sockets::default();
+        let check = |plan: &TrackingPlan, live: &Live, req: &server::TrackRequest| {
+            plan.recheck(live, &pauses, req, caller, Some(&s))
+        };
+        check(&first, &live, &req).unwrap();
+        assert!(
+            first
+                .recheck(&live, &pauses, &req, (me, caller.1 + 1), Some(&s))
+                .is_err()
+        );
+        req.peer = server::PeerPin::Failed;
+        assert!(check(&first, &live, &req).is_err());
+        req.peer = server::PeerPin::Unsupported;
+
+        // A new writer without a controlling tty can introduce a socket
+        // relay after the scan, even when it owns no spool.
+        let helper = me + 1;
+        live.bytes(&byte(41, 3, PTY_TYPE_MASTER, 2, helper), 2, None);
+        assert!(live.same_terminals(&first.targets, &first.seen));
+        assert!(check(&first, &live, &req).is_err());
+        live.meta(&event(ttx_bpf_event::KIND_EXIT, helper, 1, 0, "helper"));
+        check(&first, &live, &req).unwrap();
+
+        // The controlling terminal is unchanged, but a spool would now
+        // have to acknowledge a pause before the client can show output.
+        let proxy = rustix::process::getppid().unwrap().as_raw_nonzero().get() as u32;
+        live.meta(&MetaEvent {
+            tty_index: -1,
+            ..event(KIND_EXEC, proxy, 1, 0, "ttx")
+        });
+        live.bytes(&byte(41, 3, PTY_TYPE_MASTER, 2, proxy), 2, None);
+        assert!(live.same_terminals(&first.targets, &first.seen));
+        assert!(!first.same_spools(&live));
+        assert!(check(&first, &live, &req).is_err());
+        let mut second = TrackingPlan::resolve(&live, &pauses, &req).unwrap();
+        check(&second, &live, &req).unwrap();
+        assert!(second.same_spools(&live));
+        second.owned[0].0.start += 1;
+        assert!(!second.same_spools(&live));
+        assert!(check(&second, &live, &req).is_err());
+        second.owned[0].0.start -= 1;
+        live.held
+            .push_back(event(KIND_RELEASE, me, 1, 41, "client"));
+        assert!(check(&second, &live, &req).is_err());
+    }
 
     /// A ring in a file as the kernel maps it (consumer page, producer page, data) holding
     /// `items`, and its data bytes.

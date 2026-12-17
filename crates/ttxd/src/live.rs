@@ -532,50 +532,11 @@ impl Live {
         self.processes.get(&pid).is_some_and(|p| p.comm == "ttx")
     }
 
-    /// The processes on a terminal that `w` is connected to over a unix socket, either side
-    /// of the pair as the dump may list it.
-    pub fn socket_peers_on_terminals(&self, w: u32, sockets: &Sockets) -> Vec<u32> {
-        let on_a_terminal = |pid: u32| {
-            self.processes
-                .get(&pid)
-                .is_some_and(|p| p.tty_ptr != 0 || p.tty_index >= 0)
-        };
-        let mut out: Vec<u32> = sockets.peers_of(w).filter(|&q| on_a_terminal(q)).collect();
-        out.extend(
-            self.processes
-                .keys()
-                .copied()
-                .filter(|&q| on_a_terminal(q) && sockets.peers_of(q).any(|x| x == w)),
-        );
-        out.sort_unstable();
-        out.dedup();
-        out
-    }
-
-    /// Whether `w`, a writer of `t`'s master on no terminal, is a detachable `ttx shell`'s
-    /// proxy, which shows a dark session only to clients holding their own terminal dark:
-    /// the proxy owning `t` (the one a request on it pauses), leading a session of its
-    /// own, `configured` (the daemon's `ttx`), and every process on a terminal it talks to
-    /// by socket `configured` too (its `ttx attach` clients, nothing else).
-    pub fn darkens_its_clients(
-        &self,
-        t: u64,
-        w: u32,
-        sockets: &Sockets,
-        configured: &dyn Fn(u32) -> bool,
-    ) -> bool {
-        self.owner_proxy(t) == Some(w)
-            && self.leads_session(w)
-            && configured(w)
-            && self
-                .socket_peers_on_terminals(w, sockets)
-                .into_iter()
-                .all(configured)
-    }
-
-    /// Whether `pid` leads a session of its own, as a detachable `ttx shell`'s proxy does.
-    pub fn leads_session(&self, pid: u32) -> bool {
-        self.processes.get(&pid).is_some_and(|p| p.sid == pid)
+    /// Either observed or known by pts number from the census.
+    fn terminal_process(&self, pid: u32) -> Option<&Process> {
+        self.processes
+            .get(&pid)
+            .filter(|p| p.tty_ptr != 0 || p.tty_index >= 0)
     }
 
     #[cfg(test)]
@@ -781,43 +742,57 @@ impl Live {
         if sockets.peer.is_empty() || self.written_by.is_empty() {
             return sources;
         }
+        let mut foreground = HashMap::new();
         for (&(_, ptr, _), procs) in rows {
             let Some(t) = self.terminals.get(&ptr) else {
                 continue;
             };
             let pgid = foreground_pgrp(Some(t), procs);
-            if pgid == 0 {
+            if pgid != 0 {
+                for p in procs.iter().filter(|p| p.pgid == pgid) {
+                    foreground.insert(p.pid, ptr);
+                }
+            }
+        }
+
+        let mut displays = Vec::new();
+        for (clients, peers) in sockets.connections() {
+            displays.clear();
+            displays.extend(
+                clients
+                    .iter()
+                    .filter_map(|pid| foreground.get(pid).copied()),
+            );
+            if displays.is_empty() {
                 continue;
             }
-            for peer in procs
-                .iter()
-                .filter(|p| p.pgid == pgid)
-                .flat_map(|p| sockets.peers_of(p.pid))
-            {
-                if self
-                    .processes
-                    .get(&peer)
-                    .is_some_and(|p| p.tty_index >= 0 || p.tty_ptr != 0)
-                {
-                    continue;
-                }
-                let Some((writer, written)) = self.nearest_writer(peer) else {
+            displays.sort_unstable();
+            displays.dedup();
+            let mut seen = HashSet::new();
+            for &peer in peers {
+                let Some((writer, written)) = self.socket_writer(peer) else {
                     continue;
                 };
-
-                // An emulator holding both ends is not a relay. This
-                // excludes the writer from all destinations at once.
-                if written.contains_key(&ptr) {
+                if peers.len() > 1 && !seen.insert(writer) {
                     continue;
                 }
-                sources
-                    .entry(writer)
-                    .and_modify(|source| {
-                        if *source != Some(ptr) {
-                            *source = None;
-                        }
-                    })
-                    .or_insert(Some(ptr));
+
+                // Ignore an emulator holding both sides. Two different
+                // displays suffice to make this writer ambiguous.
+                for &ptr in displays
+                    .iter()
+                    .filter(|p| !written.contains_key(*p))
+                    .take(2)
+                {
+                    sources
+                        .entry(writer)
+                        .and_modify(|source| {
+                            if *source != Some(ptr) {
+                                *source = None;
+                            }
+                        })
+                        .or_insert(Some(ptr));
+                }
             }
         }
         sources
@@ -853,8 +828,12 @@ impl Live {
         Some((self.index_of(found?)?, "socket"))
     }
 
-    /// The first process writing a master, starting with the peer itself.
-    fn nearest_writer(&self, mut pid: u32) -> Option<(u32, &AddrMap<()>)> {
+    /// The nearest writer to a socket endpoint without its own tty.
+    fn socket_writer(&self, mut pid: u32) -> Option<(u32, &AddrMap<()>)> {
+        if self.terminal_process(pid).is_some() {
+            return None;
+        }
+
         // Bounded: ancestry from /proc and events can disagree into a loop.
         for _ in 0..64 {
             if let Some(written) = self.written_by.get(&pid) {
@@ -990,6 +969,12 @@ impl Live {
         self.terminals.contains_key(&tty_ptr)
     }
 
+    pub fn master_writers(&self, tty_ptr: u64) -> &[u32] {
+        self.terminals
+            .get(&tty_ptr)
+            .map_or(&[], |t| t.master_writers.as_slice())
+    }
+
     /// Terminals on the other side of a rule-1 relay from `tty_ptr`: those
     /// whose master is written from it, and the one its master writer runs
     /// on.
@@ -1050,36 +1035,64 @@ impl Live {
         Some(hops)
     }
 
-    /// Whether a writer of this terminal's master with no terminal of its
-    /// own (a tmux, screen, or zellij server; conmon) talks over a socket
-    /// to a process on a terminal: a relay `private_hops` cannot follow.
-    /// Writers `darkens_its_clients` vouches for are left out: a detachable
-    /// `ttx shell`'s proxy shows its clients nothing while it is dark until
-    /// each has untracked its own terminal.
+    /// A private request must account for background clients and
+    /// conflicting displays too. Any one of them could show the session.
     pub fn socket_relayed(
         &self,
         tty_ptr: u64,
         sockets: &Sockets,
-        darkens_its_clients: &dyn Fn(u32) -> bool,
+        configured: &dyn Fn(u32) -> bool,
     ) -> bool {
-        let on_a_terminal = |pid: u32| {
-            self.processes
-                .get(&pid)
-                .is_some_and(|p| p.tty_ptr != 0 || p.tty_index >= 0)
-        };
-        self.terminals.get(&tty_ptr).is_some_and(|t| {
-            t.master_writers
-                .iter()
-                .filter(|&&w| !on_a_terminal(w) && !darkens_its_clients(w))
-                .any(|&w| {
-                    // Either side of the pair, as the dump may list it.
-                    sockets.peers_of(w).any(on_a_terminal)
-                        || self
-                            .processes
-                            .keys()
-                            .any(|&q| on_a_terminal(q) && sockets.peers_of(q).any(|x| x == w))
-                })
-        })
+        if self
+            .terminals
+            .get(&tty_ptr)
+            .is_none_or(|t| t.master_writers.is_empty())
+        {
+            return false;
+        }
+        for (clients, peers) in sockets.connections() {
+            let clients = clients.iter().filter_map(|&pid| self.terminal_process(pid));
+            if clients.clone().next().is_none() {
+                continue;
+            }
+            let mut displays = None;
+            let mut ancestors = HashSet::new();
+            for &peer in peers {
+                let Some((writer, written)) = self.socket_writer(peer) else {
+                    continue;
+                };
+                if !written.contains_key(&tty_ptr) || self.terminal_process(writer).is_some() {
+                    continue;
+                }
+
+                if peer == writer {
+                    // Only the detachable proxy itself can vouch that its
+                    // own ttx attach clients will hold their displays dark.
+                    if peers.len() != 1
+                        || self.owner_proxy(tty_ptr) != Some(writer)
+                        || !self.processes.get(&writer).is_some_and(|p| p.sid == writer)
+                        || !configured(writer)
+                        || !clients.clone().all(|p| configured(p.pid))
+                    {
+                        return true;
+                    }
+                } else if ancestors.insert(writer) {
+                    // A child holding the socket is outside that promise.
+                    // Check each display once even if thousands of clients
+                    // inherited the same descriptor on that terminal.
+                    let displays = displays.get_or_insert_with(|| {
+                        clients.clone().map(|p| p.tty_ptr).collect::<HashSet<_>>()
+                    });
+                    if displays
+                        .iter()
+                        .any(|&ptr| ptr == 0 || !written.contains_key(&ptr))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// The pts index of a live terminal.
@@ -2358,37 +2371,90 @@ mod tests {
     }
 
     #[test]
-    fn a_detachable_ttx_shells_clients_are_not_a_foreign_relay() {
-        // The same shape, with the server a verified detachable session's proxy.
-        let (live, s) = tmux();
-        assert!(!live.socket_relayed(0xb, &s, &|w| w == 400));
-        assert!(
-            live.socket_relayed(0xb, &s, &|w| w == 999),
-            "only the writer vouched for is left out"
-        );
+    fn a_ttyless_socket_helper_is_a_relay_even_for_a_background_client() {
+        let (mut live, _) = tmux();
+        live.meta(&meta(KIND_EXEC, 402, 400, 402, 400, 0, -1));
+        for (from, to) in [(1, 2), (2, 1)] {
+            let mut s = Sockets::default();
+            s.add(300, 1);
+            s.add(402, 2);
+            s.peer.insert(from, to);
+            handoff(&mut live, 100, 0xa, 11, 300);
+            assert_eq!(relayed_by(&live.list(&s, 0), 16), (11, "socket".into()));
+            handoff(&mut live, 100, 0xa, 11, 100);
+            assert_eq!(relayed_by(&live.list(&s, 0), 16).0, -1);
+            assert!(live.socket_relayed(0xb, &s, &|_| false));
+        }
+
+        // Stop at the nearest writer, even when an ancestor writes
+        // a different terminal's master.
+        live.bytes(&bytes(0xd, 14, PTY_TYPE_MASTER, 402), 1, None);
+        let mut s = Sockets::default();
+        s.add(300, 1);
+        s.add(402, 2);
+        s.peer.insert(1, 2);
+        assert!(!live.socket_relayed(0xb, &s, &|_| false));
+        assert!(live.socket_relayed(0xd, &s, &|_| false));
     }
 
     #[test]
-    fn only_the_terminals_own_detachable_proxy_talking_only_to_ttx_clients_darkens_them() {
-        // tmux's shape, its server a `ttx` proxy leading its own session.
-        let (mut live, s) = tmux();
+    fn a_shared_emulators_descendant_is_not_a_relay_between_its_displays() {
+        let (mut live, _) = tmux();
+        live.meta(&meta(KIND_EXEC, 500, 110, 500, 500, 0, -1));
+        let mut s = Sockets::default();
+        s.add(300, 1);
+        s.add(110, 1);
+        s.add(500, 2);
+        s.peer.insert(1, 2);
+        assert!(!live.socket_relayed(0xc, &s, &|_| false));
+
+        // A census-only pts number does not prove the emulator owns it.
+        live.learn(900, "900 (sh) S 1 900 900 34827 900");
+        s.add(900, 1);
+        assert!(live.socket_relayed(0xc, &s, &|_| false));
+    }
+
+    #[test]
+    fn a_proxy_cannot_vouch_for_a_socket_held_by_another_process() {
+        let (mut live, _) = tmux();
         let mut proxy = meta(KIND_EXEC, 400, 1, 400, 400, 0, -1);
         proxy.comm = *b"ttx\0\0\0\0\0\0\0\0\0\0\0\0\0";
         live.meta(&proxy);
-        let both = |p: u32| p == 400 || p == 300;
-        assert!(live.darkens_its_clients(0xb, 400, &s, &both));
-        assert!(
-            !live.darkens_its_clients(0xb, 400, &s, &|p| p == 400),
-            "a client on a terminal that is not the configured ttx (a tmux client)"
-        );
-        assert!(
-            !live.darkens_its_clients(0xb, 400, &s, &|p| p == 300),
-            "a proxy that is not the configured ttx"
-        );
-        assert!(
-            !live.darkens_its_clients(0xa, 400, &s, &both),
-            "not the proxy owning the terminal asked about"
-        );
+        live.meta(&meta(KIND_EXEC, 402, 400, 402, 400, 0, -1));
+        let verified = |p| p == 400 || p == 300;
+        let mut s = Sockets::default();
+        s.add(300, 1);
+        s.add(402, 2);
+        s.peer.insert(2, 1);
+        assert!(live.socket_relayed(0xb, &s, &verified));
+
+        let mut direct = Sockets::default();
+        direct.add(300, 1);
+        direct.add(400, 2);
+        direct.peer.insert(2, 1);
+        assert!(!live.socket_relayed(0xb, &direct, &verified));
+        direct.add(999, 2);
+        assert!(live.socket_relayed(0xb, &direct, &verified));
+    }
+
+    #[test]
+    fn only_the_terminals_own_detachable_proxy_can_vouch_for_its_clients() {
+        let (mut live, mut s) = tmux();
+        let mut proxy = meta(KIND_EXEC, 400, 1, 400, 400, 0, -1);
+        proxy.comm = *b"ttx\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        live.meta(&proxy);
+        let both = |p| p == 400 || p == 300;
+        assert!(!live.socket_relayed(0xb, &s, &both));
+        assert!(live.socket_relayed(0xb, &s, &|p| p == 400));
+        assert!(live.socket_relayed(0xb, &s, &|p| p == 300));
+
+        // Every client of a shared socket needs to be a ttx client.
+        s.add(110, 1);
+        assert!(live.socket_relayed(0xb, &s, &both));
+        assert!(!live.socket_relayed(0xb, &s, &|_| true));
+        proxy.sid = 101;
+        live.meta(&proxy);
+        assert!(live.socket_relayed(0xb, &s, &|_| true));
     }
 
     #[test]
