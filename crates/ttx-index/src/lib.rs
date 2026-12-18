@@ -499,6 +499,15 @@ pub struct CommandFilters<'a> {
 }
 
 impl CommandFilters<'_> {
+    /// The command starts `since` and `before` allow, as a condition on `executions`.
+    fn window(&self) -> String {
+        let mut range = format!("start_ns >= {}", self.since.unwrap_or(i64::MIN));
+        if let Some(before) = self.before {
+            range.push_str(&format!(" AND start_ns < {before}"));
+        }
+        range
+    }
+
     /// The named parameters of `COMMAND_FILTERS`; the patterns go in `temp.patterns`.
     fn params(&self) -> [(&'static str, &dyn ToSql); 6] {
         [
@@ -2174,11 +2183,7 @@ impl Index {
 
         // A window bounds command starts. Keep all output of those recordings,
         // even after the window, and still check the exact command predicate.
-        let since = metadata.since.unwrap_or(i64::MIN);
-        let mut range = format!("executions WHERE start_ns >= {since}");
-        if let Some(before) = metadata.before {
-            range.push_str(&format!(" AND start_ns < {before}"));
-        }
+        let range = format!("executions WHERE {}", metadata.window());
         let places = format!("AND r.place IN (SELECT place FROM {range})");
         if self.fewer_refs(&range)?
             && self.fewer_refs(&format!("chunk_refs r WHERE TRUE {places}"))?
@@ -2201,11 +2206,24 @@ impl Index {
         // Committed text is timestamped when lines scroll away. Its
         // inferred command cannot satisfy an exact metadata predicate.
         let exact = *metadata != CommandFilters::default();
-        let kinds = if exact {
+        let mut kinds = if exact {
             format!("AND r.kind IN ('{COMMAND_SCREEN}', '{PIPED}')")
         } else {
             String::new()
         };
+
+        // A reference's command is in its own recording, and most references
+        // outside a window are in recordings with no command in it. The walk drops
+        // those on one index probe, before their command is looked up. The exact
+        // predicate still decides the rest, so output written after the window by
+        // a command started in it passes.
+        if metadata.since.is_some() || metadata.before.is_some() {
+            kinds.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM executions INDEXED BY executions_place
+                               WHERE place = r.place AND {})",
+                metadata.window()
+            ));
+        }
 
         let command_of = format!(
             "CASE r.kind
@@ -3439,6 +3457,108 @@ mod tests {
                     }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_window_is_on_command_starts_whenever_the_output_was_written() {
+        use ttx_id::Id;
+        use ttx_model::{Coord, Method};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut idx = Index::open(&dir.path().join("i.sqlite")).expect("open");
+        let segment = Id::from_u128(1);
+        let command = |start_ns: u64| Command {
+            container: None,
+            output_bytes: None,
+            id: Id::from_u128(u128::from(start_ns)),
+            start: Coord {
+                segment,
+                offset: start_ns,
+                byte: 0,
+            },
+            start_ns,
+            end_ns: Some(start_ns + 5),
+            output: None,
+            text: Some("make".into()),
+            exit: Some(0),
+            cwd: None,
+            method: Method::Osc133,
+            submission: None,
+            principal: None,
+            pid: None,
+            ppid: None,
+            stdio: None,
+            cid: None,
+        };
+        // What a command wrote names where the command starts, whenever it was written.
+        let wrote = |key: &str, start_ns: u64, first: u64, last: u64| {
+            (
+                Seen {
+                    terminal: key.into(),
+                    kind: PIPED.into(),
+                    first_unix_ns: first,
+                    last_unix_ns: last,
+                    from: Some((segment.to_bytes(), start_ns)),
+                    to: None,
+                },
+                "needle".to_owned(),
+            )
+        };
+        let record = |idx: &mut Index, key: &str, starts: &[u64], chunks: Vec<(Seen, String)>| {
+            let derived = Derived {
+                chunks,
+                commands: starts.iter().map(|start_ns| command(*start_ns)).collect(),
+                ..Default::default()
+            };
+            idx.replace(key, "s", &derived).expect("record");
+        };
+
+        // A command started at 10 writes at once, and again long after the window closes.
+        // The next command in the same recording starts outside the window.
+        let late = vec![
+            wrote("long", 10, 10, 12),
+            wrote("long", 10, 4000, 5000),
+            wrote("long", 50, 50, 52),
+        ];
+        record(&mut idx, "long", &[10, 50], late);
+        for start_ns in [100, 101, 102] {
+            let key = format!("runs/1000/{start_ns}");
+            let output = vec![wrote(&key, start_ns, start_ns, start_ns + 1)];
+            record(&mut idx, &key, &[start_ns], output);
+        }
+        let found = |idx: &Index, since, before, oldest_first| -> Vec<(String, u64)> {
+            let filters = CommandFilters {
+                since: Some(since),
+                before: Some(before),
+                ..Default::default()
+            };
+            let page = SearchPage {
+                oldest_first,
+                ..Default::default()
+            };
+            idx.search_page("needle", None, 10, &filters, &page)
+                .expect("page")
+                .hits
+                .into_iter()
+                .map(|hit| (hit.seen.terminal, hit.seen.last_unix_ns))
+                .collect()
+        };
+
+        // The same answers whether the matches are sorted, or the references are walked by
+        // time with the text tested first, or with the command tested first.
+        for sorted in [SORTED, 2, 0] {
+            idx.sorted = sorted;
+            let long = [("long".to_owned(), 5000), ("long".to_owned(), 12)];
+            assert_eq!(found(&idx, 10, 11, false), long, "sorted under {sorted}");
+            let mut oldest = long.clone();
+            oldest.reverse();
+            assert_eq!(found(&idx, 10, 11, true), oldest, "sorted under {sorted}");
+
+            // The window is on command starts: the runs' own, and never the older command's
+            // later output that falls inside it.
+            let runs = [102_u64, 101, 100].map(|t| (format!("runs/1000/{t}"), t + 1));
+            assert_eq!(found(&idx, 100, 4500, false), runs, "sorted under {sorted}");
         }
     }
 
