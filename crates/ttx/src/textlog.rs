@@ -42,6 +42,10 @@ pub struct TextLog {
     w: Option<SyncedWriter>,
     /// Complete logical frames, independent of compression and the rebuildable index.
     confirmed: BTreeMap<String, u64>,
+    /// Segments whose scanned length the sidecar does not confirm: an interrupted pass
+    /// wrote frames it never synced, or there is no sidecar yet. They are synced before
+    /// the sidecar counts them.
+    recovered: Vec<PathBuf>,
     changed: bool,
     /// The order key of the last chunk logged: chunks are final once
     /// flushed, so a replay re-renders them and only later ones are new.
@@ -85,6 +89,17 @@ fn chunk_key(seen: &Seen, previous: Option<ChunkKey>) -> ChunkKey {
     (segment, offset, ordinal)
 }
 
+/// Persist a segment this process did not write. It is opened to read only: sealing holds
+/// a read lease on a text segment, which an open for writing would break.
+// Direct I/O: one open and one sync, nothing to resume.
+fn sync_recovered(seg: &Path) -> io::Result<()> {
+    fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(seg)?
+        .sync_data()
+}
+
 impl TextLog {
     /// Open the log in `dir` (created on the first record), reading what is
     /// there.
@@ -98,6 +113,7 @@ impl TextLog {
             dir: dir.to_owned(),
             w: None,
             confirmed: BTreeMap::new(),
+            recovered: Vec::new(),
             changed: false,
             last_chunk: None,
             command_screens: HashSet::new(),
@@ -223,7 +239,12 @@ impl TextLog {
                     _ => {}
                 }
             }
-            log.confirmed.insert(id, reader.offset());
+            let end = reader.offset();
+            let unconfirmed = previous.get(&id) != Some(&end);
+            log.confirmed.insert(id, end);
+            if unconfirmed {
+                log.recovered.push(seg);
+            }
         }
         for (id, end) in &previous {
             let id = Id::parse_canonical(id).context("invalid confirmed segment id")?;
@@ -416,6 +437,12 @@ impl TextLog {
             }
         }
         if self.changed {
+            // The sidecar vouches for these bytes, and so does the watermark written after
+            // it, which lets the raw they came from expire.
+            for seg in &self.recovered {
+                sync_recovered(seg)?;
+            }
+            self.recovered.clear();
             crate::indexd::write_atomic(
                 &self.dir.join(CONFIRMED),
                 &serde_json::to_vec(&self.confirmed)?,
@@ -906,22 +933,10 @@ mod tests {
     #[test]
     fn an_unconfirmed_prefix_is_not_used_to_skip_replayed_output() {
         let dir = tempfile::tempdir().unwrap();
-        let frame = Id::from_u128(1).to_bytes();
-        let all = [
-            (seen(1, frame), "first".to_owned()),
-            (seen(2, frame), "second".to_owned()),
-        ];
         let reopen = || TextLog::open(dir.path(), "t").unwrap();
-        let mut log = reopen();
-        log.chunks(&all[..1], ChunkMode::Intact).unwrap();
-        log.sync().unwrap();
-        let confirmed = dir.path().join(CONFIRMED);
-        let before = fs::read(&confirmed).unwrap();
-        log.chunks(&all, ChunkMode::Intact).unwrap();
-        log.sync().unwrap();
 
         // The last complete frame survived, but its confirmation did not.
-        fs::write(&confirmed, before).unwrap();
+        let (all, ..) = interrupted_before_sync(dir.path());
         let mut resumed = reopen();
         resumed.chunks(&all, ChunkMode::Intact).unwrap();
         resumed.sync().unwrap();
@@ -929,6 +944,67 @@ mod tests {
             reopen().chunks,
             [all[0].clone(), all[1].clone(), all[1].clone()]
         );
+    }
+
+    /// A log whose second frame is whole on disk while the sidecar confirms only the first:
+    /// what a pass interrupted between its write and its sync leaves behind.
+    fn interrupted_before_sync(dir: &Path) -> ([(Seen, String); 2], Vec<u8>, PathBuf) {
+        let frame = Id::from_u128(1).to_bytes();
+        let all = [
+            (seen(1, frame), "first".to_owned()),
+            (seen(2, frame), "second".to_owned()),
+        ];
+        let mut log = TextLog::open(dir, "t").unwrap();
+        log.chunks(&all[..1], ChunkMode::Intact).unwrap();
+        log.sync().unwrap();
+        let before = fs::read(dir.join(CONFIRMED)).unwrap();
+        log.chunks(&all, ChunkMode::Intact).unwrap();
+        log.sync().unwrap();
+        fs::write(dir.join(CONFIRMED), &before).unwrap();
+        let seg = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "seg"))
+            .unwrap();
+        (all, before, seg)
+    }
+
+    #[test]
+    fn recovered_text_that_cannot_be_synced_is_not_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (all, before, seg) = interrupted_before_sync(dir.path());
+        let mut resumed = TextLog::open(dir.path(), "t").unwrap();
+        assert_eq!(resumed.text(vec![], 0), all, "complete frames are kept");
+
+        // The watermark written after the sidecar lets the raw this text came from expire,
+        // so the sidecar may count only bytes this pass could put on disk.
+        fs::remove_file(&seg).unwrap();
+        assert!(resumed.sync().is_err(), "nothing was synced");
+        let sidecar = dir.path().join(CONFIRMED);
+        assert_eq!(
+            fs::read(&sidecar).unwrap(),
+            before,
+            "the sidecar must not vouch for text that was never synced"
+        );
+
+        // Retention took the segment: its marker says so, and the next pass goes on.
+        fs::write(seg.with_extension("expired"), []).unwrap();
+        TextLog::open(dir.path(), "t").unwrap().sync().unwrap();
+    }
+
+    #[test]
+    fn recovered_text_is_confirmed_once_and_a_synced_log_is_left_alone() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, before, _) = interrupted_before_sync(dir.path());
+        let sidecar = dir.path().join(CONFIRMED);
+        TextLog::open(dir.path(), "t").unwrap().sync().unwrap();
+        assert_ne!(fs::read(&sidecar).unwrap(), before);
+
+        // An idle recording costs no flush: nothing is synced, and the sidecar is not rewritten.
+        let written = fs::metadata(&sidecar).unwrap().ino();
+        TextLog::open(dir.path(), "t").unwrap().sync().unwrap();
+        assert_eq!(fs::metadata(&sidecar).unwrap().ino(), written);
     }
 
     #[test]
