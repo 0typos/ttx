@@ -310,6 +310,21 @@ impl Session {
         expired: &[Id],
         facts: &[(u64, Fact)],
     ) -> anyhow::Result<()> {
+        self.feed_some(segments, expired, facts, u64::MAX)
+            .map(|_| ())
+    }
+
+    /// Feed frames as `feed` does until their payloads reach `budget` bytes, and say
+    /// whether it stopped there with frames perhaps still unread. The next call
+    /// carries on after the last frame fed.
+    pub(crate) fn feed_some(
+        &mut self,
+        segments: &[PathBuf],
+        expired: &[Id],
+        facts: &[(u64, Fact)],
+        budget: u64,
+    ) -> anyhow::Result<bool> {
+        let mut fed = 0_u64;
         let (first, mut offset) = match &self.at {
             // The segment last read, or the first after it if it went.
             Some((p, off)) => match segments.iter().position(|s| s == p) {
@@ -377,9 +392,18 @@ impl Session {
                 let frame = ttx_frame::decode(&payload)
                     .with_context(|| format!("decode {} at {frame_at}", seg.display()))?;
                 self.frame(segment, frame_at, frame, facts)?;
+                fed = fed.saturating_add(payload.len() as u64);
+                if fed >= budget {
+                    return Ok(true);
+                }
             }
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// The segment the last frame fed came from.
+    pub(crate) fn fed_segment(&self) -> Option<[u8; 16]> {
+        self.last_segment.map(Id::to_bytes)
     }
 
     /// What a run's commands wrote, from their destinations' files in the run's directory

@@ -44,6 +44,14 @@ const SOONEST: Duration = Duration::from_millis(100);
 const PROMPT_AFTER: Duration = Duration::from_secs(1);
 /// How often a waiting indexer looks for growth when the kernel cannot tell it.
 const LOOK: Duration = Duration::from_secs(1);
+/// Raw bytes one slice of a live terminal's backlog renders and commits: the index
+/// transaction, its write-ahead log and the copy of the new text stay near this size
+/// however much the terminal wrote since the last pass.
+#[cfg(not(test))]
+const SLICE: u64 = 8 << 20;
+/// Small enough that a test's few kilobytes of output cross slices.
+#[cfg(test)]
+const SLICE: u64 = 1 << 10;
 /// A terminal quiet this long is dropped from memory; if it speaks again
 /// its retained raw is replayed, and the log keeps what it had.
 const IDLE: Duration = Duration::from_secs(600);
@@ -1383,26 +1391,90 @@ fn index_one(
             },
         );
     }
-    {
-        let o = open.get_mut(dir).context("open terminal")?;
-        // Recheck the archive when it becomes the only copy. Keep the live
-        // renderer and its command state across the raw segment boundary.
-        if o.raw_expired != expired.len() {
-            o.log.verify()?;
-            o.raw_expired = expired.len();
+
+    // A live terminal's backlog is rendered and committed a slice at a time. A run, or a
+    // terminal whose evidence has partly expired, is derived and replaced whole each pass,
+    // so it is fed whole.
+    let sliced = expired.is_empty() && text_expired == 0 && !key.starts_with("runs/");
+    let budget = if sliced { SLICE } else { u64::MAX };
+    loop {
+        let partial = {
+            let o = open.get_mut(dir).context("open terminal")?;
+            // Recheck the archive when it becomes the only copy. Keep the live
+            // renderer and its command state across the raw segment boundary.
+            if o.raw_expired != expired.len() {
+                o.log.verify()?;
+                o.raw_expired = expired.len();
+            }
+            o.seen = Instant::now();
+            let stopped = o.session.feed_some(segments, expired, facts, budget)?;
+            o.session.piped(dir)?;
+            if stopped {
+                Some(
+                    o.session
+                        .fed_segment()
+                        .context("the segment of the last frame fed")?,
+                )
+            } else {
+                None
+            }
+        };
+        if ttx_log::tombstone::is_tombstoned(dir) {
+            open.remove(dir);
+            return Ok(());
         }
-        o.seen = Instant::now();
-        o.session.feed(segments, expired, facts)?;
-        o.session.piped(dir)?;
+        index_fed(
+            key,
+            id,
+            dir,
+            text,
+            segments,
+            expired,
+            facts,
+            asserts,
+            source,
+            ended,
+            text_expired,
+            idx,
+            open,
+            &removed,
+            partial,
+        )?;
+        if partial.is_none() || !open.contains_key(dir) {
+            return Ok(());
+        }
     }
-    if ttx_log::tombstone::is_tombstoned(dir) {
-        open.remove(dir);
-        return Ok(());
-    }
+}
+
+/// Derive, log and index what the session has been fed. `partial` names the segment
+/// a slice stopped in: what follows there is unread, so the terminal is not ended
+/// yet and nothing from that segment on counts as rendered.
+#[expect(clippy::too_many_arguments, reason = "one terminal's inputs")]
+fn index_fed(
+    key: &str,
+    id: &str,
+    dir: &Path,
+    text: &Path,
+    segments: &[PathBuf],
+    expired: &[Id],
+    facts: &[(u64, ttx_model::Fact)],
+    asserts: &[ttx_model::Assert],
+    source: &str,
+    ended: bool,
+    text_expired: usize,
+    idx: &mut Index,
+    open: &mut HashMap<PathBuf, Open>,
+    removed: &HashMap<u64, ([u8; 16], u64)>,
+    partial: Option<[u8; 16]>,
+) -> anyhow::Result<()> {
+    let ended = ended && partial.is_none();
     let mut ended_log;
     let mut pending = open[dir]
         .session
-        .unresolved(segments.last().and_then(|s| segment_id(s)));
+        .unresolved(segments.last().and_then(|s| segment_id(s)))
+        .into_iter()
+        .chain(partial)
+        .min();
     let provisional;
     let source = if pending.is_some() {
         provisional = format!("{source}, pending");
@@ -1609,7 +1681,7 @@ fn index_one(
 
         // Removed from while this pass read it: what it logged may hold what went. The
         // text is made again by the pass that reads the ledger's new word.
-        if ttx_log::removals::removed_commands(dir) != removed {
+        if ttx_log::removals::removed_commands(dir) != *removed {
             open.remove(dir);
             let _ = fs::remove_dir_all(text);
             anyhow::bail!("output was removed from {key} during the pass: derived again next");
@@ -1866,6 +1938,56 @@ mod tests {
         preview(data, &dir, &ProxyPids::new(), &mut idx).unwrap();
         assert_eq!(hits(&idx, "deferredword"), 0);
         assert!(hits(&idx, "earlierword") > 0);
+    }
+
+    /// A live terminal that wrote more than a slice since the last pass is indexed a
+    /// slice at a time within that pass: every line is searchable after it, the stamp is
+    /// final, and the rendered marker stays off the segment still being written.
+    #[test]
+    fn a_backlog_of_many_slices_is_indexed_whole_in_one_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let db = data.join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        let key = Id::now().to_string();
+        let dir = data.join("terminals").join(&key);
+        fs::create_dir_all(&dir).unwrap();
+        let words: Vec<String> = (1..=8).map(|n| format!("sliceword{n}")).collect();
+        let segments: Vec<PathBuf> = (1..)
+            .zip(&words)
+            .map(|(at, word)| segment(&dir, at, word))
+            .collect();
+        let written: u64 = segments
+            .iter()
+            .map(|s| fs::metadata(s).unwrap().len())
+            .sum();
+        assert!(
+            written > 4 * SLICE,
+            "the backlog should span slices: {written}"
+        );
+
+        pass(data, &db, &mut idx, &mut HashMap::new()).unwrap();
+        for word in &words {
+            assert!(hits(&idx, word) > 0, "{word} is not searchable");
+        }
+        assert!(!idx.ingested(&key).unwrap().unwrap().ends_with(", pending"));
+        let marker = fs::read(text_dir(data, &dir).unwrap().join(RENDERED)).unwrap();
+        let last = segments
+            .last()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .as_encoded_bytes();
+        assert!(
+            segments
+                .iter()
+                .any(|s| s.file_name().unwrap().as_encoded_bytes() == marker),
+            "the marker names no segment"
+        );
+        assert_ne!(
+            marker, last,
+            "the segment still being written is marked rendered"
+        );
     }
 
     fn index_after_restart(
