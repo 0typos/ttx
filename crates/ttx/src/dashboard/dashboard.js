@@ -2590,7 +2590,7 @@ function renderRecordings() {
   };
   const rowFor = item => found
     ? sessionRow(item.recording, labelOf(item.recording) ?? "",
-      [count(item.commands, "matching command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
+      [count(item.matchingCommands, "matching command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
       stateOf(item), false, false, undefined, ran(item.last_ms))
     : sessionRow(item.recording, labelOf(item.recording) ?? item.launcher ?? "", item.container_label, stateOf(item), false, false, undefined, null, [
       [sessionKind(item)], [dated ? hour(item.created_ms) : ran(item.created_ms)],
@@ -2731,11 +2731,14 @@ async function moreSessions() {
       for (const item of data.sessions) {
         const old = rows.get(item.recording);
         if (!old) {
+          // A match counts the commands that matched. The session's own total stays as listed,
+          // and is unknown for a session the list does not hold.
           const known = listedSessions.get(item.recording);
-          rows.set(item.recording, { ...known, ...item, label: item.label ?? known?.label });
+          const { commands: matchingCommands, ...match } = item;
+          rows.set(item.recording, { ...known, ...match, matchingCommands, label: item.label ?? known?.label });
         }
         else {
-          old.commands += item.commands;
+          old.matchingCommands += item.commands;
           old.hits += item.hits;
           old.label ??= item.label;
           if (item.sample && (!old.sample || item.last_ms > old.last_ms)) old.sample = item.sample;

@@ -232,6 +232,37 @@ test("an incomplete session search never claims there are no matches", async () 
   assert.match(p.byId("recording-status").textContent, /partial|incomplete|so far/i);
 });
 
+test("Find accumulates matches without replacing session command totals", async () => {
+  const listedSessions = new Map([["known", { commands: 9 }], ["quiet", { commands: 0 }], ["uncounted", { commands: null }]]);
+  const match = (recording, last_ms, commands, hits) => ({ recording, last_ms, commands, hits, sample: null, label: null });
+  const replies = {
+    commands: [
+      { sessions: [match("known", 60, 1, 0)], next: "older", complete: false },
+      { sessions: [match("known", 10, 2, 0)], complete: true },
+    ],
+    output: [{ sessions: [match("known", 50, 0, 1), match("quiet", 40, 0, 1), match("uncounted", 30, 0, 1)], complete: true }],
+    names: [{ sessions: [{ ...match("unlisted", 20, 0, 0), label: "find" }], complete: true }],
+  };
+  const p = page("refreshRecordings moreSessions count", { sessionSearch: null, listedSessions,
+    key: "signed in", recordingFilter: { query: "find" }, recordingRequest: 0, recordingRefreshAt: 0,
+    cabinetFilters: { span: () => [] }, recordingRows: [], listingVersion: null, renderRecordings() {},
+    api: async url => replies[new URLSearchParams(url.split("?")[1]).get("source")].shift(),
+  });
+  await p.refreshRecordings(true);
+  assert.equal(p.recordingByKey.get("known").commands, 9);
+  assert.equal(p.recordingByKey.get("known").matchingCommands, 1);
+  assert.equal(p.recordingByKey.get("quiet").commands, 0);
+  assert.equal(p.recordingByKey.get("uncounted").commands, null);
+  assert.ok(p.recordingByKey.get("unlisted").commands == null);
+  await p.moreSessions();
+  const known = p.recordingByKey.get("known");
+  assert.equal(known.commands, 9);
+  assert.equal(known.matchingCommands, 3);
+  assert.equal(known.hits, 1);
+  assert.equal(listedSessions.get("known").commands, 9);
+  assert.equal(p.recordingRows[0], known, "an older match must not shift a session down the list");
+});
+
 test("a session start window narrows both endpoints before the page limit", async () => {
   const urls = [];
   const p = page("refreshRecordings moreSessions", { sessionSearch: null,
