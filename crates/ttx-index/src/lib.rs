@@ -65,6 +65,11 @@ pub enum Error {
 /// Index format that this writer would install on opening a store.
 pub const SCHEMA_VERSION: i64 = 10;
 
+/// What the write-ahead log is cut back to when the next write starts it again
+/// after a checkpoint. One large indexing pass grows the log to the size of its
+/// transaction, and without a limit the file stays that large.
+const WAL_KEPT: i64 = 64 << 20;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS text_chunks (
     id INTEGER PRIMARY KEY,
@@ -828,6 +833,7 @@ impl Index {
         check_schema_version(version)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "journal_size_limit", WAL_KEPT)?;
         // Deleted text is overwritten, not left in free pages.
         conn.pragma_update(None, "secure_delete", "ON")?;
         // Statement journals during a carry can be as large as the original database.
@@ -2761,6 +2767,8 @@ impl Index {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn chunks(c: &[(Seen, &str)]) -> Derived {
@@ -2905,6 +2913,40 @@ mod tests {
                 assert_eq!(actual, ["runs/10/a", "owned/10/c", "sole"]);
             }
         }
+    }
+
+    /// A write larger than the log's limit does not leave the log that size once a
+    /// checkpoint has emptied it and the next write starts it again.
+    #[test]
+    fn a_large_write_leaves_the_log_cut_back_after_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = Index::open(&dir.path().join("i.sqlite")).unwrap();
+        let wal = || fs::metadata(dir.path().join("i.sqlite-wal")).map_or(0, |m| m.len());
+        idx.conn
+            .execute_batch("CREATE TABLE bulk(b BLOB); CREATE TABLE small(x INTEGER);")
+            .unwrap();
+        idx.conn
+            .execute(
+                "INSERT INTO bulk VALUES (zeroblob(?1))",
+                [WAL_KEPT + (8 << 20)],
+            )
+            .unwrap();
+        let grown = wal();
+        assert!(
+            grown > WAL_KEPT as u64,
+            "the write did not outgrow the limit: {grown}"
+        );
+        idx.conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+            .unwrap();
+        idx.conn
+            .execute("INSERT INTO small VALUES (1)", [])
+            .unwrap();
+        let kept = wal();
+        assert!(
+            kept <= WAL_KEPT as u64,
+            "the log stayed at {kept} bytes after growing to {grown}"
+        );
     }
 
     /// A search that reads an owner's recordings from the table collects them
