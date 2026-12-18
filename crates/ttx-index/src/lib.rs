@@ -405,6 +405,10 @@ struct SearchScope<'a> {
     /// What selects the recordings `filter` reads from `temp.allowed_places`,
     /// until they are collected there.
     uncollected: Option<&'a str>,
+
+    /// Whether the scope is one owner's share of the index, which a word's matches
+    /// across the whole index say little about.
+    owner: bool,
 }
 
 impl<'a> SearchScope<'a> {
@@ -414,6 +418,7 @@ impl<'a> SearchScope<'a> {
             filter,
             by_row: filter,
             uncollected: None,
+            owner: false,
         }
     }
 
@@ -424,6 +429,7 @@ impl<'a> SearchScope<'a> {
             filter: "AND r.place IN (SELECT id FROM temp.allowed_places)",
             by_row,
             uncollected: Some(places),
+            owner: true,
         }
     }
 
@@ -471,6 +477,13 @@ pub struct Hits {
 /// on 5 million synthetic references: a word in half of them is 4 s sorted and under a
 /// millisecond walked; a word in 500 is 1 ms sorted and 140 ms walked.
 const SORTED: i64 = 20_000;
+
+/// How many of a word's matches an owner's search reads before it chooses between sorting
+/// and walking. Other owners' text can hold most of a word's matches: counted across the
+/// whole index, a word the owner seldom wrote sends the search on a walk that looks every
+/// one of the owner's references up in the text index (58 s for one word after another
+/// user's 550 MB `find /`). Reading 54,000 matches took 7 ms, so this is about 130 ms.
+const OWNER_MATCHES: i64 = 1 << 20;
 
 pub struct Index {
     conn: Connection,
@@ -2491,10 +2504,12 @@ impl Index {
         } else {
             // Sparse prefixes still use the complete inverted index.
             // Older indexes also need all matches, since they cannot walk by time.
-            let cap = if timed && !prefix {
-                self.sorted.max(1)
-            } else {
+            let cap = if !timed || prefix {
                 -1
+            } else if allowed.owner {
+                OWNER_MATCHES
+            } else {
+                self.sorted.max(1)
             };
             let matches = self.conn.execute(
             "INSERT INTO temp.matches SELECT rowid FROM text_fts WHERE text_fts MATCH ?1 LIMIT ?2",
@@ -2502,8 +2517,16 @@ impl Index {
         )?;
             let broad = i64::try_from(matches).ok() == Some(cap);
             const BY_MATCH: &str = "temp.matches m CROSS JOIN chunk_refs r ON r.chunk = m.id";
+
+            // Few references of every owner's sort, each checked by row. Past that, an
+            // owner's search counts its own: other owners' text can hold most of them.
+            let few = !broad && self.fewer_refs(BY_MATCH)?;
+            let few_owned = !few
+                && !broad
+                && allowed.owner
+                && self.fewer_refs(&format!("{BY_MATCH} WHERE TRUE {}", allowed.filter(self)?))?;
             let mut scope = None;
-            let sorted = if !timed || (!broad && self.fewer_refs(BY_MATCH)?) {
+            let sorted = if !timed || few || few_owned {
                 Some(BY_MATCH)
             } else {
                 scope = if probe {
@@ -2517,9 +2540,10 @@ impl Index {
             };
 
             // A bounded match set can check each place by primary key.
-            // Avoid materializing every place the user owns for a few hits.
+            // Avoid materializing every place the user owns for a few hits,
+            // unless counting the owner's references already has.
             let bounded = timed && sorted == Some(BY_MATCH);
-            let selection = if bounded {
+            let selection = if bounded && !few_owned {
                 allowed.by_row
             } else if let Some(scope) = &scope {
                 scope
@@ -2947,6 +2971,55 @@ mod tests {
             kept <= WAL_KEPT as u64,
             "the log stayed at {kept} bytes after growing to {grown}"
         );
+    }
+
+    /// An owner's few matches come back in order, newest or oldest first, when other
+    /// owners' text holds more of the word's matches than a search sorts: the owner's
+    /// share decides between sorting them and walking by time.
+    #[test]
+    fn an_owners_few_matches_among_many_of_others_come_back_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open(&dir.path().join("i.sqlite")).unwrap();
+        for n in 0..12_u64 {
+            let key = format!("runs/100/{n}");
+            let text = format!("needle other {n}");
+            idx.replace(&key, "s", &chunks(&[(seen(&key, 100 + n), &text)]))
+                .unwrap();
+        }
+        for (key, t) in [("runs/10/a", 1), ("runs/10/b", 50)] {
+            let text = format!("needle own {key}");
+            idx.replace(key, "s", &chunks(&[(seen(key, t), &text)]))
+                .unwrap();
+        }
+
+        // Four sorts the owner's two references; one walks them.
+        for sorted in [4, 1] {
+            idx.sorted = sorted;
+            for oldest_first in [false, true] {
+                let owner = SearchOwner {
+                    uid: 10,
+                    observed: &[],
+                    kinds: &[],
+                };
+                let page = SearchPage {
+                    oldest_first,
+                    ..Default::default()
+                };
+                let hits = idx
+                    .search_owner_page("needle", owner, 5, &CommandFilters::default(), &page)
+                    .unwrap();
+                let actual: Vec<_> = hits.hits.iter().map(|h| h.seen.terminal.as_str()).collect();
+                let expected = if oldest_first {
+                    ["runs/10/a", "runs/10/b"]
+                } else {
+                    ["runs/10/b", "runs/10/a"]
+                };
+                assert_eq!(
+                    actual, expected,
+                    "sorted {sorted}, oldest first {oldest_first}"
+                );
+            }
+        }
     }
 
     /// A search that reads an owner's recordings from the table collects them
