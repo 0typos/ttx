@@ -5609,6 +5609,7 @@ mod tests {
     fn a_terminal_is_opened_through_a_process_that_holds_it_and_no_other_is() {
         use std::os::fd::FromRawFd;
         use std::os::unix::fs::MetadataExt;
+        use std::process::{Child, Command, Stdio};
         let (mut master, mut slave) = (0, 0);
         // SAFETY: openpty fills both descriptors; the other arguments may be null.
         let opened = unsafe {
@@ -5624,24 +5625,40 @@ mod tests {
         // SAFETY: both descriptors are fresh and owned here.
         let (master, slave) =
             unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        // openpty's own descriptors would pass to every child. A copy closes on exec.
+        let unshared = |end: OwnedFd| end.try_clone().expect("clone");
+        let (master, slave) = (unshared(master), unshared(slave));
         let device = std::fs::File::from(slave.try_clone().expect("clone"))
             .metadata()
             .expect("slave")
             .rdev();
         let index = i32::try_from(libc::minor(device)).expect("pts index");
-        let found = super::open_slave(&[std::process::id()], index).expect("our own pts");
-        let same = std::fs::File::from(found).metadata().expect("found").rdev();
-        assert_eq!(same, device);
-        // The master side is no slave of that number, and nor is a file that is only named like one.
+        // Each end is held by a child, as its only descriptor of ours. Only the first 256 of
+        // a holder are looked through, and this process has more open while other tests run.
+        let hold = |end: Stdio| -> Child {
+            Command::new("sleep")
+                .arg("30")
+                .stdin(end)
+                .spawn()
+                .expect("a holder")
+        };
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join("pts")).expect("mkdir");
         let decoy =
             std::fs::File::create(dir.path().join("pts").join(index.to_string())).expect("decoy");
-        drop(slave);
-        assert!(super::open_slave(&[std::process::id()], index).is_none());
-        drop((master, decoy));
-        assert!(super::open_slave(&[std::process::id()], 1_000_000).is_none());
+        let mut holders = [hold(slave.into()), hold(master.into()), hold(decoy.into())];
+        let [of_slave, of_master, of_decoy] = holders.each_ref().map(Child::id);
+        let found = super::open_slave(&[of_slave], index).expect("the holder's pts");
+        let same = std::fs::File::from(found).metadata().expect("found").rdev();
+        assert_eq!(same, device);
+        // The master side is no slave of that number, and nor is a file that is only named like one.
+        assert!(super::open_slave(&[of_master, of_decoy], index).is_none());
+        assert!(super::open_slave(&[of_slave], 1_000_000).is_none());
         assert!(super::open_slave(&[u32::MAX - 1], index).is_none());
+        for holder in &mut holders {
+            holder.kill().expect("kill");
+            holder.wait().expect("reap");
+        }
     }
 
     #[test]

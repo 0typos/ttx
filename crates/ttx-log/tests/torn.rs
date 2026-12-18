@@ -14,8 +14,19 @@ fn limit_file_size(bytes: u64) {
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
 }
 
+/// Lifts the limit when the test ends, passed or not. The harness prints the result after
+/// it, and where its output is a file already past the limit, that write would fail too.
+struct Lifted;
+
+impl Drop for Lifted {
+    fn drop(&mut self) {
+        limit_file_size(libc::RLIM_INFINITY);
+    }
+}
+
 #[test]
 fn a_failed_write_moves_on_to_a_fresh_segment() {
+    let _lifted = Lifted;
     // SAFETY: plain libc calls; SIGXFSZ would otherwise kill the test
     // instead of failing the write with EFBIG.
     unsafe {
