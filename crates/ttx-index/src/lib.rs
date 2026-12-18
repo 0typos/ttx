@@ -388,6 +388,50 @@ fn owner_places(terms: &[String]) -> String {
         .join(" UNION ALL ")
 }
 
+/// The recordings a search may read, as conditions on a reference `r`.
+struct SearchScope<'a> {
+    /// Every recording at once, for a walk or a count over many references.
+    /// Read it through `filter()`.
+    filter: &'a str,
+
+    /// One reference's recording, for a few matches.
+    by_row: &'a str,
+
+    /// What selects the recordings `filter` reads from `temp.allowed_places`,
+    /// until they are collected there.
+    uncollected: Option<&'a str>,
+}
+
+impl<'a> SearchScope<'a> {
+    /// A scope whose one condition stands alone.
+    fn plain(filter: &'a str) -> Self {
+        Self {
+            filter,
+            by_row: filter,
+            uncollected: None,
+        }
+    }
+
+    /// A scope over the many recordings `places` selects. A walk reads them
+    /// from one table. `by_row` tests a single recording without them.
+    fn held(by_row: &'a str, places: &'a str) -> Self {
+        Self {
+            filter: "AND r.place IN (SELECT id FROM temp.allowed_places)",
+            by_row,
+            uncollected: Some(places),
+        }
+    }
+
+    /// The condition for many references, its recordings collected on first
+    /// use. A search that only tests by row never collects them.
+    fn filter(&mut self, index: &Index) -> Result<&'a str, Error> {
+        if let Some(places) = self.uncollected.take() {
+            index.hold_places(places)?;
+        }
+        Ok(self.filter)
+    }
+}
+
 /// Recordings eligible before ordering and limiting a history page.
 pub enum HistoryScope<'a> {
     All,
@@ -1869,11 +1913,7 @@ impl Index {
                 },
                 owner_places,
             );
-            self.conn.execute_batch(&format!(
-                "CREATE TEMP TABLE IF NOT EXISTS allowed_places(id INTEGER PRIMARY KEY);
-                 DELETE FROM temp.allowed_places;
-                 INSERT INTO temp.allowed_places(id) {places};"
-            ))?;
+            self.hold_places(&places)?;
             let small_scope = self.below_limit(
                 "temp.allowed_places ap CROSS JOIN executions cmd INDEXED BY executions_place ON cmd.place = ap.id",
                 self.sorted,
@@ -2089,7 +2129,7 @@ impl Index {
         } else {
             ""
         };
-        self.search_where(query, filter, filter, limit, metadata, page)
+        self.search_where(query, SearchScope::plain(filter), limit, metadata, page)
     }
 
     /// Select the user's runs and managed shells by indexed prefix before
@@ -2109,14 +2149,23 @@ impl Index {
             "AND EXISTS (SELECT 1 FROM places p WHERE p.id = r.place AND ({}))",
             terms.join(" OR ")
         );
-        self.search_where(
-            query,
-            &format!("AND r.place IN ({places})"),
-            &by_row,
-            limit,
-            metadata,
-            page,
-        )
+        let allowed = SearchScope::held(&by_row, &places);
+        self.search_where(query, allowed, limit, metadata, page)
+    }
+
+    /// Collect the recordings `places` selects into `temp.allowed_places`, in
+    /// place of what it held. A statement that tests a subquery collects it on
+    /// every run, and a walk runs one for each stretch, so a walk reads an
+    /// owner's recordings from here. One recording may be selected twice.
+    /// A caller's snapshot rolls the table back with the rest, so the `DELETE`
+    /// is for a caller that has none.
+    fn hold_places(&self, places: &str) -> Result<(), Error> {
+        self.conn.execute_batch(&format!(
+            "CREATE TEMP TABLE IF NOT EXISTS allowed_places(id INTEGER PRIMARY KEY);
+             DELETE FROM temp.allowed_places;
+             INSERT OR IGNORE INTO temp.allowed_places(id) {places};"
+        ))?;
+        Ok(())
     }
 
     /// Set the recording allowlist for a scoped query.
@@ -2194,11 +2243,12 @@ impl Index {
         }
     }
 
+    /// One page of the text hits inside `allowed`, read by match, by place or
+    /// by time, whichever is cheapest.
     fn search_where(
         &self,
         query: &str,
-        filter: &str,
-        by_row: &str,
+        mut allowed: SearchScope<'_>,
         limit: usize,
         metadata: &CommandFilters<'_>,
         page: &SearchPage,
@@ -2308,6 +2358,8 @@ impl Index {
         let mut exhausted = false;
         self.set_patterns(metadata.commands)?;
         if probe {
+            let filter = allowed.filter(self)?;
+
             // A narrow scope can sit anywhere in history. Otherwise stop at
             // a time edge even if every command in the stretch is rejected.
             probe_scope = self.small_scope(filter, metadata)?;
@@ -2451,7 +2503,7 @@ impl Index {
                 scope = if probe {
                     probe_scope
                 } else {
-                    self.small_scope(filter, metadata)?
+                    self.small_scope(allowed.filter(self)?, metadata)?
                 };
                 scope
                     .as_ref()
@@ -2462,9 +2514,11 @@ impl Index {
             // Avoid materializing every place the user owns for a few hits.
             let bounded = timed && sorted == Some(BY_MATCH);
             let selection = if bounded {
-                by_row
+                allowed.by_row
+            } else if let Some(scope) = &scope {
+                scope
             } else {
-                scope.as_deref().unwrap_or(filter)
+                allowed.filter(self)?
             };
 
             // Even a small match set can touch thousands of cold pages. Give
@@ -2851,6 +2905,76 @@ mod tests {
                 assert_eq!(actual, ["runs/10/a", "owned/10/c", "sole"]);
             }
         }
+    }
+
+    /// A search that reads an owner's recordings from the table collects them
+    /// first, whichever way it reads its hits, and takes a recording that two of
+    /// the owner's terms select.
+    #[test]
+    fn an_owners_search_collects_its_recordings_on_every_path_that_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open(&dir.path().join("i.sqlite")).unwrap();
+        let keys = ["runs/10/a", "runs/100/b", "owned/10/c", "owned/100/d"];
+        for (n, key) in keys.iter().enumerate() {
+            let text = format!("needle {n}");
+            idx.replace(key, "s", &chunks(&[(seen(key, n as u64), &text)]))
+                .unwrap();
+        }
+        let found = |idx: &Index, uid, query: &str| {
+            // The first is observed too, which makes it uid 10's twice.
+            let observed = ["runs/10/a".to_owned()];
+            let owner = SearchOwner {
+                uid,
+                observed: if uid == 10 { &observed } else { &[] },
+                kinds: &[],
+            };
+            let all = CommandFilters::default();
+            let hits = idx
+                .search_owner_page(query, owner, 4, &all, &SearchPage::default())
+                .expect(query);
+            let mut keys: Vec<_> = hits.hits.into_iter().map(|h| h.seen.terminal).collect();
+            keys.sort();
+            keys
+        };
+
+        // Too many matches to sort. A sort of 3 affords an owner's two references,
+        // read by recording; a sort of 1 affords nothing, and they are walked by time.
+        for sorted in [3, 1] {
+            idx.sorted = sorted;
+            for query in ["needle", "need*"] {
+                let case = format!("{query}, sorting {sorted}");
+                assert_eq!(
+                    found(&idx, 10, query),
+                    ["owned/10/c", "runs/10/a"],
+                    "{case}"
+                );
+                assert_eq!(
+                    found(&idx, 100, query),
+                    ["owned/100/d", "runs/100/b"],
+                    "{case}"
+                );
+            }
+        }
+
+        // An index an older ttx made is read by match, with the same scope.
+        idx.conn
+            .execute_batch("DROP INDEX chunk_refs_time")
+            .expect("an older index");
+        assert_eq!(found(&idx, 10, "needle"), ["owned/10/c", "runs/10/a"]);
+        assert_eq!(found(&idx, 100, "needle"), ["owned/100/d", "runs/100/b"]);
+
+        // Outside a search's snapshot the table stays, and holds only the latest.
+        idx.hold_places("SELECT 1").unwrap();
+        idx.hold_places("SELECT 2").unwrap();
+        let held: Vec<i64> = idx
+            .conn
+            .prepare("SELECT id FROM temp.allowed_places")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(held, [2]);
     }
 
     #[test]
