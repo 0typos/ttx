@@ -478,12 +478,15 @@ pub struct Hits {
 /// millisecond walked; a word in 500 is 1 ms sorted and 140 ms walked.
 const SORTED: i64 = 20_000;
 
-/// How many of a word's matches an owner's search reads before it chooses between sorting
-/// and walking. Other owners' text can hold most of a word's matches: counted across the
-/// whole index, a word the owner seldom wrote sends the search on a walk that looks every
-/// one of the owner's references up in the text index (58 s for one word after another
-/// user's 550 MB `find /`). Reading 54,000 matches took 7 ms, so this is about 130 ms.
+/// How many of a word's matches an owner's search holds, so that a walk by time tests each
+/// of the owner's references against them instead of looking it up in the text index.
+/// Other owners' text can hold most of a word's matches, and the walk then passes over
+/// many of the owner's references for each hit: one lookup each took 58 s for one word
+/// after another user's 550 MB `find /`. Reading 54,000 matches took 7 ms.
 const OWNER_MATCHES: i64 = 1 << 20;
+
+// A match set cut short must never be small enough to sort.
+const _: () = assert!(OWNER_MATCHES >= SORTED);
 
 pub struct Index {
     conn: Connection,
@@ -2504,29 +2507,28 @@ impl Index {
         } else {
             // Sparse prefixes still use the complete inverted index.
             // Older indexes also need all matches, since they cannot walk by time.
+            // An owner's search holds more of them than it sorts, for its walk.
+            let sort_cap = self.sorted.max(1);
             let cap = if !timed || prefix {
                 -1
             } else if allowed.owner {
                 OWNER_MATCHES
             } else {
-                self.sorted.max(1)
+                sort_cap
             };
             let matches = self.conn.execute(
             "INSERT INTO temp.matches SELECT rowid FROM text_fts WHERE text_fts MATCH ?1 LIMIT ?2",
             params![query, cap],
         )?;
-            let broad = i64::try_from(matches).ok() == Some(cap);
-            const BY_MATCH: &str = "temp.matches m CROSS JOIN chunk_refs r ON r.chunk = m.id";
+            let matches = i64::try_from(matches).unwrap_or(i64::MAX);
 
-            // Few references of every owner's sort, each checked by row. Past that, an
-            // owner's search counts its own: other owners' text can hold most of them.
-            let few = !broad && self.fewer_refs(BY_MATCH)?;
-            let few_owned = !few
-                && !broad
-                && allowed.owner
-                && self.fewer_refs(&format!("{BY_MATCH} WHERE TRUE {}", allowed.filter(self)?))?;
+            // A match set cut short is looked up one reference at a time. Too many
+            // matches to sort are walked by time, or by place for a small scope.
+            let broad = matches == cap;
+            let wide = cap != -1 && matches >= sort_cap;
+            const BY_MATCH: &str = "temp.matches m CROSS JOIN chunk_refs r ON r.chunk = m.id";
             let mut scope = None;
-            let sorted = if !timed || few || few_owned {
+            let sorted = if !timed || (!wide && self.fewer_refs(BY_MATCH)?) {
                 Some(BY_MATCH)
             } else {
                 scope = if probe {
@@ -2540,10 +2542,9 @@ impl Index {
             };
 
             // A bounded match set can check each place by primary key.
-            // Avoid materializing every place the user owns for a few hits,
-            // unless counting the owner's references already has.
+            // Avoid materializing every place the user owns for a few hits.
             let bounded = timed && sorted == Some(BY_MATCH);
-            let selection = if bounded && !few_owned {
+            let selection = if bounded {
                 allowed.by_row
             } else if let Some(scope) = &scope {
                 scope
@@ -2974,8 +2975,8 @@ mod tests {
     }
 
     /// An owner's few matches come back in order, newest or oldest first, when other
-    /// owners' text holds more of the word's matches than a search sorts: the owner's
-    /// share decides between sorting them and walking by time.
+    /// owners' text holds more of the word's matches than a search sorts: read by place
+    /// when the owner has few references, else walked by time against the held matches.
     #[test]
     fn an_owners_few_matches_among_many_of_others_come_back_in_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -2992,7 +2993,7 @@ mod tests {
                 .unwrap();
         }
 
-        // Four sorts the owner's two references; one walks them.
+        // Four sorts the owner's two references by place; one walks them.
         for sorted in [4, 1] {
             idx.sorted = sorted;
             for oldest_first in [false, true] {
