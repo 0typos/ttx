@@ -39,6 +39,9 @@ use crate::textlog::{ChunkMode, TextLog};
 const EVERY: Duration = Duration::from_secs(60);
 /// The shortest wait between passes, however busy the terminals are.
 const SOONEST: Duration = Duration::from_millis(100);
+/// The rest from which a pass counts as long, a pass of 100 ms or more: what a
+/// person searching for text they have just seen would notice.
+const PROMPT_AFTER: Duration = Duration::from_secs(1);
 /// How often a waiting indexer looks for growth when the kernel cannot tell it.
 const LOOK: Duration = Duration::from_secs(1);
 /// A terminal quiet this long is dropped from memory; if it speaks again
@@ -90,16 +93,23 @@ fn pauses(elapsed: Duration, startup: bool, watched_sweep: bool) -> (Duration, D
     }
 }
 
-/// A replaced host segment makes an otherwise incremental pass read
-/// the whole history. Give queued recordings one prompt turn. Require
-/// twice the normal rest between such discounts so continuous replay
-/// cannot advance every other pass. A cheap pass never shortens the wait.
-fn after_replay(
+/// A long pass would keep new text out of search for ten times its length:
+/// a burst of closed terminals, or a replaced host segment that makes an
+/// otherwise incremental pass read the whole history. Give queued recordings
+/// one prompt turn. Require twice the normal rest between such discounts so
+/// sustained work cannot advance every other pass. A short pass that replayed
+/// nothing keeps its own rest and leaves the mark alone. A replay of any
+/// length takes the turn, and only ever moves the mark later.
+fn after_named(
     started: Instant,
     finished: Instant,
     rest: Duration,
+    replayed: bool,
     allow: &mut Instant,
 ) -> Duration {
+    if !replayed && rest < PROMPT_AFTER {
+        return rest;
+    }
     let quiet = started >= *allow;
     *allow = (*allow).max(finished + 2 * rest);
     if quiet { SOONEST } else { rest }
@@ -196,8 +206,9 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         let (mut rest, delay) = pauses(elapsed, startup, dirty.is_none() && covered);
         if dirty.is_none() {
             next_sweep = waiting + delay;
-        } else if host.rebuilds != rebuilds {
-            rest = after_replay(started, waiting, rest, &mut allow_catch_up);
+        } else {
+            let replayed = host.rebuilds != rebuilds;
+            rest = after_named(started, waiting, rest, replayed, &mut allow_catch_up);
         }
         if recovery && let Some(watch) = &mut watch {
             // Apply the old backoff only to repeated recovery scans.
@@ -2171,33 +2182,107 @@ mod tests {
     }
 
     #[test]
-    fn a_burst_of_host_replays_advances_only_the_first_followup() {
+    fn a_burst_of_long_passes_advances_only_the_first_followup() {
+        // A replaced host segment read whole, and a pass as long with none replaced.
+        for replayed in [true, false] {
+            let row = if replayed { "replay" } else { "long pass" };
+            let now = Instant::now();
+            let mut allow = now;
+            let slow = Duration::from_secs(4);
+            let usual = pauses(slow, false, false).0;
+            let done = now + slow;
+            assert_eq!(
+                after_named(now, done, usual, replayed, &mut allow),
+                SOONEST,
+                "{row}: the first is followed promptly"
+            );
+            let mut again = done + SOONEST;
+            for _ in 0..5 {
+                let end = again + slow;
+                assert_eq!(
+                    after_named(again, end, usual, replayed, &mut allow),
+                    usual,
+                    "{row}: sustained work pays ten times its length"
+                );
+                again = end + usual;
+            }
+            assert_eq!(allow, again + usual, "{row}");
+
+            // One that was admitted early still pays its own full
+            // backoff even if it runs beyond the previous deadline.
+            let long = Duration::from_secs(67);
+            assert_eq!(
+                after_named(again, again + long, EVERY, replayed, &mut allow),
+                EVERY,
+                "{row}"
+            );
+            let later = again + long + 2 * EVERY;
+            let quick = again + long + EVERY;
+            after_named(quick, quick + SOONEST, SOONEST, replayed, &mut allow);
+            assert_eq!(allow, later, "{row}: a cheap pass never shortens the wait");
+            assert_eq!(
+                after_named(later, later + slow, usual, replayed, &mut allow),
+                SOONEST,
+                "{row}: quiet for twice the rest earns the next prompt turn"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_pass_neither_takes_nor_moves_the_prompt_turn() {
         let now = Instant::now();
         let mut allow = now;
-        let slow = Duration::from_secs(4);
-        let usual = pauses(slow, false, false).0;
-        let done = now + slow;
-        assert_eq!(after_replay(now, done, usual, &mut allow), SOONEST);
-        let mut again = done + SOONEST;
+        // A live terminal's passes: each rests less than a second, back to back.
+        let live = Duration::from_millis(40);
+        let rest = pauses(live, false, false).0;
+        assert!(rest < PROMPT_AFTER);
+        let mut at = now;
         for _ in 0..5 {
-            let end = again + slow;
-            assert_eq!(after_replay(again, end, usual, &mut allow), usual);
-            again = end + usual;
+            assert_eq!(after_named(at, at + live, rest, false, &mut allow), rest);
+            at += live + rest;
         }
-        assert_eq!(allow, again + usual);
-
-        // A replay that was admitted early still pays its own full
-        // backoff even if it runs beyond the previous deadline.
-        let long = Duration::from_secs(67);
-        assert_eq!(after_replay(again, again + long, EVERY, &mut allow), EVERY);
-        let later = again + long + 2 * EVERY;
-        let quick = again + long + EVERY;
-        after_replay(quick, quick + SOONEST, SOONEST, &mut allow);
-        assert_eq!(allow, later);
         assert_eq!(
-            after_replay(later, later + slow, usual, &mut allow),
+            allow, now,
+            "live output must not use up a burst's prompt turn"
+        );
+
+        // A burst of closed terminals in the middle of it is still followed promptly,
+        // and the next one, begun a nanosecond before the wait is over, is not.
+        let burst = Duration::from_millis(500);
+        let usual = pauses(burst, false, false).0;
+        assert_eq!(
+            after_named(at, at + burst, usual, false, &mut allow),
             SOONEST
         );
+        let mark = at + burst + 2 * usual;
+        assert_eq!(allow, mark);
+        let early = mark - Duration::from_nanos(1);
+        assert_eq!(
+            after_named(early, early + burst, usual, false, &mut allow),
+            usual
+        );
+
+        // The boundary: a pass that would rest a whole second is long, and one of 99 ms is not.
+        let mut fresh = now;
+        let edge = Duration::from_millis(100);
+        assert_eq!(pauses(edge, false, false).0, PROMPT_AFTER);
+        let under = Duration::from_millis(990);
+        assert_eq!(
+            after_named(now, now + edge, under, false, &mut fresh),
+            under
+        );
+        assert_eq!(fresh, now);
+        assert_eq!(
+            after_named(now, now + edge, PROMPT_AFTER, false, &mut fresh),
+            SOONEST
+        );
+
+        // A replay is followed promptly however short it was, and moves the mark.
+        let mut fresh = now;
+        let half = Duration::from_millis(500);
+        let ended = now + Duration::from_millis(50);
+        assert_eq!(after_named(now, ended, half, true, &mut fresh), SOONEST);
+        assert_eq!(fresh, ended + 2 * half);
     }
 
     #[test]
