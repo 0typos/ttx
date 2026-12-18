@@ -439,6 +439,27 @@ fn read_fully<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
+/// Have the allocator give a large block back to the system when it is freed, for
+/// the rest of the process. A process that holds whole segments or builds large
+/// replies calls it once as it starts, before it starts a thread.
+///
+/// glibc maps a block of 128K or more on its own and unmaps it when it is freed, but
+/// each such free raises that size to the block's, up to 32M. From then on a smaller
+/// large block comes from the heap of the thread that asked, which keeps it when it
+/// is freed: six minutes after starting, the daemon held 214M of its 228M that way.
+/// Setting the size stops glibc moving it. Other C libraries have no such rule and
+/// nothing to set.
+pub fn return_freed_blocks() {
+    #[cfg(target_env = "gnu")]
+    {
+        /// glibc's own size, before any free has raised it.
+        const MAPPED_FROM: libc::c_int = 128 << 10;
+
+        // SAFETY: sets one allocator parameter and touches no memory of ours.
+        unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, MAPPED_FROM) };
+    }
+}
+
 /// A size: `20G`, `512M`, `4K`, or bytes.
 pub fn parse_size(s: &str) -> Option<u64> {
     let (n, mult) = match s.char_indices().find(|(_, c)| !c.is_ascii_digit()) {

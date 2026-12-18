@@ -123,6 +123,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let [data] = args else {
         anyhow::bail!("usage: ttx __indexd <data dir>");
     };
+    ttx_log::return_freed_blocks();
+
     // Resolve the store before the link-free reads under its text directory.
     // Only the dedicated index and text directories need to be writable.
     fs::create_dir_all(Path::new(data).join("index"))?;
