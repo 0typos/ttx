@@ -16,6 +16,8 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/ttx-kvm.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 root=$work/root
 mkdir -p "$root"/{bin,lib64,dev,proc,sys,run,tmp,var}
+# A tool as the system installs it: a wrapper or stand-in earlier on PATH is no program to copy.
+system_tool() { PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin command -v "$1"; }
 # A program and the libraries it loads, the loader at the path the program names.
 install_program() {
     local root=${2:-$root}
@@ -30,16 +32,16 @@ install_program() {
     done
 }
 for tool in bash cat grep mkdir mount script setsid sleep ls head wc tr sed mkfifo setpriv rm rmdir chmod mv; do
-    install_program "$(command -v "$tool")"
+    install_program "$(system_tool "$tool")"
 done
 ln -s bash "$root/bin/sh"
 install_program "$bin/ttxd"
 install_program "$bin/ttx"
 if [[ " ${scenarios[*]} " =~ " "(restart|modes|upgrade|control|devpts|privacy|containers|rules)" " ]]; then
-    install_program "$(command -v jq)"
+    install_program "$(system_tool jq)"
 fi
 if [[ " ${scenarios[*]} " == *" devpts "* ]]; then
-    install_program "$(command -v unshare)"
+    install_program "$(system_tool unshare)"
 fi
 if [[ " ${scenarios[*]} " =~ " "(restart|modes|upgrade)" " ]]; then
     cp "$repo/scripts/deploy-capture.sh" "$root/bin/"
@@ -48,13 +50,14 @@ if [[ " ${scenarios[*]} " == *" upgrade "* ]]; then
     : "${TTX_KVM_VARIANTS:?use just kvm-upgrade to build the guest fixtures}"
     install_program "$TTX_KVM_VARIANTS/ttxd-other"
     install_program "$TTX_KVM_VARIANTS/ttxd-rejected"
-    install_program "$(command -v cmp)"
+    install_program "$(system_tool cmp)"
 fi
 # The bench scenario profiles the daemon when perf is there.
-[[ -z ${TTX_KVM_PERF:-} ]] || install_program "$(command -v perf)"
+[[ -z ${TTX_KVM_PERF:-} ]] || install_program "$(system_tool perf)"
 helpers=(mix gapcheck handoffs)
 # The bench scenarios' own (bench, bench-*), which need the kernel's headers.
 [[ " ${scenarios[*]} " != *" bench"* ]] || helpers+=(bench bpfstat)
+[[ " ${scenarios[*]} " != *" bench-bulk "* ]] || helpers+=(bulk)
 for helper in "${helpers[@]}"; do
     cc -O1 -o "$root/bin/$helper" "$here/$helper.c"
 done
@@ -71,7 +74,7 @@ for scenario in "${scenarios[@]}"; do
         cp -a "$root/." "$guest/"
         truncate -s 128M "$work/state"
         disk=(-drive "file=$work/state,format=raw,if=virtio")
-        for tool in systemctl ip tar sync jq curl; do install_program "$(command -v "$tool")" "$guest"; done
+        for tool in systemctl ip tar sync jq curl; do install_program "$(system_tool "$tool")" "$guest"; done
         units=$guest/etc/systemd/system
         mkdir -p "$units" "$guest"/{etc/ttx,usr/lib/systemd,usr/local/bin,var/tmp,var/lib}
         for tool in systemd systemd-executor; do
