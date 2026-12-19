@@ -1182,4 +1182,208 @@ mod tests {
         );
         assert_eq!(page.cursor.sequence, 3);
     }
+
+    /// A replay renders a recording the index holds a slice at a time. Commands, their
+    /// containers and output bounds, and submissions it has not reached yet stay where
+    /// readers see them; the journal hears only of rows the rendering changed, even when a
+    /// replay starts over; and the call that finishes it removes the rows the recording no
+    /// longer holds.
+    #[test]
+    fn a_replay_journals_only_what_its_rendering_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open(&dir.path().join("i.sqlite")).unwrap();
+        let commands: Vec<Command> = (1..=6)
+            .map(|i| {
+                let mut c = command(i, i * 10, "held");
+                c.exit = Some(0);
+                c.container = Some("box".into());
+                c.output = OutputBounds::new(
+                    c.start,
+                    Coord {
+                        offset: i + 1,
+                        ..c.start
+                    },
+                    Id::from_u128(1),
+                    Id::from_u128(2),
+                );
+                c
+            })
+            .collect();
+        assert!(
+            commands.iter().all(|c| c.output.is_some()),
+            "fixture bounds"
+        );
+        let submissions: Vec<ttx_model::Submission> = (1..=3)
+            .map(|i| ttx_model::Submission {
+                id: Id::from_u128(100 + u128::from(i)),
+                at: commands[0].start,
+                unix_ns: i,
+                text: Some("held".into()),
+                principal: None,
+            })
+            .collect();
+        let rendered = |commands: &[Command], submissions: &[ttx_model::Submission]| Derived {
+            commands: commands.to_vec(),
+            submissions: submissions.to_vec(),
+            ..Default::default()
+        };
+        // Commands, submissions, containers and output bounds the index holds.
+        let held = |idx: &Index| -> [i64; 4] {
+            idx.conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM commands WHERE terminal = 'a'),
+                            (SELECT count(*) FROM submissions WHERE terminal = 'a'),
+                            (SELECT count(*) FROM execution_containers),
+                            (SELECT count(*) FROM command_output_bounds)",
+                    [],
+                    |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+                )
+                .unwrap()
+        };
+        idx.replace_live(
+            "a",
+            "live",
+            &rendered(&commands, &submissions),
+            None,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(held(&idx), [6, 3, 6, 6], "fixture rows");
+        let head = idx.command_changes(None, None, 1).unwrap().cursor;
+        let changes = |idx: &mut Index| -> Vec<(Id, bool)> {
+            idx.command_changes(Some(head), None, 100)
+                .unwrap()
+                .changes
+                .into_iter()
+                .map(|c| (c.command, c.removed))
+                .collect()
+        };
+
+        let first = idx
+            .replace_live(
+                "a",
+                "replay",
+                &rendered(&commands[..2], &submissions[..1]),
+                None,
+                0,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            held(&idx),
+            [6, 3, 6, 6],
+            "the first slice removed rows it had not reached"
+        );
+        assert_eq!(
+            changes(&mut idx),
+            [],
+            "the first slice journalled unchanged rows"
+        );
+        let next = idx
+            .replace_live(
+                "a",
+                "replay",
+                &rendered(&commands[..4], &submissions[..2]),
+                Some(&first),
+                0,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            held(&idx),
+            [6, 3, 6, 6],
+            "a later slice removed rows it had not reached"
+        );
+        assert_eq!(
+            changes(&mut idx),
+            [],
+            "a later slice journalled unchanged rows"
+        );
+
+        // A slice whose tail repeats a committed command or submission is refused, as a
+        // live tail's is, and changes nothing.
+        let mut repeated = commands[..4].to_vec();
+        repeated.push(commands[0].clone());
+        assert!(matches!(
+            idx.replace_live(
+                "a",
+                "replay",
+                &rendered(&repeated, &submissions[..2]),
+                Some(&next),
+                0,
+                true
+            ),
+            Err(Error::CommandIdHeld)
+        ));
+        let mut repeated = submissions[..2].to_vec();
+        repeated.push(submissions[0].clone());
+        assert!(matches!(
+            idx.replace_live(
+                "a",
+                "replay",
+                &rendered(&commands[..4], &repeated),
+                Some(&next),
+                0,
+                true
+            ),
+            Err(Error::Sqlite(_))
+        ));
+        assert_eq!(held(&idx), [6, 3, 6, 6], "a refused slice changed rows");
+
+        // A replay that starts over, as after a restart, leaves the earlier one's rows.
+        let restarted = idx
+            .replace_live(
+                "a",
+                "replay",
+                &rendered(&commands[..3], &submissions[..1]),
+                None,
+                0,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            (held(&idx), changes(&mut idx)),
+            ([6, 3, 6, 6], vec![]),
+            "a replay that started over removed or journalled rows"
+        );
+
+        let mut last = commands[..5].to_vec();
+        last[4].text = Some("changed".into());
+        let finished = idx
+            .replace_live(
+                "a",
+                "replay",
+                &rendered(&last, &submissions[..2]),
+                Some(&restarted),
+                0,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            held(&idx),
+            [5, 2, 5, 5],
+            "the last call kept rows the recording no longer holds"
+        );
+        assert_eq!(
+            changes(&mut idx),
+            [(commands[4].id, false), (commands[5].id, true)],
+            "the replay journalled other than what its rendering changed"
+        );
+
+        // Once finished, later tails are a live terminal's again, burst slices included,
+        // and compare only their own rows. Not observable in rows: only in their cost.
+        assert!(!finished.replaying, "a finished replay goes on");
+        let burst = idx
+            .replace_live(
+                "a",
+                "live",
+                &rendered(&last, &submissions[..2]),
+                Some(&finished),
+                0,
+                true,
+            )
+            .unwrap();
+        assert!(!burst.replaying, "a live terminal's burst became a replay");
+    }
 }

@@ -8,7 +8,7 @@
 //! text, replaced per terminal with it, so a search hit can name the
 //! command it came from.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
@@ -821,6 +821,13 @@ impl<T: Eq + Clone> LiveRows<T> {
     }
 }
 
+/// The ids in a replay's `tail` that repeat one in its `committed` rows. Built from the
+/// tail, which is one slice's worth, and scanned against the committed rows.
+fn repeated(committed: impl Iterator<Item = Id>, tail: impl Iterator<Item = Id>) -> HashSet<Id> {
+    let tail: HashSet<Id> = tail.collect();
+    committed.filter(|id| tail.contains(id)).collect()
+}
+
 /// A committed text prefix from an earlier live index snapshot.
 pub struct LivePrefix {
     commands: LiveRows<Command>,
@@ -831,6 +838,10 @@ pub struct LivePrefix {
     committed: usize,
     revision: Arc<()>,
     data_version: i64,
+
+    /// A replay that has not reached the end of what the index held: rows after the
+    /// prefix may still be the earlier rendering's, until the call that finishes it.
+    replaying: bool,
 }
 
 impl LivePrefix {
@@ -987,7 +998,7 @@ impl Index {
         if d.chunks.iter().any(|(seen, _)| seen.terminal != terminal) {
             return Err(Error::LivePrefixChanged);
         }
-        let (last_ref, data_version) =
+        let (last_ref, data_version, replaying) =
             self.replace_from(terminal, source, d, prefix, new_committed, partial)?;
         let revision = Arc::new(());
         self.live_prefixes
@@ -1001,10 +1012,12 @@ impl Index {
             committed: prefix.map_or(0, LivePrefix::committed) + new_committed,
             revision,
             data_version,
+            replaying,
         })
     }
 
-    /// Replace text after an optional live prefix, with complete command metadata.
+    /// Replace text after an optional live prefix, with complete command metadata. Returns
+    /// the last chunk ref, the data version, and whether a replay goes on past this call.
     fn replace_from(
         &mut self,
         terminal: &str,
@@ -1013,7 +1026,7 @@ impl Index {
         prefix: Option<&LivePrefix>,
         new_committed: usize,
         partial: bool,
-    ) -> Result<(i64, i64), Error> {
+    ) -> Result<(i64, i64, bool), Error> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1038,28 +1051,79 @@ impl Index {
             return Err(Error::LivePrefixChanged);
         }
         let last_ref = prefix.map_or(0, |prefix| prefix.last_ref);
+        // A replay renders a recording the index already holds, a slice at a time. The rows
+        // it has not reached stay, so readers and the journal see no gap, until the call
+        // that finishes it removes what the recording no longer holds.
+        let replaying = prefix.map_or(partial, |prefix| prefix.replaying);
+        let finishing = replaying && !partial && prefix.is_some();
         let (first_command, first_submission) = if let Some(old) = prefix {
             let first = old.commands.shared(&d.commands);
             let mut ids = tx.prepare_cached("INSERT INTO temp.derived_commands VALUES (?1)")?;
             for c in old.commands.rows().skip(first) {
                 ids.execute([c.id.to_bytes().as_slice()])?;
             }
+            if replaying {
+                // The earlier rendering's rows that this call reaches are compared and
+                // replaced with the tail's. A tail id that repeats a committed row keeps that
+                // row, so the held check below refuses it as it refuses a live tail's.
+                let repeats = repeated(
+                    d.commands[..first].iter().map(|c| c.id),
+                    d.commands[first..].iter().map(|c| c.id),
+                );
+                let mut reached =
+                    tx.prepare_cached("INSERT OR IGNORE INTO temp.derived_commands VALUES (?1)")?;
+                for c in d.commands[first..]
+                    .iter()
+                    .filter(|c| !repeats.contains(&c.id))
+                {
+                    reached.execute([c.id.to_bytes().as_slice()])?;
+                }
+            }
             (first, old.submissions.shared(&d.submissions))
         } else {
             (0, 0)
         };
-        journal::before_replace(&tx, terminal, source == DELETED, prefix.is_some())?;
+        // The call that finishes a replay compares all the recording's commands, as a whole
+        // replacement does, so the journal sees the rows it removes.
+        let tail = prefix.is_some() && !finishing;
+        journal::before_replace(&tx, terminal, source == DELETED, tail)?;
         let place = Self::place(&tx, terminal)?;
 
+        let mut remove =
+            tx.prepare_cached("DELETE FROM submissions WHERE id=?1 AND terminal=?2")?;
         if let Some(old) = prefix {
             tx.execute("DELETE FROM executions WHERE id IN (SELECT id FROM temp.derived_commands) AND +place=?1",[place])?;
             tx.execute("DELETE FROM temp.derived_commands", [])?;
-            let mut remove =
-                tx.prepare_cached("DELETE FROM submissions WHERE id=?1 AND terminal=?2")?;
             for row in old.submissions.rows().skip(first_submission) {
                 remove.execute(params![row.id.to_bytes().as_slice(), terminal])?;
             }
         }
+        if replaying {
+            // As with commands, a repeat of a committed submission keeps its row and fails to
+            // insert, as a live tail's does.
+            let repeats = repeated(
+                d.submissions[..first_submission].iter().map(|s| s.id),
+                d.submissions[first_submission..].iter().map(|s| s.id),
+            );
+            for row in d.submissions[first_submission..]
+                .iter()
+                .filter(|s| !repeats.contains(&s.id))
+            {
+                remove.execute(params![row.id.to_bytes().as_slice(), terminal])?;
+            }
+        }
+        if finishing {
+            let derived: HashSet<[u8; 16]> =
+                d.submissions.iter().map(|s| s.id.to_bytes()).collect();
+            let held: Vec<[u8; 16]> = tx
+                .prepare_cached("SELECT id FROM submissions WHERE terminal = ?1")?
+                .query_map([terminal], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            for id in held.iter().filter(|id| !derived.contains(*id)) {
+                remove.execute(params![id.as_slice(), terminal])?;
+            }
+        }
+        drop(remove);
         // A repeated id within the recording fails here, as it did on insert.
         {
             let mut add_derived =
@@ -1077,11 +1141,20 @@ impl Index {
         if held {
             return Err(Error::CommandIdHeld);
         }
-        if prefix.is_none() {
+        if finishing {
+            let mut committed =
+                tx.prepare_cached("INSERT INTO temp.derived_commands VALUES (?1)")?;
+            for c in &d.commands[..first_command] {
+                committed.execute([c.id.to_bytes().as_slice()])?;
+            }
+        }
+        if prefix.is_none() && !replaying || finishing {
             tx.execute(
                 "DELETE FROM executions WHERE place = ?1 AND id NOT IN (SELECT id FROM temp.derived_commands)",
                 [place],
             )?;
+        }
+        if prefix.is_none() && !replaying {
             tx.execute("DELETE FROM submissions WHERE terminal = ?1", [terminal])?;
         }
         {
@@ -1240,12 +1313,12 @@ impl Index {
              WHERE source IS NOT excluded.source",
             [terminal, source],
         )?;
-        journal::after_replace(&tx, terminal, source == DELETED, prefix.is_some())?;
+        journal::after_replace(&tx, terminal, source == DELETED, tail)?;
         tx.execute("DELETE FROM temp.derived_commands", [])?;
         reclaim_displaced(&tx)?;
         reclaim_lines(&tx)?;
         tx.commit()?;
-        Ok((last_ref, data_version))
+        Ok((last_ref, data_version, replaying && partial))
     }
 
     /// Refresh only searchable terminal text while host facts are still replaying.
