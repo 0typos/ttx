@@ -610,6 +610,23 @@ lengths, independent of filesystem compression. The largest overestimate
 was 16.9% on 64 B outputs. These measurements give no upper bound for
 other workloads.
 
+### Applied to the test host on 2026-12-19
+
+`ttx store compact --uid 1000` previewed 155 of 481 packs as eligible,
+4.1 GiB to 1.6 GiB, and `--yes` applied it in about two minutes. A pack
+whose commit found a retention pass holding the store's mirror lock was
+deferred ("store busy") and left as it was: 16 in the first pass, 4 in
+the second, none in the third. None failed.
+
+| Owner 1000's packs | Before | After |
+|---|---:|---:|
+| File sizes | 5,631,287,296 B | 2,977,394,688 B |
+| Btrfs zstd, `compsize -b` disk usage | 2,002,079,744 B | 1,516,580,864 B |
+
+Btrfs already held these packs at 32% of their size, so it gains 24%
+where the format gains 47%. Packs written from now on stay version 1
+until compacted again: nothing compacts them on its own.
+
 ## Expired output packs
 
 An hourly pack keeps one row per output destination. Expiry clears the
