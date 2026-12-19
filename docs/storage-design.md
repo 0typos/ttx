@@ -866,6 +866,14 @@ of path listings in 16,000 chunks, three fresh indexes each, two rounds
 alternating the builds: schema 10 took 1.90 and 1.92 s (medians), schema 11
 1.66 and 1.69 s, and the file was 107 MiB against 44 MiB.
 
+At the live index's text scale, a synthetic version 10 index of 333,000
+chunks and 1,876,719,782 bytes of path listings (2.81 GB with its full-text
+index, three references a chunk, nothing else) carried over in a release
+build: the carry committed after 31.2 s, the scrub it owes was done at
+49.0 s, and the file was 1.18 GB. The process peaked at 43 MiB. The live
+file holds about 10 GB more in other tables, which the scrub's VACUUM copies
+too, so its rebuild takes longer.
+
 ## Roadmap
 
 | Step | What | Gate |
