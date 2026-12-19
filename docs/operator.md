@@ -362,6 +362,20 @@ changing `live_upgrades` so a rollback can also detect queued commands.
 Commands can still start between this check and hook replacement.
 When recording every command matters, pause new work for a disruptive upgrade.
 
+A release that reads a newer index schema than the store holds is refused
+until it is deployed with `just deploy --migrate-index`. That mode first
+checks for twice the index file's size free beside it, and that every text
+reference names text the index holds. The new indexer then
+carries the index one schema forward as it starts, in one transaction, while
+the recorder keeps recording and searches read the old schema. A carry that
+is refused or interrupted leaves the old schema, and the script restores the
+old release. Once the carry commits, the older `ttx` cannot read the index,
+so the script no longer restores it, even if a later check fails. The
+indexer then rebuilds the file to return the freed space, and indexing
+resumes when that finishes; a rebuild that cannot finish is retried after
+each indexing pass, as a deletion's scrub is. No copy of
+the old index is kept: it would keep text deleted afterwards.
+
 The script restores the old release on service failure. A failed continuity
 check alone leaves the working release running and returns 3. Check the
 `restart` field in `sudo ttx store status --json` for counts of commands

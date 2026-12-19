@@ -115,15 +115,16 @@ kvm-upgrade:
     )
     TTX_KVM_VARIANTS="$work" just kvm-acceptance upgrade
 
-# Build and install (sudo). Use --check for a preview or --allow-interruption to accept partial recordings.
+# Build and install (sudo). Use --check for a preview, --allow-interruption to accept partial
+# recordings, or --migrate-index to let the new indexer carry the index one schema forward.
 deploy $mode="":
     #!/usr/bin/env bash
     set -euo pipefail
     case "$mode" in
         --check) ;;
-        ""|--allow-interruption)
+        ""|--allow-interruption|--migrate-index)
             test -z "$(git status --porcelain --untracked-files=no)" || { echo "commit first: a deploy is labelled by its commit" >&2; exit 1; } ;;
-        *) echo "usage: just deploy [--check|--allow-interruption]" >&2; exit 2 ;;
+        *) echo "usage: just deploy [--check|--allow-interruption|--migrate-index]" >&2; exit 2 ;;
     esac
     # One package at a time, as each is checked: built together, their features unify.
     cargo build --release --locked -p ttx

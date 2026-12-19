@@ -14,7 +14,8 @@ base64 = "0.22"
 thiserror.workspace = true
 ttx-model = { path = "../ttx-model" }
 ttx-id = { path = "../ttx-id" }
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "functions"] }
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

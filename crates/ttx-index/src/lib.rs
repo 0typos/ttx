@@ -21,16 +21,21 @@ use ttx_id::Id;
 use ttx_model::{Command, Coord, OutputBounds, RULE_VERSION, Submission};
 
 mod journal;
+mod text_store;
 pub use journal::{CommandChange, CommandChanges, CommandCursor, ScopedCommandChanges};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("cannot check available space before carrying index schema 9 forward: {0}")]
+    #[error("cannot check available space before rebuilding the index: {0}")]
     CheckSpace(std::io::Error),
     #[error(
-        "index schema 9 left unchanged, reserve {required} bytes for the migration ({available} available)"
+        "index schema {from} left unchanged, reserve {required} bytes for the migration ({available} available)"
     )]
-    MigrationSpace { required: u64, available: u64 },
+    MigrationSpace {
+        from: i64,
+        required: u64,
+        available: u64,
+    },
     #[error(
         "deleted text is not yet scrubbed from the index's free pages: reserve {required} bytes to rebuild it ({available} available)"
     )]
@@ -51,10 +56,13 @@ pub enum Error {
     LivePrefixChanged,
     #[error("a command id is already held by another recording")]
     CommandIdHeld,
+    #[error("index text could not be compressed")]
+    Compress(#[source] std::io::Error),
     #[error(
-        "index schema 9 was not carried over and is left as it was: of {old} {what}, {new} were written and {same} read back the same"
+        "index schema {from} was not carried over and is left as it was: of {old} {what}, {new} were written and {same} read back the same"
     )]
     CarryOver {
+        from: i64,
         what: &'static str,
         old: i64,
         new: i64,
@@ -66,20 +74,38 @@ pub enum Error {
 // 9: commands say how many bytes they wrote.
 // 10: commands are linked (P85): what repeats is held once and named by number. Version 9
 //     is carried over, not rebuilt.
+// 11: a chunk's text is held compressed in text_store and read through the text_chunks
+//     view. Versions 9 and 10 are carried over.
 /// Index format that this writer would install on opening a store.
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// What the write-ahead log is cut back to when the next write starts it again
 /// after a checkpoint. One large indexing pass grows the log to the size of its
 /// transaction, and without a limit the file stays that large.
 const WAL_KEPT: i64 = 64 << 20;
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS text_chunks (
+/// A chunk's text, held once: a zstd frame with a checksum, or the bytes themselves where
+/// that would not be smaller, which is exactly when `z` is `len` bytes long.
+macro_rules! text_store_sql {
+    () => {
+        "
+CREATE TABLE IF NOT EXISTS text_store (
     id INTEGER PRIMARY KEY,
     hash BLOB NOT NULL UNIQUE,
-    text TEXT NOT NULL
-);
+    len INTEGER NOT NULL,
+    z BLOB NOT NULL
+);"
+    };
+}
+const TEXT_STORE: &str = text_store_sql!();
+
+const SCHEMA: &str = concat!(
+    text_store_sql!(),
+    "
+-- What FTS5 and every reader read a chunk's text through, as the table of this name
+-- held it through version 10.
+CREATE VIEW IF NOT EXISTS text_chunks AS
+    SELECT id, hash, ttx_unzip(z, len) AS text FROM text_store;
 CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(
     text, content = 'text_chunks', content_rowid = 'id'
 );
@@ -104,7 +130,7 @@ CREATE TABLE IF NOT EXISTS stdios (
 );
 CREATE TABLE IF NOT EXISTS chunk_refs (
     id INTEGER PRIMARY KEY,
-    chunk INTEGER NOT NULL REFERENCES text_chunks(id),
+    chunk INTEGER NOT NULL REFERENCES text_store(id),
     place INTEGER NOT NULL,
     kind TEXT NOT NULL,
     first_unix_ns INTEGER NOT NULL,
@@ -196,7 +222,8 @@ WHEN NEW.source = 'deleted' AND OLD.source != NEW.source
 BEGIN
     UPDATE scrub_state SET owed = owed + 1 WHERE singleton = 1;
 END;
-";
+"
+);
 
 /// Made once the rows are in: a version carried over fills its tables first, so
 /// no trigger sees the copy and the indexes are built over whole tables.
@@ -307,6 +334,7 @@ fn carry_over_9(tx: &Transaction<'_>) -> Result<(), Error> {
             tx.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         if old != new || old != same {
             return Err(Error::CarryOver {
+                from: 9,
                 what,
                 old,
                 new,
@@ -666,10 +694,11 @@ fn check_schema_version(version: i64) -> Result<(), Error> {
 }
 
 /// Require space for the copy and for temporary work before renaming anything.
-fn migration_space(conn: &Connection, available: u64) -> Result<(), Error> {
+fn migration_space(conn: &Connection, from: i64, available: u64) -> Result<(), Error> {
     let required = rebuild_bytes(conn)?;
     if available < required {
         return Err(Error::MigrationSpace {
+            from,
             required,
             available,
         });
@@ -730,20 +759,51 @@ fn reclaim_lines(tx: &Transaction<'_>) -> Result<(), Error> {
 
 /// Remove only the chunks displaced by this transaction that lost their last reference.
 fn reclaim_displaced(tx: &Transaction<'_>) -> Result<(), Error> {
-    const ORPHANS: &str = "SELECT chunk FROM temp.displaced_chunks AS displaced
-        WHERE NOT EXISTS (SELECT 1 FROM chunk_refs WHERE chunk = displaced.chunk)";
-    tx.execute(
-        &format!(
-            "INSERT INTO text_fts(text_fts, rowid, text)
-                  SELECT 'delete', id, text FROM text_chunks WHERE id IN ({ORPHANS})"
-        ),
-        [],
-    )?;
-    tx.execute(
-        &format!("DELETE FROM text_chunks WHERE id IN ({ORPHANS})"),
-        [],
+    drop_text(
+        tx,
+        "SELECT chunk FROM temp.displaced_chunks AS displaced
+        WHERE NOT EXISTS (SELECT 1 FROM chunk_refs WHERE chunk = displaced.chunk)",
     )?;
     tx.execute("DELETE FROM temp.displaced_chunks", [])?;
+    Ok(())
+}
+
+/// Take the chunks `orphans` selects out of the FTS index and the store. FTS5 takes a
+/// chunk out word by word from its text, so a chunk whose text no longer reads back,
+/// damaged on disk, cannot be taken out that way. Then every such chunk in the store goes
+/// with its references, and the FTS index is made again from the rest: a deletion
+/// completes even so.
+fn drop_text(tx: &Transaction<'_>, orphans: &str) -> Result<(), Error> {
+    let unindexed = tx.execute(
+        &format!(
+            "INSERT INTO text_fts(text_fts, rowid, text)
+                  SELECT 'delete', id, text FROM text_chunks WHERE id IN ({orphans})"
+        ),
+        [],
+    );
+    // Only a chunk that no longer reads back is worked past, and only while the
+    // transaction is still open: any other failure is the deletion's.
+    let rebuild = match unindexed {
+        Ok(_) => false,
+        Err(e) if !text_store::unreadable(&e) || tx.is_autocommit() => return Err(e.into()),
+        Err(e) => match text_store::drop_unreadable(tx)? {
+            0 => return Err(e.into()),
+            dropped => {
+                eprintln!(
+                    "ttx index: {dropped} stored chunks no longer read back; \
+                     dropped with every reference to them"
+                );
+                true
+            }
+        },
+    };
+    tx.execute(
+        &format!("DELETE FROM text_store WHERE id IN ({orphans})"),
+        [],
+    )?;
+    if rebuild {
+        tx.execute("INSERT INTO text_fts(text_fts) VALUES ('rebuild')", [])?;
+    }
     Ok(())
 }
 
@@ -885,24 +945,33 @@ impl Index {
         conn.pragma_update(None, "journal_size_limit", WAL_KEPT)?;
         // Deleted text is overwritten, not left in free pages.
         conn.pragma_update(None, "secure_delete", "ON")?;
+        text_store::register(&conn)?;
         // Statement journals during a carry can be as large as the original database.
         // Ordinary journal comparisons hold command metadata only in memory.
-        let migrating = version == 9;
+        let migrating = matches!(version, 9 | 10);
         conn.pragma_update(
             None,
             "temp_store",
             if migrating { "FILE" } else { "MEMORY" },
         )?;
         // The index is derived: a layout older than 9 is dropped and rebuilt by
-        // the next `ttx index build`. Version 9 is carried over, since a rebuild
-        // cannot derive again what expired raw showed and never scrolled off.
+        // the next `ttx index build`. Versions 9 and 10 are carried over, since a
+        // rebuild cannot derive again what expired raw showed and never scrolled off.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         check_schema_version(version)?;
-        if version == 9 {
+        let carrying = matches!(version, 9 | 10);
+        if carrying {
+            // Room for the carry, and for the rebuild that hands the plain text's pages back.
             let space = rustix::fs::statvfs(path).map_err(|e| Error::CheckSpace(e.into()))?;
-            migration_space(&tx, space.f_bavail.saturating_mul(space.f_frsize))?;
+            migration_space(&tx, version, space.f_bavail.saturating_mul(space.f_frsize))?;
+        }
+        if version == 9 {
             tx.execute_batch(SET_ASIDE_9)?;
+        }
+        // Version 9 holds its text as version 10 does.
+        if carrying {
+            text_store::carry(&tx, version)?;
         } else if version < SCHEMA_VERSION {
             tx.execute_batch(
                 "DROP TABLE IF EXISTS text_fts; DROP TABLE IF EXISTS chunk_refs;
@@ -918,11 +987,20 @@ impl Index {
         if version == 9 {
             carry_over_9(&tx)?;
         }
+        if carrying {
+            text_store::check_references(&tx, version)?;
+            // The plain text's pages are free (and zeroed) now, and the file keeps them
+            // until it is rebuilt: the carry owes a scrub, as a deletion does.
+            tx.execute(
+                "UPDATE scrub_state SET owed = owed + 1 WHERE singleton = 1",
+                [],
+            )?;
+        }
         tx.execute_batch(AFTER_ROWS)?;
         journal::open(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
-        if version == 9 {
+        if carrying {
             // The log now holds the whole carrying over: hand its space back. A reader
             // in the way only leaves that to a later checkpoint.
             let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
@@ -932,11 +1010,17 @@ impl Index {
         }
         journal::prepare_temp(&conn)?;
         conn.execute_batch(WRITER_TEMP)?;
-        Ok(Index {
+        let mut index = Index {
             conn,
             live_prefixes: HashMap::new(),
             sorted: SORTED,
-        })
+        };
+        if carrying {
+            // Run the scrub the carry owes now. One that cannot finish, for space or for a
+            // reader in the way, stays owed, and the indexer runs it after its next pass.
+            let _ = index.scrub_pending();
+        }
+        Ok(index)
     }
 
     /// Check a prefix before deriving just its remaining text. A different
@@ -1423,9 +1507,10 @@ impl Index {
         let mut matching = true;
         let mut last_ref = last_ref;
         let mut chunk_cache: HashMap<[u8; 32], i64> = HashMap::new();
-        let mut find_chunk = tx.prepare_cached("SELECT id FROM text_chunks WHERE hash = ?1")?;
+        let mut find_chunk = tx.prepare_cached("SELECT id FROM text_store WHERE hash = ?1")?;
         let mut ins_chunk =
-            tx.prepare_cached("INSERT INTO text_chunks(hash, text) VALUES (?1, ?2)")?;
+            tx.prepare_cached("INSERT INTO text_store(hash, len, z) VALUES (?1, ?2, ?3)")?;
+        let mut packer = text_store::Packer::new()?;
         let mut ins_fts = tx.prepare_cached("INSERT INTO text_fts(rowid, text) VALUES (?1, ?2)")?;
         let mut ins_ref = tx.prepare_cached(
             "INSERT INTO chunk_refs(chunk, place, kind, first_unix_ns, last_unix_ns,
@@ -1443,7 +1528,8 @@ impl Index {
                 {
                     Some(id) => id,
                     None => {
-                        ins_chunk.execute(params![hash.as_slice(), text])?;
+                        let len = i64::try_from(text.len()).unwrap_or(i64::MAX);
+                        ins_chunk.execute(params![hash.as_slice(), len, packer.pack(text)?])?;
                         let id = tx.last_insert_rowid();
                         ins_fts.execute(params![id, text])?;
                         id
@@ -1655,18 +1741,10 @@ impl Index {
 
     /// Erase both the full-text entry and the now unreferenced text.
     fn drop_orphan_text(tx: &Transaction<'_>) -> Result<(), Error> {
-        tx.execute(
-            "INSERT INTO text_fts(text_fts, rowid, text)
-             SELECT 'delete', id, text FROM text_chunks
-             WHERE id NOT IN (SELECT chunk FROM chunk_refs)",
-            [],
-        )?;
-        tx.execute(
-            "DELETE FROM text_chunks WHERE id NOT IN (SELECT chunk FROM chunk_refs)",
-            [],
-        )?;
-
-        Ok(())
+        drop_text(
+            tx,
+            "SELECT id FROM text_store WHERE id NOT IN (SELECT chunk FROM chunk_refs)",
+        )
     }
 
     /// Drop orphaned text and command metadata during full cleanup and deletion scrubs.
@@ -2240,6 +2318,7 @@ impl Index {
         conn.busy_timeout(Duration::from_secs(2))?;
         // No temp files: a sandbox has nowhere to write them.
         conn.pragma_update(None, "temp_store", "MEMORY")?;
+        text_store::register(&conn)?;
         Ok(Index {
             conn,
             live_prefixes: HashMap::new(),
@@ -2897,10 +2976,22 @@ impl Index {
     /// Use the store's FTS5 tokenizer for this page only. Bound the work by
     /// bytes as well as rows, and copy text only after applying access scope.
     fn page_fts(&self) -> Result<bool, Error> {
+        // A version 11 index holds each chunk's length beside it: no text is read to sum
+        // them. Read during the carry-over, version 10 is summed from its text, which
+        // also reads version 11 through its view should the carry commit between the two.
+        let stored = self
+            .conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE name = 'text_store'")?
+            .exists([])?;
+        let sum = if stored {
+            "SELECT coalesce(sum(len),0) FROM text_store WHERE id IN ("
+        } else {
+            "SELECT coalesce(sum(octet_length(text)),0) FROM text_chunks WHERE id IN ("
+        };
         let bytes: i64 = self.conn.query_row(
-            "SELECT coalesce(sum(octet_length(text)),0) FROM text_chunks WHERE id IN (
-                SELECT r.chunk FROM temp.picks p CROSS JOIN chunk_refs r ON r.id=p.ref
-            )",
+            &format!(
+                "{sum} SELECT r.chunk FROM temp.picks p CROSS JOIN chunk_refs r ON r.id=p.ref)"
+            ),
             [],
             |r| r.get(0),
         )?;
@@ -3341,7 +3432,8 @@ mod tests {
         idx.conn
             .execute_batch(
                 "INSERT INTO places VALUES(1,'a'),(2,'b');
-             INSERT INTO text_chunks VALUES(1,randomblob(32),'needle'),(2,randomblob(32),'other');
+             INSERT INTO text_store SELECT column1, column2, octet_length(column3), CAST(column3 AS BLOB)
+                FROM (VALUES(1,randomblob(32),'needle'),(2,randomblob(32),'other'));
              INSERT INTO text_fts(rowid,text) SELECT id,text FROM text_chunks;
              WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n<10000)
              INSERT INTO chunk_refs(id,chunk,place,kind,first_unix_ns,last_unix_ns)
@@ -3439,7 +3531,7 @@ mod tests {
         // sample, but filling the page would expand the prefix over history.
         idx.conn.execute_batch(
             "INSERT INTO places VALUES(1,'a');
-             INSERT INTO text_chunks VALUES(1,randomblob(32),'result');
+             INSERT INTO text_store VALUES(1,randomblob(32),6,CAST('result' AS BLOB));
              INSERT INTO text_fts(rowid,text) SELECT id,text FROM text_chunks;
              WITH RECURSIVE times(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM times WHERE t<24577)
              INSERT INTO chunk_refs(chunk,place,kind,first_unix_ns,last_unix_ns,from_segment,from_offset)
@@ -3480,7 +3572,8 @@ mod tests {
         idx.conn.execute_batch(
             "BEGIN;
              INSERT INTO places VALUES(1,'allowed'),(2,'outside');
-             INSERT INTO text_chunks VALUES(1,randomblob(32),'needle'),(2,randomblob(32),'other');
+             INSERT INTO text_store SELECT column1, column2, octet_length(column3), CAST(column3 AS BLOB)
+                FROM (VALUES(1,randomblob(32),'needle'),(2,randomblob(32),'other'));
              INSERT INTO text_fts(rowid,text) SELECT id,text FROM text_chunks;
              WITH RECURSIVE times(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM times WHERE t<180000)
              INSERT INTO chunk_refs(chunk,place,kind,first_unix_ns,last_unix_ns)
@@ -3534,8 +3627,9 @@ mod tests {
              WITH RECURSIVE i(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM i WHERE n<1036800)
              INSERT INTO nums SELECT n FROM i;
              INSERT INTO places SELECT n, printf('runs/1000/%d',n) FROM nums WHERE n<=1037;
-             INSERT INTO text_chunks SELECT n,randomblob(32),printf('build result%07d ',n) ||
-                CASE WHEN n%4096=0 THEN 'failed' ELSE 'okay' END FROM nums;
+             INSERT INTO text_store SELECT n, randomblob(32), octet_length(t), CAST(t AS BLOB)
+                FROM (SELECT n, printf('build result%07d ',n) ||
+                CASE WHEN n%4096=0 THEN 'failed' ELSE 'okay' END AS t FROM nums);
              INSERT INTO text_fts(rowid,text) SELECT id,text FROM text_chunks;
              INSERT INTO chunk_refs(id,chunk,place,kind,first_unix_ns,last_unix_ns,from_segment,from_offset)
              SELECT n,n,1+(n-1)/1000,'piped',n*15000000000,n*15000000000,zeroblob(16),n FROM nums;
@@ -3618,8 +3712,9 @@ mod tests {
              WITH RECURSIVE p(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM p WHERE n<20000)
              INSERT INTO places SELECT n,printf('runs/1000/%d',n) FROM p;
              WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM t WHERE n<8192)
-             INSERT INTO text_chunks SELECT n,randomblob(32),printf('build step%04d ',n) ||
-                CASE WHEN n%4096=0 THEN 'failed' ELSE 'okay' END FROM t;
+             INSERT INTO text_store SELECT n, randomblob(32), octet_length(s), CAST(s AS BLOB)
+                FROM (SELECT n, printf('build step%04d ',n) ||
+                CASE WHEN n%4096=0 THEN 'failed' ELSE 'okay' END AS s FROM t);
              INSERT INTO text_fts(rowid,text) SELECT id,text FROM text_chunks;
              WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n<{ROWS})
              INSERT INTO chunk_refs(id,chunk,place,kind,first_unix_ns,last_unix_ns)
@@ -5062,7 +5157,7 @@ mod tests {
     fn a_version_9_index_is_carried_over_and_back_without_a_changed_row() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("i.sqlite");
-        let v9 = Connection::open(&path).expect("version 9 index");
+        let mut v9 = Connection::open(&path).expect("version 9 index");
         v9.execute_batch(include_str!("v9.sql"))
             .expect("version 9 schema");
 
@@ -5104,18 +5199,24 @@ mod tests {
         .expect("version 9 rows");
         let before = v9_rows(&v9);
         assert!(matches!(
-            migration_space(&v9, 0),
+            migration_space(&v9, 9, 0),
             Err(Error::MigrationSpace { .. })
         ));
         assert_eq!(v9_rows(&v9), before);
 
         // Simulate interruption after replacing the tables, before committing
         // the new version. The next open must see the entire old answer set.
-        v9.execute_batch("PRAGMA temp_store = FILE; PRAGMA cache_size = -64; BEGIN IMMEDIATE")
+        v9.execute_batch("PRAGMA temp_store = FILE; PRAGMA cache_size = -64;")
             .unwrap();
-        v9.execute_batch(SET_ASIDE_9).unwrap();
-        v9.execute_batch(SCHEMA).unwrap();
-        v9.execute_batch(CARRY_9).unwrap();
+        text_store::register(&v9).unwrap();
+        let carrying = v9
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        carrying.execute_batch(SET_ASIDE_9).unwrap();
+        text_store::carry(&carrying, 9).unwrap();
+        carrying.execute_batch(SCHEMA).unwrap();
+        carrying.execute_batch(CARRY_9).unwrap();
+        drop(carrying);
         drop(v9);
         let recovered = Connection::open(&path).unwrap();
         assert_eq!(v9_rows(&recovered), before);
@@ -5156,6 +5257,7 @@ mod tests {
             [format!("podman:{}", "a".repeat(64))],
         )
         .unwrap();
+        down_to_10(&back);
 
         // The sqlite3 shell's own lines (`.bail on`) are not SQL.
         let script: String = include_str!("../../../scripts/index-10-to-9.sql")
@@ -5170,6 +5272,42 @@ mod tests {
             before,
             "a row differs after version 9 was carried to 10 and made 9 again"
         );
+    }
+
+    /// Version 11 made 10 again, so the test above can go on to version 9 through
+    /// scripts/index-10-to-9.sql. Only a test goes back: version 11 is one-way.
+    fn down_to_10(conn: &Connection) {
+        text_store::register(conn).unwrap();
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             DROP VIEW text_chunks;
+             CREATE TABLE text_chunks (
+                 id INTEGER PRIMARY KEY,
+                 hash BLOB NOT NULL UNIQUE,
+                 text TEXT NOT NULL
+             );
+             INSERT INTO text_chunks SELECT id, hash, ttx_unzip(z, len) FROM text_store;",
+        )
+        .unwrap();
+        let schema: i64 = conn
+            .pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap();
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema
+             SET sql = replace(sql, 'REFERENCES text_store(id)', 'REFERENCES text_chunks(id)')
+             WHERE name = 'chunk_refs';",
+        )
+        .unwrap();
+        conn.pragma_update(None, "schema_version", schema + 1)
+            .unwrap();
+        conn.execute_batch(
+            "PRAGMA writable_schema = OFF;
+             DROP TABLE text_store;
+             PRAGMA user_version = 10;
+             COMMIT;",
+        )
+        .unwrap();
     }
 
     #[test]
@@ -5223,14 +5361,31 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("i.sqlite");
         let mut idx = Index::open(&db).expect("open");
+        // Short text is held as it is; long text compressed, so it is looked for as its
+        // zstd frame too.
+        let long = "hunter2-SECRET-xyzzy long\n".repeat(200);
+        let frame = text_store::Packer::new()
+            .and_then(|mut packer| packer.pack(&long))
+            .expect("frame");
+        let part = &frame[frame.len() / 2..][..16];
         idx.replace(
             "a",
             "s1",
-            &chunks(&[(seen("a", 1), "hunter2-SECRET-xyzzy")]),
+            &chunks(&[
+                (seen("a", 1), "hunter2-SECRET-xyzzy"),
+                (seen("a", 3), long.as_str()),
+            ]),
         )
         .expect("a");
         idx.replace("b", "s1", &chunks(&[(seen("b", 2), "kept words")]))
             .expect("b");
+        let held = |part: &[u8]| {
+            std::fs::read_dir(dir.path()).expect("read").any(|f| {
+                let bytes = std::fs::read(f.expect("entry").path()).expect("file");
+                bytes.windows(part.len()).any(|w| w == part)
+            })
+        };
+        assert!(held(part), "the long text is not held as its frame");
         assert!(
             !idx.scrub_pending()
                 .expect("ordinary indexing owes no scrub")
@@ -5243,7 +5398,7 @@ mod tests {
         // A reader mid-transaction keeps the log: an error, and a retry
         // once it is gone still scrubs.
         let busy = Connection::open(&db).expect("busy reader");
-        busy.execute_batch("BEGIN; SELECT count(*) FROM text_chunks;")
+        busy.execute_batch("BEGIN; SELECT count(*) FROM text_store;")
             .expect("hold a snapshot");
         idx.conn
             .busy_timeout(Duration::ZERO)
@@ -5273,6 +5428,7 @@ mod tests {
                 path.display()
             );
         }
+        assert!(!held(part), "a file still holds the long text's frame");
         drop(reader);
     }
 

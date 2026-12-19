@@ -1992,6 +1992,7 @@ dependencies = [
  "thiserror",
  "ttx-id",
  "ttx-model",
+ "zstd",
 ]
 
 [[package]]

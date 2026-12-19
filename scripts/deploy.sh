@@ -4,12 +4,14 @@
 # port and origin, plus any flags in DASHBOARD_EXTRA.
 # Installed services always restart with their unit configuration.
 # Roll back on service failures. A partial handoff alone returns 3 without a second restart.
+# --migrate-index lets the new indexer carry the index one schema forward as it starts:
+# the previous ttx cannot read the result, so once it has, nothing is rolled back.
 set -euo pipefail
 source scripts/deploy-capture.sh
 bin=$1
 commit=$2
 mode=${3:-}
-[[ $# -le 3 && ( -z $mode || $mode == --check || $mode == --allow-interruption ) ]] || exit 2
+[[ $# -le 3 && ( -z $mode || $mode == --check || $mode == --allow-interruption || $mode == --migrate-index ) ]] || exit 2
 [[ $commit =~ ^[a-f0-9]{12}$ ]]
 if [[ $mode != --check ]]; then
     # The daemon's own runtime directory disappears during the stop.
@@ -66,7 +68,30 @@ with sqlite3.connect(Path(sys.argv[1]).resolve().as_uri()+"?mode=ro", uri=True) 
 PY
 }
 target=$("$bin/ttx" __indexd --schema-version)
-[[ $target =~ ^[1-9][0-9]*$ && $(schema) == "$target" ]] || { echo "index needs a separate migration and backup" >&2; exit 1; }
+live=$(schema)
+[[ $target =~ ^[1-9][0-9]*$ && $live =~ ^[0-9]+$ ]]
+if [[ $mode == --migrate-index ]]; then
+    ((live + 1 == target)) || { echo "--migrate-index carries index schema $((target - 1)) to $target; this index is $live" >&2; exit 1; }
+    # The carry and the rebuild after it each need about the file's size free.
+    python3 -I - "$data/index/index.sqlite" <<'PY' || exit 1
+import os, sqlite3, sys
+from pathlib import Path
+path = Path(sys.argv[1]).resolve()
+with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+    size = db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
+    # The carry refuses a reference to text that is not there; say so before stopping anything.
+    dangling = db.execute("PRAGMA foreign_key_check('chunk_refs')").fetchone() is not None
+space = os.statvfs(path.parent)
+free = space.f_bavail * space.f_frsize
+print(f"index {size} bytes, {free} free; the carry needs {2 * size}", file=sys.stderr)
+if dangling:
+    print("the index holds references to missing text, which the carry refuses", file=sys.stderr)
+sys.exit(0 if free >= 2 * size and not dangling else 1)
+PY
+elif [[ $live != "$target" ]]; then
+    echo "index is schema $live and this build reads $target: deploy with --migrate-index to carry it over" >&2
+    exit 1
+fi
 
 # A daemon-reload can change the next invocation without changing the running one.
 same_recorder() {
@@ -153,7 +178,22 @@ up() {
     done
     return 1
 }
+migrated=false started_new=false
 back() {
+    if [[ $mode == --migrate-index ]] && $started_new && ! $migrated; then
+        # The new indexer may have committed the carry since the last look. Once it is
+        # stopped the carry has committed or rolled back, and the schema says which.
+        systemctl stop ttxd 2>/dev/null || true
+        [[ $(schema 2>/dev/null) == "$target" ]] && migrated=true
+    fi
+    if $migrated; then
+        printf 'deploy failed after the index was carried to schema %s, which the previous ttx cannot read: the new binaries stay\n' "$target" >&2
+        if ! systemctl is-active --quiet ttxd; then
+            systemctl reset-failed ttxd 2>/dev/null || true
+            start_daemon "${args[@]}" || echo "daemon start failed" >&2
+        fi
+        return
+    fi
     printf 'deploy failed; putting the previous ttx and ttxd back\n' >&2
     if $dash_changed; then
         systemctl stop "$unit" 2>/dev/null || true
@@ -195,6 +235,7 @@ stopped=$(date +%s.%N)
 systemctl stop ttxd
 final=$(capture_plan "$running" "$dest" "${args[@]}")
 if [[ $final != "$staged" ]]; then guard_capture "$final" "$mode"; fi
+started_new=true
 start_daemon "${args[@]}"
 up
 answered=$(date +%s.%N)
@@ -213,6 +254,21 @@ test -n "$indexer"
 sleep 5
 systemctl is-active --quiet ttxd
 cmp "$cli" "/proc/$indexer/exe"
+if [[ $mode == --migrate-index ]]; then
+    # The indexer carries the index over as it opens it, in one transaction: searches read
+    # the old schema until it commits. A refused carry ends that indexer and leaves the old
+    # schema, and the previous release is put back.
+    for ((i = 0; i < 1800; i++)); do
+        [[ $(schema) == "$target" ]] && break
+        systemctl is-active --quiet ttxd || break
+        kill -0 "$indexer" 2>/dev/null || break
+        sleep 1
+    done
+    if [[ $(schema) == "$target" ]]; then
+        migrated=true
+        printf 'index carried to schema %s; the indexer now rebuilds the file to hand back its free pages\n' "$target"
+    fi
+fi
 test "$(schema)" = "$target"
 # Exercise the sandboxed reader without printing or saving any history.
 timeout 20 "$cli" search --store --json "ttxsmoke$commit" | jq -e '.schema == "ttx.search/1" and (.items | type == "array")' >/dev/null

@@ -824,6 +824,48 @@ These tests used a local snapshot with warm filesystem caches. Cold
 storage, concurrent writes and scope checks can add latency. The time
 budget is checked between stretches. It does not bound a single sort.
 
+## Compressed chunk text, 2026-12-18
+
+A terminal's text is indexed as chunks, each stored once by hash. Until
+schema 11 a chunk's text was a plain `TEXT` column; a `find /` that wrote
+half a gigabyte, mostly the same leading directories, was held at full
+size. Schema 11 keeps it in `text_store` as a zstd frame at level 3 with
+a checksum, or as the raw bytes when the frame would not be smaller, and
+reads it through the `text_chunks` view. The full-text index keeps reading
+`text_chunks`, so a search unpacks only the chunks it shows.
+
+The live index was measured read-only with the same codec settings,
+counting totals only:
+
+| Chunks | Kept raw | Text | Held | Ratio | Time |
+|---:|---:|---:|---:|---:|---:|
+| 333,214 | 17,298 | 1,876,970,931 B | 362,795,897 B | 5.17x | 12.7 s (148 MB/s) |
+
+That is about 1.5 GB less of a 12 GB file on a filesystem that does not
+compress. Btrfs with zstd already compresses the plain column, so the gain
+there is smaller; measure it with `compsize` before and after migrating.
+
+A release build carried 20,000 synthetic chunks of repeated paths (96 MiB)
+to schema 11 and rebuilt the file in 1.17 s (28 MiB). Medians of seven
+searches, 50 hits at most, on the two files:
+
+| Query | Hits | v10 | v11 |
+|---|---:|---:|---:|
+| `needle5000` | 1 | 0.45 ms | 0.45 ms |
+| `warning` | 50 | 5.08 ms | 5.22 ms |
+| `needl*` | 20 | 14.72 ms | 15.28 ms |
+| `pkg42` | 50 | 2.86 ms | 2.80 ms |
+| `w99*` | 50 | 4.96 ms | 5.18 ms |
+
+A second run gave 0.44/0.43, 5.19/5.77, 14.68/15.35, 2.66/2.79 and
+4.66/5.24 ms. Schema 11 was up to 0.6 ms slower where hits are shown,
+which fits the cost of unpacking them; nothing else in a search changed.
+
+Indexing got faster, since less is written. One write of 80,443,569 bytes
+of path listings in 16,000 chunks, three fresh indexes each, two rounds
+alternating the builds: schema 10 took 1.90 and 1.92 s (medians), schema 11
+1.66 and 1.69 s, and the file was 107 MiB against 44 MiB.
+
 ## Roadmap
 
 | Step | What | Gate |
