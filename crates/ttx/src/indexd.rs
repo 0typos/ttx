@@ -954,7 +954,7 @@ fn failed_recording(
     }
 }
 
-/// Release idle renderer state and finish any pending index scrub.
+/// Release idle renderer state and the memory it held, and finish any pending index scrub.
 fn finish_pass(
     open: &mut HashMap<PathBuf, Open>,
     idx: &mut Index,
@@ -964,9 +964,30 @@ fn finish_pass(
     if let Some(cutoff) = now.checked_sub(IDLE) {
         open.retain(|_, recording| recording.seen > cutoff);
     }
+    trim_freed();
     idx.prune_live_prefixes();
     scrub_if_owed(idx, owed)
 }
+
+/// Free heap the allocator may keep between passes. A terminal's text, released when it
+/// ends or goes idle, otherwise stays resident: 278 MB after an 80 MB burst, 21 MB trimmed.
+#[cfg(target_env = "gnu")]
+const FREE_KEPT: usize = 64 << 20;
+
+/// Hand back to the system what released terminals held, once glibc keeps much of it free.
+#[cfg(target_env = "gnu")]
+fn trim_freed() {
+    // SAFETY: both calls only read or adjust glibc's own heap, and take no pointers.
+    let free = unsafe { libc::mallinfo2() }.fordblks;
+    if free > FREE_KEPT {
+        // SAFETY: as above.
+        unsafe { libc::malloc_trim(0) };
+    }
+}
+
+/// Other allocators hand back freed memory on their own terms.
+#[cfg(not(target_env = "gnu"))]
+fn trim_freed() {}
 
 /// Retry an interrupted privacy scrub even when no recording directories remain.
 /// Whether a run's source names removals (`without`, its `, removed [..]` part) that what
