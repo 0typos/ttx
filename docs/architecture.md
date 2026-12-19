@@ -91,7 +91,9 @@ flowchart TD
   whether it was observed, inferred or asserted, so a guess is never shown
   as a fact.
 - **Replay** reads the raw segments. When retention expires them, the
-  derived text stays searchable and replay of that part ends.
+  derived text stays searchable and replay of that part ends. A run's
+  derived text is the exception: once all of a sealed run's raw has
+  expired, its text goes too, and its commands leave search and listings.
 
 The indexer is a separate `ttx` process the daemon starts in a sandbox. It
 parses untrusted terminal bytes, which is why it is sandboxed. Search

@@ -576,7 +576,7 @@ value.
 |---|---|---|---|
 | `--data-dir DIR` | `data_dir` | `/var/lib/ttx` | Root-only recording store and index location |
 | `--raw-cap SIZE` | `retention.raw_cap` | `20G` | Recorded terminal bytes and their segment indexes |
-| `--text-cap SIZE` | `retention.text_cap` | Four times the raw cap | Derived-text archive and its segment indexes |
+| `--text-cap SIZE` | `retention.text_cap` | Four times the raw cap | Derived-text archive and its segment indexes (a run's text goes with its record first) |
 | `--shells-cap`, `--ptys-cap`, `--pipes-cap SIZE` | `cap` in `[retention.shells]`, `.ptys`, `.pipes` | None | Each kind's share of the raw cap |
 | `--shells-max-age`, `--ptys-max-age`, `--pipes-max-age AGE` | `max_age` in the same tables | None | How long after its last write a segment of that kind is kept |
 | `--pin-dir DIR` / `--no-pin` | `pin_dir` / `pin = false` | `/sys/fs/bpf/ttx` | Kernel capture continuity across daemon restarts |
@@ -896,7 +896,15 @@ raw target like any recording, and a user's runs have a cap of their
 own (`--runs-cap`, `retention.runs_cap`, default 8G, each run charged at least 16K; zero
 is no cap): past it that user's oldest sealed runs expire first, so a storm of
 commands cannot crowd out terminal history, as long as the users' caps together stay
-well under the raw target. Kept output is not counted in it. `ttx store delete <run id>` removes
+well under the raw target. Kept output is not counted in it. A run's history goes
+with its record: once all of a sealed run's raw has expired, by this cap, the raw target
+or an age, its derived text expires at a following retention pass (a few hundred runs a
+minute at most) and the indexer then drops its commands and text from search and
+listings, keeping only a small stamp of the run. A terminal's derived text outlives its
+raw, up to the text cap. The run cap is therefore what bounds the index's growth from
+agents' and tools' commands: at about 0.17 GB of run records and 0.48 GB of
+index a day (measured on a test host where an agent app polls git every few seconds, December 2026), 8G is about seven weeks of
+runs and an index near 23 GB. Raise it for a longer history. `ttx store delete <run id>` removes
 a run, open or sealed: as root, or as its user on sudo's prompt, as for any
 recording (an agent cannot delete the record of
 what it ran). That is how a command line that carried a secret is taken

@@ -4763,6 +4763,140 @@ mod tests {
     }
 
     #[test]
+    fn a_run_whose_record_and_text_expired_leaves_nothing_in_the_index() {
+        use ttx_log::piped::{Kind, Record};
+        const S: u64 = 1_000_000_000;
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = Id::now();
+        let dir = data.path().join("runs/1000").join(run.to_string());
+        fs::create_dir_all(&dir).expect("run");
+        let segment = Id::from_u128(7);
+        let raw = dir.join(format!("{segment}.seg"));
+        let mut w = ttx_log::Writer::create(&raw, segment).expect("seg");
+        let args = v1::Args {
+            pid: 1,
+            tgid: 1,
+            cid: 1,
+            argv: vec!["recordtool".into()],
+            stdio: vec![v1::Stdio {
+                fd: 1,
+                kind: v1::stdio::Kind::Pipe.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        w.append(&ttx_frame::encode(&v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: S,
+                unix_ns: S,
+            }),
+            body: Some(Body::Args(args)),
+        }))
+        .expect("append");
+        w.sync().expect("sync");
+        drop(w);
+        let records: Vec<u8> = [
+            Record {
+                ts_unix_ns: 2 * S,
+                offset: 0,
+                kind: Kind::Data,
+                data: b"outputword\n".to_vec(),
+            },
+            Record {
+                ts_unix_ns: 3 * S,
+                offset: 11,
+                kind: Kind::End,
+                data: Vec::new(),
+            },
+        ]
+        .iter()
+        .flat_map(Record::encode)
+        .collect();
+        let out = ttx_log::piped::path(&dir, 1, 0);
+        fs::write(&out, records).expect("output");
+        fs::write(dir.join(RUN_CLOSED), b"").expect("closed");
+        let key = format!("runs/1000/{run}");
+        let text = text_dir(data.path(), &dir).expect("text");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        let (mut open, mut settled) = (HashMap::new(), HashMap::new());
+        // A pass as the indexer makes them; `still`, once the run and its text have been
+        // still for longer than a stamp is doubted, so that passes find it settled.
+        let mut sweep = |idx: &mut Index, settled: &mut HashMap<PathBuf, Settled>, still: bool| {
+            for path in [&dir, &text].into_iter().filter(|_| still) {
+                if let Ok(d) = fs::File::open(path) {
+                    d.set_modified(std::time::SystemTime::now() - 5 * STILL)
+                        .expect("stamp");
+                }
+            }
+            super::pass(
+                data.path(),
+                &db,
+                idx,
+                &mut open,
+                settled,
+                &mut ingest::HostReader::default(),
+                Visit::All,
+            )
+            .expect("pass");
+        };
+        let commands = |idx: &Index| {
+            idx.commands_in(std::slice::from_ref(&key), 10)
+                .expect("commands")
+                .len()
+        };
+        for _ in 0..3 {
+            sweep(&mut idx, &mut settled, true);
+        }
+        assert!(
+            settled.contains_key(&dir),
+            "settled before its record expires"
+        );
+        assert_eq!((commands(&idx), hits(&idx, "outputword")), (1, 1));
+
+        // Its record expires: what it did is still found, from its text.
+        fs::write(ttx_log::tombstone::expired_marker(&raw), "retention").expect("mark raw");
+        fs::remove_file(&raw).expect("evict raw");
+        sweep(&mut idx, &mut settled, false);
+        assert_eq!((commands(&idx), hits(&idx, "outputword")), (1, 1));
+        for _ in 0..3 {
+            sweep(&mut idx, &mut settled, true);
+        }
+        assert!(
+            settled.contains_key(&dir),
+            "settled before its text expires"
+        );
+
+        // Its text goes with it, as retention takes it: then nothing is found, though an
+        // output file outlived both.
+        let logged = |ext: &str| {
+            let mut found: Vec<_> = fs::read_dir(&text)
+                .expect("text log")
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == ext))
+                .collect();
+            found.sort();
+            found
+        };
+        let segments = logged("seg");
+        assert!(!segments.is_empty(), "the run's text was logged");
+        for seg in &segments {
+            fs::write(ttx_log::tombstone::expired_marker(seg), "retention").expect("mark text");
+            fs::remove_file(seg).expect("evict text");
+            let _ = fs::remove_file(seg.with_extension("idx"));
+        }
+        sweep(&mut idx, &mut settled, false);
+        assert!(out.exists());
+        assert_eq!((commands(&idx), hits(&idx, "outputword")), (0, 0));
+        for _ in 0..3 {
+            sweep(&mut idx, &mut settled, true);
+        }
+        assert!(logged("seg").is_empty(), "and nothing is logged again");
+        assert!(settled.contains_key(&dir), "nor derived again each pass");
+    }
+
+    #[test]
     fn a_run_found_indexed_is_not_listed_again_until_its_directory_or_an_event_says_so() {
         use ttx_log::piped::{Kind, Record};
         const S: u64 = 1_000_000_000;

@@ -443,10 +443,50 @@ fn text_segments(data: &Path) -> impl Iterator<Item = Vec<PathBuf>> {
     })
 }
 
+/// The most runs whose text goes with their record in one pass. A backlog, as of runs that
+/// expired before the rule did, is spread over passes, so the indexer drops their rows a few
+/// hundred runs a minute rather than in one sweep. A storm's runs expire a few a minute.
+const RECORDS_A_PASS: usize = 256;
+
+/// Whether the text log at `log` is a run's whose record has expired (P91): the run is
+/// closed, unlinked and not deleted, and its raw segments have all gone, leaving expiry
+/// markers. Its derived text then goes with it, whatever the text cap. The listing is
+/// read first, as most runs a pass meets still hold raw. Anything unreadable keeps the text.
+fn run_record_expired(data: &Path, log: &Path, open: &Mutex<HashSet<Id>>) -> bool {
+    let Ok(rel) = log.strip_prefix(data.join("text")) else {
+        return false;
+    };
+    let raw = data.join(rel);
+    if run_owner(&raw).is_none() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(&raw) else {
+        return false;
+    };
+    let mut marked = false;
+    for entry in entries {
+        let Ok(path) = entry.map(|e| e.path()) else {
+            return false;
+        };
+        match path.extension() {
+            Some(ext) if ext == "seg" => return false,
+            // A segment's marker, not an output file's (`<cid>-<slot>.expired`).
+            Some(ext) if ext == "expired" => marked |= ttx_log::segment_id(&path).is_some(),
+            _ => {}
+        }
+    }
+    marked
+        && tombstone::no_links(data, &raw)
+        && !tombstone::is_tombstoned(&raw)
+        && !protect_newest(&raw, &data.join("terminals"), open)
+}
+
 /// The derived text past its cap (decision 13: kept much longer than raw,
-/// not for ever): its oldest segments go, by mtime across every log. A final
+/// not for ever): its oldest segments go, by mtime across every log. A run's
+/// goes with its record instead, whatever the cap (P91). A final
 /// segment needs closure and a read lease. Each leaves
-/// `.expired`. Returns the evicted count and the bytes still held.
+/// `.expired`. Returns the count evicted for the cap and the bytes still held, or the
+/// first run's text that could not be expired with its record, once the rest is done.
 fn evict_text(
     data: &Path,
     cap: u64,
@@ -455,6 +495,8 @@ fn evict_text(
 ) -> std::io::Result<(usize, u64)> {
     let mut held = 0u64;
     let mut candidates = Vec::new();
+    let mut records = RECORDS_A_PASS;
+    let mut failed = None;
     for paths in text_segments(data) {
         let mut segs: Vec<_> = paths
             .into_iter()
@@ -465,7 +507,30 @@ fn evict_text(
             .collect();
         segs.sort_by(|a, b| a.0.cmp(&b.0));
         let newest = segs.len().saturating_sub(1);
+        let with_record = records > 0
+            && segs
+                .first()
+                .and_then(|(seg, _)| seg.parent())
+                .is_some_and(|log| run_record_expired(data, log, open));
+        records -= usize::from(with_record);
         for (i, (seg, m)) in segs.into_iter().enumerate() {
+            // Not counted as the cap's: no notice tells of it, as none tells of the record.
+            // One that fails is kept, and the pass goes on without it.
+            let gone = with_record
+                && expire_unfollowed(
+                    &seg,
+                    i == newest,
+                    &format!("retention at {now_ns}: its run's record expired\n"),
+                )
+                .unwrap_or_else(|e| {
+                    failed.get_or_insert_with(|| {
+                        std::io::Error::new(e.kind(), format!("{}: {e}", seg.display()))
+                    });
+                    false
+                });
+            if gone {
+                continue;
+            }
             let bytes =
                 m.len() + fs::symlink_metadata(seg.with_extension("idx")).map_or(0, |m| m.len());
             held += bytes;
@@ -478,7 +543,7 @@ fn evict_text(
         }
     }
     if held <= cap {
-        return Ok((0, held));
+        return failed.map_or(Ok((0, held)), Err);
     }
     candidates.sort_by_key(|c| c.0);
     let mut n = 0;
@@ -516,7 +581,7 @@ fn evict_text(
         held = held.saturating_sub(bytes);
         n += 1;
     }
-    Ok((n, held))
+    failed.map_or(Ok((n, held)), Err)
 }
 
 /// [`expire`] in a directory the indexer can write: the directory opened
@@ -2689,6 +2754,138 @@ mod tests {
         );
         assert!(t.join("t1.expired").exists() && t.join("t2.expired").exists());
         assert!(t.join("t3.seg").exists());
+    }
+
+    #[test]
+    fn a_runs_text_goes_with_its_record_and_no_other_logs_does() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let segment = Id::now();
+        // A recording at `rel` and its text log: two segments of 100 bytes.
+        let recording = |rel: &str, closed: bool, raw: &[&str]| {
+            let dir = data.path().join(rel).join(Id::now().to_string());
+            fs::create_dir_all(&dir).expect("raw");
+            if closed {
+                fs::write(dir.join(crate::runs::CLOSED), b"").expect("closed");
+            }
+            for name in raw {
+                fs::write(dir.join(name), b"").expect("raw file");
+            }
+            let text = data
+                .path()
+                .join("text")
+                .join(dir.strip_prefix(data.path()).unwrap());
+            fs::create_dir_all(&text).expect("text");
+            for name in ["t1.seg", "t2.seg"] {
+                fs::write(text.join(name), [0; 100]).expect("text segment");
+            }
+            text
+        };
+        let expired = format!("{segment}.expired");
+        let kept = format!("{segment}.seg");
+        let spent = recording("runs/1000", true, &[&expired, "1-0.expired"]);
+        let cases = [
+            (
+                "a run still written to",
+                recording("runs/1000", false, &[&expired]),
+            ),
+            (
+                "a run holding raw",
+                recording("runs/1000", true, &[&expired, &kept]),
+            ),
+            (
+                "a run whose output alone expired",
+                recording("runs/1000", true, &["1-0.expired"]),
+            ),
+            (
+                "a terminal whose raw expired",
+                recording("terminals", true, &[&expired]),
+            ),
+        ];
+        let deleted = recording("runs/1000", true, &[&expired]);
+        tombstone::mark(
+            &data
+                .path()
+                .join(deleted.strip_prefix(data.path().join("text")).unwrap()),
+            "deleted\n",
+        )
+        .expect("tombstone");
+
+        // Under the cap, only the spent run's text goes, its newest segment too; and it is
+        // not counted as the cap's.
+        assert_eq!(
+            evict_text(data.path(), 1 << 30, 7, &Mutex::default()).expect("pass"),
+            (0, 1_000)
+        );
+        for name in ["t1", "t2"] {
+            assert!(!spent.join(format!("{name}.seg")).exists());
+            assert!(
+                fs::read_to_string(spent.join(format!("{name}.expired")))
+                    .expect("marker")
+                    .contains("its run's record expired")
+            );
+        }
+        for (case, text) in cases.iter().chain([&("a deleted run", deleted)]) {
+            assert!(
+                text.join("t1.seg").exists() && text.join("t2.seg").exists(),
+                "{case} keeps its text"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pass_takes_the_text_of_a_bounded_number_of_expired_runs() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let segment = Id::now();
+        let logs: Vec<_> = (0..=RECORDS_A_PASS)
+            .map(|_| {
+                let rel = Path::new("runs/1000").join(Id::now().to_string());
+                let raw = data.path().join(&rel);
+                fs::create_dir_all(&raw).expect("raw");
+                fs::write(raw.join(crate::runs::CLOSED), b"").expect("closed");
+                fs::write(raw.join(format!("{segment}.expired")), b"").expect("marker");
+                let text = data.path().join("text").join(rel);
+                fs::create_dir_all(&text).expect("text");
+                fs::write(text.join("t1.seg"), [0; 10]).expect("text segment");
+                text
+            })
+            .collect();
+        let left = || logs.iter().filter(|t| t.join("t1.seg").exists()).count();
+        let open = Mutex::default();
+        evict_text(data.path(), 1 << 30, 7, &open).expect("first pass");
+        assert_eq!(left(), 1, "one pass takes {RECORDS_A_PASS} runs");
+        evict_text(data.path(), 1 << 30, 7, &open).expect("second pass");
+        assert_eq!(left(), 0, "the next takes the rest");
+    }
+
+    #[test]
+    fn a_run_whose_text_cannot_expire_keeps_it_and_the_pass_goes_on() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let segment = Id::now();
+        let spent = || {
+            let rel = Path::new("runs/1000").join(Id::now().to_string());
+            let raw = data.path().join(&rel);
+            fs::create_dir_all(&raw).expect("raw");
+            fs::write(raw.join(crate::runs::CLOSED), b"").expect("closed");
+            fs::write(raw.join(format!("{segment}.expired")), b"").expect("marker");
+            let text = data.path().join("text").join(rel);
+            fs::create_dir_all(&text).expect("text");
+            fs::write(text.join("t1.seg"), [0; 10]).expect("text segment");
+            text
+        };
+        let (stuck, other) = (spent(), spent());
+        // What the indexer, which writes here, could leave: a link where the marker goes.
+        std::os::unix::fs::symlink("/nonexistent", stuck.join("t1.expired")).expect("link");
+        let error = evict_text(data.path(), 1 << 30, 7, &Mutex::default())
+            .expect_err("the stuck run is said");
+        assert!(error.to_string().contains("t1.seg"), "{error}");
+        assert!(
+            stuck.join("t1.seg").exists(),
+            "the stuck run keeps its text"
+        );
+        assert!(
+            !other.join("t1.seg").exists(),
+            "the other's goes all the same"
+        );
     }
 
     #[test]
