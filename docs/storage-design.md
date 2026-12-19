@@ -874,6 +874,20 @@ build: the carry committed after 31.2 s, the scrub it owes was done at
 file holds about 10 GB more in other tables, which the scrub's VACUUM copies
 too, so its rebuild takes longer.
 
+The test host's index was migrated on 2026-12-19 by `just deploy
+--migrate-index` at fcd6682. The carry committed within 40 s of the daemon's
+restart and the rebuild ended within 4 minutes, writing about 10 GB through
+the log. Root's smoke check passed 27 of 27 afterwards.
+
+| Live index | Before | After |
+|---|---:|---:|
+| File | 11,981,254,656 B | 9,568,657,408 B |
+| Btrfs zstd, `compsize -b` disk usage | 9,585,586,176 B | 8,259,981,312 B |
+
+The rebuild also compacted the other tables and merged the full-text
+index's segments, so not all of the 2.4 GB is the format. On btrfs the
+saving is 1.33 GB.
+
 ## Roadmap
 
 | Step | What | Gate |
