@@ -597,7 +597,7 @@ mod tests {
             commands: (1..=270).map(|i| command(i, i / 3, "hello")).collect(),
             ..Default::default()
         };
-        let mut prefix = live.replace_live("a", "start", &d, None, 0).unwrap();
+        let mut prefix = live.replace_live("a", "start", &d, None, 0, false).unwrap();
         for step in 0..20 {
             let mut c = command(271 + step, step + 100, "more");
             c.exit = Some(0);
@@ -610,7 +610,7 @@ mod tests {
             }
             let old = live.command_changes(None, None, 1).unwrap().cursor;
             prefix = live
-                .replace_live("a", "next", &d, Some(&prefix), 0)
+                .replace_live("a", "next", &d, Some(&prefix), 0, false)
                 .unwrap();
             clean.replace("a", "clean", &d).unwrap();
             assert_eq!(
@@ -625,7 +625,7 @@ mod tests {
         }
         d.commands.push(d.commands[0].clone());
         assert!(
-            live.replace_live("a", "duplicate", &d, Some(&prefix), 0)
+            live.replace_live("a", "duplicate", &d, Some(&prefix), 0, false)
                 .is_err()
         );
         assert_eq!(live.ingested("a").unwrap().as_deref(), Some("next"));
@@ -663,11 +663,11 @@ mod tests {
             commands: vec![command(1, 10, "ls"), command(2, 20, "ls")],
             ..Default::default()
         };
-        let prefix = index.replace_live("a", "live", &d, None, 0).unwrap();
+        let prefix = index.replace_live("a", "live", &d, None, 0, false).unwrap();
         let cursor = index.command_changes(None, None, 1).unwrap().cursor;
         d.commands[1].container = Some(first.clone());
         index
-            .replace_live("a", "live", &d, Some(&prefix), 0)
+            .replace_live("a", "live", &d, Some(&prefix), 0, false)
             .unwrap();
         let changes = index.command_changes(Some(cursor), None, 2).unwrap();
         assert_eq!(changes.changes.len(), 1);
@@ -933,7 +933,9 @@ mod tests {
             }],
             commands: vec![cmd],
         };
-        let prefix = idx.replace_live("a", "before", &derived, None, 1).unwrap();
+        let prefix = idx
+            .replace_live("a", "before", &derived, None, 1, false)
+            .unwrap();
         let head = idx.command_head().unwrap();
         let commands = idx.commands(10).unwrap();
         let submissions = idx.submissions(10).unwrap();

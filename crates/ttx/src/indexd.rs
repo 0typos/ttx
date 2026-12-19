@@ -1725,7 +1725,14 @@ fn index_fed(
     }
     if incremental {
         let next = idx
-            .replace_live(key, source, &all, prefix.as_ref(), finals - indexed)
+            .replace_live(
+                key,
+                source,
+                &all,
+                prefix.as_ref(),
+                finals - indexed,
+                partial.is_some(),
+            )
             .with_context(|| format!("index tail for terminal {key}"))?;
         let o = open.get_mut(dir).context("open terminal")?;
         // The index and the log both hold these now.
@@ -1733,7 +1740,7 @@ fn index_fed(
         o.indexed_prefix = Some(next);
     } else if let Some(prefix) = &prefix {
         // A closed terminal's tail.
-        idx.replace_live(key, source, &all, Some(prefix), finals - indexed)
+        idx.replace_live(key, source, &all, Some(prefix), finals - indexed, false)
             .with_context(|| format!("index the last of terminal {key}"))?;
     } else {
         // Only a settled run with its original evidence can safely be

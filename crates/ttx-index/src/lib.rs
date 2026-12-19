@@ -962,13 +962,16 @@ impl Index {
     /// Replace everything recorded for `terminal` and reclaim its orphaned chunks atomically.
     /// The supplied recording key also scopes the new text chunks.
     pub fn replace(&mut self, terminal: &str, source: &str, d: &Derived) -> Result<(), Error> {
-        self.replace_from(terminal, source, d, None, 0)?;
+        self.replace_from(terminal, source, d, None, 0, false)?;
         self.live_prefixes.remove(terminal);
         Ok(())
     }
 
     /// Replace a live text tail and keep its previously confirmed prefix. The first
-    /// `new_committed` text chunks in `d` become part of the confirmed prefix.
+    /// `new_committed` text chunks in `d` become part of the confirmed prefix. A `partial`
+    /// derivation stops partway through what the recording holds, as a slice of a replay
+    /// does: only its confirmed chunks are written, and the text the index holds after those
+    /// they repeat is left for a later call.
     pub fn replace_live(
         &mut self,
         terminal: &str,
@@ -976,6 +979,7 @@ impl Index {
         d: &Derived,
         prefix: Option<&LivePrefix>,
         new_committed: usize,
+        partial: bool,
     ) -> Result<LivePrefix, Error> {
         if prefix.is_some_and(|prefix| !self.knows_prefix(prefix)) {
             return Err(Error::LivePrefixChanged);
@@ -984,7 +988,7 @@ impl Index {
             return Err(Error::LivePrefixChanged);
         }
         let (last_ref, data_version) =
-            self.replace_from(terminal, source, d, prefix, new_committed)?;
+            self.replace_from(terminal, source, d, prefix, new_committed, partial)?;
         let revision = Arc::new(());
         self.live_prefixes
             .insert(terminal.to_owned(), Arc::downgrade(&revision));
@@ -1008,6 +1012,7 @@ impl Index {
         d: &Derived,
         prefix: Option<&LivePrefix>,
         new_committed: usize,
+        partial: bool,
     ) -> Result<(i64, i64), Error> {
         let tx = self
             .conn
@@ -1223,7 +1228,12 @@ impl Index {
             }
         }
 
-        let last_ref = Self::replace_chunks(&tx, place, &d.chunks, last_ref, new_committed)?;
+        let chunks = if partial {
+            &d.chunks[..new_committed]
+        } else {
+            &d.chunks
+        };
+        let last_ref = Self::replace_chunks(&tx, place, chunks, last_ref, new_committed, partial)?;
         tx.execute(
             "INSERT INTO ingested(terminal, source) VALUES (?1, ?2)
              ON CONFLICT(terminal) DO UPDATE SET source = excluded.source
@@ -1258,7 +1268,7 @@ impl Index {
             return Ok(());
         }
         let place = Self::place(&tx, terminal)?;
-        Self::replace_chunks(&tx, place, chunks, 0, 0)?;
+        Self::replace_chunks(&tx, place, chunks, 0, 0, false)?;
         reclaim_displaced(&tx)?;
         tx.commit()?;
         self.live_prefixes.remove(terminal);
@@ -1285,17 +1295,20 @@ impl Index {
         chunks: &[(Seen, String)],
         last_ref: i64,
         new_committed: usize,
+        partial: bool,
     ) -> Result<i64, Error> {
         // References after the prefix, oldest first: those the derived ones
         // repeat in order from the front are left as they are, so a recording
-        // that only grew writes only its new rows.
+        // that only grew writes only its new rows. One past them tells where
+        // any others begin.
+        let read = i64::try_from(chunks.len()).map_or(i64::MAX, |n| n.saturating_add(1));
         let mut kept = {
             let mut rows = tx.prepare_cached(
                 "SELECT rowid, chunk, kind, first_unix_ns, last_unix_ns,
                         from_segment, from_offset, range_start, range_end
-                 FROM chunk_refs WHERE place = ?1 AND rowid > ?2 ORDER BY rowid",
+                 FROM chunk_refs WHERE place = ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3",
             )?;
-            rows.query_map(params![place, last_ref], |r| {
+            rows.query_map(params![place, last_ref, read], |r| {
                 let row: RefRow = (
                     r.get(1)?,
                     r.get(2)?,
@@ -1388,7 +1401,8 @@ impl Index {
                 last_ref = rowid;
             }
         }
-        if matching {
+        // A partial derivation that repeated all it had leaves the rest for a later call.
+        if matching && !partial {
             drop_refs_from(tx, place, kept.peek().map(|(rowid, _)| *rowid))?;
         }
         Ok(last_ref)
@@ -4658,6 +4672,70 @@ mod tests {
         assert_eq!(upgraded.search("archived", 1).expect("search").len(), 1);
     }
 
+    /// A replay renders a recording again a slice at a time. Each slice repeats the start of
+    /// what the index holds: neither those rows nor the ones after them are written again,
+    /// and only the last slice trims what no longer holds.
+    #[test]
+    fn a_partial_replay_leaves_the_rest_of_a_recordings_text_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut index = Index::open(&dir.path().join("i.sqlite")).expect("index");
+        let all: Vec<(Seen, String)> = (1..=6)
+            .map(|n| (seen("a", n), format!("alpha {n}")))
+            .collect();
+        let slice = |from: usize, to: usize, screen: Option<&str>| Derived {
+            chunks: all[from..to]
+                .iter()
+                .cloned()
+                .chain(screen.map(|text| (seen("a", 99), text.to_owned())))
+                .collect(),
+            ..Derived::default()
+        };
+        let refs = |index: &Index| -> Vec<i64> {
+            index
+                .conn
+                .prepare("SELECT id FROM chunk_refs ORDER BY id")
+                .expect("refs")
+                .query_map([], |r| r.get(0))
+                .expect("refs")
+                .collect::<Result<_, _>>()
+                .expect("refs")
+        };
+        index
+            .replace_live("a", "live", &slice(0, 6, None), None, 6, false)
+            .expect("indexed live");
+        let held = refs(&index);
+
+        // Its screen at a slice's cut is not written over the text after it.
+        let first = index
+            .replace_live("a", "replay", &slice(0, 2, Some("screen")), None, 2, true)
+            .expect("first slice");
+        assert_eq!(
+            refs(&index),
+            held,
+            "the first slice rewrote what follows it"
+        );
+        let next = index
+            .replace_live(
+                "a",
+                "replay",
+                &slice(2, 4, Some("screen")),
+                Some(&first),
+                2,
+                true,
+            )
+            .expect("next slice");
+        assert_eq!(refs(&index), held, "a later slice rewrote what follows it");
+        index
+            .replace_live("a", "replay", &slice(4, 5, None), Some(&next), 1, false)
+            .expect("last slice");
+        assert_eq!(
+            refs(&index),
+            held[..5],
+            "the last slice kept text that no longer holds"
+        );
+        assert!(index.search("screen", 10).expect("search").is_empty());
+    }
+
     #[test]
     fn a_tail_row_committed_unchanged_stays_when_the_next_tail_is_replaced() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4669,6 +4747,7 @@ mod tests {
                 &chunks(&[(seen("a", 1), "alpha one"), (seen("a", 2), "alpha two")]),
                 None,
                 1,
+                false,
             )
             .expect("first snapshot");
         // The provisional second chunk is confirmed as it stood.
@@ -4679,6 +4758,7 @@ mod tests {
                 &chunks(&[(seen("a", 2), "alpha two"), (seen("a", 3), "alpha three")]),
                 Some(&first),
                 1,
+                false,
             )
             .expect("second snapshot");
         live.replace_live(
@@ -4687,6 +4767,7 @@ mod tests {
             &chunks(&[(seen("a", 4), "alpha four")]),
             Some(&second),
             0,
+            false,
         )
         .expect("third snapshot");
         let found = |query| live.search(query, 10).expect("search").len();
@@ -4711,6 +4792,7 @@ mod tests {
                 ]),
                 None,
                 1,
+                false,
             )
             .expect("first snapshot");
         let row = prefix.last_ref;
@@ -4724,6 +4806,7 @@ mod tests {
                 ]),
                 Some(&prefix),
                 1,
+                false,
             )
             .expect("advance snapshot");
         assert_eq!(next.committed(), 2);
@@ -4756,7 +4839,7 @@ mod tests {
                 .expect("prefix guard")
         );
         assert!(matches!(
-            live.replace_live("a", "later", &Derived::default(), Some(&next), 0),
+            live.replace_live("a", "later", &Derived::default(), Some(&next), 0, false),
             Err(Error::LivePrefixChanged)
         ));
     }
@@ -4767,7 +4850,7 @@ mod tests {
         let mut index = Index::open(&dir.path().join("index.sqlite")).expect("index");
         let initial = chunks(&[(seen("a", 1), "alpha")]);
         let prefix = index
-            .replace_live("a", "unchanged stamp", &initial, None, 1)
+            .replace_live("a", "unchanged stamp", &initial, None, 1, false)
             .expect("prefix");
         index
             .replace("a", "unchanged stamp", &Derived::default())
@@ -4778,7 +4861,7 @@ mod tests {
                 .expect("prefix guard")
         );
         assert!(matches!(
-            index.replace_live("a", "next", &Derived::default(), Some(&prefix), 0),
+            index.replace_live("a", "next", &Derived::default(), Some(&prefix), 0, false),
             Err(Error::LivePrefixChanged)
         ));
     }
@@ -4793,7 +4876,7 @@ mod tests {
             .replace("b", "same source", &empty)
             .expect("second recording");
         let prefix = index
-            .replace_live("a", "same source", &empty, None, 0)
+            .replace_live("a", "same source", &empty, None, 0, false)
             .expect("live prefix");
         assert!(
             index
@@ -4806,7 +4889,7 @@ mod tests {
                 .expect("different source")
         );
         assert!(matches!(
-            index.replace_live("b", "updated", &empty, Some(&prefix), 0),
+            index.replace_live("b", "updated", &empty, Some(&prefix), 0, false),
             Err(Error::LivePrefixChanged)
         ));
         index.prune_live_prefixes();
@@ -4825,7 +4908,7 @@ mod tests {
                 .expect("external write")
         );
         assert!(matches!(
-            index.replace_live("a", "updated", &empty, Some(&prefix), 0),
+            index.replace_live("a", "updated", &empty, Some(&prefix), 0, false),
             Err(Error::LivePrefixChanged)
         ));
         drop(prefix);
