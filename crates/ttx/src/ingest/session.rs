@@ -823,6 +823,11 @@ impl Session {
         facts: &[(u64, Fact)],
         first_chunk: usize,
     ) -> anyhow::Result<Derived> {
+        anyhow::ensure!(
+            first_chunk >= self.chunks.released,
+            "final chunks from {first_chunk} were let go of, up to {}",
+            self.chunks.released
+        );
         let now = self.r.peek(&mut self.texts)?;
         self.chunks
             .rendered(&mut self.texts, &mut self.screen_start, self.last);
@@ -850,18 +855,41 @@ impl Session {
             .min()
     }
 
-    /// The chunks final so far: they will not change.
+    /// The chunks final so far and not let go of, from final chunk number `released`: they
+    /// will not change.
     pub(crate) fn final_chunks(&self) -> &[(Seen, String)] {
         &self.chunks.out
     }
 
-    /// The stream has ended; before assertions.
+    /// How many final chunks were let go of: the first of `final_chunks` is this number.
+    pub(crate) fn released(&self) -> usize {
+        self.chunks.released
+    }
+
+    /// How many chunks are final so far, counting those let go of.
+    pub(crate) fn finals(&self) -> usize {
+        self.chunks.released + self.chunks.out.len()
+    }
+
+    /// Let go of the final chunks before number `upto`: the index and the text log hold
+    /// them, and a terminal that writes for days need not keep them all.
+    pub(crate) fn release(&mut self, upto: usize) {
+        let held = upto
+            .saturating_sub(self.chunks.released)
+            .min(self.chunks.out.len());
+        self.chunks.out.drain(..held);
+        self.chunks.released += held;
+    }
+
+    /// The stream has ended; before assertions. Its chunks start at final chunk number
+    /// `released`.
     pub(crate) fn finish(self, facts: &[(u64, Fact)]) -> anyhow::Result<Derived> {
         self.finished(facts, None)
     }
 
     /// The stream has ended and its recording is closed, at `closed_ns` where the store
-    /// says when: no command in it is left open.
+    /// says when: no command in it is left open. Its chunks start at final chunk number
+    /// `released`.
     pub(crate) fn finish_closed(
         self,
         facts: &[(u64, Fact)],
@@ -951,7 +979,10 @@ struct Chunks {
     /// last chunk was cut, and the frame being read now.
     from: Option<([u8; 16], u64)>,
     current: Option<([u8; 16], u64)>,
+    /// The final chunks not let go of: `out[0]` is final chunk number `released`.
     out: Vec<(Seen, String)>,
+    /// How many final chunks were let go of, once both the index and the text log held them.
+    released: usize,
     /// Inside a span root's rules keep out of search: lines cut are dropped.
     hidden: bool,
 }
@@ -968,11 +999,13 @@ impl Chunks {
             from: None,
             current: None,
             out: Vec::new(),
+            released: 0,
             hidden: false,
         }
     }
 
-    /// Snapshot the pending state and the final text absent from the index.
+    /// Snapshot the pending state and the final text from final chunk number `first`, which
+    /// must not have been let go of.
     fn tail(&self, first: usize) -> Chunks {
         Chunks {
             terminal: self.terminal.clone(),
@@ -983,7 +1016,8 @@ impl Chunks {
             last: self.last,
             from: self.from,
             current: self.current,
-            out: self.out[first..].to_vec(),
+            out: self.out[first - self.released..].to_vec(),
+            released: first,
             hidden: self.hidden,
         }
     }

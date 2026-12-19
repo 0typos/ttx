@@ -1393,32 +1393,33 @@ fn index_one(
 ) -> anyhow::Result<()> {
     // The ledger's word on what its commands wrote, as this pass begins on it.
     let removed = ttx_log::removals::removed_commands(dir);
-    if open.get(dir).is_none_or(|o| o.text_expired != text_expired) {
-        let mut session = Session::keyed(key, id)?;
-        if let Some(first) = segments.first().and_then(|p| ttx_log::segment_id(p)) {
-            session.seed(dir, first);
-        }
-        open.insert(
-            dir.to_owned(),
-            Open {
-                session,
-                log: TextLog::open(text, key)?,
-                seen: Instant::now(),
-                text_expired,
-                raw_expired: expired.len(),
-                indexed_prefix: None,
-                rendered: None,
-                writer: None,
-            },
-        );
-    }
 
     // A live terminal's backlog is rendered and committed a slice at a time. A run, or a
     // terminal whose evidence has partly expired, is derived and replaced whole each pass,
     // so it is fed whole.
     let sliced = expired.is_empty() && text_expired == 0 && !key.starts_with("runs/");
     let budget = if sliced { SLICE } else { u64::MAX };
+    let mut replayed = false;
     loop {
+        if open.get(dir).is_none_or(|o| o.text_expired != text_expired) {
+            let mut session = Session::keyed(key, id)?;
+            if let Some(first) = segments.first().and_then(|p| ttx_log::segment_id(p)) {
+                session.seed(dir, first);
+            }
+            open.insert(
+                dir.to_owned(),
+                Open {
+                    session,
+                    log: TextLog::open(text, key)?,
+                    seen: Instant::now(),
+                    text_expired,
+                    raw_expired: expired.len(),
+                    indexed_prefix: None,
+                    rendered: None,
+                    writer: None,
+                },
+            );
+        }
         let partial = {
             let o = open.get_mut(dir).context("open terminal")?;
             // Recheck the archive when it becomes the only copy. Keep the live
@@ -1444,7 +1445,7 @@ fn index_one(
             open.remove(dir);
             return Ok(());
         }
-        index_fed(
+        let fed = index_fed(
             key,
             id,
             dir,
@@ -1461,10 +1462,32 @@ fn index_one(
             &removed,
             partial,
         )?;
-        if partial.is_none() || !open.contains_key(dir) {
+        if let Fed::Lost = fed {
+            // Rendered again from its raw, in slices, as after a restart: the first slice
+            // replaces what the index holds of it. A scrub loses every live position, and
+            // so does another connection's write.
+            anyhow::ensure!(
+                !replayed,
+                "lost the index of {key} again while rendering it again"
+            );
+            eprintln!(
+                "ttx indexd: {key}: the index lost its text this indexer let go of; rendering it again"
+            );
+            open.remove(dir);
+            replayed = true;
+        } else if partial.is_none() || !open.contains_key(dir) {
             return Ok(());
         }
     }
+}
+
+/// What indexing a session's fed output came to.
+enum Fed {
+    /// Logged and indexed, as far as it goes.
+    Indexed,
+    /// The index no longer holds the final chunks the session let go of: the session must
+    /// render its raw again.
+    Lost,
 }
 
 /// Derive, log and index what the session has been fed. `partial` names the segment
@@ -1487,7 +1510,7 @@ fn index_fed(
     open: &mut HashMap<PathBuf, Open>,
     removed: &HashMap<u64, ([u8; 16], u64)>,
     partial: Option<[u8; 16]>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Fed> {
     let ended = ended && partial.is_none();
     let mut ended_log;
     let mut pending = open[dir]
@@ -1503,7 +1526,10 @@ fn index_fed(
     } else {
         source
     };
+    // Counted from the session's first final chunk, let go of or not: `derived` starts at
+    // chunk number `first`.
     let finals;
+    let first;
     let intact = expired.is_empty() && text_expired == 0;
     let mode = if intact {
         ChunkMode::Intact
@@ -1531,15 +1557,35 @@ fn index_fed(
             let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
             u64::try_from(since.as_nanos()).ok()
         });
+    let o = open.get_mut(dir).context("open terminal")?;
+    let released = o.session.released();
+    // A session that let go of final chunks adds only what follows them to the index, unless
+    // raw has expired and the text comes from the log.
+    let tail = released > 0 && expired.is_empty();
+    if incremental || tail {
+        let ingested = idx.ingested(key)?;
+        if let Some(previous) = o.indexed_prefix.take()
+            && idx.prefix_is_current(&previous, ingested.as_deref())?
+        {
+            prefix = Some(previous);
+        }
+        indexed = prefix.as_ref().map_or(0, ttx_index::LivePrefix::committed);
+    }
+    // The index no longer holds them, or this pass would replace its text whole: the session
+    // is rendered again.
+    if tail && (indexed < released || !(incremental || ended)) {
+        return Ok(Fed::Lost);
+    }
     let (mut derived, log, mut rendered): (Derived, &mut TextLog, Option<&mut Option<String>>) =
         if ended {
             let o = open.remove(dir).context("open terminal")?;
-            let d = o.session.finish_closed(facts, closed_ns)?;
+            let mut d = o.session.finish_closed(facts, closed_ns)?;
             ended_log = o.log;
             // The completed log already holds the full screen and seam between
             // segments. Replaying a retained suffix cuts the same lines again.
             let final_text_logged = text_expired == 0 && rendered_through(dir, text, segments);
             ended_log.chunks(
+                released,
                 &d.chunks,
                 if final_text_logged {
                     ChunkMode::Backfill
@@ -1547,25 +1593,21 @@ fn index_fed(
                     mode
                 },
             )?;
-            finals = d.chunks.len();
+            finals = released + d.chunks.len();
+            first = indexed.max(released);
+            d.chunks.drain(..first - released);
             (d, &mut ended_log, None)
         } else {
             let o = open.get_mut(dir).context("open terminal")?;
-            if incremental {
-                let ingested = idx.ingested(key)?;
-                if let Some(previous) = o.indexed_prefix.take()
-                    && idx.prefix_is_current(&previous, ingested.as_deref())?
-                {
-                    prefix = Some(previous);
-                }
-                indexed = prefix.as_ref().map_or(0, ttx_index::LivePrefix::committed);
-            } else {
+            if !incremental {
                 o.indexed_prefix = None;
             }
-            let d = o.session.snapshot(facts, indexed)?;
-            o.log.chunks(o.session.final_chunks(), mode)?;
+            // Where raw has expired, the final chunks' text comes from the log.
+            first = indexed.max(released);
+            let d = o.session.snapshot(facts, first)?;
+            o.log.chunks(released, o.session.final_chunks(), mode)?;
             pending = pending.into_iter().chain(o.session.pending_segment()).min();
-            finals = o.session.final_chunks().len();
+            finals = o.session.finals();
             (d, &mut o.log, Some(&mut o.rendered))
         };
     // Take the frozen records before a replay interrupted by expiry can
@@ -1630,8 +1672,9 @@ fn index_fed(
             **slot = None;
         }
     }
+    let logged = log.fed();
     let mut chunks = if !expired.is_empty() {
-        log.text(derived.chunks, finals)?
+        log.text(derived.chunks, finals - first)?
     } else {
         derived.chunks
     };
@@ -1684,7 +1727,14 @@ fn index_fed(
         let next = idx
             .replace_live(key, source, &all, prefix.as_ref(), finals - indexed)
             .with_context(|| format!("index tail for terminal {key}"))?;
-        open.get_mut(dir).context("open terminal")?.indexed_prefix = Some(next);
+        let o = open.get_mut(dir).context("open terminal")?;
+        // The index and the log both hold these now.
+        o.session.release(next.committed().min(logged));
+        o.indexed_prefix = Some(next);
+    } else if let Some(prefix) = &prefix {
+        // A closed terminal's tail.
+        idx.replace_live(key, source, &all, Some(prefix), finals - indexed)
+            .with_context(|| format!("index the last of terminal {key}"))?;
     } else {
         // Only a settled run with its original evidence can safely be
         // re-derived by a reader that predates compressed stamps.
@@ -1709,6 +1759,13 @@ fn index_fed(
         }
         idx.replace(key, packed.as_deref().unwrap_or(source), &all)
             .with_context(|| format!("index terminal {key}"))?;
+
+        // Once raw has expired, the final chunks' text comes from the log.
+        if !expired.is_empty()
+            && let Some(o) = open.get_mut(dir)
+        {
+            o.session.release(logged);
+        }
     }
 
     // Retention trusts this marker as soon as it appears. Advance it only
@@ -1723,7 +1780,7 @@ fn index_fed(
             o.rendered = Some(name);
         }
     }
-    Ok(())
+    Ok(Fed::Indexed)
 }
 
 fn rendered_through(dir: &Path, text: &Path, segments: &[PathBuf]) -> bool {
@@ -2009,6 +2066,164 @@ mod tests {
             marker, last,
             "the segment still being written is marked rendered"
         );
+    }
+
+    /// A private terminal of eight segments, each its own word, indexed live in slices.
+    fn released_terminal(
+        data: &Path,
+        db: &Path,
+        idx: &mut Index,
+        open: &mut HashMap<PathBuf, Open>,
+    ) -> (PathBuf, Vec<String>) {
+        let dir = data.join("owned/1000").join(Id::now().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let words: Vec<String> = (1..=8).map(|n| format!("heldword{n}")).collect();
+        for (at, word) in (1..).zip(&words) {
+            segment(&dir, at, word);
+        }
+        pass(data, db, idx, open).unwrap();
+        let session = &open[&dir].session;
+        assert!(
+            session.released() > 0 && session.released() == session.finals(),
+            "the session kept final chunks the index and the log hold"
+        );
+        (dir, words)
+    }
+
+    /// How many chunks in a recording's text log hold `line`, as read back from disk.
+    fn logged_with(data: &Path, dir: &Path, line: &str) -> usize {
+        let (_, key) = recording_key(data, dir).unwrap();
+        TextLog::open(&text_dir(data, dir).unwrap(), &key)
+            .unwrap()
+            .text(Vec::new(), 0)
+            .unwrap()
+            .iter()
+            .filter(|(_, text)| text.lines().any(|l| l == line))
+            .count()
+    }
+
+    /// Lines of the first segments, long scrolled off: each logged once.
+    fn logged_once(data: &Path, dir: &Path) {
+        for n in 1..=4 {
+            let line = format!("heldword{n}-0");
+            assert_eq!(
+                logged_with(data, dir, &line),
+                1,
+                "{line} is not logged once"
+            );
+        }
+    }
+
+    /// Closing a terminal that let go of its indexed text adds only its tail to the index:
+    /// nothing it wrote earlier leaves search.
+    #[test]
+    fn a_closed_terminal_keeps_the_text_it_let_go_of_searchable() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let db = data.join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        let mut open = HashMap::new();
+        let (dir, words) = released_terminal(data, &db, &mut idx, &mut open);
+
+        fs::write(dir.join(PRIVATE_CLOSED), b"").unwrap();
+        pass(data, &db, &mut idx, &mut open).unwrap();
+        assert!(
+            !open.contains_key(&dir),
+            "the closed terminal is still open"
+        );
+        for word in &words {
+            assert!(
+                hits(&idx, word) > 0,
+                "{word} left search when its terminal closed"
+            );
+        }
+    }
+
+    /// When the index no longer holds what a live terminal let go of, the terminal is
+    /// rendered again from its raw rather than indexed on from where it was.
+    #[test]
+    fn a_terminal_whose_index_changed_elsewhere_is_rendered_again() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let db = data.join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        let mut open = HashMap::new();
+        let (dir, mut words) = released_terminal(data, &db, &mut idx, &mut open);
+
+        // Another connection's write: this one's position in the index no longer holds.
+        ingest::open(&db)
+            .unwrap()
+            .replace("terminals/elsewhere", "elsewhere", &Derived::default())
+            .unwrap();
+        words.push("laterword".into());
+        segment(&dir, 9, "laterword");
+        pass(data, &db, &mut idx, &mut open).unwrap();
+        for word in &words {
+            assert!(
+                hits(&idx, word) > 0,
+                "{word} is not searchable after rendering again"
+            );
+        }
+        let session = &open[&dir].session;
+        assert_eq!(
+            session.released(),
+            session.finals(),
+            "the replay kept its text"
+        );
+        logged_once(data, &dir);
+
+        // So is one that closes then.
+        ingest::open(&db)
+            .unwrap()
+            .replace("terminals/elsewhere", "again", &Derived::default())
+            .unwrap();
+        fs::write(dir.join(PRIVATE_CLOSED), b"").unwrap();
+        pass(data, &db, &mut idx, &mut open).unwrap();
+        assert!(
+            !open.contains_key(&dir),
+            "the closed terminal is still open"
+        );
+        for word in &words {
+            assert!(hits(&idx, word) > 0, "{word} is not searchable once closed");
+        }
+        logged_once(data, &dir);
+    }
+
+    /// A terminal that let go of its indexed text and then lost raw to retention takes its
+    /// text from the log, live and once closed.
+    #[test]
+    fn a_terminal_that_let_go_of_its_text_keeps_it_once_raw_expires() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let db = data.join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        let mut open = HashMap::new();
+        let (dir, words) = released_terminal(data, &db, &mut idx, &mut open);
+
+        // A line still on screen: provisional, it comes from the session, not the log.
+        let id = Id::from_u128(9);
+        let mut raw = ttx_log::Writer::create(&dir.join(format!("{id}.seg")), id).unwrap();
+        raw.append(&output(9, b"screenword\r\n")).unwrap();
+        raw.sync().unwrap();
+        let first = dir.join(format!("{}.seg", Id::from_u128(1)));
+        fs::write(ttx_log::tombstone::expired_marker(&first), "retention").unwrap();
+        fs::remove_file(first).unwrap();
+        pass(data, &db, &mut idx, &mut open).unwrap();
+        assert!(open.contains_key(&dir), "the live terminal was dropped");
+        assert!(
+            hits(&idx, "screenword") > 0,
+            "the screen left search once raw expired"
+        );
+        fs::write(dir.join(PRIVATE_CLOSED), b"").unwrap();
+        pass(data, &db, &mut idx, &mut open).unwrap();
+        assert!(
+            !open.contains_key(&dir),
+            "the closed terminal is still open"
+        );
+        for word in &words {
+            assert!(hits(&idx, word) > 0, "{word} left search once raw expired");
+        }
+        logged_once(data, &dir);
     }
 
     fn index_after_restart(
@@ -3115,7 +3330,7 @@ mod tests {
         assert!(hits(&idx, "appendedword") > 0);
         let recording = &open[&recording];
         let prefix = recording.indexed_prefix.as_ref().expect("updated prefix");
-        assert_eq!(prefix.committed(), recording.session.final_chunks().len());
+        assert_eq!(prefix.committed(), recording.session.finals());
     }
 
     #[test]

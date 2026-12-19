@@ -359,9 +359,21 @@ impl TextLog {
     /// that frame or later is logged unless the entire prefix matches a
     /// confirmed archive, so shifted cuts can overlap without losing lines.
     /// Screen snapshots can also be added to older
-    /// recordings that already logged their ordinary chunks.
-    pub fn chunks(&mut self, chunks: &[(Seen, String)], mode: ChunkMode) -> io::Result<()> {
-        for chunk in chunks.iter().skip(self.fed) {
+    /// recordings that already logged their ordinary chunks. `chunks` starts at the
+    /// session's final chunk number `first`: those before it were handled already.
+    pub fn chunks(
+        &mut self,
+        first: usize,
+        chunks: &[(Seen, String)],
+        mode: ChunkMode,
+    ) -> io::Result<()> {
+        let handled = self.fed.checked_sub(first).ok_or_else(|| {
+            io::Error::other(format!(
+                "final chunks from {} were let go of before they were logged",
+                self.fed
+            ))
+        })?;
+        for chunk in chunks.iter().skip(handled) {
             // One frame can hold many identical chunks. Compare in order
             // before appending, and never resume matching after a mismatch.
             let matching = matches!(mode, ChunkMode::Intact)
@@ -448,6 +460,11 @@ impl TextLog {
             self.fed_key = Some(key);
         }
         Ok(())
+    }
+
+    /// How many of the session's final chunks were logged or found logged already.
+    pub fn fed(&self) -> usize {
+        self.fed
     }
 
     /// Log the commands and submissions that are new or changed.
@@ -768,7 +785,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let chunk = (seen(1, [1; 16]), "intact".to_owned());
         let mut log = TextLog::open(dir.path(), "t").unwrap();
-        log.chunks(std::slice::from_ref(&chunk), ChunkMode::Intact)
+        log.chunks(0, std::slice::from_ref(&chunk), ChunkMode::Intact)
             .unwrap();
         log.sync().unwrap();
         drop(log);
@@ -797,7 +814,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("archive");
         let mut log = TextLog::open(dir.path(), "t").expect("new log");
         let chunk = (seen(1, [1; 16]), "retained".to_owned());
-        log.chunks(std::slice::from_ref(&chunk), ChunkMode::Intact)
+        log.chunks(0, std::slice::from_ref(&chunk), ChunkMode::Intact)
             .expect("chunk");
         log.sync().expect("sync");
         drop(log);
@@ -896,7 +913,7 @@ mod tests {
         for (was, text) in [(LEGACY_PIPED, "observed bytes"), (PIPED, "")] {
             let mut log = TextLog::open(dir.path(), "t").unwrap();
             assert_eq!(log.piped().next().unwrap().0.kind, was);
-            log.chunks(&[(seen.clone(), text.into())], ChunkMode::Backfill)
+            log.chunks(0, &[(seen.clone(), text.into())], ChunkMode::Backfill)
                 .unwrap();
             log.sync().unwrap();
             drop(log);
@@ -918,7 +935,7 @@ mod tests {
         let old = (seen(90, segment), "existing screen text".into());
         let mut initial = TextLog::open(dir.path(), "t").expect("text log");
         initial
-            .chunks(std::slice::from_ref(&old), ChunkMode::Intact)
+            .chunks(0, std::slice::from_ref(&old), ChunkMode::Intact)
             .expect("old archive");
         initial.sync().expect("sync old archive");
         drop(initial);
@@ -954,8 +971,9 @@ mod tests {
         ];
         for _ in 0..2 {
             let mut log = TextLog::open(dir.path(), "t").expect("text log");
-            log.chunks(&replay, ChunkMode::Backfill).expect("backfill");
-            log.chunks(&replay, ChunkMode::Backfill)
+            log.chunks(0, &replay, ChunkMode::Backfill)
+                .expect("backfill");
+            log.chunks(0, &replay, ChunkMode::Backfill)
                 .expect("resume the same backfill");
             log.sync().expect("sync");
         }
@@ -973,12 +991,12 @@ mod tests {
         let all = vec![(seen(1, Id::from_u128(1).to_bytes()), "same".to_owned()); 3];
         let reopen = || TextLog::open(dir.path(), "t").unwrap();
         let mut log = reopen();
-        log.chunks(&all[..2], ChunkMode::Intact).unwrap();
+        log.chunks(0, &all[..2], ChunkMode::Intact).unwrap();
         log.sync().unwrap();
         for _ in 0..2 {
             let mut resumed = reopen();
-            resumed.chunks(&all[..1], ChunkMode::Intact).unwrap();
-            resumed.chunks(&all, ChunkMode::Intact).unwrap();
+            resumed.chunks(0, &all[..1], ChunkMode::Intact).unwrap();
+            resumed.chunks(0, &all, ChunkMode::Intact).unwrap();
             resumed.sync().unwrap();
             assert_eq!(logged(dir.path()), all);
         }
@@ -987,7 +1005,7 @@ mod tests {
         let mut shifted = all.clone();
         shifted[0].0.first_unix_ns = 0;
         let mut resumed = reopen();
-        resumed.chunks(&shifted, ChunkMode::Intact).unwrap();
+        resumed.chunks(0, &shifted, ChunkMode::Intact).unwrap();
         resumed.sync().unwrap();
         assert_eq!(logged(dir.path()), [all, shifted].concat());
     }
@@ -1002,10 +1020,10 @@ mod tests {
         let chunks = [a.clone(), (seen(1, frame), "B".to_owned()), a];
         let reopen = || TextLog::open(dir.path(), "t").unwrap();
         let mut log = reopen();
-        log.chunks(&chunks[..2], ChunkMode::Intact).unwrap();
+        log.chunks(0, &chunks[..2], ChunkMode::Intact).unwrap();
         log.sync().unwrap();
         let mut resumed = reopen();
-        resumed.chunks(&chunks, ChunkMode::Intact).unwrap();
+        resumed.chunks(0, &chunks, ChunkMode::Intact).unwrap();
         resumed.sync().unwrap();
         assert_eq!(logged(dir.path()), chunks);
     }
@@ -1018,7 +1036,7 @@ mod tests {
         // The last complete frame survived, but its confirmation did not.
         let (all, ..) = interrupted_before_sync(dir.path());
         let mut resumed = reopen();
-        resumed.chunks(&all, ChunkMode::Intact).unwrap();
+        resumed.chunks(0, &all, ChunkMode::Intact).unwrap();
         resumed.sync().unwrap();
         assert_eq!(
             logged(dir.path()),
@@ -1035,10 +1053,10 @@ mod tests {
             (seen(2, frame), "second".to_owned()),
         ];
         let mut log = TextLog::open(dir, "t").unwrap();
-        log.chunks(&all[..1], ChunkMode::Intact).unwrap();
+        log.chunks(0, &all[..1], ChunkMode::Intact).unwrap();
         log.sync().unwrap();
         let before = fs::read(dir.join(CONFIRMED)).unwrap();
-        log.chunks(&all, ChunkMode::Intact).unwrap();
+        log.chunks(0, &all, ChunkMode::Intact).unwrap();
         log.sync().unwrap();
         fs::write(dir.join(CONFIRMED), &before).unwrap();
         let seg = fs::read_dir(dir)
@@ -1101,9 +1119,9 @@ mod tests {
             (0..3).map(|i| (seen(1, f1), format!("one {i}"))).collect();
         chunks.extend((0..2).map(|i| (seen(2, f2), format!("two {i}"))));
         let mut log = TextLog::open(dir.path(), "t").expect("text log");
-        log.chunks(&chunks[..2], ChunkMode::Intact)
+        log.chunks(0, &chunks[..2], ChunkMode::Intact)
             .expect("as far as the session got");
-        log.chunks(&chunks, ChunkMode::Intact)
+        log.chunks(0, &chunks, ChunkMode::Intact)
             .expect("its whole list, later");
         log.sync().expect("sync");
         assert_eq!(logged(dir.path()), chunks, "each once");
@@ -1128,7 +1146,7 @@ mod tests {
         // A replay after expiry: frame 1 is before the last logged cut
         // frame and is skipped; frame 2 is the seam, logged again.
         let mut log = TextLog::open(dir.path(), "t").expect("text log");
-        log.chunks(&chunks, ChunkMode::AfterExpiry)
+        log.chunks(0, &chunks, ChunkMode::AfterExpiry)
             .expect("replayed");
         log.sync().expect("sync");
         let mut want = chunks.clone();
@@ -1176,6 +1194,7 @@ mod tests {
         log.records(&[], &[screen.clone(), ordinary])
             .expect("commands");
         log.chunks(
+            0,
             &[chunk(10, COMMAND_SCREEN), chunk(11, "committed")],
             ChunkMode::Intact,
         )
