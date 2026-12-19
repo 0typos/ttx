@@ -1063,14 +1063,20 @@ impl Chunks {
             return;
         }
         self.line_count = 0;
-        let text = std::mem::take(&mut self.buf);
         if self.hidden {
+            self.buf.clear();
             self.from = self.current;
             return;
         }
-        if text.trim().is_empty() {
+        if self.buf.trim().is_empty() {
+            self.buf.clear();
             return;
         }
+
+        // A copy holds the text exactly. The buffer doubled as it grew, and held whole it
+        // nearly doubled what a terminal's final chunks take: 153 MiB for 78 MiB of text.
+        let text = self.buf.clone();
+        self.buf.clear();
         let kind = match self.kind {
             Kind::Committed => "committed",
             Kind::AlternateScreen => crate::textlog::ALTERNATE_SCREEN,
@@ -1951,6 +1957,27 @@ mod tests {
         }];
         chunks.rendered(&mut snapshot, &mut start, 3);
         assert!(start.is_none());
+    }
+
+    /// A chunk held until the terminal ends must not keep the spare room its buffer grew.
+    #[test]
+    fn a_final_chunk_holds_no_more_than_its_text() {
+        let mut c = Chunks::new("t");
+        for i in 0..CHUNK_LINES * 3 {
+            let text = Text {
+                kind: Kind::Committed,
+                text: format!("/usr/share/locale/l{i}/LC_MESSAGES/file-{i}.mo"),
+            };
+            c.add(&text, 1);
+        }
+        assert_eq!(c.out.len(), 3);
+        for (_, text) in &c.out {
+            assert_eq!(
+                text.capacity(),
+                text.len(),
+                "a final chunk keeps spare room"
+            );
+        }
     }
 
     #[test]
