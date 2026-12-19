@@ -315,7 +315,7 @@ fn carry_over_9(tx: &Transaction<'_>) -> Result<(), Error> {
 }
 
 /// Where and when a chunk was seen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Seen {
     pub terminal: String,
     /// What the renderer called it: committed, alternate-screen, screen.

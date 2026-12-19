@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,8 @@ pub(crate) enum ChunkMode {
 
 pub struct TextLog {
     dir: PathBuf,
+    /// The terminal its chunks were seen in, as `text` reads them back.
+    terminal: String,
     w: Option<SyncedWriter>,
     /// Complete logical frames, independent of compression and the rebuildable index.
     confirmed: BTreeMap<String, u64>,
@@ -51,14 +54,26 @@ pub struct TextLog {
     /// flushed, so a replay re-renders them and only later ones are new.
     last_chunk: Option<ChunkKey>,
     command_screens: HashSet<CommandScreenKey>,
-    destinations: HashMap<CommandScreenKey, usize>,
-    unmatched_alternate_screens: HashMap<([u8; 16], u64), Vec<usize>>,
+    /// Where a command's output is logged, by its destination: its place among the logged
+    /// chunks, and in `piped`.
+    destinations: HashMap<CommandScreenKey, (usize, usize)>,
+    /// Logged alternate and pre-hold screens a replay has not matched yet, by the frame they
+    /// end in: their kind and their text's digest.
+    unmatched_alternate_screens: HashMap<([u8; 16], u64), Vec<ScreenDigest>>,
     /// How many of this session's final chunks were handled already: the
     /// log opens with a session, and is fed its whole list each time.
     fed: usize,
     fed_key: Option<ChunkKey>,
-    matching_prefix: bool,
-    chunks: Vec<(Seen, String)>,
+    /// Each logged chunk's digest in log order, while a replay may still match them all.
+    /// Dropped at the first chunk that differs, since matching never resumes: the texts
+    /// stay on disk, where `text` reads them.
+    prefix: Option<Vec<u64>>,
+    /// How many chunks are logged, a command's output once for each destination.
+    logged: usize,
+    /// What commands wrote, as logged: the last record for a destination stands.
+    piped: Vec<(Seen, String)>,
+    /// Keys the digests to this log, so no output can be made to match another's.
+    keys: RandomState,
     /// By where they start, not by id: a record logged before the UUID ids
     /// (decision 52) is replaced by its re-derivation under its new id.
     commands: HashMap<Coord, (Command, u32)>,
@@ -74,6 +89,9 @@ type ChunkKey = ([u8; 16], u64, u32);
 
 /// A command's opening and closing frame, independent of the text watermark.
 type CommandScreenKey = (([u8; 16], u64), ([u8; 16], u64));
+
+/// A logged screen as a replay is matched against it: its kind and its text's digest.
+type ScreenDigest = (String, u64);
 
 /// Count this chunk within its rendering frame, continuing from the previous chunk.
 fn chunk_key(seen: &Seen, previous: Option<ChunkKey>) -> ChunkKey {
@@ -104,13 +122,19 @@ impl TextLog {
     /// Open the log in `dir` (created on the first record), reading what is
     /// there.
     pub fn open(dir: &Path, terminal: &str) -> anyhow::Result<TextLog> {
-        Self::scan(dir, Some(terminal))
+        Self::scan(dir, Some(terminal), None)
     }
 
-    /// Verification validates every frame but need not retain its decoded history.
-    fn scan(dir: &Path, terminal: Option<&str>) -> anyhow::Result<TextLog> {
+    /// Verification validates every frame but need not retain its decoded history. `texts`
+    /// takes every chunk's text, in log order with each destination's last record.
+    fn scan(
+        dir: &Path,
+        terminal: Option<&str>,
+        mut texts: Option<&mut Vec<(Seen, String)>>,
+    ) -> anyhow::Result<TextLog> {
         let mut log = TextLog {
             dir: dir.to_owned(),
+            terminal: terminal.unwrap_or_default().to_owned(),
             w: None,
             confirmed: BTreeMap::new(),
             recovered: Vec::new(),
@@ -121,8 +145,10 @@ impl TextLog {
             unmatched_alternate_screens: HashMap::new(),
             fed: 0,
             fed_key: None,
-            matching_prefix: false,
-            chunks: Vec::new(),
+            prefix: texts.is_none().then(Vec::new),
+            logged: 0,
+            piped: Vec::new(),
+            keys: RandomState::new(),
             commands: HashMap::new(),
             submissions: HashMap::new(),
         };
@@ -187,6 +213,16 @@ impl TextLog {
                 {
                     continue;
                 }
+                // Retention marks a segment expired before removing it, both maybe since the
+                // listing: its text is gone, as the marker says.
+                Err(ReadError::Io(e))
+                    if e.kind() == io::ErrorKind::NotFound
+                        && let expired = seg.with_extension("expired")
+                        && expired.exists() =>
+                {
+                    names.extend(expired.file_name().map(ToOwned::to_owned));
+                    continue;
+                }
                 result => result.with_context(at)?,
             };
             let id = reader.stream().to_string();
@@ -209,22 +245,27 @@ impl TextLog {
                     Some(Body::Chunk(c)) => {
                         let seen = seen_of(terminal, &c);
                         let (seg, off) = seen.to.unwrap_or(([0; 16], 0));
-                        if matches!(seen.kind.as_str(), PIPED | LEGACY_PIPED) {
-                            log.replace_destination(seen, c.text);
-                            continue;
-                        } else if seen.kind == COMMAND_SCREEN {
+                        if seen.kind == COMMAND_SCREEN {
                             log.command_screens.extend(seen.from.zip(seen.to));
                         } else if matches!(seen.kind.as_str(), ALTERNATE_SCREEN | PRE_HOLD)
                             && let Some(at) = seen.to
                         {
+                            let digest = log.keys.hash_one(&c.text);
                             log.unmatched_alternate_screens
                                 .entry(at)
                                 .or_default()
-                                .push(log.chunks.len());
-                        } else {
+                                .push((seen.kind.clone(), digest));
+                        } else if !matches!(seen.kind.as_str(), PIPED | LEGACY_PIPED) {
                             log.last_chunk = Some((seg, off, c.ordinal));
                         }
-                        log.chunks.push((seen, c.text));
+                        let place = log.note(&seen, &c.text);
+                        if let Some(texts) = texts.as_deref_mut() {
+                            if let Some(held) = texts.get_mut(place) {
+                                *held = (seen, c.text);
+                            } else {
+                                texts.push((seen, c.text));
+                            }
+                        }
                     }
                     Some(Body::Command(c)) => {
                         if let Some(cmd) = command_of(&c) {
@@ -257,13 +298,16 @@ impl TextLog {
             }
         }
         log.changed = previous != log.confirmed;
-        log.matching_prefix = !log.changed && !log.chunks.is_empty();
+        // Only a confirmed archive is matched against a replay.
+        if log.changed || log.logged == 0 {
+            log.prefix = None;
+        }
         Ok(log)
     }
 
     /// Re-read before relying on archived frames, keeping this writer's feed position.
     pub fn verify(&self) -> anyhow::Result<()> {
-        let disk = Self::scan(&self.dir, None)?;
+        let disk = Self::scan(&self.dir, None, None)?;
         anyhow::ensure!(
             disk.confirmed == self.confirmed,
             "derived archive changed during capture"
@@ -271,16 +315,41 @@ impl TextLog {
         Ok(())
     }
 
-    /// The last record for a destination stands, including a retraction.
-    fn replace_destination(&mut self, seen: Seen, text: String) {
-        if let Some(key) = seen.from.zip(seen.to) {
-            let i = *self.destinations.entry(key).or_insert(self.chunks.len());
-            if i < self.chunks.len() {
-                self.chunks[i] = (seen, text);
-                return;
+    /// Note a chunk as logged and return its place among the logged chunks. A command's
+    /// output takes its destination's place: the last record for it stands, including a
+    /// retraction.
+    fn note(&mut self, seen: &Seen, text: &str) -> usize {
+        let digest = self
+            .prefix
+            .is_some()
+            .then(|| self.keys.hash_one((seen, text)));
+        let piped = matches!(seen.kind.as_str(), PIPED | LEGACY_PIPED);
+        let destination = seen.from.zip(seen.to).filter(|_| piped);
+        let place = match destination.and_then(|key| self.destinations.get(&key)) {
+            Some(&(place, slot)) => {
+                self.piped[slot] = (seen.clone(), text.to_owned());
+                place
+            }
+            None => {
+                let place = self.logged;
+                self.logged += 1;
+                if piped {
+                    if let Some(key) = destination {
+                        self.destinations.insert(key, (place, self.piped.len()));
+                    }
+                    self.piped.push((seen.clone(), text.to_owned()));
+                }
+                place
+            }
+        };
+        if let Some((prefix, digest)) = self.prefix.as_mut().zip(digest) {
+            if let Some(held) = prefix.get_mut(place) {
+                *held = digest;
+            } else {
+                prefix.push(digest);
             }
         }
-        self.chunks.push((seen, text));
+        place
     }
 
     /// Log the session's final chunks not handled yet. A session replaying
@@ -295,9 +364,14 @@ impl TextLog {
         for chunk in chunks.iter().skip(self.fed) {
             // One frame can hold many identical chunks. Compare in order
             // before appending, and never resume matching after a mismatch.
-            self.matching_prefix = self.matching_prefix
-                && matches!(mode, ChunkMode::Intact)
-                && self.chunks.get(self.fed) == Some(chunk);
+            let matching = matches!(mode, ChunkMode::Intact)
+                && self
+                    .prefix
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.get(self.fed) == Some(&self.keys.hash_one(chunk)));
+            if !matching {
+                self.prefix = None;
+            }
             let (seen, text) = chunk;
             let key = chunk_key(seen, self.fed_key);
             let command_screen = seen
@@ -311,20 +385,23 @@ impl TextLog {
                 seen.from
                     .zip(seen.to)
                     .and_then(|k| self.destinations.get(&k))
-                    .map_or(text.is_empty(), |&i| {
-                        self.chunks[i].0 == *seen && self.chunks[i].1 == *text
+                    .map_or(text.is_empty(), |&(_, slot)| {
+                        self.piped[slot].0 == *seen && self.piped[slot].1 == *text
                     })
             } else if let Some(screen) = command_screen {
                 self.command_screens.contains(&screen)
             } else if let Some(at) = alternate_screen {
                 // One raw frame can close the same screen more than once.
+                let keys = &self.keys;
                 self.unmatched_alternate_screens
                     .get_mut(&at)
-                    .is_some_and(|indices| {
-                        if let Some(matched) = indices.iter().position(|&i| {
-                            self.chunks[i].0.kind == seen.kind && self.chunks[i].1 == *text
-                        }) {
-                            indices.swap_remove(matched);
+                    .is_some_and(|screens| {
+                        let digest = keys.hash_one(text);
+                        if let Some(matched) = screens
+                            .iter()
+                            .position(|(kind, held)| *kind == seen.kind && *held == digest)
+                        {
+                            screens.swap_remove(matched);
                             true
                         } else {
                             false
@@ -332,7 +409,7 @@ impl TextLog {
                     })
             } else {
                 matches!(mode, ChunkMode::Backfill)
-                    || self.matching_prefix
+                    || matching
                     || self.last_chunk.is_some_and(|k| (key.0, key.1) < (k.0, k.1))
             };
             if skip {
@@ -361,11 +438,7 @@ impl TextLog {
                 ordinal: key.2,
                 observed_only: seen.kind == PIPED,
             }))?;
-            if seen.kind == PIPED {
-                self.replace_destination(seen.clone(), text.clone());
-            } else {
-                self.chunks.push((seen.clone(), text.clone()));
-            }
+            self.note(seen, text);
             if let Some(screen) = command_screen {
                 self.command_screens.insert(screen);
             } else if alternate_screen.is_none() && seen.kind != PIPED {
@@ -456,23 +529,22 @@ impl TextLog {
     /// in segments before the one it names, so the logged chunks all stand,
     /// with the session's chunks past its `finals` (the screen now, and the
     /// chunk being filled: provisional). Its final chunks were just logged,
-    /// or skipped as already there.
-    pub fn text(&self, derived: Vec<(Seen, String)>, finals: usize) -> Vec<(Seen, String)> {
-        let mut out: Vec<_> = self
-            .chunks
-            .iter()
-            .filter(|(_, text)| !text.is_empty())
-            .cloned()
-            .collect();
+    /// or skipped as already there, and synced: they are read back from disk.
+    pub fn text(
+        &self,
+        derived: Vec<(Seen, String)>,
+        finals: usize,
+    ) -> anyhow::Result<Vec<(Seen, String)>> {
+        let mut out = Vec::new();
+        Self::scan(&self.dir, Some(&self.terminal), Some(&mut out))?;
+        out.retain(|(_, text)| !text.is_empty());
         out.extend(derived.into_iter().skip(finals));
-        out
+        Ok(out)
     }
 
     /// What commands wrote, as logged: kept here past their files (decision 33).
     pub fn piped(&self) -> impl Iterator<Item = &(Seen, String)> {
-        self.chunks.iter().filter(|(seen, text)| {
-            matches!(seen.kind.as_str(), PIPED | LEGACY_PIPED) && !text.is_empty()
-        })
+        self.piped.iter().filter(|(_, text)| !text.is_empty())
     }
 
     /// How many bytes the command logged as starting at `start` wrote, as logged: kept past
@@ -488,11 +560,9 @@ impl TextLog {
             return (Vec::new(), Vec::new());
         }
         let interrupted: HashSet<_> = self
-            .chunks
+            .command_screens
             .iter()
-            .filter(|(seen, _)| seen.kind == COMMAND_SCREEN)
-            .filter_map(|(seen, _)| {
-                let ((first, offset), (last, _)) = seen.from.zip(seen.to)?;
+            .filter_map(|&((first, offset), (last, _))| {
                 let first = Id::from_bytes(first);
                 let span = first..=Id::from_bytes(last);
                 let at = expired.partition_point(|id| *id < first);
@@ -659,6 +729,13 @@ mod tests {
         }
     }
 
+    /// Every logged chunk as read back from disk, with each destination's last record.
+    fn logged(dir: &Path) -> Vec<(Seen, String)> {
+        let mut texts = Vec::new();
+        TextLog::scan(dir, Some("t"), Some(&mut texts)).expect("text log");
+        texts
+    }
+
     fn command(seg: Id, n: u64, text: &str) -> Command {
         Command {
             output_bytes: None,
@@ -707,7 +784,10 @@ mod tests {
             .write_all(&[1, 0])
             .unwrap();
         assert_eq!(
-            TextLog::open(dir.path(), "t").unwrap().text(vec![], 0),
+            TextLog::open(dir.path(), "t")
+                .unwrap()
+                .text(vec![], 0)
+                .unwrap(),
             [chunk]
         );
     }
@@ -726,7 +806,7 @@ mod tests {
         fs::File::create_new(&path).expect("buffered segment");
         fs::File::create_new(path.with_extension("idx")).expect("buffered index");
         let log = TextLog::open(dir.path(), "t").expect("abandoned writer");
-        assert_eq!(log.text(vec![], 0), [chunk]);
+        assert_eq!(log.text(vec![], 0).unwrap(), [chunk]);
 
         fs::write(path.with_extension("idx"), b"written").expect("sidecar");
         assert!(TextLog::open(dir.path(), "t").is_err());
@@ -826,7 +906,7 @@ mod tests {
             } else {
                 vec![(seen.clone(), text.to_string())]
             };
-            assert_eq!(reopened.text(Vec::new(), 0), expected);
+            assert_eq!(reopened.text(Vec::new(), 0).unwrap(), expected);
             assert_eq!(reopened.piped().cloned().collect::<Vec<_>>(), expected);
         }
     }
@@ -881,7 +961,7 @@ mod tests {
         }
         let expired = TextLog::open(dir.path(), "t").expect("text log");
         assert_eq!(
-            expired.text(Vec::new(), 0),
+            expired.text(Vec::new(), 0).unwrap(),
             [old, visible, screen, alternate.clone(), alternate]
         );
         assert_eq!(expired.last_chunk.map(|(_, offset, _)| offset), Some(90));
@@ -900,7 +980,7 @@ mod tests {
             resumed.chunks(&all[..1], ChunkMode::Intact).unwrap();
             resumed.chunks(&all, ChunkMode::Intact).unwrap();
             resumed.sync().unwrap();
-            assert_eq!(reopen().chunks, all);
+            assert_eq!(logged(dir.path()), all);
         }
 
         // The same words after a different cut may be distinct lines.
@@ -909,7 +989,7 @@ mod tests {
         let mut resumed = reopen();
         resumed.chunks(&shifted, ChunkMode::Intact).unwrap();
         resumed.sync().unwrap();
-        assert_eq!(reopen().chunks, [all, shifted].concat());
+        assert_eq!(logged(dir.path()), [all, shifted].concat());
     }
 
     #[test]
@@ -927,7 +1007,7 @@ mod tests {
         let mut resumed = reopen();
         resumed.chunks(&chunks, ChunkMode::Intact).unwrap();
         resumed.sync().unwrap();
-        assert_eq!(reopen().chunks, chunks);
+        assert_eq!(logged(dir.path()), chunks);
     }
 
     #[test]
@@ -941,7 +1021,7 @@ mod tests {
         resumed.chunks(&all, ChunkMode::Intact).unwrap();
         resumed.sync().unwrap();
         assert_eq!(
-            reopen().chunks,
+            logged(dir.path()),
             [all[0].clone(), all[1].clone(), all[1].clone()]
         );
     }
@@ -974,7 +1054,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (all, before, seg) = interrupted_before_sync(dir.path());
         let mut resumed = TextLog::open(dir.path(), "t").unwrap();
-        assert_eq!(resumed.text(vec![], 0), all, "complete frames are kept");
+        assert_eq!(
+            resumed.text(vec![], 0).unwrap(),
+            all,
+            "complete frames are kept"
+        );
 
         // The watermark written after the sidecar lets the raw this text came from expire,
         // so the sidecar may count only bytes this pass could put on disk.
@@ -1022,11 +1106,7 @@ mod tests {
         log.chunks(&chunks, ChunkMode::Intact)
             .expect("its whole list, later");
         log.sync().expect("sync");
-        assert_eq!(
-            TextLog::open(dir.path(), "t").expect("text log").chunks,
-            chunks,
-            "each once"
-        );
+        assert_eq!(logged(dir.path()), chunks, "each once");
         let archive = fs::read_dir(dir.path())
             .expect("archive directory")
             .flatten()
@@ -1053,10 +1133,7 @@ mod tests {
         log.sync().expect("sync");
         let mut want = chunks.clone();
         want.extend(chunks[3..].iter().cloned());
-        assert_eq!(
-            TextLog::open(dir.path(), "t").expect("text log").chunks,
-            want
-        );
+        assert_eq!(logged(dir.path()), want);
     }
 
     #[test]

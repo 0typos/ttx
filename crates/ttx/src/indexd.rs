@@ -1631,7 +1631,7 @@ fn index_fed(
         }
     }
     let mut chunks = if !expired.is_empty() {
-        log.text(derived.chunks, finals)
+        log.text(derived.chunks, finals)?
     } else {
         derived.chunks
     };
