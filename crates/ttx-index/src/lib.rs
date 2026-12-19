@@ -31,6 +31,10 @@ pub enum Error {
         "index schema 9 left unchanged, reserve {required} bytes for the migration ({available} available)"
     )]
     MigrationSpace { required: u64, available: u64 },
+    #[error(
+        "deleted text is not yet scrubbed from the index's free pages: reserve {required} bytes to rebuild it ({available} available)"
+    )]
+    ScrubSpace { required: u64, available: u64 },
     #[error("index database")]
     Sqlite(#[from] rusqlite::Error),
     #[error(
@@ -663,12 +667,7 @@ fn check_schema_version(version: i64) -> Result<(), Error> {
 
 /// Require space for the copy and for temporary work before renaming anything.
 fn migration_space(conn: &Connection, available: u64) -> Result<(), Error> {
-    let pages: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
-    let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
-    let required = pages
-        .unsigned_abs()
-        .saturating_mul(page_size.unsigned_abs())
-        .saturating_mul(2);
+    let required = rebuild_bytes(conn)?;
     if available < required {
         return Err(Error::MigrationSpace {
             required,
@@ -676,6 +675,29 @@ fn migration_space(conn: &Connection, available: u64) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+/// Refuse a scrub's rebuild that `available` bytes cannot hold.
+fn scrub_space(conn: &Connection, available: u64) -> Result<(), Error> {
+    let required = rebuild_bytes(conn)?;
+    if available < required {
+        return Err(Error::ScrubSpace {
+            required,
+            available,
+        });
+    }
+    Ok(())
+}
+
+/// The free bytes a rebuild of the whole database file needs: its copy, and the log the
+/// copy is written back through, each as large as the file.
+fn rebuild_bytes(conn: &Connection) -> Result<u64, Error> {
+    let pages: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+    let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    Ok(pages
+        .unsigned_abs()
+        .saturating_mul(page_size.unsigned_abs())
+        .saturating_mul(2))
 }
 
 /// Remove a recording's references from `first` on, noting their chunks for
@@ -1581,7 +1603,7 @@ impl Index {
         self.vacuum()?;
         self.conn
             .execute("INSERT INTO text_fts(text_fts) VALUES ('optimize')", [])?;
-        self.conn.execute_batch("VACUUM")?;
+        self.vacuum_in_a_file()?;
         let busy: i64 = self
             .conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
@@ -1592,6 +1614,26 @@ impl Index {
             self.complete_scrub(owed)?;
         }
         Ok(())
+    }
+
+    /// Rebuild the database file. VACUUM builds a copy of the whole index first: held in
+    /// memory, as the writer's temp tables are, that copy needs as much RAM as the index is
+    /// large. In a file it goes to SQLITE_TMPDIR, which ttxd sets to the index's own
+    /// directory, and holds only what the index keeps. With the log it is copied back
+    /// through, that is twice the file, so a volume without the room is not filled.
+    /// Moving temp storage drops the connection's temp tables and triggers, so the
+    /// writer's are made again, as on open, whether or not the VACUUM succeeds.
+    fn vacuum_in_a_file(&mut self) -> Result<(), Error> {
+        if let Some(path) = self.conn.path().filter(|path| !path.is_empty()) {
+            let space = rustix::fs::statvfs(path).map_err(|e| Error::CheckSpace(e.into()))?;
+            scrub_space(&self.conn, space.f_bavail.saturating_mul(space.f_frsize))?;
+        }
+        self.conn.pragma_update(None, "temp_store", "FILE")?;
+        let vacuumed = self.conn.execute_batch("VACUUM");
+        self.conn.pragma_update(None, "temp_store", "MEMORY")?;
+        journal::prepare_temp(&self.conn)?;
+        self.conn.execute_batch(WRITER_TEMP)?;
+        Ok(vacuumed?)
     }
 
     /// Acknowledge a successful checkpoint without clearing a newer deletion.

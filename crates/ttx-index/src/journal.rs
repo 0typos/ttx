@@ -1386,4 +1386,63 @@ mod tests {
             .unwrap();
         assert!(!burst.replaying, "a live terminal's burst became a replay");
     }
+
+    /// A scrub moves the writer's temp storage to a file for its VACUUM and back, which
+    /// drops the temp tables a write compares through. The writer still indexes commands,
+    /// journals their changes and takes a command line from a removed execution afterwards,
+    /// also after a rebuild that failed.
+    #[test]
+    fn a_scrub_leaves_the_writer_able_to_index_and_journal_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("i.sqlite");
+        let mut idx = Index::open(&path).unwrap();
+        replace(&mut idx, "a", vec![command(1, 10, "before")]);
+
+        // A rebuild that fails, as when another writer holds the lock, makes them again too.
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        idx.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert!(
+            idx.vacuum_in_a_file().is_err(),
+            "the rebuild ran past a held write lock"
+        );
+        other.execute_batch("ROLLBACK").unwrap();
+        replace(&mut idx, "a", vec![command(1, 10, "before")]);
+
+        // Without room for the rebuild, a scrub is refused.
+        assert!(matches!(
+            crate::scrub_space(&idx.conn, 0),
+            Err(Error::ScrubSpace { .. })
+        ));
+
+        idx.scrub().unwrap();
+        let temp_store: i64 = idx
+            .conn
+            .pragma_query_value(None, "temp_store", |row| row.get(0))
+            .unwrap();
+        assert_eq!(temp_store, 2, "the writer's temp data left memory");
+        let head = idx.command_changes(None, None, 1).unwrap().cursor;
+        replace(&mut idx, "a", vec![command(2, 20, "after")]);
+        let changes: Vec<(Id, bool)> = idx
+            .command_changes(Some(head), None, 10)
+            .unwrap()
+            .changes
+            .into_iter()
+            .map(|c| (c.command, c.removed))
+            .collect();
+        assert_eq!(
+            changes,
+            [(Id::from_u128(1), true), (Id::from_u128(2), false)],
+            "a write after a scrub journalled other than its change"
+        );
+        let lines: Vec<String> = idx
+            .conn
+            .prepare("SELECT text FROM command_lines")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(lines, ["after"], "a removed execution's line stayed");
+    }
 }
