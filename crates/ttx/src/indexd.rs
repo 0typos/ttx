@@ -62,8 +62,9 @@ use ttx_log::tombstone::{COPY_OF_OWNED as COPY, PRIVATE_CLOSED, RENDERED};
 /// A run or owned recording found indexed as it stands: when its directory and its text's
 /// last changed, and its corrections. A file made or taken changes the first, and bytes
 /// added to one are an event of the watch, which forgets this; so a sweep that finds the
-/// three the same need not list its files: a busy host keeps millions. An observed
-/// terminal is always read, as the host's facts speak of it and leave it no byte.
+/// three the same need not list its files: a busy host keeps millions. A closed run takes
+/// no more bytes and has no watch ([`Watch::closed`]). An observed terminal is always
+/// read, as the host's facts speak of it and leave it no byte.
 type Settled = (
     std::time::SystemTime,
     Option<std::time::SystemTime>,
@@ -301,7 +302,17 @@ enum Changed {
 struct Watch {
     fd: OwnedFd,
     watched: HashMap<i32, (PathBuf, Kind)>,
-    paths: HashMap<PathBuf, (u64, u64)>,
+    /// Each watched directory's watch and the `(dev, ino)` it was added as: `None` once
+    /// events were lost, so that it is added again.
+    paths: HashMap<PathBuf, (i32, Option<(u64, u64)>)>,
+
+    /// The closed runs, which have no watch. The daemon appends nothing to one, and what is
+    /// made or taken in it moves its directory's stamp, which each sweep compares. A user
+    /// may hold only so many watches (`fs.inotify.max_user_watches`), and a store keeps
+    /// every run it recorded, so one watch each would in time leave none for the rest.
+    /// One stays here while its directory does: nothing takes a `closed` marker away, and
+    /// no later run has its id.
+    closed: HashSet<PathBuf>,
 
     /// An overflow or an unwatched tree during a sweep still needs a fresh sweep.
     rescan: bool,
@@ -321,13 +332,14 @@ impl Watch {
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             watched: HashMap::new(),
             paths: HashMap::new(),
+            closed: HashSet::new(),
             rescan: false,
             recover_after: Instant::now(),
         })
     }
 
-    /// Watch every directory whose change calls for a pass. False if one that
-    /// exists could not be watched, so the caller measures the store instead.
+    /// Watch every directory whose change calls for a pass, but a closed run's. False if
+    /// one that exists could not be watched, so the caller measures the store instead.
     fn cover(&mut self, data: &Path) -> bool {
         // Each parent before it is listed, so a child made meanwhile is announced.
         let owned = data.join("owned");
@@ -344,13 +356,49 @@ impl Watch {
             .all(|dir| self.add(dir, Kind::Parent));
         covered &= subdirs(&host).iter().all(|dir| self.add(dir, Kind::Host));
         let (dirs, complete) = recordings(data);
-        covered &= complete && dirs.iter().all(|dir| self.add(dir, Kind::Recording));
+        covered &= complete;
+
+        // Built again from the runs listed, so one deleted since is not kept.
+        let mut known = std::mem::take(&mut self.closed);
+        let mut closed = HashSet::with_capacity(known.len());
+        for dir in dirs {
+            if let Some(run) = known.take(&dir) {
+                closed.insert(run);
+            } else if dir.starts_with(&runs) && dir.join(RUN_CLOSED).is_file() {
+                self.release(&dir);
+                closed.insert(dir);
+            } else if covered {
+                covered = self.add(&dir, Kind::Recording);
+            }
+        }
+        self.closed = closed;
         covered
     }
 
-    /// Watch one directory. One not there yet is announced by its parent's watch.
+    /// Give up the watch of `dir`, if it has one. The kernel's word that it went
+    /// ([`libc::IN_IGNORED`]) takes it from `watched`, so a change queued before then is
+    /// still named.
+    fn release(&mut self, dir: &Path) {
+        let Some((watch, _)) = self.paths.remove(dir) else {
+            return;
+        };
+        if self
+            .watched
+            .get(&watch)
+            .is_some_and(|(path, _)| path == dir)
+        {
+            // SAFETY: the call takes no pointers.
+            unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), watch) };
+        }
+    }
+
+    /// Watch one directory. One not there yet is announced by its parent's watch, and a
+    /// closed run needs none.
     fn add(&mut self, dir: &Path, kind: Kind) -> bool {
         use std::os::unix::fs::MetadataExt;
+        if self.closed.contains(dir) {
+            return true;
+        }
         let id = match fs::symlink_metadata(dir) {
             Ok(meta) if meta.is_dir() => (meta.dev(), meta.ino()),
             Ok(_) => return false,
@@ -360,7 +408,11 @@ impl Watch {
             }
             Err(_) => return false,
         };
-        if self.paths.get(dir) == Some(&id) {
+        if self
+            .paths
+            .get(dir)
+            .is_some_and(|(_, seen)| *seen == Some(id))
+        {
             return true;
         }
         let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
@@ -390,10 +442,18 @@ impl Watch {
             {
                 self.paths.remove(&old);
             }
-            self.paths.insert(owned, id);
+            self.paths.insert(owned, (added, Some(id)));
             return true;
         }
         std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
+    }
+
+    /// Events were lost: have the next `cover` add every watch again, and keep each one's
+    /// number, which `release` needs for a run that closes meanwhile.
+    fn lost(&mut self) {
+        for (_, seen) in self.paths.values_mut() {
+            *seen = None;
+        }
     }
 
     /// Coalesce repeated losses without blocking named changes or sleeping
@@ -467,16 +527,19 @@ impl Watch {
                 let watch = field(0) as i32;
                 // Removed watches and queue overflow (wd -1) both need a full pass; but for
                 // the watch of a deleted recording whose directory went, which the pass
-                // forgets by its ledger line.
+                // forgets by its ledger line, and the one given up for a closed run.
                 if mask & libc::IN_Q_OVERFLOW != 0 {
-                    self.paths.clear();
+                    self.lost();
                     all = true;
                     continue;
                 }
                 if mask & libc::IN_IGNORED != 0 {
                     if let Some((dir, kind)) = self.watched.remove(&watch) {
                         self.paths.remove(&dir);
-                        if kind == Kind::Recording && ttx_log::tombstone::is_tombstoned(&dir) {
+                        if kind == Kind::Recording
+                            && (self.closed.contains(&dir)
+                                || ttx_log::tombstone::is_tombstoned(&dir))
+                        {
                             continue;
                         }
                     }
@@ -492,6 +555,15 @@ impl Watch {
                             && mask & (libc::IN_CREATE | libc::IN_DELETE) != 0 => {}
                     Some((dir, Kind::Recording)) => {
                         dirs.insert(dir.clone());
+                    }
+                    // A recording's own stamp moved, as at `ttx index recheck`. Its parent
+                    // names it, so a closed run is read again without a watch of its own.
+                    Some((dir, Kind::Parent))
+                        if mask & libc::IN_MODIFY != 0
+                            && mask & libc::IN_ISDIR != 0
+                            && !name.is_empty() =>
+                    {
+                        dirs.insert(dir.join(std::ffi::OsStr::from_bytes(name)));
                     }
                     // The follower reads all new ledger entries on the next
                     // pass. The ledger itself is never a recording to watch.
@@ -1886,6 +1958,16 @@ mod tests {
         )
     }
 
+    /// How many watches the kernel holds for `watch`.
+    fn watches(watch: &Watch) -> usize {
+        let info = format!("/proc/self/fdinfo/{}", watch.fd.as_raw_fd());
+        fs::read_to_string(info)
+            .expect("fdinfo")
+            .lines()
+            .filter(|line| line.starts_with("inotify wd:"))
+            .count()
+    }
+
     /// A segment named by its stream id, as the store writes them, in time
     /// order (ids minted in one millisecond need not sort as made).
     fn segment(dir: &Path, at: u64, text: &str) -> PathBuf {
@@ -2854,6 +2936,20 @@ mod tests {
         assert!(watch.cover(data.path()));
         assert_eq!(watch.wait(Duration::ZERO), None);
         // One recording: its directory's stamp moved, and nothing in it touched.
+        fs::File::open(&run)
+            .and_then(|dir| dir.set_modified(std::time::SystemTime::now()))
+            .expect("stamp");
+        assert_eq!(
+            watch.wait(Duration::from_secs(5)),
+            Some(Changed::Some(HashSet::from([run.clone()])))
+        );
+        // A closed run has no watch of its own, and its parent names it all the same.
+        fs::write(run.join(RUN_CLOSED), b"").expect("closed");
+        assert!(watch.cover(data.path()));
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Changed::Some(HashSet::from([run.clone()])))
+        );
         fs::File::open(&run)
             .and_then(|dir| dir.set_modified(std::time::SystemTime::now()))
             .expect("stamp");
@@ -4952,7 +5048,6 @@ mod tests {
             fs::write(ttx_log::piped::path(&dir, cid, 0), records).expect("output");
         };
         wrote(1, "firstword");
-        fs::write(dir.join(RUN_CLOSED), b"").expect("closed");
         // Still for longer than a stamp is doubted: the run and, once made, its text.
         let still = || {
             let text = text_dir(data.path(), &dir).expect("text");
@@ -5007,11 +5102,32 @@ mod tests {
         )
         .expect("watched sweep");
         assert_eq!((hits(&idx, "firstword"), hits(&idx, "secondword")), (0, 1));
+        // Closed, the run takes no more bytes and gives up its watch. What was queued
+        // before is still named, and the watch that went asks for no full pass.
+        fs::write(dir.join(RUN_CLOSED), b"").expect("closed");
+        let held = watches(&watch);
+        // Lost events must not lose the watch's number with them.
+        watch.lost();
+        assert!(watch.cover(data.path()));
+        assert_eq!(watches(&watch), held - 1);
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Changed::Some(HashSet::from([dir.clone()])))
+        );
+        assert!(watch.add(&dir, super::Kind::Recording) && watch.cover(data.path()));
+        assert_eq!(watches(&watch), held - 1, "nor watched again");
         // A file made or taken moves the directory's stamp, and is seen with no event.
+        sweep(&mut idx, &mut settled);
         still();
         sweep(&mut idx, &mut settled);
         assert!(settled.contains_key(&dir));
+        // The stamp set by hand is the one event, as its parent tells it.
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Changed::Some(HashSet::from([dir.clone()])))
+        );
         wrote(2, "thirdword");
+        assert_eq!(watch.wait(Duration::ZERO), None);
         sweep(&mut idx, &mut settled);
         assert_eq!(hits(&idx, "thirdword"), 1);
         // The ledger's line is beside the run, and moves no stamp of its own: what it

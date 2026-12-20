@@ -401,11 +401,15 @@ compressed entries as stale and reads those runs again. Command-based
 pruning skips them until that pass finishes.
 
 The indexer reads a run or owned recording again only when the kernel reports
-a change to it. If text you know was recorded is missing from search, have it
-list that recording's files again, by its key as `ttx search --store` prints
-it, or as root every recording's (one slow pass on a large store). It indexes
-what it finds changed; a recording whose files are as it last saw them stays
-as it is:
+a change to it. A closed run is not watched: the next full scan (each minute,
+later when scans are slow) reads it again when its directory's time has moved. Each terminal ever recorded,
+each owned recording and each open run takes one inotify watch
+(`fs.inotify.max_user_watches`); with none left the indexer looks at the whole
+store every second instead. If text you know was recorded is missing from
+search, have it list that recording's files again, by its key as
+`ttx search --store` prints it, or as root every recording's (one slow pass on
+a large store). It indexes what it finds changed; a recording whose files are
+as it last saw them stays as it is:
 
 ```sh
 ttx index recheck runs/1000/01a23c67-6d29-7a53-8c8b-4c83aed06984
