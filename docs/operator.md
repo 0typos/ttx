@@ -402,10 +402,14 @@ pruning skips them until that pass finishes.
 
 The indexer reads a run or owned recording again only when the kernel reports
 a change to it. A closed run is not watched: the next full scan (each minute,
-later when scans are slow) reads it again when its directory's time has moved. Each terminal ever recorded,
-each owned recording and each open run takes one inotify watch
+later when scans are slow) reads it again when its directory's time has moved.
+Nor is a terminal the daemon has recorded the end of: every full scan reads each
+terminal, and one the daemon records to again is watched from then on. Each
+other terminal, each owned recording and each open run takes one inotify watch
 (`fs.inotify.max_user_watches`); with none left the indexer looks at the whole
-store every second instead. If text you know was recorded is missing from
+store every second instead. A start watches every terminal until it has read
+which have ended, then gives those watches up over the scans that follow,
+4,096 a scan. If text you know was recorded is missing from
 search, have it list that recording's files again, by its key as
 `ttx search --store` prints it, or as root every recording's (one slow pass on
 a large store). It indexes what it finds changed; a recording whose files are

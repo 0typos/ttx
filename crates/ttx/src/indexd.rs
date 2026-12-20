@@ -63,7 +63,7 @@ use ttx_log::tombstone::{COPY_OF_OWNED as COPY, PRIVATE_CLOSED, RENDERED};
 /// last changed, and its corrections. A file made or taken changes the first, and bytes
 /// added to one are an event of the watch, which forgets this; so a sweep that finds the
 /// three the same need not list its files: a busy host keeps millions. A closed run takes
-/// no more bytes and has no watch ([`Watch::closed`]). An observed terminal is always
+/// no more bytes and has no watch ([`Watch::unwatched`]). An observed terminal is always
 /// read, as the host's facts speak of it and leave it no byte.
 type Settled = (
     std::time::SystemTime,
@@ -172,7 +172,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             Some(dirs) => dirs.iter().all(|dir| {
                 !ttx_log::tombstone::no_links(&data, dir) || watch.add(dir, Kind::Recording)
             }),
-            None => watch.cover(&data),
+            None => watch.cover(&data, &host.host.released),
         });
         if !covered {
             if dirty.take().is_some() {
@@ -198,7 +198,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             &mut settled,
             &mut host,
             match (dirty.as_ref(), watch.as_mut()) {
-                (Some(dirs), _) => Visit::Only(dirs),
+                (Some(dirs), watch) => Visit::Only(dirs, watch),
                 (None, Some(watch)) if covered => Visit::Watched(watch, &mut head),
                 _ => Visit::All,
             },
@@ -258,6 +258,13 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 }
                 // What that pass settled had no watch behind it.
                 settled.clear();
+
+                // Every recording is read again whatever the watches held say. Their
+                // events are read only so that the queue does not fill, as it would with
+                // the kernel's word of each watch the sweeps give up.
+                if let Some(watch) = &mut watch {
+                    watch.drain(Duration::ZERO);
+                }
             }
         }
     }
@@ -285,6 +292,9 @@ enum Kind {
     Parent,
     /// One recording's segments.
     Recording,
+    /// A recording whose watch was given up: what was queued before the kernel says it
+    /// went is still named.
+    Leaving,
     /// One boot's process facts.
     Host,
 }
@@ -306,13 +316,19 @@ struct Watch {
     /// events were lost, so that it is added again.
     paths: HashMap<PathBuf, (i32, Option<(u64, u64)>)>,
 
-    /// The closed runs, which have no watch. The daemon appends nothing to one, and what is
-    /// made or taken in it moves its directory's stamp, which each sweep compares. A user
-    /// may hold only so many watches (`fs.inotify.max_user_watches`), and a store keeps
-    /// every run it recorded, so one watch each would in time leave none for the rest.
-    /// One stays here while its directory does: nothing takes a `closed` marker away, and
-    /// no later run has its id.
-    closed: HashSet<PathBuf>,
+    /// The closed runs and the ended terminals, which have no watch. A user may hold only
+    /// so many watches (`fs.inotify.max_user_watches`), and a store keeps every recording
+    /// it made, so one watch each would in time leave none for the rest.
+    ///
+    /// The daemon appends nothing to a closed run, and what is made or taken in it moves
+    /// its directory's stamp, which each sweep compares. One stays here while its
+    /// directory does: nothing takes a `closed` marker away, and no later run has its id.
+    ///
+    /// A terminal has ended when the host's facts released it. Each sweep reads every
+    /// terminal, so what retention or a loss boundary changes in an ended one is found
+    /// then. The daemon binds a terminal in the host's facts each time it opens a segment
+    /// in it, which is when its watch is put back ([`Self::bound`]).
+    unwatched: HashSet<PathBuf>,
 
     /// An overflow or an unwatched tree during a sweep still needs a fresh sweep.
     rescan: bool,
@@ -332,24 +348,26 @@ impl Watch {
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             watched: HashMap::new(),
             paths: HashMap::new(),
-            closed: HashSet::new(),
+            unwatched: HashSet::new(),
             rescan: false,
             recover_after: Instant::now(),
         })
     }
 
-    /// Watch every directory whose change calls for a pass, but a closed run's. False if
-    /// one that exists could not be watched, so the caller measures the store instead.
-    fn cover(&mut self, data: &Path) -> bool {
+    /// Watch every directory whose change calls for a pass, but a closed run's and that
+    /// of a terminal `released` in the host's facts. False if one that exists could not
+    /// be watched, so the caller measures the store instead.
+    fn cover(&mut self, data: &Path, released: &HashSet<String>) -> bool {
         // Each parent before it is listed, so a child made meanwhile is announced.
         let owned = data.join("owned");
         let runs = data.join("runs");
         let host = data.join("host");
+        let terminals = data.join("terminals");
         let mut covered = self.add(data, Kind::Root);
         covered &= [&host, &owned, &runs]
             .into_iter()
             .all(|dir| self.add(dir, Kind::Top));
-        covered &= self.add(&data.join("terminals"), Kind::Parent);
+        covered &= self.add(&terminals, Kind::Parent);
         covered &= subdirs(&owned)
             .iter()
             .chain(&subdirs(&runs))
@@ -358,45 +376,84 @@ impl Watch {
         let (dirs, complete) = recordings(data);
         covered &= complete;
 
-        // Built again from the runs listed, so one deleted since is not kept.
-        let mut known = std::mem::take(&mut self.closed);
-        let mut closed = HashSet::with_capacity(known.len());
+        // Built again from the recordings listed, so one deleted since is not kept, and a
+        // terminal bound again is watched again.
+        let known = std::mem::take(&mut self.unwatched);
+        let mut unwatched = HashSet::with_capacity(known.len());
+        let mut budget = GIVEN_UP_A_SWEEP;
+        let (mut ended, mut live) = (Vec::new(), Vec::new());
         for dir in dirs {
-            if let Some(run) = known.take(&dir) {
-                closed.insert(run);
-            } else if dir.starts_with(&runs) && dir.join(RUN_CLOSED).is_file() {
-                self.release(&dir);
-                closed.insert(dir);
-            } else if covered {
-                covered = self.add(&dir, Kind::Recording);
+            let over = if dir.starts_with(&runs) {
+                known.contains(&dir) || dir.join(RUN_CLOSED).is_file()
+            } else {
+                dir.parent() == Some(&terminals)
+                    && dir
+                        .file_name()
+                        .and_then(|id| id.to_str())
+                        .is_some_and(|id| released.contains(id))
+            };
+            if over { &mut ended } else { &mut live }.push(dir);
+        }
+
+        // Given up first, so their watches are there for the rest to take.
+        for dir in ended {
+            if self.release(&dir, &mut budget) {
+                unwatched.insert(dir);
+            } else {
+                live.push(dir);
             }
         }
-        self.closed = closed;
+        for dir in live {
+            if !covered {
+                break;
+            }
+            covered = self.add(&dir, Kind::Recording);
+        }
+        self.unwatched = unwatched;
         covered
     }
 
-    /// Give up the watch of `dir`, if it has one. The kernel's word that it went
-    /// ([`libc::IN_IGNORED`]) takes it from `watched`, so a change queued before then is
-    /// still named.
-    fn release(&mut self, dir: &Path) {
-        let Some((watch, _)) = self.paths.remove(dir) else {
-            return;
+    /// Give up the watch of `dir`, if it has one and `budget` has room; whether it has none
+    /// now. The kernel's word that it went ([`libc::IN_IGNORED`]) takes it from `watched`,
+    /// so a change queued before then is still named.
+    fn release(&mut self, dir: &Path, budget: &mut usize) -> bool {
+        let Some(&(watch, _)) = self.paths.get(dir) else {
+            return true;
         };
-        if self
-            .watched
-            .get(&watch)
-            .is_some_and(|(path, _)| path == dir)
-        {
+        if *budget == 0 {
+            return false;
+        }
+        self.paths.remove(dir);
+        if let Some((_, kind)) = self.watched.get_mut(&watch).filter(|(path, _)| path == dir) {
+            *kind = Kind::Leaving;
+            *budget -= 1;
             // SAFETY: the call takes no pointers.
             unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), watch) };
+        }
+        true
+    }
+
+    /// Watch again each terminal the host's facts just spoke of and have not `released`:
+    /// one that had ended is bound again, and the daemon writes to it once more. Called
+    /// before any of them is read, so that what lands after the reading is an event.
+    fn bound(&mut self, data: &Path, spoken: &HashSet<String>, released: &HashSet<String>) {
+        if self.unwatched.is_empty() {
+            return;
+        }
+        let terminals = data.join("terminals");
+        for id in spoken.iter().filter(|id| !released.contains(*id)) {
+            let dir = terminals.join(id);
+            if self.unwatched.remove(&dir) && !self.add(&dir, Kind::Recording) {
+                self.rescan = true;
+            }
         }
     }
 
     /// Watch one directory. One not there yet is announced by its parent's watch, and a
-    /// closed run needs none.
+    /// closed run or an ended terminal needs none.
     fn add(&mut self, dir: &Path, kind: Kind) -> bool {
         use std::os::unix::fs::MetadataExt;
-        if self.closed.contains(dir) {
+        if self.unwatched.contains(dir) {
             return true;
         }
         let id = match fs::symlink_metadata(dir) {
@@ -424,7 +481,7 @@ impl Watch {
         let mask = match kind {
             // A recording's own stamp moved (the daemon, at `ttx index recheck`) is reported
             // as a write to it too.
-            Kind::Recording | Kind::Host | Kind::Parent => shape | libc::IN_MODIFY,
+            Kind::Recording | Kind::Leaving | Kind::Host | Kind::Parent => shape | libc::IN_MODIFY,
             Kind::Root | Kind::Top => shape,
         };
         // SAFETY: `path` is a NUL-terminated string that outlives the call.
@@ -449,11 +506,13 @@ impl Watch {
     }
 
     /// Events were lost: have the next `cover` add every watch again, and keep each one's
-    /// number, which `release` needs for a run that closes meanwhile.
+    /// number, which `release` needs for a recording that ends meanwhile. The kernel's word
+    /// of a watch given up may be among what was lost, so none is waited for.
     fn lost(&mut self) {
         for (_, seen) in self.paths.values_mut() {
             *seen = None;
         }
+        self.watched.retain(|_, (_, kind)| *kind != Kind::Leaving);
     }
 
     /// Coalesce repeated losses without blocking named changes or sleeping
@@ -527,7 +586,8 @@ impl Watch {
                 let watch = field(0) as i32;
                 // Removed watches and queue overflow (wd -1) both need a full pass; but for
                 // the watch of a deleted recording whose directory went, which the pass
-                // forgets by its ledger line, and the one given up for a closed run.
+                // forgets by its ledger line, and one given up, which may be held again
+                // by now under another number.
                 if mask & libc::IN_Q_OVERFLOW != 0 {
                     self.lost();
                     all = true;
@@ -535,11 +595,11 @@ impl Watch {
                 }
                 if mask & libc::IN_IGNORED != 0 {
                     if let Some((dir, kind)) = self.watched.remove(&watch) {
+                        if kind == Kind::Leaving {
+                            continue;
+                        }
                         self.paths.remove(&dir);
-                        if kind == Kind::Recording
-                            && (self.closed.contains(&dir)
-                                || ttx_log::tombstone::is_tombstoned(&dir))
-                        {
+                        if kind == Kind::Recording && ttx_log::tombstone::is_tombstoned(&dir) {
                             continue;
                         }
                     }
@@ -553,11 +613,11 @@ impl Watch {
                         if name == b"sealing"
                             && mask & libc::IN_ISDIR != 0
                             && mask & (libc::IN_CREATE | libc::IN_DELETE) != 0 => {}
-                    Some((dir, Kind::Recording)) => {
+                    Some((dir, Kind::Recording | Kind::Leaving)) => {
                         dirs.insert(dir.clone());
                     }
                     // A recording's own stamp moved, as at `ttx index recheck`. Its parent
-                    // names it, so a closed run is read again without a watch of its own.
+                    // names it, so one with no watch of its own is read again all the same.
                     Some((dir, Kind::Parent))
                         if mask & libc::IN_MODIFY != 0
                             && mask & libc::IN_ISDIR != 0
@@ -591,6 +651,12 @@ impl Watch {
 
 /// The marker a sealed run carries (`ttxd`'s `runs::CLOSED`): nothing more is written to it.
 const RUN_CLOSED: &str = "closed";
+
+/// The most watches one sweep gives up. The kernel queues a word for each, and loses
+/// events once 16,384 wait (`fs.inotify.max_queued_events`, as shipped): a start finds
+/// every terminal ever recorded watched and most of them ended. The rest keep their
+/// watches until the next sweep.
+const GIVEN_UP_A_SWEEP: usize = 4096;
 const TTY_OPEN: &str = ", tty open";
 
 /// Every recording directory in the store: observed terminals, then each uid's owned ones.
@@ -798,7 +864,10 @@ fn small_run(data: &Path, dir: &Path) -> std::io::Result<bool> {
 enum Visit<'a> {
     All,
     Watched(&'a mut Watch, &'a mut Option<String>),
-    Only(&'a HashSet<PathBuf>),
+
+    /// These, and the terminals the host's facts speak of. The watch, where the store has
+    /// one, is for a terminal among them that is bound again.
+    Only(&'a HashSet<PathBuf>, Option<&'a mut Watch>),
 }
 
 /// Include terminals named by process events even when no byte followed.
@@ -810,6 +879,20 @@ fn include_spoken(data: &Path, dirs: &mut HashSet<PathBuf>, spoken: HashSet<Stri
             .map(|id| terminals.join(id))
             .filter(|dir| dir.is_dir()),
     );
+}
+
+/// The terminals the host's new facts speak of, each one they bind again watched again
+/// ([`Watch::bound`]) before a caller reads it.
+fn read_host(
+    reader: &mut ingest::HostReader,
+    data: &Path,
+    watch: Option<&mut Watch>,
+) -> HashSet<String> {
+    let spoken = reader.read(&data.join("host")).1;
+    if let Some(watch) = watch {
+        watch.bound(data, &spoken, &reader.host.released);
+    }
+    spoken
 }
 
 /// Refresh the proxy list before checking observed terminals for owned copies.
@@ -834,10 +917,11 @@ fn pass(
     reader: &mut ingest::HostReader,
     visit: Visit<'_>,
 ) -> anyhow::Result<bool> {
-    let (only, mut watch) = match visit {
-        Visit::All => (None, None),
-        Visit::Watched(watch, head) => (None, Some((watch, head))),
-        Visit::Only(dirs) => (Some(dirs), None),
+    // With a head to publish, live changes are taken on the way.
+    let (only, mut watch, mut head) = match visit {
+        Visit::All => (None, None, None),
+        Visit::Watched(watch, head) => (None, Some(watch), Some(head)),
+        Visit::Only(dirs, watch) => (Some(dirs), watch, None),
     };
     let mut next = Instant::now();
     let mut pending = HashSet::new();
@@ -848,7 +932,7 @@ fn pass(
     let owed = db.with_extension("scrub-owed");
     let runs = data.join("runs");
     let spoken = reader.read_with_progress(&host_dir, |cache| {
-        let Some((watch, head)) = watch.as_mut() else {
+        let (Some(watch), Some(head)) = (watch.as_deref_mut(), head.as_deref_mut()) else {
             return;
         };
         if Instant::now() < next {
@@ -906,6 +990,9 @@ fn pass(
         }
         next = Instant::now() + SOONEST;
     });
+    if let Some(watch) = watch.as_deref_mut() {
+        watch.bound(data, &spoken, &reader.host.released);
+    }
     let (dirs, mut complete) = match only {
         Some(only) => {
             pending.extend(only.iter().cloned());
@@ -927,7 +1014,8 @@ fn pass(
     pending.extend(removed_dirs.iter().cloned());
     if host_changed {
         // A watch event can be only a release or a rotation of the host log.
-        include_spoken(data, &mut pending, reader.read(&host_dir).1);
+        let spoken = read_host(reader, data, watch.as_deref_mut());
+        include_spoken(data, &mut pending, spoken);
     }
     let mut live = HashSet::new();
     let mut remaining = dirs.into_iter();
@@ -936,7 +1024,7 @@ fn pass(
         let historical = urgent.len() == 0;
         let dir = if let Some(dir) = urgent.next() {
             settled.remove(&dir);
-            if watch.is_some() {
+            if head.is_some() {
                 live.insert(dir.clone());
             }
             dir
@@ -973,12 +1061,13 @@ fn pass(
 
         // Finish each live batch and advance history between bursts.
         if historical
-            && let Some((watch, head)) = watch.as_mut()
+            && let (Some(watch), Some(head)) = (watch.as_deref_mut(), head.as_deref_mut())
             && Instant::now() >= next
         {
             publish_commands(idx, db, head);
             if let Some(mut changed) = watch.changes(data) {
-                include_spoken(data, &mut changed, reader.read(&host_dir).1);
+                let spoken = read_host(reader, data, Some(&mut *watch));
+                include_spoken(data, &mut changed, spoken);
                 for dir in removed(data, &mut reader.removals) {
                     open.remove(&dir);
                     removed_dirs.insert(dir.clone());
@@ -2545,7 +2634,7 @@ mod tests {
         let terminals = root.path().join("terminals");
         fs::create_dir(&terminals).unwrap();
         let mut watch = Watch::new().unwrap();
-        assert!(watch.cover(root.path()));
+        assert!(watch.cover(root.path(), &HashSet::new()));
         fs::create_dir(root.path().join("runs")).unwrap();
         let dir = terminals.join(Id::now().to_string());
         fs::create_dir(&dir).unwrap();
@@ -2572,7 +2661,7 @@ mod tests {
             fs::create_dir(dir).unwrap();
         }
         let mut watch = Watch::new().unwrap();
-        assert!(watch.cover(data));
+        assert!(watch.cover(data, &HashSet::new()));
 
         // Retention clears the previous compressor's scratch and creates its own.
         fs::remove_dir(&scratch).unwrap();
@@ -2603,7 +2692,7 @@ mod tests {
         let terminals = root.path().join("terminals");
         fs::create_dir(&terminals).unwrap();
         let mut watch = Watch::new().unwrap();
-        assert!(watch.cover(root.path()));
+        assert!(watch.cover(root.path(), &HashSet::new()));
         watch.recover_after = Instant::now() + EVERY;
         for tree in ["owned", "runs"] {
             fs::create_dir(root.path().join(tree)).unwrap();
@@ -2850,7 +2939,7 @@ mod tests {
         let receipts = data.path().join("output-receipts-boot");
         fs::write(&receipts, [0; 36]).expect("receipts");
         let mut watch = Watch::new().expect("inotify");
-        assert!(watch.cover(data.path()));
+        assert!(watch.cover(data.path(), &HashSet::new()));
         assert_eq!(watch.wait(Duration::ZERO), None);
         let some = |dirs: &[&PathBuf]| {
             Some(Changed::Some(
@@ -2903,7 +2992,7 @@ mod tests {
             &mut open,
             &mut HashMap::new(),
             &mut host,
-            Visit::Only(&only),
+            Visit::Only(&only, None),
         )
         .expect("pass");
         // Output alone moves no command, so the daemon's watchers are not woken.
@@ -2933,7 +3022,7 @@ mod tests {
         let run = data.path().join("runs/1000").join(Id::now().to_string());
         fs::create_dir_all(&run).expect("run");
         let mut watch = Watch::new().expect("inotify");
-        assert!(watch.cover(data.path()));
+        assert!(watch.cover(data.path(), &HashSet::new()));
         assert_eq!(watch.wait(Duration::ZERO), None);
         // One recording: its directory's stamp moved, and nothing in it touched.
         fs::File::open(&run)
@@ -2945,7 +3034,7 @@ mod tests {
         );
         // A closed run has no watch of its own, and its parent names it all the same.
         fs::write(run.join(RUN_CLOSED), b"").expect("closed");
-        assert!(watch.cover(data.path()));
+        assert!(watch.cover(data.path(), &HashSet::new()));
         assert_eq!(
             watch.wait(Duration::ZERO),
             Some(Changed::Some(HashSet::from([run.clone()])))
@@ -2970,7 +3059,7 @@ mod tests {
         let mut watch = Watch::new().expect("inotify");
         assert!(watch.add(&data.path().join("not-created"), Kind::Recording));
         std::os::unix::fs::symlink("host", data.path().join("host")).expect("unwatchable host");
-        assert!(!watch.cover(data.path()));
+        assert!(!watch.cover(data.path(), &HashSet::new()));
     }
 
     #[test]
@@ -2986,7 +3075,7 @@ mod tests {
         }
         let mut follower = Follower::default();
         let mut watch = Watch::new().unwrap();
-        assert!(watch.cover(data));
+        assert!(watch.cover(data, &HashSet::new()));
         for parent in [&owner, &terminals] {
             for _ in 0..2 {
                 let id = Id::now().to_string();
@@ -3146,10 +3235,194 @@ mod tests {
                 open,
                 &mut HashMap::new(),
                 reader,
-                Visit::Only(&HashSet::new()),
+                Visit::Only(&HashSet::new(), None),
             )
             .expect("host-directed pass")
         );
+    }
+
+    #[test]
+    fn an_ended_terminal_has_no_watch_until_it_is_bound_again() {
+        let data = tempfile::tempdir().expect("store");
+        let (dir, mut host, tty) = observed(data.path());
+        segment(&dir, 2, "beforetheend");
+        // Beside the store's root, as the indexer keeps it, and the store's text made
+        // already: a directory made in the root is a change to the store's shape.
+        let db = data.path().join("index").join("index.sqlite");
+        for made in ["index", "text"] {
+            fs::create_dir_all(data.path().join(made)).expect("mkdir");
+        }
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        let mut reader = ingest::HostReader::default();
+        let mut watch = Watch::new().expect("inotify");
+        let mut visit = |reader: &mut ingest::HostReader, idx: &mut Index, visit: Visit<'_>| {
+            super::pass(
+                data.path(),
+                &db,
+                idx,
+                &mut open,
+                &mut HashMap::new(),
+                reader,
+                visit,
+            )
+            .expect("pass");
+        };
+        let none = HashSet::new();
+        let only = HashSet::from([dir.clone()]);
+        visit(&mut reader, &mut idx, Visit::Only(&none, Some(&mut watch)));
+        assert!(watch.cover(data.path(), &reader.host.released));
+        let held = watches(&watch);
+
+        // Released, it gives its watch up at the next sweep. What was queued before is
+        // still named, and the watch that went asks for no full pass.
+        host.append(&ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Release(v1::Release { tty: Some(tty) })),
+            ..Default::default()
+        }))
+        .expect("release");
+        host.sync().expect("publish release");
+        visit(&mut reader, &mut idx, Visit::Only(&none, Some(&mut watch)));
+        segment(&dir, 3, "queuedword");
+        assert!(watch.cover(data.path(), &reader.host.released));
+        assert_eq!(watches(&watch), held - 1);
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Changed::Some(only.clone()))
+        );
+
+        // What is made in it now is no event, and is read by the sweep all the same.
+        segment(&dir, 4, "unseenword");
+        assert_eq!(watch.wait(Duration::ZERO), None);
+        assert_eq!(hits(&idx, "unseenword"), 0);
+        visit(&mut reader, &mut idx, Visit::All);
+        assert_ne!(hits(&idx, "unseenword"), 0);
+
+        // Bound again, as the daemon does before it writes to it once more: the pass that
+        // reads the binding watches it before reading it.
+        host.append(&ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Terminal(v1::Terminal {
+                id: Id::from_u128(100).to_bytes().to_vec(),
+                boot_id: "boot".into(),
+                tty: Some(tty),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .expect("bind again");
+        host.sync().expect("publish binding");
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Changed::Some(HashSet::new())),
+            "the host's facts changed, and name no recording"
+        );
+        visit(&mut reader, &mut idx, Visit::Only(&none, Some(&mut watch)));
+        assert_eq!(watches(&watch), held);
+        segment(&dir, 5, "boundagainword");
+        assert_eq!(watch.wait(Duration::ZERO), Some(Changed::Some(only)));
+        assert!(watch.cover(data.path(), &reader.host.released));
+        assert_eq!(watches(&watch), held, "and the next sweep keeps it");
+    }
+
+    #[test]
+    fn a_terminal_bound_again_before_the_kernel_says_its_watch_went_keeps_the_new_one() {
+        let data = tempfile::tempdir().expect("store");
+        let (dir, mut host, tty) = observed(data.path());
+        segment(&dir, 2, "beforetheend");
+        let db = data.path().join("index").join("index.sqlite");
+        for made in ["index", "text"] {
+            fs::create_dir_all(data.path().join(made)).expect("mkdir");
+        }
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        let mut reader = ingest::HostReader::default();
+        let mut watch = Watch::new().expect("inotify");
+        let mut visit = |reader: &mut ingest::HostReader, watch: &mut Watch| {
+            super::pass(
+                data.path(),
+                &db,
+                &mut idx,
+                &mut open,
+                &mut HashMap::new(),
+                reader,
+                Visit::Only(&HashSet::new(), Some(watch)),
+            )
+            .expect("pass");
+        };
+        let mut says = |body: Body| {
+            host.append(&ttx_frame::encode(&v1::Frame {
+                body: Some(body),
+                ..Default::default()
+            }))
+            .expect("append");
+            host.sync().expect("publish");
+        };
+        let release = || Body::Release(v1::Release { tty: Some(tty) });
+        let bind = || {
+            Body::Terminal(v1::Terminal {
+                id: Id::from_u128(100).to_bytes().to_vec(),
+                boot_id: "boot".into(),
+                tty: Some(tty),
+                ..Default::default()
+            })
+        };
+        visit(&mut reader, &mut watch);
+        assert!(watch.cover(data.path(), &reader.host.released));
+        let held = watches(&watch);
+        assert_eq!(watch.wait(Duration::ZERO), None);
+
+        says(release());
+        visit(&mut reader, &mut watch);
+        assert!(watch.cover(data.path(), &reader.host.released));
+        assert_eq!(watches(&watch), held - 1);
+        says(bind());
+        visit(&mut reader, &mut watch);
+        assert_eq!(watches(&watch), held);
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Changed::Some(HashSet::new())),
+            "the old watch's going is no lost watch"
+        );
+        segment(&dir, 5, "boundagainword");
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Changed::Some(HashSet::from([dir])))
+        );
+
+        // The new watch is the one known: ended again, it is the one given up.
+        says(release());
+        visit(&mut reader, &mut watch);
+        assert!(watch.cover(data.path(), &reader.host.released));
+        assert_eq!(watches(&watch), held - 1);
+    }
+
+    #[test]
+    fn a_sweep_gives_up_no_more_watches_than_the_kernel_queues_word_of() {
+        let data = tempfile::tempdir().expect("store");
+        let terminals = data.path().join("terminals");
+        let ended: HashSet<String> = (1..=GIVEN_UP_A_SWEEP as u128 + 2)
+            .map(|id| Id::from_u128(id).to_string())
+            .collect();
+        for id in &ended {
+            fs::create_dir_all(terminals.join(id)).expect("terminal");
+        }
+        let mut watch = Watch::new().expect("inotify");
+        assert!(watch.cover(data.path(), &HashSet::new()));
+        let held = watches(&watch);
+
+        assert!(watch.cover(data.path(), &ended));
+        assert_eq!(watches(&watch), held - GIVEN_UP_A_SWEEP);
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Changed::Some(HashSet::new())),
+            "the kernel's word of each is no lost watch"
+        );
+        assert!(watch.cover(data.path(), &ended));
+        assert_eq!(watches(&watch), held - ended.len());
+
+        // A sweep that finds them bound watches them again, whoever missed the binding.
+        assert!(watch.cover(data.path(), &HashSet::new()));
+        assert_eq!(watches(&watch), held);
     }
 
     #[test]
@@ -3310,7 +3583,7 @@ mod tests {
             &mut open,
             &mut HashMap::new(),
             &mut ingest::HostReader::default(),
-            Visit::Only(&HashSet::new()),
+            Visit::Only(&HashSet::new(), None),
         )
         .expect("host-directed pass");
         assert!(hits(&idx, "hostnamedword") > 0);
@@ -3387,7 +3660,7 @@ mod tests {
                 open,
                 &mut HashMap::new(),
                 &mut host,
-                Visit::Only(&HashSet::new()),
+                Visit::Only(&HashSet::new(), None),
             )
         };
         pass(data.path(), &db, &mut idx, &mut open).expect("initial pass");
@@ -3525,7 +3798,7 @@ mod tests {
             &mut open,
             &mut HashMap::new(),
             &mut reader,
-            Visit::Only(&HashSet::new()),
+            Visit::Only(&HashSet::new(), None),
         )
         .expect("failed traversal isolated");
         assert!(
@@ -3544,7 +3817,7 @@ mod tests {
                 open,
                 &mut HashMap::new(),
                 &mut reader,
-                Visit::Only(&HashSet::new()),
+                Visit::Only(&HashSet::new(), None),
             )
         };
         retry(&mut idx, &mut open).expect("failed run isolated");
@@ -3579,7 +3852,7 @@ mod tests {
         let host = data.path().join("host");
         fs::create_dir_all(&host).unwrap();
         let mut watch = Watch::new().unwrap();
-        assert!(watch.cover(data.path()));
+        assert!(watch.cover(data.path(), &HashSet::new()));
 
         // Drive one replay callback while a real inotify change is queued.
         let id = Id::now();
@@ -4638,7 +4911,7 @@ mod tests {
             &mut HashMap::new(),
             &mut HashMap::new(),
             &mut ingest::HostReader::default(),
-            Visit::Only(&HashSet::from([alias])),
+            Visit::Only(&HashSet::from([alias]), None),
         )
         .unwrap();
         let good = idx.search("visibleword", 10).unwrap();
@@ -5087,7 +5360,7 @@ mod tests {
         // A file rewritten in place moves no stamp. Only the event collected
         // during a watched sweep invalidates this otherwise settled directory.
         let mut watch = Watch::new().unwrap();
-        assert!(watch.cover(data.path()));
+        assert!(watch.cover(data.path(), &HashSet::new()));
         wrote(1, "secondword!");
         sweep(&mut idx, &mut settled);
         assert_eq!((hits(&idx, "firstword"), hits(&idx, "secondword")), (1, 0));
@@ -5108,13 +5381,15 @@ mod tests {
         let held = watches(&watch);
         // Lost events must not lose the watch's number with them.
         watch.lost();
-        assert!(watch.cover(data.path()));
+        assert!(watch.cover(data.path(), &HashSet::new()));
         assert_eq!(watches(&watch), held - 1);
         assert_eq!(
             watch.wait(Duration::ZERO),
             Some(Changed::Some(HashSet::from([dir.clone()])))
         );
-        assert!(watch.add(&dir, super::Kind::Recording) && watch.cover(data.path()));
+        assert!(
+            watch.add(&dir, super::Kind::Recording) && watch.cover(data.path(), &HashSet::new())
+        );
         assert_eq!(watches(&watch), held - 1, "nor watched again");
         // A file made or taken moves the directory's stamp, and is seen with no event.
         sweep(&mut idx, &mut settled);
