@@ -601,6 +601,18 @@ filesystem. The sweep runs about once a minute. Unavailable measurements
 are shown as `-`; `--json` prints every field for scripts, with them as `null`
 ([`ttx.store.status/1`](api.md#examples)).
 
+The store needs three things of its filesystem beyond files and renames:
+working SQLite locking (the index and saved output), read leases (a text
+log's last segment expires only once a lease shows nothing writes it) and an
+atomic exchange of two names (sealing text). Local Linux filesystems have
+all three: btrfs, tmpfs, overlayfs and a FUSE overlay were checked on kernel
+7.3, and ext4 and xfs have them too. Network filesystems (NFS, CIFS, 9p) are
+not supported. ZFS before 2.2 has no exchange: there text is kept unsealed,
+which costs space and nothing else. Where a lease or the exchange is
+refused, the recorder reports **Recording cleanup failed**
+(`retention-failed`) with the file and the reason; nothing is lost, and the
+text it names is kept past its limit.
+
 Each limit is set in `/etc/ttx/ttxd.toml` or by the daemon flag of the same
 name; a flag overrides the file. Settings are taken in this order, each
 overriding the one before: built-in defaults, the file, flags, then what root

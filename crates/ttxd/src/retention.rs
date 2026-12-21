@@ -639,6 +639,18 @@ fn evict_text(
     failed.map_or(Ok((n, held)), Err)
 }
 
+/// Whether nothing holds `file` open for writing, by a read lease held until it closes.
+/// A lease refused for any reason but a writer is an error that names the lease: the
+/// store's filesystem may have none (P99).
+fn no_writer(file: &fs::File) -> std::io::Result<bool> {
+    ttx_log::read_lease(file).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("no read lease to be had, which a log's last text needs to expire: {e}"),
+        )
+    })
+}
+
 /// [`expire`] in a directory the indexer can write: the directory opened
 /// without following a link, and the marker made and the segment removed
 /// relative to it, so a link swapped in cannot lead root elsewhere.
@@ -658,7 +670,8 @@ fn expire_unfollowed(seg: &Path, last: bool, why: &str) -> std::io::Result<bool>
         c(&n)
     };
     // A closed log can still have a writer while the last index pass settles.
-    // Keep the lease until both names are unlinked. Unsupported means protected.
+    // Keep the lease until both names are unlinked. A filesystem with no leases is a
+    // failure the pass tells of (P99), not a segment quietly kept for ever.
     let _guard = if last {
         use rustix::fs::{Mode, OFlags, openat};
         let fd = openat(
@@ -668,7 +681,7 @@ fn expire_unfollowed(seg: &Path, last: bool, why: &str) -> std::io::Result<bool>
             Mode::empty(),
         )?;
         let file = fs::File::from(fd);
-        if !file.metadata()?.is_file() || !ttx_log::read_lease(&file).unwrap_or(false) {
+        if !file.metadata()?.is_file() || !no_writer(&file)? {
             return Ok(false);
         }
         Some(file)
@@ -2273,6 +2286,24 @@ mod tests {
             assert!(a.join(seg(2)).exists());
             let failed = pass.failed.expect("the failure is not said");
             assert!(failed.starts_with(&shut.display().to_string()), "{failed}");
+        }
+    }
+
+    #[test]
+    fn a_lease_refused_for_want_of_one_is_a_failure_and_a_writer_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("last.seg");
+        let writer = fs::File::create(&path).unwrap();
+        let reader = || fs::File::open(&path).unwrap();
+        assert!(!no_writer(&reader()).expect("a writer is an answer"));
+        drop(writer);
+        assert!(no_writer(&reader()).expect("no writer"));
+
+        // The kernel refuses a lease on a file of another user's to one without the
+        // capability: a refusal that is not a writer, as a filesystem's is.
+        if !rustix::process::geteuid().is_root() {
+            let refused = no_writer(&fs::File::open("/proc/version").unwrap()).unwrap_err();
+            assert!(refused.to_string().contains("no read lease"), "{refused}");
         }
     }
 
