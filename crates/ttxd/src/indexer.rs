@@ -48,15 +48,23 @@ pub fn spawn(
         .name("ttxd-indexer".into())
         .spawn(move || {
             let mut pause = FIRST_PAUSE;
+            let mut check = false;
             while !stop.load(Ordering::SeqCst) {
                 let started = std::time::Instant::now();
-                let result = run_once(&binary, &data, &storage, &health);
+                let result = run_once(&binary, &data, &storage, &health, check);
                 notice(
                     &storage,
                     index_notice::FAILED,
                     crate::health::unix_ns() / 1_000_000,
                 );
+                // After damage the next one looks first, and is not hurried: only a
+                // rebuild mends it, and nothing is removed meanwhile.
+                check = damaged(&result);
                 match result {
+                    Ok(_) if check => {
+                        pause = LONGEST_PAUSE;
+                        health.emit("index-corrupt", 1, INDEX_CORRUPT);
+                    }
                     Ok(status) => health.emit(
                         "indexer",
                         1,
@@ -79,13 +87,27 @@ pub fn spawn(
     Ok(())
 }
 
+/// What the daemon says of a damaged index (P98).
+const INDEX_CORRUPT: &str = "the index is damaged: search is incomplete and nothing new is indexed. Rebuild it: see `Rebuild a damaged index` in the operator guide";
+
+/// Whether the indexer ended saying its index is damaged (P98).
+fn damaged(result: &std::io::Result<std::process::ExitStatus>) -> bool {
+    result
+        .as_ref()
+        .is_ok_and(|status| status.code() == Some(index_notice::EXIT_INDEX_DAMAGED))
+}
+
 fn run_once(
     binary: &Path,
     data: &Path,
     storage: &Mutex<StorageStatus>,
     health: &crate::health::Health,
+    check: bool,
 ) -> std::io::Result<std::process::ExitStatus> {
     let mut cmd = sandboxed(binary, data, true)?;
+    if check {
+        cmd.env(index_notice::CHECK_ENV, "1");
+    }
     cmd.arg("__indexd")
         .arg(data)
         .env(index_notice::ENV, "1")
@@ -336,6 +358,20 @@ unsafe fn sandbox(text: Option<&CStr>, index: &CStr) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_indexers_own_status_says_the_index_is_damaged() {
+        use std::os::unix::process::ExitStatusExt;
+        let exited = |code: i32| Ok(std::process::ExitStatus::from_raw(code << 8));
+        assert!(damaged(&exited(index_notice::EXIT_INDEX_DAMAGED)));
+        assert!(!damaged(&exited(1)), "any other failure");
+        assert!(!damaged(&exited(0)));
+        let killed = Ok(std::process::ExitStatus::from_raw(
+            index_notice::EXIT_INDEX_DAMAGED,
+        ));
+        assert!(!damaged(&killed), "a signal of that number");
+        assert!(!damaged(&Err(std::io::Error::other("no start"))));
+    }
 
     #[test]
     fn only_a_complete_sweep_clears_a_failed_recording_or_restart() {

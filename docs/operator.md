@@ -498,6 +498,37 @@ slow capture as well as search. Watch memory throttles, capture evidence
 and time to first result under load. Restore the previous value on regression
 (`MemoryHigh=infinity` for the default). A runtime setting lasts until reboot.
 
+### Rebuild a damaged index
+
+The indexer looks its index over for damage after its first full scan and
+once a day after that (SQLite's quick check, which reads the whole file: 23
+seconds for 10 GB on the test host, with indexing paused meanwhile). When it
+finds damage, there or while indexing, it stops, and the recorder reports
+**The search index is damaged** (`index-corrupt`). The service journal has
+the detail. Recording goes on; search answers from what it can still read,
+or fails. The indexer is started again every five minutes, checks first, and
+stops again. Nothing is removed for you.
+
+The index is derived, so it can be built again, but not all of it. A rebuild
+reads the raw recordings and the saved text again. What is lost for good is
+on-screen text of terminals whose raw has already expired and which never
+scrolled off, and the command journal's position, so a subscriber starts
+over. Deleted recordings stay deleted: their records are kept outside the
+index. Expect search to lag for as long as a first indexing of the store.
+
+Check the disk first (`dmesg`, SMART, the filesystem's own scrub): an index
+rebuilt on a failing disk is damaged again. Then:
+
+```console
+sudo systemctl stop ttxd.service
+sudo rm /var/lib/ttx/index/index.sqlite /var/lib/ttx/index/index.sqlite-wal /var/lib/ttx/index/index.sqlite-shm
+sudo systemctl start ttxd.service
+```
+
+Stopping the service is a restart like any other: see
+[Restart with active commands](#restart-with-active-commands). Do not keep a
+copy of the old index: it would keep text deleted afterwards.
+
 ### Diagnose missing command output
 
 Open **Storage → Health → Capture evidence**. Terminal loss covers PTY

@@ -42,6 +42,8 @@ pub enum Error {
     ScrubSpace { required: u64, available: u64 },
     #[error("index database")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("the index is damaged: {0}")]
+    Damaged(String),
     #[error(
         "another process has the index open: its log still holds deleted text; close it and run `ttx store delete` again"
     )]
@@ -936,7 +938,35 @@ impl LivePrefix {
     }
 }
 
+impl Error {
+    /// Whether this says the index file itself is damaged (P98), not that it is busy,
+    /// short of room or of another layout: only a rebuild mends that.
+    pub fn is_damage(&self) -> bool {
+        use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+        match self {
+            Error::Damaged(_) => true,
+            Error::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => {
+                matches!(e.code, DatabaseCorrupt | NotADatabase)
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Index {
+    /// Look the whole file over for damage (P98): SQLite's quick check, which reads every
+    /// page and holds the index for as long. The first fault found is the error.
+    pub fn check(&self) -> Result<(), Error> {
+        let found: String = self
+            .conn
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if found == "ok" {
+            Ok(())
+        } else {
+            Err(Error::Damaged(found))
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Index, Error> {
         let mut conn = Connection::open(path)?;
         // Two indexers at once wait for each other instead of failing.
@@ -3098,6 +3128,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_damaged_index_is_told_from_one_that_is_sound_or_only_busy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("index.sqlite");
+        let idx = Index::open(&path).expect("open");
+        idx.conn
+            .execute_batch(
+                "CREATE TABLE filler(id INTEGER PRIMARY KEY, body BLOB);
+                 CREATE INDEX filler_body ON filler(body);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+                 INSERT INTO filler SELECT i, randomblob(900) FROM n;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .expect("fill");
+        idx.check().expect("a sound index passes");
+        drop(idx);
+
+        // The second half of the file, whole pages of it, overwritten.
+        let mut bytes = std::fs::read(&path).expect("read");
+        let half = bytes.len() / 2 / 4096 * 4096;
+        bytes[half..].fill(0xA5);
+        std::fs::write(&path, bytes).expect("damage");
+        let found = Index::open(&path).and_then(|idx| idx.check());
+        assert!(found.expect_err("damage is found").is_damage());
+
+        let other = dir.path().join("other.sqlite");
+        std::fs::write(&other, [0x5A; 8192]).expect("not a database");
+        let Err(error) = Index::open(&other) else {
+            panic!("opened what is not a database");
+        };
+        assert!(error.is_damage(), "{error:?}");
+        assert!(!Error::Busy.is_damage());
+        assert!(!Error::Sqlite(rusqlite::Error::QueryReturnedNoRows).is_damage());
     }
 
     #[test]

@@ -41,6 +41,13 @@ pub mod index_notice {
 
     /// A pass set aside a recording it could not read (P97).
     pub const DAMAGED: u8 = b'D';
+
+    /// Set for an indexer that is to check its index before anything else (P98).
+    pub const CHECK_ENV: &str = "TTX_INDEX_CHECK";
+
+    /// The supervised indexer's exit status when its index is damaged (P98). A fixed
+    /// reason, as its stderr may name private files.
+    pub const EXIT_INDEX_DAMAGED: i32 = 87;
 }
 
 /// The private exit protocol between the sandboxed exporter and ttxd.

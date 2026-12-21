@@ -6,7 +6,7 @@
 //! per terminal, fed from its watermark), logs what is final or changed to
 //! the derived-text log under `<data>/text/<terminal id>/`, writes the
 //! `rendered` watermark retention reads, and loads the root index at
-//! `<data>/index.sqlite`: records from segments whose raw expired as the
+//! `<data>/index/index.sqlite`: records from segments whose raw expired as the
 //! log holds them, the rest as derived now, assertions applied to both.
 //!
 //! A pass follows as soon as the kernel reports a recording changed, so a
@@ -245,7 +245,31 @@ fn after_named(
     if quiet { SOONEST } else { rest }
 }
 
+/// How often a running indexer looks its index over for damage (P98).
+const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether a failure says the index itself is damaged (P98).
+fn index_damaged(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ttx_index::Error>()
+            .is_some_and(ttx_index::Error::is_damage)
+    })
+}
+
+/// Run the indexer. A damaged index ends it with a status of its own (P98): the daemon
+/// can then say so, where any other failure is only an indexer that exited.
 pub fn run(args: &[String]) -> anyhow::Result<()> {
+    match serve(args) {
+        Err(error) if index_damaged(&error) => {
+            eprintln!("ttx indexd: {error:#}");
+            std::process::exit(index_notice::EXIT_INDEX_DAMAGED)
+        }
+        done => done,
+    }
+}
+
+fn serve(args: &[String]) -> anyhow::Result<()> {
     if args == ["--schema-version"] {
         println!("{}", ttx_index::SCHEMA_VERSION);
         return Ok(());
@@ -273,6 +297,11 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let mut allow_catch_up = next_sweep;
     let mut startup = true;
     let mut recovery = false;
+
+    // When the index is next looked over: at once if the daemon asks, as after an
+    // indexer that found damage; else after the first whole sweep, so that a start is
+    // not held up, and daily from then.
+    let mut next_check = std::env::var_os(index_notice::CHECK_ENV).map(|_| Instant::now());
     // What the file says already, so a restart that changed nothing wakes nobody.
     let head_path = index.join("commands-head");
     let mut head = fs::read_to_string(&head_path).ok();
@@ -285,6 +314,10 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     };
     loop {
         let started = Instant::now();
+        if next_check.is_some_and(|at| started >= at) {
+            idx.check().context("check the index")?;
+            next_check = Some(Instant::now() + CHECK_EVERY);
+        }
         if dirty.is_none() {
             notify(index_notice::BEGIN);
         }
@@ -325,9 +358,13 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 _ => Visit::All,
             },
         ) {
-            Ok(true) if dirty.is_none() => notify(index_notice::COMPLETE),
+            Ok(true) if dirty.is_none() => {
+                notify(index_notice::COMPLETE);
+                next_check.get_or_insert_with(Instant::now);
+            }
             Ok(true) => {}
             Ok(false) => notify(index_notice::FAILED),
+            Err(e) if index_damaged(&e) => return Err(e),
             Err(e) => {
                 notify(index_notice::FAILED);
                 eprintln!("ttx indexd: {e:#}");
@@ -1295,6 +1332,8 @@ fn pass(
                 retry.remove(&dir);
                 reader.aside.forget(&dir);
             }
+            // Every recording would fail the same way: the index is what is wrong (P98).
+            Err(error) if index_damaged(&error) => return Err(error),
             Err(error) => {
                 complete = false;
                 let its_own = recordings_own(&error);
