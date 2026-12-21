@@ -87,7 +87,7 @@ impl Deleter {
         if let Some(dir) = run {
             return self.delete_run(&dir, id, by, now_ns, None);
         }
-        let missing = || format!("no recording {id} of yours in the store");
+        let missing = || self.missing(&users, id);
         let (dir, uid) = match owner {
             Some(uid) => (crate::owned::store_dir(&self.data, uid).join(id), uid),
             None => {
@@ -239,7 +239,10 @@ impl Deleter {
         records: &Owners,
         deferred: Option<&mut Vec<PathBuf>>,
     ) -> Result<Vec<String>, String> {
-        let missing = || format!("no recording {id} of yours in the store");
+        let missing = || match kind {
+            Kind::Run(uid) if owner.is_none_or(|o| o == uid) => self.missing(&[uid], id),
+            _ => self.missing(&[], id),
+        };
         let dir = match kind {
             Kind::Observed => self.data.join("terminals").join(id),
             Kind::Run(uid) | Kind::Owned(uid) if owner.is_some_and(|o| o != uid) => {
@@ -453,6 +456,23 @@ impl Deleter {
         }
         self.bury(dir, (by, now_ns), "", deferred)?;
         Ok(vec![id.to_owned()])
+    }
+
+    /// What is said of `id` when nothing by that name is found: that it expired, where the
+    /// ledger of one of `users`, those whose runs the caller may delete, says retention
+    /// took it whole (P94); else that there is none.
+    fn missing(&self, users: &[u32], id: &str) -> String {
+        let expired = users.iter().find_map(|uid| {
+            let parent = self.data.join("runs").join(uid.to_string());
+            ttx_log::expired::find(&parent, id).ok().flatten()
+        });
+        match expired {
+            Some(at) => format!(
+                "recording {id} expired on {}: nothing of it is kept",
+                &ttx_api::rfc3339(at)[..10]
+            ),
+            None => format!("no recording {id} of yours in the store"),
+        }
     }
 
     /// Whether a deleted recording's directory stays, holding its tombstone: a managed
@@ -992,6 +1012,25 @@ mod tests {
             Ok(vec![lost.clone()])
         );
         assert!(proxy_noted(&dir).is_some() && !dir.join("a.seg").exists());
+    }
+
+    #[test]
+    fn a_run_that_expired_whole_is_said_to_have_expired_to_those_who_could_delete_it() {
+        let data = tempfile::tempdir().unwrap();
+        let runs = data.path().join("runs/1000");
+        fs::create_dir_all(&runs).unwrap();
+        let id = Id::now().to_string();
+        // 2026-12-20 00:00:00 UTC.
+        ttx_log::expired::append(&runs, &[&id], 1_797_724_800 * 1_000_000_000).unwrap();
+        let d = Deleter::new(data.path().to_owned());
+        let said = |owner, by| d.delete(&id, owner, by, 7, &|_| false).unwrap_err();
+        let expired = format!("recording {id} expired on 2026-12-20: nothing of it is kept");
+        assert_eq!(said(Some(1000), 1000), expired);
+        assert_eq!(said(None, 0), expired);
+        assert_eq!(
+            said(Some(1001), 1001),
+            format!("no recording {id} of yours in the store")
+        );
     }
 
     #[test]

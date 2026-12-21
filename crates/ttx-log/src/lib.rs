@@ -15,6 +15,7 @@
 //! zstd blocks, under the same name. A [`Reader`] reads either, and offsets mean the same.
 
 mod crc32c;
+pub mod expired;
 mod index;
 pub mod migrate;
 pub mod origin;

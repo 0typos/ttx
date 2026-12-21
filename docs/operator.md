@@ -907,9 +907,15 @@ commands cannot crowd out terminal history, as long as the users' caps together 
 well under the raw target. Kept output is not counted in it. A run's history goes
 with its record: once all of a sealed run's raw has expired, by this cap, the raw target
 or an age, its derived text expires at a following retention pass (a few hundred runs a
-minute at most) and the indexer then drops its commands and text from search and
-listings, keeping only a small stamp of the run. A terminal's derived text outlives its
-raw, up to the text cap. The run cap is therefore what bounds the index's growth from
+minute at most) and the indexer then drops its commands and text from search. Once its
+kept output has expired too, nothing of the run can be read again, and a following pass
+removes it whole: its directories, its rows in its hour's output pack (and the pack with
+its last row) and its rows in the index. What stays is one 64-byte line in
+`runs/<uid>/expired`, the ledger of expired runs, so `ttx store delete <run id>` answers
+that the run expired, and when, where it would otherwise say there is no such recording;
+an export of it says only that there is none. The run is in no listing. A run with
+anything unexpired keeps its directory and its expiry records as before. A
+terminal's derived text outlives its raw, up to the text cap. The run cap is therefore what bounds the index's growth from
 agents' and tools' commands: at about 0.17 GB of run records and 0.48 GB of
 index a day (measured on a test host where an agent app polls git every few seconds, December 2026), 8G is about seven weeks of
 runs and an index near 23 GB. Raise it for a longer history. `ttx store delete <run id>` removes

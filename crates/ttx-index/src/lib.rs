@@ -529,6 +529,9 @@ pub struct Index {
 
 /// The source of a terminal deleted by its owner.
 pub const DELETED: &str = "deleted";
+/// The source of a run while it is dropped for having expired whole: there only between
+/// the two steps of [`Index::retire`].
+const RETIRED: &str = "expired";
 /// Newly visible lines bounded by a shell's explicit command markers.
 pub const COMMAND_SCREEN: &str = "command-screen";
 /// What a run's command wrote to one of its destinations (decision 33): `from` is its
@@ -1649,6 +1652,35 @@ impl Index {
             return Ok(false);
         }
         self.replace(terminal, DELETED, &Derived::default())?;
+        Ok(true)
+    }
+
+    /// Drop a run that retention took whole (P94): what was derived from `terminal` goes as
+    /// at any replacement, so the journal tells of its commands, and then its stamp and its
+    /// place, as if it had never been read. Not a deletion: its text had expired, and no
+    /// scrub is owed. False where nothing of it was here, or it was deleted.
+    pub fn retire(&mut self, terminal: &str) -> Result<bool, Error> {
+        let known: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ingested WHERE terminal = ?1 AND source != ?2)
+                 OR (EXISTS(SELECT 1 FROM places WHERE key = ?1)
+                     AND NOT EXISTS(SELECT 1 FROM ingested WHERE terminal = ?1))",
+            [terminal, DELETED],
+            |row| row.get(0),
+        )?;
+        if !known {
+            return Ok(false);
+        }
+        self.replace(terminal, RETIRED, &Derived::default())?;
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM ingested WHERE terminal = ?1", [terminal])?;
+
+        // A place's number must not come to name another recording: the newest keeps its
+        // row, which is all that keeps its number from being given again.
+        tx.execute(
+            "DELETE FROM places WHERE key = ?1 AND id < (SELECT max(id) FROM places)",
+            [terminal],
+        )?;
+        tx.commit()?;
         Ok(true)
     }
 
@@ -5353,6 +5385,57 @@ mod tests {
                 .get::<_, String>(0))
                 .expect("future row"),
             "keep"
+        );
+    }
+
+    #[test]
+    fn a_retired_run_leaves_no_row_owes_no_scrub_and_its_place_is_not_given_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut idx = Index::open(&dir.path().join("i.sqlite")).expect("open");
+        for key in ["a", "b"] {
+            idx.replace(key, "s1", &chunks(&[(seen(key, 1), "some words")]))
+                .expect("replace");
+        }
+        let count = |idx: &Index, sql: &str| -> i64 {
+            idx.conn
+                .query_row(sql, [], |row| row.get(0))
+                .expect("count")
+        };
+        let place = |idx: &Index, key: &str| -> Option<i64> {
+            idx.conn
+                .query_row("SELECT id FROM places WHERE key = ?1", [key], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .expect("place")
+        };
+        let newest = place(&idx, "b").expect("b");
+
+        assert!(idx.retire("a").expect("retire"));
+        assert!(!idx.retire("a").expect("again"));
+        assert!(!idx.retire("never").expect("unknown"));
+        assert_eq!(idx.ingested("a").expect("ingested"), None);
+        assert_eq!(place(&idx, "a"), None);
+        assert_eq!(count(&idx, "SELECT count(*) FROM chunk_refs"), 1);
+        assert_eq!(count(&idx, "SELECT count(*) FROM places"), 1);
+
+        // The newest place keeps its row, so the next recording gets another number.
+        assert!(idx.retire("b").expect("retire"));
+        assert_eq!(idx.ingested("b").expect("ingested"), None);
+        assert_eq!(count(&idx, "SELECT count(*) FROM chunk_refs"), 0);
+        idx.replace("c", "s1", &chunks(&[(seen("c", 1), "more words")]))
+            .expect("replace");
+        assert!(place(&idx, "c").expect("c") > newest);
+        assert!(idx.retire("b").expect("its place alone"));
+        assert_eq!(place(&idx, "b"), None);
+        assert!(!idx.scrub_pending().expect("no scrub owed"));
+
+        // A deleted recording stays deleted.
+        assert!(idx.forget("c").expect("forget"));
+        assert!(!idx.retire("c").expect("deleted"));
+        assert_eq!(
+            idx.ingested("c").expect("ingested").as_deref(),
+            Some(DELETED)
         );
     }
 

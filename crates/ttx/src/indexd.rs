@@ -561,6 +561,7 @@ impl Watch {
         // SAFETY: `poll` is one valid entry for the length given.
         unsafe { libc::poll(&raw mut poll, 1, limit) };
         let (mut dirs, mut all, mut any) = (HashSet::new(), false, false);
+        let mut lately = Lately::default();
         let mut events = [0u8; 16384];
         loop {
             // SAFETY: the buffer is valid for its length, and the descriptor does not block.
@@ -599,7 +600,9 @@ impl Watch {
                             continue;
                         }
                         self.paths.remove(&dir);
-                        if kind == Kind::Recording && ttx_log::tombstone::is_tombstoned(&dir) {
+                        if kind == Kind::Recording
+                            && (ttx_log::tombstone::is_tombstoned(&dir) || lately.named(&dir))
+                        {
                             continue;
                         }
                     }
@@ -629,7 +632,9 @@ impl Watch {
                     // pass. The ledger itself is never a recording to watch.
                     Some((_, Kind::Parent))
                         if mask & libc::IN_MODIFY != 0
-                            || (made && name == ttx_log::removals::LEDGER.as_bytes()) => {}
+                            || (made
+                                && (name == ttx_log::removals::LEDGER.as_bytes()
+                                    || name == ttx_log::expired::LEDGER.as_bytes())) => {}
                     Some((dir, Kind::Parent)) if made && !name.is_empty() => {
                         dirs.insert(dir.join(std::ffi::OsStr::from_bytes(name)));
                     }
@@ -639,6 +644,10 @@ impl Watch {
                         if ttx_log::tombstone::is_tombstoned(
                             &dir.join(std::ffi::OsStr::from_bytes(name)),
                         ) => {}
+                    // An expired run's directory going (P94): the pass drops it by its
+                    // ledger line, as it forgets a deleted one.
+                    Some((dir, Kind::Parent))
+                        if lately.named(&dir.join(std::ffi::OsStr::from_bytes(name))) => {}
                     // The pass reads which terminals the new facts concern.
                     Some((_, Kind::Host)) => {}
                     _ => all = true,
@@ -646,6 +655,31 @@ impl Watch {
             }
         }
         any.then_some((dirs, all))
+    }
+}
+
+/// The runs the ledgers of expired runs named last, read once for each directory of
+/// runs while one batch of events is taken: whether a directory that went was taken by
+/// retention, which names it before it removes it.
+#[derive(Default)]
+struct Lately(HashMap<PathBuf, HashSet<String>>);
+
+impl Lately {
+    /// More lines than retention adds while a long pass keeps events waiting.
+    const LINES: usize = 4096;
+
+    /// Whether the newest lines of the ledger beside `dir` name it.
+    fn named(&mut self, dir: &Path) -> bool {
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
+        else {
+            return false;
+        };
+        if !self.0.contains_key(parent) {
+            let lines = ttx_log::expired::tail(parent, Self::LINES).unwrap_or_default();
+            let names = lines.into_iter().map(|line| line.name).collect();
+            self.0.insert(parent.to_path_buf(), names);
+        }
+        self.0.get(parent).is_some_and(|names| names.contains(name))
     }
 }
 
@@ -692,6 +726,73 @@ fn removed(data: &Path, follower: &mut ttx_log::removals::Follower) -> HashSet<P
                 .map(|removal| parent.join(&removal.name))
         })
         .collect()
+}
+
+/// Drop from the index the runs that retention took whole (P94): each line a ledger of
+/// expired runs has gained names one. A run whose directory is still there is kept
+/// aside, unread, until it has gone: read meanwhile, it would be indexed again from
+/// what is left of it, after its line was passed. A ledger is read from its start at a
+/// start, a read's worth at a time, and what the index has nothing of costs one lookup.
+fn retire_expired(
+    data: &Path,
+    reader: &mut ingest::HostReader,
+    idx: &mut Index,
+    open: &mut HashMap<PathBuf, Open>,
+    settled: &mut HashMap<PathBuf, Settled>,
+) {
+    let absent = |path: &Path| matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let mut drop_gone = |expiring: &mut HashSet<PathBuf>| {
+        expiring.retain(|dir| {
+            open.remove(dir);
+            settled.remove(dir);
+            let Some((_, key)) = recording_key(data, dir) else {
+                return false;
+            };
+
+            // Deleted since it was named: the pass forgets it by the removal's line,
+            // which owes the scrub a deletion is owed.
+            if ttx_log::tombstone::is_tombstoned(dir) {
+                return false;
+            }
+            if !absent(dir) {
+                return true;
+            }
+
+            // Text that a visit under way when the line came wrote after retention
+            // took the rest: nothing else would take it.
+            if let Some(text) = text_dir(data, dir)
+                && ttx_log::tombstone::no_links(data, &text)
+                && !absent(&text)
+                && let Err(e) = fs::remove_dir_all(&text)
+            {
+                eprintln!("ttx indexd: cannot remove {}: {e}", text.display());
+                return true;
+            }
+
+            // Kept, to be asked again, only where the index could not be written.
+            idx.retire(&key)
+                .inspect_err(|e| eprintln!("ttx indexd: cannot drop expired {key}: {e}"))
+                .is_err()
+        });
+    };
+    for parent in subdirs(&data.join("runs")) {
+        loop {
+            match reader.expired.news(&parent) {
+                Ok(lines) if lines.is_empty() => break,
+                Ok(lines) => {
+                    let named = lines.into_iter().map(|line| parent.join(line.name));
+                    reader.expiring.extend(named);
+                    drop_gone(&mut reader.expiring);
+                }
+                Err(e) => {
+                    let ledger = parent.join(ttx_log::expired::LEDGER);
+                    eprintln!("ttx indexd: cannot read {}: {e}", ledger.display());
+                    break;
+                }
+            }
+        }
+    }
+    drop_gone(&mut reader.expiring);
 }
 
 /// The stored byte count used to notice growth between full sweeps.
@@ -1003,6 +1104,7 @@ fn pass(
     };
     let mut removed_dirs = removed(data, &mut reader.removals);
     removed_dirs.extend(reader.retry_withdrawals.drain());
+    retire_expired(data, reader, idx, open, settled);
     let mut owned = proxies(data, &mut reader.owned);
     let mut assertions = ingest::read_assertions(&ingest::assertions_dir(db));
 
@@ -1033,6 +1135,9 @@ fn pass(
         } else {
             break;
         };
+        if reader.expiring.contains(&dir) {
+            continue;
+        }
 
         // One terminal must not stop the rest; it is retried next pass.
         match one(
@@ -1073,6 +1178,7 @@ fn pass(
                     removed_dirs.insert(dir.clone());
                     changed.insert(dir);
                 }
+                retire_expired(data, reader, idx, open, settled);
                 if !changed.is_empty() {
                     owned = proxies(data, &mut reader.owned);
                     assertions = ingest::read_assertions(&ingest::assertions_dir(db));
@@ -1305,6 +1411,16 @@ fn one(
             fs::write(owed, b"")?;
         }
         idx.forget(&key)?;
+        return Ok(());
+    }
+
+    // A run that expired whole and was dropped (P94), named by an event that came late:
+    // there is nothing to read and nothing to drop. Only one that is not there: any other
+    // failure to look is a failure of the visit.
+    let absent =
+        matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if run && stamp.is_none() && absent && idx.ingested(&key)?.is_none() {
+        open.remove(dir);
         return Ok(());
     }
     if text.join(COPY).exists() {
@@ -5263,6 +5379,140 @@ mod tests {
         }
         assert!(logged("seg").is_empty(), "and nothing is logged again");
         assert!(settled.contains_key(&dir), "nor derived again each pass");
+    }
+
+    #[test]
+    fn a_run_the_ledger_says_expired_is_dropped_once_gone_and_not_read_while_it_goes() {
+        let data = tempfile::tempdir().expect("store");
+        let run = Id::now();
+        let parent = data.path().join("runs/1000");
+        let dir = parent.join(run.to_string());
+        let other = parent.join(Id::from_parts(5, 5).to_string());
+        for dir in [&dir, &other] {
+            fs::create_dir_all(dir).expect("run");
+            segment(dir, 1, "expiringword");
+            fs::write(dir.join(RUN_CLOSED), b"").expect("closed");
+        }
+        let key = format!("runs/1000/{run}");
+        let text = text_dir(data.path(), &dir).expect("text");
+        let db = data.path().join("index").join("index.sqlite");
+        for made in ["index", "text"] {
+            fs::create_dir_all(data.path().join(made)).expect("mkdir");
+        }
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        let mut reader = ingest::HostReader::default();
+        let mut watch = Watch::new().expect("inotify");
+        let mut visit = |reader: &mut ingest::HostReader, idx: &mut Index, visit: Visit<'_>| {
+            super::pass(
+                data.path(),
+                &db,
+                idx,
+                &mut open,
+                &mut HashMap::new(),
+                reader,
+                visit,
+            )
+            .expect("pass");
+        };
+        let none = HashSet::new();
+        visit(&mut reader, &mut idx, Visit::All);
+        assert!(watch.cover(data.path(), &reader.host.released));
+        let stamp = idx.ingested(&key).expect("ingested").expect("indexed");
+        assert_ne!(hits(&idx, "expiringword"), 0);
+
+        // Named, and its text gone first, as retention takes it: what is left of it is
+        // not read as a recording that lost its text.
+        ttx_log::expired::append(&parent, &[&run.to_string()], 9).expect("ledger");
+        fs::remove_dir_all(&text).expect("text gone");
+        visit(&mut reader, &mut idx, Visit::All);
+        assert_eq!(idx.ingested(&key).expect("ingested"), Some(stamp));
+        assert!(!text.exists());
+
+        // Its directory going asks for no full pass, and the pass that follows drops it.
+        fs::remove_dir_all(&dir).expect("raw gone");
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Changed::Some(none.clone()))
+        );
+        visit(&mut reader, &mut idx, Visit::Only(&none, Some(&mut watch)));
+        assert_eq!(idx.ingested(&key).expect("ingested"), None);
+        assert!(reader.expiring.is_empty());
+
+        // An event that names it late finds nothing to do, and makes nothing.
+        let late = HashSet::from([dir.clone()]);
+        visit(&mut reader, &mut idx, Visit::Only(&late, None));
+        visit(&mut reader, &mut idx, Visit::All);
+        assert_eq!(idx.ingested(&key).expect("ingested"), None);
+        assert!(!text.exists() && !dir.exists());
+        let kept = format!("runs/1000/{}", other.file_name().unwrap().to_str().unwrap());
+        assert!(idx.ingested(&kept).expect("ingested").is_some());
+
+        // A start reads the ledger from its beginning and finds it done.
+        visit(&mut ingest::HostReader::default(), &mut idx, Visit::All);
+        assert!(idx.ingested(&kept).expect("ingested").is_some());
+
+        // A directory that went with no line to say why still asks for a full pass.
+        fs::remove_dir_all(&other).expect("removed by hand");
+        assert_eq!(watch.wait(Duration::ZERO), Some(Changed::All));
+    }
+
+    #[test]
+    fn a_deleted_run_is_forgotten_as_deleted_whether_it_was_named_expired_or_never_indexed() {
+        use ttx_log::removals::{self, Removal};
+        let data = tempfile::tempdir().expect("store");
+        let parent = data.path().join("runs/1000");
+        let run = |n: u128| {
+            let id = Id::from_parts(5, n);
+            let dir = parent.join(id.to_string());
+            fs::create_dir_all(&dir).expect("run");
+            segment(&dir, 1, "deletedword");
+            fs::write(dir.join(RUN_CLOSED), b"").expect("closed");
+            (dir, id.to_string(), format!("runs/1000/{id}"))
+        };
+        let (named, named_id, named_key) = run(1);
+        let (unread, unread_id, unread_key) = run(2);
+        let db = data.path().join("index").join("index.sqlite");
+        fs::create_dir_all(db.parent().unwrap()).expect("mkdir");
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        let mut reader = ingest::HostReader::default();
+        let mut visit = |reader: &mut ingest::HostReader, idx: &mut Index| {
+            super::pass(
+                data.path(),
+                &db,
+                idx,
+                &mut open,
+                &mut HashMap::new(),
+                reader,
+                Visit::All,
+            )
+            .expect("pass");
+        };
+        visit(&mut reader, &mut idx);
+        let texts = [&named, &unread].map(|dir| text_dir(data.path(), dir).expect("text"));
+        assert!(texts.iter().all(|text| text.is_dir()));
+
+        // One is named as expired and kept aside while its directory stays; the other's
+        // rows are lost, as with an index made again. Then their owner deletes both.
+        ttx_log::expired::append(&parent, &[&named_id], 9).expect("ledger");
+        visit(&mut reader, &mut idx);
+        assert!(reader.expiring.contains(&named));
+        assert!(idx.retire(&unread_key).expect("rows lost"));
+        let lines = [&named_id, &unread_id].map(|id| Removal::recording(id, 1000, 9));
+        removals::append(&parent, &lines, true).expect("ledger");
+        for dir in [&named, &unread] {
+            fs::remove_dir_all(dir).expect("deleted");
+        }
+        visit(&mut reader, &mut idx);
+        for key in [&named_key, &unread_key] {
+            assert_eq!(
+                idx.ingested(key).expect("ingested").as_deref(),
+                Some(ttx_index::DELETED)
+            );
+        }
+        assert!(texts.iter().all(|text| !text.exists()));
+        assert!(reader.expiring.is_empty());
     }
 
     #[test]

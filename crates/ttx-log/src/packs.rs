@@ -432,16 +432,68 @@ pub fn remove(run: &Path, cid: Option<u64>) -> io::Result<()> {
     tx.commit().map_err(other)
 }
 
-/// What each run holds in the pack at `pack` and has not expired: its id, the bytes of its
-/// records, and when the last of them ended. Read-only, as [`Pack::open`].
-// shortcut: reads the pack's every row, small records and all; an index over the live
-// rows if a pack that is being written to is slow to count each minute.
-pub fn live(pack: &Path) -> io::Result<Vec<(Id, u64, u64)>> {
+/// Which of the runs `ids` still hold something unexpired in the pack at `pack`, asked of
+/// each run's own rows. A pack that is not there holds nothing; one that cannot be read is
+/// an error, so nothing is taken on its silence.
+pub fn unexpired(pack: &Path, ids: &[[u8; 16]]) -> io::Result<Vec<[u8; 16]>> {
+    if !regular(pack)? {
+        return Ok(Vec::new());
+    }
+    let db = reader(pack)?;
+    let mut holds = db
+        .prepare("select exists(select 1 from output where run = ?1 and records is not null)")
+        .map_err(other)?;
+    let mut live = Vec::new();
+    for id in ids {
+        if holds
+            .query_row(params![id], |row| row.get(0))
+            .map_err(other)?
+        {
+            live.push(*id);
+        }
+    }
+    Ok(live)
+}
+
+/// Take from the pack at `pack` every row of the runs `ids`, in one transaction, and then
+/// the pack itself where no run has a row left in it (P94: runs that expired whole).
+/// Whether the pack went. A pack that is not there is done. The daemon's alone to call,
+/// under the lock its deletions take.
+pub fn retire(pack: &Path, ids: &[[u8; 16]]) -> io::Result<bool> {
+    if !pack.try_exists()? {
+        return Ok(false);
+    }
+    let db = writer(pack)?;
+    let tx = db.unchecked_transaction().map_err(other)?;
+    let shared = shared::enabled(&tx)?;
+    for id in ids {
+        if shared {
+            shared::release(&tx, "run=?", params![id])?;
+        }
+        tx.execute("DELETE FROM output WHERE run=?", params![id])
+            .map_err(other)?;
+    }
+    let empty: bool = tx
+        .query_row("SELECT NOT EXISTS(SELECT 1 FROM output)", [], |row| {
+            row.get(0)
+        })
+        .map_err(other)?;
+    tx.commit().map_err(other)?;
+    drop(db);
+    if empty {
+        fs::remove_file(pack)?;
+        File::open(parent_dir(pack))?.sync_all()?;
+    }
+    Ok(empty)
+}
+
+/// Open the pack at `pack` to count what it holds, read-only. One [`writer`] would refuse
+/// is an error: nothing of it could be expired.
+fn reader(pack: &Path) -> io::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let db = Connection::open_with_flags(pack, flags).map_err(other)?;
-    // One [`writer`] would refuse is not counted: nothing of it could be expired.
     let version: i64 = db
         .query_row("pragma user_version", [], |row| row.get(0))
         .map_err(other)?;
@@ -451,6 +503,15 @@ pub fn live(pack: &Path) -> io::Result<Vec<(Id, u64, u64)>> {
             pack.display()
         )));
     }
+    Ok(db)
+}
+
+/// What each run holds in the pack at `pack` and has not expired: its id, the bytes of its
+/// records, and when the last of them ended. Read-only, as [`Pack::open`].
+// shortcut: reads the pack's every row, small records and all; an index over the live
+// rows if a pack that is being written to is slow to count each minute.
+pub fn live(pack: &Path) -> io::Result<Vec<(Id, u64, u64)>> {
+    let db = reader(pack)?;
     let mut rows = db
         .prepare(
             "select run, sum(bytes), max(ended_ns) from output where records is not null \
@@ -1316,6 +1377,54 @@ mod tests {
             .execute_batch("pragma user_version = 2")
             .expect("another version");
         assert!(writer(&path).is_err());
+    }
+
+    #[test]
+    fn runs_that_expired_whole_leave_the_pack_and_an_emptied_pack_goes() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let (first, second, other) = (
+            run_at(data.path(), 3, 1),
+            run_at(data.path(), 3, 2),
+            run_at(data.path(), 4, 3),
+        );
+        for run in [&first, &second, &other] {
+            let (path, id) = place(run).expect("place");
+            let db = writer(&path).expect("writer");
+            insert(&db, &id, 5, 0, 2, &records("word")).expect("insert");
+        }
+        let (pack, a) = place(&first).expect("place");
+        let (_, b) = place(&second).expect("place");
+        assert_eq!(unexpired(&pack, &[a, b]).expect("unexpired").len(), 2);
+        expire(&first).expect("expire");
+        assert_eq!(unexpired(&pack, &[a, b]).expect("unexpired"), [b]);
+
+        // The second run still has its rows there: the pack stays.
+        assert!(!retire(&pack, &[a]).expect("retire"));
+        assert!(
+            Pack::open(&first)
+                .unwrap()
+                .unwrap()
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            Pack::open(&second).unwrap().unwrap().list().unwrap().len(),
+            1
+        );
+
+        assert!(retire(&pack, &[b]).expect("retire"));
+        assert!(!pack.exists() && Pack::open(&second).expect("open").is_none());
+        assert!(!retire(&pack, &[a, b]).expect("again"));
+        assert!(unexpired(&pack, &[a]).expect("unexpired").is_empty());
+        assert_eq!(
+            Pack::open(&other).unwrap().unwrap().list().unwrap().len(),
+            1
+        );
+
+        // A pack that cannot be read answers nothing.
+        std::fs::write(&pack, b"not a database, and long enough to be read as one").expect("junk");
+        assert!(unexpired(&pack, &[a]).is_err());
     }
 
     #[test]

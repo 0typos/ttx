@@ -33,6 +33,7 @@ use crate::owned;
 use crate::retention_policy::{Kind, Policy, kind_of, run_owner};
 
 mod compress;
+mod retire;
 mod usage;
 
 const EVERY: Duration = Duration::from_secs(60);
@@ -74,6 +75,9 @@ struct Pass {
     deleted: Vec<PathBuf>,
     /// Whether any packed output row was expired during this pass.
     packed_expired: bool,
+
+    /// Closed runs whose listings showed nothing left to expire (P94).
+    spent: Vec<PathBuf>,
 }
 
 /// The limits only a start sets.
@@ -113,6 +117,7 @@ pub fn spawn(
             let mut removed = ttx_log::packs::Levelling::default();
             let mut packed = Packed::default();
             let mut packing = Packing::default();
+            let mut retiring = retire::Retiring::default();
             let mut usage = usage::Sampler::default();
             let first = usage.sample();
             storage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).service = first;
@@ -182,6 +187,7 @@ pub fn spawn(
                     pack_failed.get_or_insert(format!("count: {e}"));
                 }
                 let mut raw_held = None;
+                let mut spent = Vec::new();
                 let packed_expired;
                 match owners.and_then(|owners| evict(
                     &data,
@@ -197,6 +203,7 @@ pub fn spawn(
                         pack_failed = pack_failed.or(pass.pack_failed);
                         raw_held = Some(pass.held);
                         packed_expired = pass.packed_expired;
+                        spent = pass.spent;
                         // Under the lock deletions take, and never on the capture thread.
                         if let Err(e) = crate::delete::sweep(
                             &pass.deleted,
@@ -239,6 +246,26 @@ pub fn spawn(
                         None
                     }
                 };
+                // A run with nothing left to expire goes whole, leaving its line (P94): after
+                // the text that goes with a record, so a later pass finds that text gone.
+                let retired = retiring.pass(
+                    &data,
+                    &spent,
+                    &packed,
+                    &open,
+                    now as u64,
+                );
+                for pack in &retired.packs {
+                    packed.packs.remove(pack);
+                }
+                if let Some(e) = retired.failed {
+                    health.emit(
+                        "retention-failed",
+                        1,
+                        &format!("removing what expired runs left failed: {e}"),
+                    );
+                }
+
                 // Only rescan packs when eviction actually expired packed output (mirror
                 // lock was held continuously since the first refresh).
                 if packed_expired
@@ -1375,6 +1402,9 @@ fn evict(
         }
         let kind = kind_of(&dir, &terminals, owners);
         let (names, closed) = packed.quiet.files(&dir, kind)?;
+        if closed && kind == Kind::Pipes && retire::spent(&names) {
+            pass.spent.push(dir.clone());
+        }
         let mut complete = closed;
         let mut segs: Vec<(PathBuf, fs::Metadata)> = names
             .iter()
@@ -1929,6 +1959,47 @@ mod tests {
         )?;
         let raw = pass.raw();
         Ok((pass.gone.into_iter().map(|(s, r, _)| (s, r)).collect(), raw))
+    }
+
+    #[test]
+    fn the_pass_names_the_closed_runs_with_nothing_left_to_expire() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = |closed: bool, files: &[String]| {
+            let dir = data.path().join("runs/1000").join(Id::now().to_string());
+            fs::create_dir_all(&dir).expect("run");
+            for name in files {
+                fs::write(dir.join(name), b"x").expect("file");
+            }
+            if closed {
+                fs::write(dir.join(crate::runs::CLOSED), b"").expect("closed");
+            }
+            dir
+        };
+        let marker = format!("{}.expired", Id::from_u128(1));
+        let spent = run(true, std::slice::from_ref(&marker));
+        let many = run(
+            true,
+            &[marker.clone(), format!("{}.expired", Id::from_u128(2))],
+        );
+        run(false, std::slice::from_ref(&marker));
+        run(true, &[marker, seg(2)]);
+        run(true, &[]);
+        let policy = Policy {
+            raw_cap: RUN_CAP,
+            runs_cap: RUN_CAP,
+            ..Policy::default()
+        };
+        let mut packed = Packed::default();
+        let open = Mutex::new(HashSet::new());
+        // Twice: a pass changes nothing that the next one reads.
+        for _ in 0..2 {
+            let mut pass =
+                evict(data.path(), &policy, 0, &open, None, None, &mut packed).expect("evict");
+            pass.spent.sort();
+            let mut expected = vec![spent.clone(), many.clone()];
+            expected.sort();
+            assert_eq!(pass.spent, expected);
+        }
     }
 
     fn seg(n: u128) -> String {

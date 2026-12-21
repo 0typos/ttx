@@ -1781,6 +1781,13 @@ pub(crate) struct HostReader {
     pub(crate) removals: ttx_log::removals::Follower,
     /// Failed withdrawals may have no directory to bring them back on a sweep.
     pub(crate) retry_withdrawals: HashSet<PathBuf>,
+
+    /// Where the ledgers of expired runs were read to (P94).
+    pub(crate) expired: ttx_log::expired::Follower,
+
+    /// The runs those ledgers name whose directories have not gone yet: they are not
+    /// read again, and are dropped from the index once they have gone.
+    pub(crate) expiring: HashSet<PathBuf>,
 }
 
 /// Recognize only the short host frames consisting of Time (field 1)
@@ -1859,6 +1866,8 @@ impl HostReader {
                 owned: std::mem::take(&mut self.owned),
                 removals: std::mem::take(&mut self.removals),
                 retry_withdrawals: std::mem::take(&mut self.retry_withdrawals),
+                expired: std::mem::take(&mut self.expired),
+                expiring: std::mem::take(&mut self.expiring),
                 ..Self::default()
             };
         }
