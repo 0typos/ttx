@@ -986,6 +986,48 @@ fn program_path(name: &str) -> anyhow::Result<String> {
         .with_context(|| format!("no program {name} on the PATH: give its path"))
 }
 
+/// What is typed to go on with `ttx store rebuild-index`.
+const REBUILD_WORDS: &str = "rebuild the index";
+
+/// What `ttx store rebuild-index` says before it asks for [`REBUILD_WORDS`].
+const REBUILD_ASKS: &str = "\
+This removes the search index and reads every recording again.
+Kept: every recording, what was deleted, and corrections.
+Lost for good: on-screen text of terminals whose raw recording has expired,
+and the command journal's position (a subscriber starts over).
+The recorder restarts, and search lags as long as a first indexing.
+Check the disk first: an index rebuilt on a failing disk is damaged again.
+";
+
+/// Whether what was typed is [`REBUILD_WORDS`], with only space around it.
+fn rebuild_confirmed(typed: &str) -> bool {
+    typed.trim() == REBUILD_WORDS
+}
+
+/// `ttx store rebuild-index`: have the daemon remove its search index at a restart and
+/// build it again (P100). Said first, and nothing is asked of the daemon until the words
+/// are typed: from a terminal or a pipe alike.
+pub fn rebuild_index() -> anyhow::Result<()> {
+    eprint!("{REBUILD_ASKS}Type \"{REBUILD_WORDS}\" to go on: ");
+    let mut typed = String::new();
+    std::io::stdin()
+        .read_line(&mut typed)
+        .context("read the confirmation")?;
+    anyhow::ensure!(
+        rebuild_confirmed(&typed),
+        "nothing was done: \"{REBUILD_WORDS}\" was not typed"
+    );
+    with_daemon(async |mut client| {
+        client
+            .rebuild_index(ttx_api::v1::RebuildIndexRequest {})
+            .await
+            .map_err(crate::json::status)?;
+        Ok(())
+    })?;
+    println!("The recorder is restarting to rebuild the index: `ttx status` shows its progress.");
+    Ok(())
+}
+
 /// `ttx store delete <terminal id>`: delete a whole owned recording. The
 /// daemon removes its copies first (or nothing is removed); then this user's
 /// spool and default index, which only they can reach.

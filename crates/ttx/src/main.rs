@@ -344,6 +344,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             Store::Status { json } => client::storage(json),
             Store::Export(args) => export::export(args),
             Store::Delete { id } => client::delete(&id),
+            Store::RebuildIndex => client::rebuild_index(),
             Store::Prune(args) => client::prune(args),
             Store::Compact { yes, uid, restore } => client::compact(yes, uid, restore),
             Store::Label { recording, text } => client::label(&recording, &text),

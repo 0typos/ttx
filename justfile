@@ -264,6 +264,28 @@ root-smoke:
     check "root index finds the observed text" observed_indexed
     check "store search (root, sandboxed child) finds it" "sudo env TTX_SOCKET='$TTX_SOCKET' '$bin/ttx' search --store SMOKE-OBSERVED-42 | observed_hit"
     check "no daemon errors" no_daemon_errors
+    # A rebuild of the index (P100): refused without its words; with them the recorder
+    # starts again in the same process, the index is a new file, and it finds the text again.
+    index_file() { sudo stat -c '%i %W' "$run/store/index/index.sqlite"; }
+    index_was="$(index_file || true)"
+    rebuild() { sudo env TTX_SOCKET="$TTX_SOCKET" "$bin/ttx" store rebuild-index 2>"$run/rebuild.txt"; }
+    check "a rebuild without its words is refused, and the recorder is not asked" \
+        "! rebuild <<<'yes' && [ \"\$(index_file)\" = '$index_was' ] && ! grep -qF 'a rebuild of the search index was asked' '$run/ttxd.log'"
+    check "a rebuild is asked" "rebuild <<<'rebuild the index'"
+    rebuilt() {
+        local deadline=$((SECONDS + 30)) now
+        while (( SECONDS < deadline )); do
+            now="$(index_file 2>/dev/null || true)"
+            if [ -n "$now" ] && [ "$now" != "$index_was" ]; then return 0; fi
+            sleep 1
+        done
+        return 1
+    }
+    check "the recorder started again with a new index" \
+        "rebuilt && sudo kill -0 \"\$(cat '$run/ttxd.pid')\" && grep -qF 'the search index was removed as asked' '$run/ttxd.log' && ! sudo test -e '$run/store/rebuild-index'"
+    check "the rebuilt index finds the observed text" observed_indexed
+    check "store search finds it after the rebuild" "sudo env TTX_SOCKET='$TTX_SOCKET' '$bin/ttx' search --store SMOKE-OBSERVED-42 | observed_hit"
+    check "no daemon errors after the rebuild" no_daemon_errors
     grep -i 'notice' "$run/ttxd.log" | head -5 || true
     exit "$failed"
 

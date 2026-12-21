@@ -123,7 +123,7 @@ observed terminals requires `sudo ttx capture level --input on` (or `ttxd
 
 A command whose request only root may make asks `sudo` itself when a user
 runs it, so `sudo` in front of it is optional: `ttx send`, `ttx store
-status`, `ttx status --storage`, `ttx attach --observed`, `ttx capture level <level>` or `--input`,
+status`, `ttx store rebuild-index`, `ttx status --storage`, `ttx attach --observed`, `ttx capture level <level>` or `--input`,
 `ttx capture mute --program`, and the code `ttx dashboard code` mints. Only
 the connection is root's: the command runs as you and starts `sudo ttx
 __root-relay`, which, after your usual sudo prompt, connects to the
@@ -520,14 +520,25 @@ Check the disk first (`dmesg`, SMART, the filesystem's own scrub): an index
 rebuilt on a failing disk is damaged again. Then:
 
 ```console
-sudo systemctl stop ttxd.service
-sudo rm /var/lib/ttx/index/index.sqlite /var/lib/ttx/index/index.sqlite-wal /var/lib/ttx/index/index.sqlite-shm
-sudo systemctl start ttxd.service
+ttx store rebuild-index
 ```
 
-Stopping the service is a restart like any other: see
-[Restart with active commands](#restart-with-active-commands). Do not keep a
-copy of the old index: it would keep text deleted afterwards.
+It says what is kept and lost, and does nothing until you type `rebuild the
+index`. Only root may ask (the command asks `sudo` itself). The recorder
+then checks that it would start by its configuration, stops as on a signal
+and starts itself again, and removes `index.sqlite`, its `-wal` and `-shm`
+and `index.scrub-owed` from `<data>/index` before the indexer is started.
+Recordings, deletion records and corrections (`index/assertions/`) are not
+touched. If the database cannot be removed, the journal says why, nothing
+else is removed and the recorder starts all the same. A staged upgrade is
+refused while a rebuild waits for its start.
+
+This is a restart like any other: see
+[Restart with active commands](#restart-with-active-commands). A store that
+holds deletions ends its rebuild with one scrub of the new index, which
+needs free space of twice its size (the indexer says so when it lacks it).
+The command works on a sound index too, and loses the same things. Do not
+keep a copy of the old index: it would keep text deleted afterwards.
 
 ### Diagnose missing command output
 

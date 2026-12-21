@@ -478,7 +478,7 @@ const noticeKinds = {
     act: "Check the reported error and the daemon journal for disk or permission failures." },
   "index-corrupt": { title: "The search index is damaged",
     means: "The history indexer found its index file damaged and stopped. Search is incomplete and nothing new is indexed. Recording is not affected.",
-    act: "Rebuild the index: see \"Rebuild a damaged index\" in the operator guide. Check the disk for errors first." },
+    act: "Check the disk for errors, then run \"ttx store rebuild-index\" as root. \"Rebuild a damaged index\" in the operator guide says what a rebuild loses." },
   "index-damaged": { title: "Recordings could not be indexed",
     means: "The history indexer could not read some recordings and set them aside. Their contents are missing from search. It tries them again when they change, and within the hour.",
     act: "The daemon journal names each recording and the error. Check the disk for read errors." },

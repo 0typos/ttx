@@ -33,7 +33,15 @@ pub static ASKED: AtomicBool = AtomicBool::new(false);
 /// Ask for the store at `data` to be reset at the next start, durably, and for this
 /// process to stop for it. Refused, no marker is left: a later start resets nothing.
 pub fn ask(data: &Path) -> io::Result<()> {
-    let marker = data.join(MARKER);
+    mark(data, MARKER)?;
+    ASKED.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Leave the empty file `name` in `data`, durably, for the next start to find. Refused,
+/// none is left.
+pub fn mark(data: &Path, name: &str) -> io::Result<()> {
+    let marker = data.join(name);
     let made = fs::File::create(&marker)
         .and_then(|made| made.sync_all())
         .and_then(|()| fs::File::open(data)?.sync_all());
@@ -41,7 +49,6 @@ pub fn ask(data: &Path) -> io::Result<()> {
         let _ = fs::remove_file(&marker);
         return Err(e);
     }
-    ASKED.store(true, Ordering::SeqCst);
     Ok(())
 }
 

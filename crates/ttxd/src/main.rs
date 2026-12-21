@@ -31,6 +31,7 @@ mod pauses;
 mod piped;
 mod program;
 mod proxyctl;
+mod rebuild;
 mod receipts;
 mod reset;
 mod retention;
@@ -129,14 +130,15 @@ fn main() -> anyhow::Result<()> {
         daemon.pass()?;
     }
     let stopped = daemon.stop();
-    // Told to stop as well, the daemon stops: a reset that was asked waits for the next start.
+    // Told to stop as well, the daemon stops: a reset or a rebuild of the index that was
+    // asked waits for the next start.
     if !reset::ASKED.load(Ordering::SeqCst) || STOP.load(Ordering::SeqCst) {
         return stopped;
     }
     // A reset or a restart was asked: the daemon starts again as it was started, in this
     // process (a unit that does not restart what exits would leave nothing capturing). A stop
     // that failed is told and not waited on: it wrote no clean stop, so the start repairs as
-    // after a crash, and for a reset finds the marker and empties the store first.
+    // after a crash, and for a reset or a rebuild finds the marker and does it first.
     if let Err(e) = stopped {
         eprintln!("ttxd: stopping to start again: {e:#}");
     }
@@ -152,7 +154,7 @@ fn main() -> anyhow::Result<()> {
         .arg0(name)
         .args(args)
         .exec();
-    Err(failed).context("start again: a reset that was asked is done at the next start")
+    Err(failed).context("start again: a reset or rebuild that was asked is done at the next start")
 }
 
 /// `--view`: serve the store for reading only, to root, until a signal. No capture, retention,
@@ -302,6 +304,20 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         // Said, and gone on from: a daemon that would not start captures nothing.
         for (name, why) in left {
             eprintln!("ttxd: the reset could not remove {}: {why}", name.display());
+        }
+    }
+    // A rebuild of the index that was asked (P100), before the indexer is started.
+    if rebuild::due(&data_dir) {
+        let left = rebuild::clear(&data_dir).context("remove the search index to rebuild it")?;
+        if left.is_empty() {
+            eprintln!("ttxd: the search index was removed as asked, and is built again");
+        }
+        // Said, and gone on from, as a reset is.
+        for (name, why) in left {
+            eprintln!(
+                "ttxd: rebuilding the index: could not remove or make durable {}: {why}",
+                name.display()
+            );
         }
     }
     // A store from an earlier run: its absence of a clean stop is news.

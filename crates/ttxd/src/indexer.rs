@@ -88,7 +88,7 @@ pub fn spawn(
 }
 
 /// What the daemon says of a damaged index (P98).
-const INDEX_CORRUPT: &str = "the index is damaged: search is incomplete and nothing new is indexed. Rebuild it: see `Rebuild a damaged index` in the operator guide";
+const INDEX_CORRUPT: &str = "the index is damaged: search is incomplete and nothing new is indexed. Check the disk, then rebuild it with `ttx store rebuild-index` (`Rebuild a damaged index` in the operator guide says what is lost)";
 
 /// Whether the indexer ended saying its index is damaged (P98).
 fn damaged(result: &std::io::Result<std::process::ExitStatus>) -> bool {

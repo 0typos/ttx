@@ -472,7 +472,7 @@ impl Command {
     pub fn needs_root(&self) -> bool {
         match self {
             Command::Store {
-                command: Store::Status { .. },
+                command: Store::Status { .. } | Store::RebuildIndex,
             } => true,
             // A line or raw keys go through the session's own rules, with the holder's
             // token or key, or typed by its owner.
@@ -669,6 +669,9 @@ pub enum Store {
         /// The recording id (`ttx list --tree` shows them).
         id: String,
     },
+    /// Remove the search index and build it again from the recordings, for an index the
+    /// recorder reports as damaged. The recorder restarts. Asks first; root's.
+    RebuildIndex,
     /// Remove what one command of a run wrote, and nothing else of it. Not undone.
     Remove {
         /// The run: runs/<uid>/<id>.
@@ -989,6 +992,18 @@ mod tests {
                 "{group}"
             );
         }
+    }
+
+    #[test]
+    fn rebuilding_the_index_is_asked_over_roots_connection() {
+        let cli = parse(&["store", "rebuild-index"]);
+        assert!(matches!(
+            cli.command,
+            Command::Store {
+                command: Store::RebuildIndex
+            }
+        ));
+        assert!(cli.command.needs_root());
     }
 
     #[test]

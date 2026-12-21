@@ -2935,6 +2935,35 @@ impl Ttxd for Service {
         Ok(Response::new(ttx_api::v1::ResetStoreReply {}))
     }
 
+    async fn rebuild_index(
+        &self,
+        request: Request<ttx_api::v1::RebuildIndexRequest>,
+    ) -> Result<Response<ttx_api::v1::RebuildIndexReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        require_root(uid, "only root rebuilds the search index")?;
+        let tracking = self.tracking()?;
+        // With no indexer, nothing would build again what is removed.
+        if tracking.search.is_none() {
+            return Err(Status::failed_precondition(
+                "this daemon runs no indexer: nothing would rebuild the index",
+            ));
+        }
+        // A daemon that would not start is not stopped, as for a restart by its settings.
+        crate::config::Options::from_env()
+            .and_then(|options| options.check_start())
+            .map_err(|e| {
+                Status::failed_precondition(format!(
+                    "the daemon would not start by its configuration as it is: {e:#}"
+                ))
+            })?;
+        crate::rebuild::ask(tracking.deleter.data_dir())
+            .map_err(|e| Status::internal(format!("ask for the rebuild: {e}")))?;
+        eprintln!("ttxd: a rebuild of the search index was asked by uid {uid}");
+        // The capture loop stops at its next look, and the daemon starts again.
+        tracking.bell.ring();
+        Ok(Response::new(ttx_api::v1::RebuildIndexReply {}))
+    }
+
     async fn get_config(
         &self,
         request: Request<ttx_api::v1::GetConfigRequest>,
@@ -5313,6 +5342,40 @@ mod tests {
         );
         assert!(list(4242, false).await.is_ok());
         assert!(list(0, true).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn only_root_can_ask_for_the_index_to_be_rebuilt() {
+        let service = Service {
+            live: Default::default(),
+            sockets: Default::default(),
+            tracking: None,
+            grants: Default::default(),
+            labels: Default::default(),
+            keys: Default::default(),
+            asks: Default::default(),
+            history: None,
+        };
+        let (server, _client) = UnixStream::pair().unwrap();
+        let rebuild = |uid| {
+            let mut request = Request::new(ttx_api::v1::RebuildIndexRequest {});
+            request.extensions_mut().insert(Peer {
+                cred: Some(server.peer_cred().unwrap()),
+                pid: None,
+                no_pidfds: true,
+                asker: Some(uid),
+            });
+            service.rebuild_index(request)
+        };
+        assert_eq!(
+            rebuild(4242).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        // Root is let past the gate, to a daemon that here records nothing.
+        assert_ne!(
+            rebuild(0).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
     }
 
     #[tokio::test]

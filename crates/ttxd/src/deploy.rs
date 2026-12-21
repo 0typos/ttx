@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::Context;
 use ttx_bpf::{Capture, Level, loader};
 
-use crate::{PINNED_OBJECT_ID, config::Options, reset, runs::Runs, settings::Settings};
+use crate::{PINNED_OBJECT_ID, config::Options, rebuild, reset, runs::Runs, settings::Settings};
 
 /// The loaded object and the user slice it was told to follow.
 pub(super) fn pin_id(object_id: u64) -> u64 {
@@ -211,6 +211,7 @@ pub(super) fn check(opts: &Options) -> anyhow::Result<()> {
     let data = &opts.data_dir;
     anyhow::ensure!(data.is_dir(), "recording store is missing");
     anyhow::ensure!(!reset::due(data), "store reset pending");
+    anyhow::ensure!(!rebuild::due(data), "index rebuild pending");
     opts.check_start()?;
     let level = Settings::load(data, opts.level, opts.allow_input)
         .context("read saved capture settings")?

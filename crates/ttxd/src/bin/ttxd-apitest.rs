@@ -54,6 +54,9 @@ mod program;
 #[path = "../proxyctl.rs"]
 mod proxyctl;
 #[allow(dead_code)]
+#[path = "../rebuild.rs"]
+mod rebuild;
+#[allow(dead_code)]
 #[path = "../reset.rs"]
 mod reset;
 #[allow(dead_code)]
