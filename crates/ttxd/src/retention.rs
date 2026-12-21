@@ -78,6 +78,10 @@ struct Pass {
 
     /// Closed runs whose listings showed nothing left to expire (P94).
     spent: Vec<PathBuf>,
+
+    /// The first recording that could not be listed or segment that could not be expired,
+    /// and why: it was kept, and the pass went on (P95).
+    failed: Option<String>,
 }
 
 /// The limits only a start sets.
@@ -189,7 +193,7 @@ pub fn spawn(
                 let mut raw_held = None;
                 let mut spent = Vec::new();
                 let packed_expired;
-                match owners.and_then(|owners| evict(
+                match owners.map(|owners| evict(
                     &data,
                     &policy,
                     now,
@@ -200,6 +204,15 @@ pub fn spawn(
                 )) {
                     Ok(pass) => {
                         notify(&health, &policy, &pass);
+                        if let Some(failed) = &pass.failed {
+                            health.emit(
+                                "retention-failed",
+                                1,
+                                &format!(
+                                    "retention kept what it could not list or expire, the first: {failed}"
+                                ),
+                            );
+                        }
                         pack_failed = pack_failed.or(pass.pack_failed);
                         raw_held = Some(pass.held);
                         packed_expired = pass.packed_expired;
@@ -218,8 +231,9 @@ pub fn spawn(
                         }
                     }
                     Err(e) => {
-                        // Eviction may have expired packed candidates before failing.
-                        packed_expired = true;
+                        // No pass ran, so no packed output expired: whose recording is whose
+                        // is not known.
+                        packed_expired = false;
                         health.emit("retention-failed", 1, &format!("retention failed: {e}"));
                     }
                 }
@@ -512,8 +526,8 @@ fn run_record_expired(data: &Path, log: &Path, open: &Mutex<HashSet<Id>>) -> boo
 /// not for ever): its oldest segments go, by mtime across every log. A run's
 /// goes with its record instead, whatever the cap (P91). A final
 /// segment needs closure and a read lease. Each leaves
-/// `.expired`. Returns the count evicted for the cap and the bytes still held, or the
-/// first run's text that could not be expired with its record, once the rest is done.
+/// `.expired`. One that cannot go is kept and the next oldest asked. Returns the count
+/// evicted for the cap and the bytes still held, or the first failure, once the rest is done.
 fn evict_text(
     data: &Path,
     cap: u64,
@@ -550,10 +564,8 @@ fn evict_text(
                     &format!("retention at {now_ns}: its run's record expired\n"),
                 )
                 .unwrap_or_else(|e| {
-                    failed.get_or_insert_with(|| {
-                        std::io::Error::new(e.kind(), format!("{}: {e}", seg.display()))
-                    });
-                    false
+                    first_failure(&mut failed, &seg, &e);
+                    gone(&seg)
                 });
             if gone {
                 continue;
@@ -590,19 +602,35 @@ fn evict_text(
                 || !raw.is_dir()
                 || tombstone::is_tombstoned(&raw)
                 || protect_newest(&raw, &data.join("terminals"), open)
-                || fs::read_dir(&raw)?.any(|entry| {
-                    entry.is_err()
-                        || entry.is_ok_and(|e| e.path().extension().is_some_and(|ext| ext == "seg"))
-                })
             {
                 continue;
             }
+            // Raw that cannot be listed may still hold a segment: its last text stays.
+            let listed = fs::read_dir(&raw).and_then(|mut entries| {
+                entries.try_fold(false, |any, entry| {
+                    Ok(any || entry?.path().extension().is_some_and(|ext| ext == "seg"))
+                })
+            });
+            match listed {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    first_failure(&mut failed, &raw, &e);
+                    continue;
+                }
+            }
         }
-        if !expire_unfollowed(
+        // One that fails is kept, and the next oldest is asked.
+        let went = expire_unfollowed(
             &seg,
             last,
             &format!("retention at {now_ns}: over the text cap of {cap} bytes\n"),
-        )? {
+        )
+        .unwrap_or_else(|e| {
+            first_failure(&mut failed, &seg, &e);
+            gone(&seg)
+        });
+        if !went {
             continue;
         }
         held = held.saturating_sub(bytes);
@@ -663,9 +691,16 @@ fn expire_unfollowed(seg: &Path, last: bool, why: &str) -> std::io::Result<bool>
     }
     // SAFETY: openat returned a fresh descriptor.
     let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(mfd) });
-    f.write_all(why.as_bytes())?;
-    f.sync_all()?;
-    std::fs::File::from(dir_fd.try_clone()?).sync_all()?;
+    let marked = f
+        .write_all(why.as_bytes())
+        .and_then(|()| f.sync_all())
+        .and_then(|()| std::fs::File::from(dir_fd.try_clone()?).sync_all());
+    if let Err(e) = marked {
+        // No marker stays beside a segment that does, as in [`expire`].
+        // SAFETY: unlinkat on our directory descriptor; never a directory.
+        unsafe { libc::unlinkat(dir_fd.as_raw_fd(), marker.as_ptr(), 0) };
+        return Err(e);
+    }
     for ext in ["seg", "idx"] {
         let n = name(ext)?;
         // SAFETY: unlinkat on our directory descriptor; never a directory.
@@ -772,7 +807,11 @@ fn expire_kept_output(
                         "retention at {now_ns}: over its user's cap for output of {cap} bytes\n"
                     )
                 };
-                expire_output(&path, &why)?;
+                // One that fails is kept and still counted, and the next oldest is asked.
+                if let Err(e) = expire_output(&path, &why) {
+                    first_failure(&mut failure, &path, &e);
+                    continue;
+                }
             } else {
                 continue;
             }
@@ -1068,8 +1107,8 @@ struct QuietRun {
 impl QuietRuns {
     const LIMIT: usize = 65_536;
 
-    /// Keep one bounded table across passes. A failed walk may defer pruning
-    /// a name for one pass, but every use still checks the directory stamp.
+    /// Keep one bounded table across passes: a run the walk did not reach is dropped,
+    /// and listed again when it next does. Every use still checks the directory stamp.
     fn finish(&mut self) {
         self.0.retain(|_, run| std::mem::take(&mut run.visited));
         if self.0.capacity() > 4 * self.0.len() {
@@ -1365,7 +1404,7 @@ fn evict(
     health: Option<&crate::health::Health>,
     owners: Option<&crate::delete::Owners>,
     packed: &mut Packed,
-) -> std::io::Result<Pass> {
+) -> Pass {
     let mut pass = Pass::default();
     let mut candidates = Vec::new();
     let terminals = data.join("terminals");
@@ -1401,7 +1440,14 @@ fn evict(
             }
         }
         let kind = kind_of(&dir, &terminals, owners);
-        let (names, closed) = packed.quiet.files(&dir, kind)?;
+        // One that cannot be listed is not counted and gives nothing up: the rest go on.
+        let (names, closed) = match packed.quiet.files(&dir, kind) {
+            Ok(listed) => listed,
+            Err(e) => {
+                pass.fail(&dir, &e);
+                continue;
+            }
+        };
         if closed && kind == Kind::Pipes && retire::spent(&names) {
             pass.spent.push(dir.clone());
         }
@@ -1545,7 +1591,7 @@ fn evict(
             .any(|&(bytes, files)| owned::needs_room(bytes, files))
         && (policy.runs_cap == 0 || per_user.values().all(|&bytes| bytes <= policy.runs_cap))
     {
-        return Ok(pass);
+        return pass;
     }
     check_rendered(data, &mut candidates, &expired_runs);
     candidates.sort_by_key(|c| c.mtime);
@@ -1561,18 +1607,26 @@ fn evict(
             && may_go(&c, &terminals, open, None)
         {
             let idx = fs::symlink_metadata(c.seg.with_extension("idx")).ok();
-            let freed = owned::private_charge(&fs::symlink_metadata(&c.seg)?)
-                .saturating_add(idx.as_ref().map_or(0, owned::private_charge));
-            if (freed > 8192 && owned::needs_room(*bytes, 0)) || idx.is_some() {
-                expire(
-                    &c.seg,
-                    &format!("retention at {now_ns}: private upload headroom\n"),
-                )?;
-                *bytes = bytes.saturating_sub(freed).saturating_add(8192);
-                *files = files.saturating_sub(u64::from(idx.is_some()));
-                pass.release(&c);
-                pass.gone.push((c.seg, true, c.kind));
-                continue;
+            let freed = fs::symlink_metadata(&c.seg).map(|seg| {
+                owned::private_charge(&seg)
+                    .saturating_add(idx.as_ref().map_or(0, owned::private_charge))
+            });
+            match freed {
+                Ok(freed) if (freed > 8192 && owned::needs_room(*bytes, 0)) || idx.is_some() => {
+                    let done = expire(
+                        &c.seg,
+                        &format!("retention at {now_ns}: private upload headroom\n"),
+                    );
+                    if pass.tried(&c.seg, done) {
+                        *bytes = bytes.saturating_sub(freed).saturating_add(8192);
+                        *files = files.saturating_sub(u64::from(idx.is_some()));
+                        pass.release(&c);
+                        pass.gone.push((c.seg, true, c.kind));
+                        continue;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => pass.fail(&c.seg, &e),
             }
         }
         let over = run_owner(dir)
@@ -1585,11 +1639,15 @@ fn evict(
                     "retention at {now_ns}: over a user's cap for runs of {} bytes\n",
                     policy.runs_cap
                 );
-                expire(&c.seg, &why)?;
-                *bytes = bytes.saturating_sub(c.bytes + RUN_FLOOR);
-                pass.release(&c);
-                // Not among what is returned: that list is of what the raw cap took, and
-                // is what the unindexed notice counts. The marker says why this one went.
+                let done = expire(&c.seg, &why);
+                if pass.tried(&c.seg, done) {
+                    *bytes = bytes.saturating_sub(c.bytes + RUN_FLOOR);
+                    pass.release(&c);
+                    // Not among what is returned: that list is of what the raw cap took, and
+                    // is what the unindexed notice counts. The marker says why this one went.
+                } else {
+                    kept.push(c);
+                }
             }
             _ => kept.push(c),
         }
@@ -1607,7 +1665,7 @@ fn evict(
     }
     let mut candidates = kept;
     if !aging && !over_limit(&pass) {
-        return Ok(pass);
+        return pass;
     }
     // What is held twice goes before what is held once, indexed or not: the index never read it.
     let twice = owners.map_or_else(HashSet::new, |o| saved_twice(data, &terminals, open, o));
@@ -1624,14 +1682,14 @@ fn evict(
             if old(&c)
                 && c.rendered
                 && may_go(&c, &terminals, open, None)
-                && c.expire(
+                && pass.went(
+                    &c,
                     &format!(
                         "retention at {now_ns}: older than the {} maximum age of {} seconds\n",
                         c.kind.name(),
                         policy.kind_max_ages[c.kind as usize]
                     ),
-                    &mut pass.pack_failed,
-                )?
+                )
             {
                 pass.release(&c);
                 pass.aged += 1;
@@ -1652,7 +1710,7 @@ fn evict(
                 &terminals,
                 open,
                 now_ns,
-            )?;
+            );
         }
     }
     take(
@@ -1663,8 +1721,8 @@ fn evict(
         &terminals,
         open,
         now_ns,
-    )?;
-    Ok(pass)
+    );
+    pass
 }
 
 impl Pass {
@@ -1677,6 +1735,35 @@ impl Pass {
     fn kind_held(&self, kind: Kind) -> u64 {
         let output = if kind == Kind::Pipes { self.output } else { 0 };
         self.held[kind as usize] + output
+    }
+
+    /// Note the first thing that could not be listed or expired.
+    fn fail(&mut self, what: &Path, e: &std::io::Error) {
+        self.failed
+            .get_or_insert_with(|| format!("{}: {e}", what.display()));
+    }
+
+    /// Whether `seg` went in the expiry that ended as `done`: a failure is noted, and
+    /// one that came after the unlink still took the segment.
+    fn tried(&mut self, seg: &Path, done: std::io::Result<()>) -> bool {
+        done.map_or_else(
+            |e| {
+                self.fail(seg, &e);
+                gone(seg)
+            },
+            |()| true,
+        )
+    }
+
+    /// Expire `c`, saying `why`. Whether it went, as [`Pass::tried`] has it.
+    fn went(&mut self, c: &Candidate, why: &str) -> bool {
+        match c.expire(why, &mut self.pack_failed) {
+            Ok(went) => went,
+            Err(e) => {
+                self.fail(&c.seg, &e);
+                gone(&c.seg)
+            }
+        }
     }
 
     /// Account for a candidate that went.
@@ -1746,7 +1833,7 @@ fn take(
     terminals: &Path,
     open: &Mutex<HashSet<Id>>,
     now_ns: u128,
-) -> std::io::Result<()> {
+) {
     let held = |pass: &Pass| kind.map_or_else(|| pass.raw(), |k| pass.kind_held(k));
     let what = kind.map_or_else(
         || "the raw cap".to_owned(),
@@ -1783,7 +1870,7 @@ fn take(
             } else {
                 format!("retention at {now_ns}: over the hard limit, before its text was logged\n")
             };
-            if !c.expire(&why, &mut pass.pack_failed)? {
+            if !pass.went(c, &why) {
                 continue;
             }
             c.taken = true;
@@ -1791,7 +1878,6 @@ fn take(
             pass.gone.push((c.seg.clone(), c.rendered, c.kind));
         }
     }
-    Ok(())
 }
 
 /// Observed recordings a `ttx shell` also saved (DISCOVERY decision 27): the daemon's own owner
@@ -1811,12 +1897,15 @@ fn saved_twice(
         .filter(|dir| tombstone::no_links(data, dir))
         .filter(|dir| fs::read(dir.join(tombstone::PRIVATE_CLOSED)).is_ok_and(|m| m.is_empty()))
         .filter(|dir| {
-            let names: Vec<PathBuf> = fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .collect();
+            // One that does not list whole vouches for nothing: a marker may be unseen.
+            let listed = fs::read_dir(dir).and_then(|entries| {
+                entries
+                    .map(|e| e.map(|e| e.path()))
+                    .collect::<std::io::Result<Vec<PathBuf>>>()
+            });
+            let Ok(names) = listed else {
+                return false;
+            };
             let has = |ext: &str| {
                 names
                     .iter()
@@ -1879,20 +1968,40 @@ fn saved_twice(
         .collect()
 }
 
-/// Mark a segment expired, then remove it and its index.
+/// Mark a segment expired, then remove it and its index. An error leaves either the
+/// segment without a marker, or (from [`remove`]) the marker with the segment perhaps gone:
+/// [`gone`] tells which.
 fn expire(seg: &Path, why: &str) -> std::io::Result<()> {
     let marker = tombstone::expired_marker(seg);
-    {
-        use std::io::Write;
-        let mut f = fs::File::create(&marker)?;
-        f.write_all(why.as_bytes())?;
-        f.sync_all()?;
+    if let Err(e) = mark(&marker, seg, why) {
+        // Every reader takes a marker for the segment's end: none stays beside one kept.
+        let _ = fs::remove_file(&marker);
+        return Err(e);
     }
-    // The marker's name on disk before the segment's goes.
+    remove(seg)
+}
+
+/// Write `seg`'s expiry marker, and have its name on disk before the segment's goes.
+fn mark(marker: &Path, seg: &Path, why: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = fs::File::create(marker)?;
+    f.write_all(why.as_bytes())?;
+    f.sync_all()?;
     if let Some(dir) = seg.parent() {
         fs::File::open(dir)?.sync_all()?;
     }
-    remove(seg)
+    Ok(())
+}
+
+/// Whether nothing has `path`'s name any more: an expiry that failed after its unlink
+/// still freed the bytes.
+fn gone(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Keep the first failure of a pass, with the path it was at.
+fn first_failure(failed: &mut Option<std::io::Error>, at: &Path, e: &std::io::Error) {
+    failed.get_or_insert_with(|| std::io::Error::new(e.kind(), format!("{}: {e}", at.display())));
 }
 
 fn remove(seg: &Path) -> std::io::Result<()> {
@@ -1942,7 +2051,7 @@ mod tests {
         open: &Mutex<HashSet<Id>>,
         health: Option<&crate::health::Health>,
         owners: Option<&crate::delete::Owners>,
-    ) -> std::io::Result<(Vec<(PathBuf, bool)>, u64)> {
+    ) -> (Vec<(PathBuf, bool)>, u64) {
         let policy = Policy {
             raw_cap: cap,
             runs_cap: RUN_CAP,
@@ -1956,9 +2065,13 @@ mod tests {
             health,
             owners,
             &mut Packed::default(),
-        )?;
+        );
         let raw = pass.raw();
-        Ok((pass.gone.into_iter().map(|(s, r, _)| (s, r)).collect(), raw))
+        assert_eq!(
+            pass.failed, None,
+            "the pass kept something it could not expire"
+        );
+        (pass.gone.into_iter().map(|(s, r, _)| (s, r)).collect(), raw)
     }
 
     #[test]
@@ -1993,8 +2106,7 @@ mod tests {
         let open = Mutex::new(HashSet::new());
         // Twice: a pass changes nothing that the next one reads.
         for _ in 0..2 {
-            let mut pass =
-                evict(data.path(), &policy, 0, &open, None, None, &mut packed).expect("evict");
+            let mut pass = evict(data.path(), &policy, 0, &open, None, None, &mut packed);
             pass.spent.sort();
             let mut expected = vec![spent.clone(), many.clone()];
             expected.sort();
@@ -2064,7 +2176,7 @@ mod tests {
         let store = alias.join("store");
         let dir = recording(&store, "A", &[1, 2, 3], 100);
         rendered(&store, "A", 1);
-        let (gone, _) = evict_raw(&store, 250, 7, &Mutex::default(), None, None).unwrap();
+        let (gone, _) = evict_raw(&store, 250, 7, &Mutex::default(), None, None);
         assert_eq!(gone, vec![(dir.join(seg(1)), true)]);
     }
 
@@ -2076,17 +2188,111 @@ mod tests {
         rendered(data.path(), "A", 2);
         // 400 held, cap 250: A's first two go. The newest in each stay.
         let open = Mutex::default();
-        let (gone, _) = evict_raw(data.path(), 250, 7, &open, None, None).expect("evict");
+        let (gone, _) = evict_raw(data.path(), 250, 7, &open, None, None);
         assert_eq!(gone, vec![(a.join(seg(1)), true), (a.join(seg(2)), true)]);
         assert!(a.join(expired(1)).exists() && !a.join(seg(1)).exists());
         assert!(a.join(seg(3)).exists() && b.join(seg(1)).exists());
         // Under the cap: nothing more.
         assert!(
             evict_raw(data.path(), 250, 8, &open, None, None)
-                .expect("again")
                 .0
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_segment_that_cannot_expire_is_kept_and_said_and_the_next_oldest_goes() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let a = recording(data.path(), "A", &[1, 2, 3], 100);
+        rendered(data.path(), "A", 2);
+        // No marker can be made for the oldest: a directory has its name.
+        fs::create_dir(a.join(expired(1))).expect("in the marker's way");
+        let policy = Policy {
+            raw_cap: 250,
+            runs_cap: RUN_CAP,
+            ..Policy::default()
+        };
+        let open = Mutex::default();
+        let pass = evict(
+            data.path(),
+            &policy,
+            7,
+            &open,
+            None,
+            None,
+            &mut Packed::default(),
+        );
+        let gone: Vec<_> = pass.gone.iter().map(|(seg, ..)| seg.clone()).collect();
+        assert_eq!(gone, [a.join(seg(2))], "the pass stopped at the failure");
+        assert!(a.join(seg(1)).exists(), "the stuck segment was not kept");
+        assert_eq!(pass.raw(), 200, "the kept segment left the count");
+        let failed = pass.failed.expect("the failure is not said");
+        assert!(failed.starts_with(&a.join(seg(1)).display().to_string()));
+    }
+
+    #[test]
+    fn a_recording_that_cannot_be_listed_is_passed_over_and_said() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().expect("tempdir");
+        let a = recording(data.path(), "A", &[1, 2, 3], 100);
+        rendered(data.path(), "A", 2);
+        let shut = recording(data.path(), "B", &[1], 100);
+        let mode = |mode| fs::set_permissions(&shut, fs::Permissions::from_mode(mode));
+        mode(0o000).expect("shut");
+        // Root reads it all the same: nothing is unlistable to it.
+        let shut_to_us = fs::read_dir(&shut).is_err();
+        let policy = Policy {
+            raw_cap: 250,
+            runs_cap: RUN_CAP,
+            ..Policy::default()
+        };
+        let pass = evict(
+            data.path(),
+            &policy,
+            7,
+            &Mutex::default(),
+            None,
+            None,
+            &mut Packed::default(),
+        );
+        mode(0o755).expect("open again");
+        if shut_to_us {
+            // 300 counted of the 400 there: one goes, where two would if it were counted.
+            assert_eq!(pass.gone.len(), 1, "the shut recording was counted");
+            assert!(a.join(seg(2)).exists());
+            let failed = pass.failed.expect("the failure is not said");
+            assert!(failed.starts_with(&shut.display().to_string()), "{failed}");
+        }
+    }
+
+    #[test]
+    fn a_segment_that_went_before_its_expiry_failed_is_not_counted_as_kept() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let a = recording(data.path(), "A", &[1, 2, 3], 100);
+        rendered(data.path(), "A", 2);
+        // The segment is unlinked, and then its index cannot be: a directory has the name.
+        fs::create_dir(a.join(seg(1)).with_extension("idx")).expect("in the index's way");
+        let policy = Policy {
+            raw_cap: 250,
+            runs_cap: RUN_CAP,
+            ..Policy::default()
+        };
+        let pass = evict(
+            data.path(),
+            &policy,
+            7,
+            &Mutex::default(),
+            None,
+            None,
+            &mut Packed::default(),
+        );
+        assert!(!a.join(seg(1)).exists() && a.join(expired(1)).is_file());
+        assert!(
+            a.join(seg(2)).exists(),
+            "the next oldest went for bytes already freed"
+        );
+        assert_eq!(pass.raw(), 200);
+        assert!(pass.failed.is_some(), "the failure is not said");
     }
 
     #[test]
@@ -2101,7 +2307,7 @@ mod tests {
             fs::write(text.join(tombstone::RENDERED), &value).unwrap();
 
             // Between the soft and hard limits only logged text can go.
-            let (gone, held) = evict_raw(root, 250, 7, &Mutex::default(), None, None).unwrap();
+            let (gone, held) = evict_raw(root, 250, 7, &Mutex::default(), None, None);
             assert!(gone.is_empty(), "watermark {value:?} cost a raw segment");
             assert_eq!(held, 300);
         }
@@ -2136,8 +2342,7 @@ mod tests {
                 None,
                 None,
                 &mut packed,
-            )
-            .unwrap();
+            );
             assert!(pass.pack_failed.is_none(), "{pass:?}");
             pass.output
         };
@@ -2203,15 +2408,12 @@ mod tests {
         // No watermark: 300 held, cap 250, hard 312: nothing goes.
         assert!(
             evict_raw(data.path(), 250, 7, &open, None, None)
-                .expect("evict")
                 .0
                 .is_empty()
         );
         // Cap 200, hard 250: the oldest goes, marked unrendered.
         assert_eq!(
-            evict_raw(data.path(), 200, 7, &open, None, None)
-                .expect("evict")
-                .0,
+            evict_raw(data.path(), 200, 7, &open, None, None).0,
             vec![(a.join(seg(1)), false)]
         );
         let why = fs::read_to_string(a.join(expired(1))).expect("marker");
@@ -2235,7 +2437,7 @@ mod tests {
         fs::write(owned.join(seg(1)), [0; 100]).expect("owned segment");
         let open = Mutex::new(HashSet::from([active_id]));
 
-        let (gone, held) = evict_raw(data.path(), 100, 7, &open, None, None).expect("evict");
+        let (gone, held) = evict_raw(data.path(), 100, 7, &open, None, None);
         assert_eq!(gone, [(closed.join(seg(1)), true)]);
         assert_eq!(
             held, 200,
@@ -2287,7 +2489,7 @@ mod tests {
                 HashSet::new()
             });
 
-            let (gone, _) = evict_raw(root, 250, 7, &open, None, Some(&owners)).expect("evict");
+            let (gone, _) = evict_raw(root, 250, 7, &open, None, Some(&owners));
             let want = if copy_goes {
                 copy.join(seg(0))
             } else {
@@ -2324,14 +2526,11 @@ mod tests {
         fs::create_dir_all(root.join("runs/lost+found/x")).expect("stray");
         let open = Mutex::default();
         // Under the cap, both are held and counted.
-        assert_eq!(
-            evict_raw(root, 500, 7, &open, None, None).expect("scan"),
-            (vec![], 200)
-        );
+        assert_eq!(evict_raw(root, 500, 7, &open, None, None), (vec![], 200));
         // Past the hard limit, and still past it with the sealed one gone: that one goes
         // (unlogged, as the indexer has not been here), and the one still written to stays
         // however far over the store is.
-        let (gone, held) = evict_raw(root, 50, 8, &open, None, None).expect("evict");
+        let (gone, held) = evict_raw(root, 50, 8, &open, None, None);
         assert_eq!(gone, [(sealed.join(seg(1)), false)]);
         assert_eq!(held, 100);
         assert!(sealed.join(expired(1)).is_file() && open_run.join(seg(1)).is_file());
@@ -2379,11 +2578,9 @@ mod tests {
             None,
             None,
             &mut Packed::default(),
-        )
-        .expect("evict");
+        );
         assert!(oldest.join(seg(1)).is_file());
-        let (gone, held) =
-            evict_raw(root, u64::MAX, 7, &Mutex::default(), None, None).expect("evict");
+        let (gone, held) = evict_raw(root, u64::MAX, 7, &Mutex::default(), None, None);
         // Not counted as taken by the raw cap, which the store is nowhere near.
         assert!(gone.is_empty());
         assert_eq!(held, before - (RUN_CAP / 3 + 1));
@@ -2414,12 +2611,7 @@ mod tests {
             .expect("binding");
         }
         let open = Mutex::default();
-        assert!(
-            evict_raw(root, 170, 7, &open, None, None)
-                .expect("scan")
-                .0
-                .is_empty()
-        );
+        assert!(evict_raw(root, 170, 7, &open, None, None).0.is_empty());
         assert!(closed.join(tombstone::PRIVATE_CLOSED).is_file());
         assert!(!active.join(tombstone::PRIVATE_CLOSED).exists());
 
@@ -2430,7 +2622,7 @@ mod tests {
             fs::create_dir_all(&text).expect("text directory");
             fs::write(text.join(tombstone::RENDERED), seg(1)).expect("watermark");
         }
-        let (gone, held) = evict_raw(root, 170, 8, &open, None, None).expect("evict");
+        let (gone, held) = evict_raw(root, 170, 8, &open, None, None);
         assert_eq!(gone, [(closed.join(seg(1)), true)]);
         assert_eq!(held, 100);
         assert!(closed.join(expired(1)).is_file());
@@ -2519,8 +2711,7 @@ mod tests {
             None,
             None,
             &mut Packed::default(),
-        )
-        .expect("evict");
+        );
         // Ptys hold 300: the oldest pty goes, then the next, while the older shell stays.
         let first = root.join("terminals").join(Id::from_u128(2).to_string());
         assert_eq!(
@@ -2553,8 +2744,7 @@ mod tests {
                 None,
                 None,
                 &mut Packed::default(),
-            )
-            .expect("evict");
+            );
             let kept = dirs.map(|dir| dir.join(seg(1)).is_file());
             assert_eq!(kept, left, "cap {cap}: {:?}", pass.gone);
         }
@@ -2587,8 +2777,7 @@ mod tests {
         // and its newest stays; unlogged text waits for the indexer, or the raw cap's hard
         // limit. The run and the shell, each over a cap of a byte, keep the segments still
         // being written.
-        let pass =
-            evict(root, &policy, 7, &open, None, None, &mut Packed::default()).expect("evict");
+        let pass = evict(root, &policy, 7, &open, None, None, &mut Packed::default());
         assert_eq!(pass.gone, [(open_pty.join(seg(1)), true, Kind::Ptys)]);
         for kept in [
             open_pty.join(seg(2)),
@@ -2642,8 +2831,7 @@ mod tests {
             None,
             None,
             &mut Packed::default(),
-        )
-        .expect("evict");
+        );
         assert_eq!((pass.aged, pass.gone.len()), (2, 0));
         let why = fs::read_to_string(long.join(expired(1))).expect("marker");
         assert!(
@@ -2724,8 +2912,7 @@ mod tests {
             None,
             None,
             &mut Packed::default(),
-        )
-        .expect("evict");
+        );
         assert!(pass.gone.is_empty() && pass.aged == 0, "{pass:?}");
         fs::write(run.join(crate::runs::CLOSED), b"").expect("sealed");
         let policy = Policy {
@@ -2740,8 +2927,7 @@ mod tests {
             None,
             None,
             &mut Packed::default(),
-        )
-        .expect("evict");
+        );
         assert_eq!(pass.gone, [(finished.clone(), true, Kind::Pipes)]);
         assert_eq!(piped::find(&run, 2, 0), piped::Found::Expired);
         assert!(writing.is_file() && run.join(seg(1)).is_file());
@@ -2789,10 +2975,7 @@ mod tests {
         assert_eq!(evict_text(data, 1, 1, &open).unwrap(), (0, 64));
         fs::write(raw.join(tombstone::PRIVATE_CLOSED), b"").unwrap();
         assert_eq!(evict_text(data, 1, 1, &open).unwrap(), (0, 64));
-        assert_eq!(
-            evict_raw(data, 20 << 30, 1, &open, None, None).unwrap().1,
-            0
-        );
+        assert_eq!(evict_raw(data, 20 << 30, 1, &open, None, None).1, 0);
         assert!(!seg.exists());
         assert_eq!(evict_text(data, 1, 1, &open).unwrap(), (0, 64));
         drop(writer);
@@ -2825,6 +3008,33 @@ mod tests {
         );
         assert!(t.join("t1.expired").exists() && t.join("t2.expired").exists());
         assert!(t.join("t3.seg").exists());
+    }
+
+    #[test]
+    fn text_that_cannot_expire_is_kept_and_said_and_the_next_oldest_goes() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let t = data.path().join("text").join("terminals").join("A");
+        fs::create_dir_all(&t).expect("mkdir");
+        for (i, s) in ["t1", "t2", "t3"].iter().enumerate() {
+            let p = t.join(format!("{s}.seg"));
+            fs::write(&p, vec![0u8; 100]).expect("write");
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .expect("open")
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10 + i as u64))
+                .expect("mtime");
+        }
+        // No marker can be made for the oldest: a directory has its name.
+        fs::create_dir(t.join("t1.expired")).expect("in the marker's way");
+        let error = evict_text(data.path(), 250, 7, &Mutex::default())
+            .expect_err("the stuck segment is said");
+        assert!(error.to_string().contains("t1.seg"), "{error}");
+        assert!(t.join("t1.seg").exists(), "the stuck segment was not kept");
+        assert!(
+            t.join("t2.expired").is_file(),
+            "the pass stopped at the failure"
+        );
     }
 
     #[test]
@@ -3044,8 +3254,7 @@ mod tests {
             run.path(),
             &Mutex::default(),
             9,
-        )
-        .unwrap();
+        );
         assert!(outputs.iter().all(|c| c.seg.is_file()));
         assert_eq!(pass.output, 150);
         assert!(pass.gone.is_empty());
@@ -3122,6 +3331,18 @@ mod tests {
         assert!(piped::path(&run, 1, 0).exists() && !piped::path(&run, 2, 0).exists());
         assert_eq!(piped::find(&run, 2, 0), piped::Found::Expired);
         assert_eq!(held, 124 + 148);
+
+        // The oldest finished one cannot go (a directory has its marker's name): the next does.
+        file(4, true);
+        fs::create_dir(tombstone::expired_marker(&piped::path(&run, 3, 0))).expect("in the way");
+        let error = expire_kept_output(data.path(), 300, 0, 7, &Packed::default(), &mut None)
+            .expect_err("the stuck output is said");
+        assert!(
+            error
+                .to_string()
+                .contains(&piped::path(&run, 3, 0).display().to_string())
+        );
+        assert!(piped::path(&run, 3, 0).exists() && !piped::path(&run, 4, 0).exists());
     }
 
     #[test]
@@ -3278,7 +3499,7 @@ mod tests {
                 ..Policy::default()
             };
             let open = Mutex::default();
-            let pass = evict(root, &policy, now, &open, None, None, packed).unwrap();
+            let pass = evict(root, &policy, now, &open, None, None, packed);
             assert!(pass.gone.is_empty(), "{pass:?}");
             assert!(pass.pack_failed.is_none(), "{pass:?}");
             assert_eq!(pass.output, output);
@@ -3390,9 +3611,8 @@ mod tests {
             kind_caps: [150, 0, 0],
             ..Policy::default()
         };
-        let evict = |packed: &mut Packed| {
-            evict(root, &policy, 7, &Mutex::default(), None, None, packed).expect("evict")
-        };
+        let evict =
+            |packed: &mut Packed| evict(root, &policy, 7, &Mutex::default(), None, None, packed);
         let pass = evict(&mut packed);
         assert!(pass.gone.is_empty() && pass.output == bytes, "{pass:?}");
         logged(root, &new, 1);
@@ -3428,8 +3648,7 @@ mod tests {
             None,
             None,
             &mut packed,
-        )
-        .expect("evict");
+        );
         assert_eq!(piped::find(&aged, 5, 0), piped::Found::Expired);
         assert!(
             pass.pack_failed
@@ -3790,7 +4009,6 @@ mod tests {
                 None,
                 packed,
             )
-            .unwrap()
             .output
         };
         let settle = || {
@@ -3937,7 +4155,6 @@ mod tests {
                 None,
                 packed,
             )
-            .unwrap()
         };
         assert_eq!(scan(&mut packed, 10).raw(), 100);
         assert!(packed.quiet.unchanged(&run).is_some());
@@ -3965,9 +4182,8 @@ mod tests {
             ..Policy::default()
         };
         let mut packed = Packed::default();
-        let scan = |packed: &mut Packed| {
-            evict(root, &policy, 7, &Mutex::default(), None, None, packed).unwrap()
-        };
+        let scan =
+            |packed: &mut Packed| evict(root, &policy, 7, &Mutex::default(), None, None, packed);
         settle();
         assert_eq!(scan(&mut packed).raw(), 100);
         assert!(packed.quiet.0.is_empty());
@@ -4034,7 +4250,7 @@ mod tests {
                 (0, None)
             );
             let packed_at = start.elapsed();
-            let pass = evict(root, &policy, 7, &open, None, None, &mut packed).unwrap();
+            let pass = evict(root, &policy, 7, &open, None, None, &mut packed);
             assert_eq!(pass.raw(), if raw_expired { 0 } else { 800_000 });
             let counted_at = start.elapsed();
             assert_eq!(
