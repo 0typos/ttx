@@ -433,7 +433,13 @@ fn expired(path: &Path) -> anyhow::Result<()> {
     if !path.exists()
         && let Some(why) = ttx_log::tombstone::expiry(path)
     {
-        anyhow::bail!("{}: raw expired ({why})", path.display());
+        // A marker made on a full disk says no more than that (P96).
+        let why = if why.is_empty() {
+            why
+        } else {
+            format!(" ({why})")
+        };
+        anyhow::bail!("{}: raw expired{why}", path.display());
     }
     Ok(())
 }

@@ -644,7 +644,6 @@ fn evict_text(
 /// relative to it, so a link swapped in cannot lead root elsewhere.
 fn expire_unfollowed(seg: &Path, last: bool, why: &str) -> std::io::Result<bool> {
     use std::ffi::CString;
-    use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     let (Some(dir), Some(stem)) = (seg.parent(), seg.file_stem()) else {
@@ -691,8 +690,7 @@ fn expire_unfollowed(seg: &Path, last: bool, why: &str) -> std::io::Result<bool>
     }
     // SAFETY: openat returned a fresh descriptor.
     let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(mfd) });
-    let marked = f
-        .write_all(why.as_bytes())
+    let marked = reason(&mut f, why)
         .and_then(|()| f.sync_all())
         .and_then(|()| std::fs::File::from(dir_fd.try_clone()?).sync_all());
     if let Err(e) = marked {
@@ -1318,7 +1316,7 @@ impl Packed {
 
 /// Give kept output's file way to an `.expired` marker saying why.
 fn expire_output(path: &Path, why: &str) -> std::io::Result<()> {
-    fs::write(tombstone::expired_marker(path), why)?;
+    reason(&mut fs::File::create(tombstone::expired_marker(path))?, why)?;
     fs::remove_file(path)
 }
 
@@ -1983,14 +1981,27 @@ fn expire(seg: &Path, why: &str) -> std::io::Result<()> {
 
 /// Write `seg`'s expiry marker, and have its name on disk before the segment's goes.
 fn mark(marker: &Path, seg: &Path, why: &str) -> std::io::Result<()> {
-    use std::io::Write;
     let mut f = fs::File::create(marker)?;
-    f.write_all(why.as_bytes())?;
+    reason(&mut f, why)?;
     f.sync_all()?;
     if let Some(dir) = seg.parent() {
         fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
+}
+
+/// Say `why` in an expiry marker. On a full disk the marker stays as it is, empty: that reads
+/// as expired, and the expiry it stands for is what gives the disk room again (P96).
+fn reason(marker: &mut fs::File, why: &str) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+    match marker.write_all(why.as_bytes()) {
+        Err(e) if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) => {
+            // Not half a reason, where that can be helped.
+            let _ = marker.set_len(0);
+            Ok(())
+        }
+        done => done,
+    }
 }
 
 /// Whether nothing has `path`'s name any more: an expiry that failed after its unlink
@@ -2263,6 +2274,44 @@ mod tests {
             let failed = pass.failed.expect("the failure is not said");
             assert!(failed.starts_with(&shut.display().to_string()), "{failed}");
         }
+    }
+
+    #[test]
+    fn a_full_disk_costs_a_marker_its_reason_and_nothing_else() {
+        // `/dev/full` answers every write as a full disk does.
+        let mut full = fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .expect("/dev/full");
+        reason(&mut full, "retention at 7: over the raw cap\n").expect("a full disk is no failure");
+        // Any other failure is one: this file is not open for writing.
+        let data = tempfile::tempdir().expect("tempdir");
+        let path = data.path().join("1.expired");
+        fs::write(&path, b"").expect("marker");
+        let mut shut = fs::File::open(&path).expect("read only");
+        reason(&mut shut, "why\n").expect_err("a marker that cannot be written");
+        // And with room the reason is there.
+        let mut marker = fs::File::create(&path).expect("marker");
+        reason(&mut marker, "why\n").expect("written");
+        assert_eq!(fs::read_to_string(&path).expect("read"), "why\n");
+    }
+
+    #[test]
+    #[ignore = "needs TTX_FULL_DIR: a writable directory on a small filesystem of its own, which it fills"]
+    fn a_segment_expires_on_a_filesystem_with_no_room() {
+        use std::io::Write;
+        let dir = PathBuf::from(std::env::var_os("TTX_FULL_DIR").expect("TTX_FULL_DIR"));
+        let raw = dir.join(seg(1));
+        fs::write(&raw, vec![7u8; 8192]).expect("segment");
+        let mut filler = fs::File::create(dir.join("filler")).expect("filler");
+        for chunk in [vec![7u8; 4096], vec![7u8; 1]] {
+            while filler.write_all(&chunk).is_ok() {}
+        }
+        fs::write(dir.join("probe"), b"x").expect_err("the filesystem still has room");
+        expire(&raw, "retention at 7: over the raw cap\n").expect("expire with no room");
+        assert!(!raw.exists(), "the segment stayed");
+        let why = fs::read_to_string(dir.join(expired(1))).expect("the marker");
+        eprintln!("marker holds {} bytes", why.len());
     }
 
     #[test]
