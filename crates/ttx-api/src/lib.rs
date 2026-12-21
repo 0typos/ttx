@@ -38,6 +38,9 @@ pub mod index_notice {
     pub const BEGIN: u8 = b'B';
     pub const COMPLETE: u8 = b'C';
     pub const FAILED: u8 = b'F';
+
+    /// A pass set aside a recording it could not read (P97).
+    pub const DAMAGED: u8 = b'D';
 }
 
 /// The private exit protocol between the sandboxed exporter and ttxd.

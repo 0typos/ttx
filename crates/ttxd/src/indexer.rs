@@ -50,7 +50,7 @@ pub fn spawn(
             let mut pause = FIRST_PAUSE;
             while !stop.load(Ordering::SeqCst) {
                 let started = std::time::Instant::now();
-                let result = run_once(&binary, &data, &storage);
+                let result = run_once(&binary, &data, &storage, &health);
                 notice(
                     &storage,
                     index_notice::FAILED,
@@ -83,6 +83,7 @@ fn run_once(
     binary: &Path,
     data: &Path,
     storage: &Mutex<StorageStatus>,
+    health: &crate::health::Health,
 ) -> std::io::Result<std::process::ExitStatus> {
     let mut cmd = sandboxed(binary, data, true)?;
     cmd.arg("__indexd")
@@ -96,6 +97,15 @@ fn run_once(
     if let Some(mut pipe) = child.stdout.take() {
         let mut event = [0];
         while pipe.read_exact(&mut event).is_ok() {
+            if event[0] == index_notice::DAMAGED {
+                // A fixed text: which recordings is for the journal alone.
+                health.emit(
+                    "index-damaged",
+                    1,
+                    "the indexer set aside recordings it cannot read: they are not searchable; the journal names them",
+                );
+                continue;
+            }
             notice(storage, event[0], crate::health::unix_ns() / 1_000_000);
         }
     }

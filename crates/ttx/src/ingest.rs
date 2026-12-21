@@ -1788,6 +1788,9 @@ pub(crate) struct HostReader {
     /// The runs those ledgers name whose directories have not gone yet: they are not
     /// read again, and are dropped from the index once they have gone.
     pub(crate) expiring: HashSet<PathBuf>,
+
+    /// The recordings a sweep could not read, which the next pass over (P97).
+    pub(crate) aside: crate::indexd::Aside,
 }
 
 /// Recognize only the short host frames consisting of Time (field 1)
@@ -1868,6 +1871,7 @@ impl HostReader {
                 retry_withdrawals: std::mem::take(&mut self.retry_withdrawals),
                 expired: std::mem::take(&mut self.expired),
                 expiring: std::mem::take(&mut self.expiring),
+                aside: std::mem::take(&mut self.aside),
                 ..Self::default()
             };
         }

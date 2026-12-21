@@ -75,6 +75,127 @@ type Settled = (
 /// a filesystem's clock is coarse.
 const STILL: Duration = Duration::from_secs(2);
 
+/// How long a recording that could not be read is left alone while nothing about it
+/// changes. Under an hour, so the notice of one that stays unreadable is always among the
+/// past hour's.
+const ASIDE: Duration = Duration::from_secs(50 * 60);
+
+/// When a recording's directory and its text's last changed.
+type Stamp = (Option<std::time::SystemTime>, Option<std::time::SystemTime>);
+
+/// A recording that failed a visit: how it stood after, and whether a second visit found
+/// it the same and failed too, and since when.
+struct Failed {
+    stamp: Stamp,
+    again: Option<Instant>,
+}
+
+/// The recordings a visit could not read (P97). One that fails twice as it stood is set
+/// aside: the sweeps pass over it until its stamp differs or [`ASIDE`] is up. Once is not
+/// enough, as what fails a visit is often what changed under it. A visit a watch, a ledger
+/// or the host's facts ask for is never passed over, and one that succeeds forgets the
+/// recording; the next indexer starts with none. A file rewritten in place under no watch
+/// changes no stamp, and waits for [`ASIDE`].
+#[derive(Default)]
+pub(crate) struct Aside {
+    held: HashMap<PathBuf, Failed>,
+
+    /// One was set aside since this was last taken: the daemon is owed a notice.
+    fresh: bool,
+}
+
+impl Aside {
+    /// Whether anything is known of `dir`: its stamp is not worth reading otherwise.
+    fn knows(&self, dir: &Path) -> bool {
+        self.held.contains_key(dir)
+    }
+
+    /// Whether a sweep at `now` passes over `dir`, which stands at `stamp`.
+    fn holds(&self, dir: &Path, stamp: Stamp, now: Instant) -> bool {
+        self.held.get(dir).is_some_and(|failed| {
+            failed.stamp == stamp
+                && failed
+                    .again
+                    .is_some_and(|since| now.saturating_duration_since(since) < ASIDE)
+        })
+    }
+
+    /// A visit to `dir` failed at `now`. It stood at `before` when the visit began, if
+    /// that was looked at, and at `after` once the failure was dealt with. A directory
+    /// that cannot be looked at may have gone, and is never set aside.
+    fn failed(&mut self, dir: &Path, before: Option<Stamp>, after: Stamp, now: Instant) {
+        if after.0.is_none() {
+            self.held.remove(dir);
+            return;
+        }
+        let known = self
+            .held
+            .get(dir)
+            .filter(|failed| Some(failed.stamp) == before);
+        let again = match known {
+            // Still held: nothing new to say.
+            Some(Failed {
+                again: Some(since), ..
+            }) if now.saturating_duration_since(*since) < ASIDE => Some(*since),
+            Some(_) => {
+                self.fresh = true;
+                Some(now)
+            }
+            None => None,
+        };
+        self.held.insert(
+            dir.to_owned(),
+            Failed {
+                stamp: after,
+                again,
+            },
+        );
+    }
+
+    /// `dir` was read, was deleted, or has facts that may change how it reads.
+    fn forget(&mut self, dir: &Path) {
+        self.held.remove(dir);
+    }
+
+    /// Nothing vouches for the stamps: every recording is read again.
+    fn clear(&mut self) {
+        self.held.clear();
+    }
+
+    /// Drop the recordings that have gone: no sweep lists them again.
+    fn drop_gone(&mut self) {
+        self.held.retain(|dir, _| fs::symlink_metadata(dir).is_ok());
+    }
+
+    /// Whether one was set aside since the last call.
+    fn take_fresh(&mut self) -> bool {
+        std::mem::take(&mut self.fresh)
+    }
+}
+
+/// `dir`'s stamp for [`Aside`], read after a failed visit's own writes.
+fn stamp_of(data: &Path, dir: &Path) -> Stamp {
+    let changed = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    (
+        changed(dir),
+        text_dir(data, dir).and_then(|text| changed(&text)),
+    )
+}
+
+/// Whether a visit's failure speaks of the recording and not of the index or of a disk
+/// with no room, which fail every recording alike and are over once they are over.
+fn recordings_own(error: &anyhow::Error) -> bool {
+    !error.chain().any(|cause| {
+        cause.is::<ttx_index::Error>()
+            || cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                )
+            })
+    })
+}
+
 struct Open {
     session: Session,
     log: TextLog,
@@ -180,6 +301,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             }
             // No watch to say a file changed under an unchanged directory.
             settled.clear();
+            host.aside.clear();
             if !std::mem::replace(&mut told, true) {
                 eprintln!("ttx indexd: the store cannot be watched; looking every second instead");
             }
@@ -210,6 +332,9 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 notify(index_notice::FAILED);
                 eprintln!("ttx indexd: {e:#}");
             }
+        }
+        if host.aside.take_fresh() {
+            notify(index_notice::DAMAGED);
         }
         publish_commands(&idx, &db, &mut head);
         let waiting = Instant::now();
@@ -247,6 +372,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                     // Events may have been lost.
                     Some(Changed::All) => {
                         settled.clear();
+                        host.aside.clear();
                         recovery = true;
                     }
                     None => {}
@@ -258,6 +384,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 }
                 // What that pass settled had no watch behind it.
                 settled.clear();
+                host.aside.clear();
 
                 // Every recording is read again whatever the watches held say. Their
                 // events are read only so that the queue does not fill, as it would with
@@ -1100,7 +1227,13 @@ fn pass(
             include_spoken(data, &mut pending, spoken);
             (Vec::new(), true)
         }
-        None => recordings(data),
+        None => {
+            // The host's new facts may change how a terminal reads.
+            for id in &spoken {
+                reader.aside.forget(&data.join("terminals").join(id));
+            }
+            recordings(data)
+        }
     };
     let mut removed_dirs = removed(data, &mut reader.removals);
     removed_dirs.extend(reader.retry_withdrawals.drain());
@@ -1139,6 +1272,13 @@ fn pass(
             continue;
         }
 
+        // What failed twice as it stands is not read a third time (P97), unless asked for.
+        let before = reader.aside.knows(&dir).then(|| stamp_of(data, &dir));
+        if historical && before.is_some_and(|stamp| reader.aside.holds(&dir, stamp, Instant::now()))
+        {
+            continue;
+        }
+
         // One terminal must not stop the rest; it is retried next pass.
         match one(
             data,
@@ -1153,13 +1293,25 @@ fn pass(
         ) {
             Ok(()) => {
                 retry.remove(&dir);
+                reader.aside.forget(&dir);
             }
             Err(error) => {
                 complete = false;
+                let its_own = recordings_own(&error);
                 failed_recording(data, &dir, open, idx, &owed, error, &mut retry);
                 if removed_dirs.contains(&dir) && dir.is_dir() {
                     // A withdrawal hides all hits until its remaining text can be read again.
-                    retry.insert(dir);
+                    retry.insert(dir.clone());
+                }
+
+                // Stamped after the failure's own writes. Never what is deleted or owed a
+                // withdrawal: that is retried every pass.
+                let owed_removal = retry.contains(&dir) || ttx_log::tombstone::is_tombstoned(&dir);
+                if its_own && !owed_removal {
+                    let after = stamp_of(data, &dir);
+                    reader.aside.failed(&dir, before, after, Instant::now());
+                } else {
+                    reader.aside.forget(&dir);
                 }
             }
         }
@@ -1189,6 +1341,9 @@ fn pass(
         }
     }
     reader.retry_withdrawals = retry;
+    if only.is_none() {
+        reader.aside.drop_gone();
+    }
     finish_pass(open, idx, &owed, Instant::now())?;
     Ok(complete)
 }
@@ -2956,6 +3111,155 @@ mod tests {
         assert!(hits(&idx, "siblingword") > 0);
         fs::remove_file(bad).unwrap();
         assert!(pass(root, &db, &mut idx, &mut open).unwrap());
+    }
+
+    #[test]
+    fn a_recording_that_fails_twice_as_it_stands_is_passed_over_until_asked_for_or_changed() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let db = root.join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        let mut open = HashMap::new();
+        let mut reader = ingest::HostReader::default();
+        let mut visit = |idx: &mut Index, reader: &mut ingest::HostReader, visit: Visit<'_>| {
+            super::pass(
+                root,
+                &db,
+                idx,
+                &mut open,
+                &mut HashMap::new(),
+                reader,
+                visit,
+            )
+            .unwrap()
+        };
+        let dir = root.join("terminals").join(Id::now().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join(format!("{}.seg", Id::from_u128(1)));
+        fs::write(&bad, b"not a segment, and long enough to have a header").unwrap();
+
+        assert!(!visit(&mut idx, &mut reader, Visit::All));
+        assert!(
+            !reader.aside.take_fresh(),
+            "once may be a change under the visit"
+        );
+        assert!(
+            !visit(&mut idx, &mut reader, Visit::All),
+            "so it is read again"
+        );
+        assert!(
+            reader.aside.take_fresh(),
+            "twice the same: the daemon is told"
+        );
+        assert!(
+            visit(&mut idx, &mut reader, Visit::All),
+            "and it fails no sweep"
+        );
+        assert!(!reader.aside.take_fresh(), "nor is told again");
+
+        // A visit asked for by name reads it whatever is held, and may fail.
+        let only = HashSet::from([dir.clone()]);
+        assert!(!visit(&mut idx, &mut reader, Visit::Only(&only, None)));
+        assert!(!reader.aside.take_fresh(), "still held: nothing new to say");
+        assert!(visit(&mut idx, &mut reader, Visit::All));
+
+        // A change is read at once: here the segment made good.
+        fs::remove_file(&bad).unwrap();
+        segment(&dir, 1, "mendedword");
+        let later = std::time::SystemTime::now() + Duration::from_secs(10);
+        fs::File::open(&dir).unwrap().set_modified(later).unwrap();
+        assert!(visit(&mut idx, &mut reader, Visit::All));
+        assert!(hits(&idx, "mendedword") > 0);
+        assert!(!reader.aside.knows(&dir), "read, it is forgotten");
+    }
+
+    #[test]
+    fn a_deleted_recording_that_fails_is_never_set_aside() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let db = root.join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        let mut reader = ingest::HostReader::default();
+        let dir = root.join("owned").join("1000").join(Id::now().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(ttx_log::tombstone::TOMBSTONE), b"").unwrap();
+
+        // Its text cannot be removed: a file stands where the directory would.
+        let text = text_dir(root, &dir).unwrap();
+        fs::create_dir_all(text.parent().unwrap()).unwrap();
+        fs::write(&text, b"in the way").unwrap();
+        for _ in 0..3 {
+            let complete = super::pass(
+                root,
+                &db,
+                &mut idx,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &mut reader,
+                Visit::All,
+            )
+            .unwrap();
+            assert!(!complete, "a deletion that fails is tried every sweep");
+            assert!(!reader.aside.knows(&dir));
+        }
+    }
+
+    #[test]
+    fn what_fails_is_set_aside_only_the_second_time_it_stands_the_same() {
+        let dir = Path::new("terminals/1");
+        let at = |secs| std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        let stamp = (Some(at(1)), Some(at(2)));
+        let moved = (Some(at(3)), Some(at(2)));
+        let start = Instant::now();
+        let mut aside = Aside::default();
+
+        aside.failed(dir, None, stamp, start);
+        assert!(!aside.holds(dir, stamp, start), "once is not held");
+        aside.failed(dir, Some(moved), moved, start);
+        assert!(
+            !aside.holds(dir, moved, start),
+            "nor twice, if it changed between"
+        );
+        assert!(!aside.take_fresh());
+        aside.failed(dir, Some(moved), moved, start);
+        assert!(aside.take_fresh());
+        assert!(aside.holds(dir, moved, start + ASIDE - Duration::from_secs(1)));
+        assert!(!aside.holds(dir, stamp, start), "its directory changed");
+        assert!(
+            !aside.holds(dir, (moved.0, None), start),
+            "its text changed"
+        );
+
+        // Asked for while held, it has nothing new to say, and is held no longer than it was.
+        aside.failed(dir, Some(moved), moved, start + Duration::from_secs(60));
+        assert!(!aside.take_fresh());
+        assert!(
+            !aside.holds(dir, moved, start + ASIDE),
+            "read again in time"
+        );
+
+        // In time one failure says it again: it is known to stand as it stood.
+        aside.failed(dir, Some(moved), moved, start + ASIDE);
+        assert!(aside.take_fresh());
+        assert!(aside.holds(dir, moved, start + ASIDE));
+
+        aside.failed(dir, Some(moved), (None, None), start);
+        assert!(
+            !aside.knows(dir),
+            "one that cannot be looked at may have gone"
+        );
+    }
+
+    #[test]
+    fn a_failure_of_the_index_or_a_full_disk_sets_no_recording_aside() {
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        assert!(!recordings_own(
+            &anyhow::Error::new(full).context("write text")
+        ));
+        let index = anyhow::Error::new(ttx_index::Error::Busy).context("ingest");
+        assert!(!recordings_own(&index));
+        let read = anyhow::Error::new(ttx_log::ReadError::BadMagic).context("open");
+        assert!(recordings_own(&read));
     }
 
     #[test]
