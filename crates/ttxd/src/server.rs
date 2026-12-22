@@ -4752,9 +4752,10 @@ fn held(dir: &Path) -> Option<(u64, u64)> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
 
-        // A segment counts as what it holds, sealed or not: a recording is no smaller
-        // in a listing, or to a filter on size, for having been sealed.
-        bytes = bytes.saturating_add(if name.ends_with(".seg") {
+        // A segment counts as what it holds, sealed or not, and so do a run's ends: a
+        // recording is no smaller in a listing, or to a filter on size, for having been
+        // sealed.
+        bytes = bytes.saturating_add(if name.ends_with(".seg") || name == ttx_log::piped::ENDS {
             ttx_log::logical_len(&entry.path()).unwrap_or(meta.len())
         } else {
             meta.len()
@@ -6300,6 +6301,22 @@ mod tests {
             &source(r#"output ["1-0.out:3"], a.seg:10"#)
         ));
         assert_eq!(held(dir.path()).map(|(_, bytes)| bytes), Some(13));
+    }
+
+    #[test]
+    fn a_run_is_no_smaller_for_having_its_ends_sealed() {
+        let data = tempfile::tempdir().expect("data");
+        let run = data.path().join("runs/1000/run");
+        std::fs::create_dir_all(&run).expect("run");
+        std::fs::write(run.join("a.seg"), [0; 10]).expect("segment");
+        let ends = run.join(ttx_log::piped::ENDS);
+        std::fs::write(&ends, [0; 32 * 300]).expect("ends");
+        let before = held(&run);
+        assert_eq!(before.map(|(_, bytes)| bytes), Some(9610));
+        let sealing = ttx_log::Sealing::prepare(&ends, data.path()).expect("prepare");
+        assert!(sealing.expect("worth it").commit().expect("commit"));
+        assert!(std::fs::metadata(&ends).expect("meta").len() < 9600);
+        assert_eq!(held(&run), before);
     }
 
     #[test]

@@ -105,10 +105,26 @@ fn unseal_reports_an_incomplete_walk_and_still_converts_readable_segments() {
             .commit()
             .expect("seal")
     );
+
+    // A run's ends go back as well (P105).
+    let run = dir.path().join("runs/1000/run");
+    fs::create_dir_all(&run).expect("run");
+    let ends = run.join(ttx_log::piped::ENDS);
+    let lines = [7u64.to_le_bytes().as_slice(), &[0; 24]]
+        .concat()
+        .repeat(300);
+    fs::write(&ends, &lines).expect("ends");
+    assert!(
+        ttx_log::Sealing::prepare(&ends, scratch.path())
+            .expect("prepare")
+            .expect("sealable")
+            .commit()
+            .expect("seal")
+    );
     let bad = text.join("bad.seg");
     fs::write(&bad, b"TTXSEG").expect("short header");
-    let runs = dir.path().join("runs");
-    fs::write(&runs, b"not a directory").expect("invalid tree");
+    let host = dir.path().join("host");
+    fs::write(&host, b"not a directory").expect("invalid tree");
     symlink(&bad, text.join("link.seg")).expect("link");
     let unseal = || {
         Command::new(env!("CARGO_BIN_EXE_ttx"))
@@ -122,17 +138,18 @@ fn unseal_reports_an_incomplete_walk_and_still_converts_readable_segments() {
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "an incomplete scan must fail");
     assert!(
-        error.contains("bad.seg") && error.contains("runs"),
+        error.contains("bad.seg") && error.contains("host"),
         "{error}"
     );
     assert!(!error.contains("link.seg"));
     assert_eq!(fs::read(path).expect("unsealed"), good);
+    assert_eq!(fs::read(ends).expect("unsealed"), lines);
 
     fs::remove_file(bad).expect("remove damaged fixture");
-    fs::remove_file(runs).expect("remove invalid tree");
+    fs::remove_file(host).expect("remove invalid tree");
     let out = unseal();
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(out.stdout, b"0 segments unsealed\n");
+    assert_eq!(out.stdout, b"0 files unsealed\n");
 }
 
 #[test]

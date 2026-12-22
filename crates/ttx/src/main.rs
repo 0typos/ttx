@@ -481,6 +481,8 @@ fn unseal(store: &Path) -> anyhow::Result<()> {
         failed += 1;
         eprintln!("ttx: could not unseal {}: {error}", path.display());
     };
+    // Ends are a run's: the text log, which has none, is the indexer's to write.
+    let runs = store.join("runs");
     let mut todo = vec![store.to_owned()];
     while let Some(dir) = todo.pop() {
         let entries = match std::fs::read_dir(&dir) {
@@ -511,7 +513,14 @@ fn unseal(store: &Path) -> anyhow::Result<()> {
                 Err(e) => report(&path, e),
                 Ok(kind) if kind.is_dir() => todo.push(path),
                 Ok(_) if dir == store => report(&path, std::io::ErrorKind::NotADirectory.into()),
-                Ok(kind) if kind.is_file() && path.extension().is_some_and(|ext| ext == "seg") => {
+                Ok(kind)
+                    if kind.is_file()
+                        && (path.extension().is_some_and(|ext| ext == "seg")
+                            || (path.starts_with(&runs)
+                                && path
+                                    .file_name()
+                                    .is_some_and(|n| n == ttx_log::piped::ENDS))) =>
+                {
                     match ttx_log::unseal(&path, &scratch) {
                         Ok(done) => unsealed += usize::from(done),
                         Err(e) => report(&path, e),
@@ -522,7 +531,7 @@ fn unseal(store: &Path) -> anyhow::Result<()> {
         }
     }
     std::fs::remove_dir(&scratch).with_context(|| format!("remove {}", scratch.display()))?;
-    println!("{unsealed} segments unsealed");
+    println!("{unsealed} files unsealed");
     anyhow::ensure!(failed == 0, "unseal incomplete (failures: {failed})");
     Ok(())
 }

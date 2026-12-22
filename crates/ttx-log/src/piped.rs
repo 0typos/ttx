@@ -26,12 +26,17 @@
 //! ```text
 //! cid u64 | ts_unix_ns u64 | offset u64 | kind u8 | slot u8 | 0 0 0 0 0 0
 //! ```
+//!
+//! A finished run's are sealed under the same name ([`crate::sealed`]), and read as the
+//! same lines.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+
+use crate::sealed::ends;
 
 /// The extension of a destination's file.
 pub const EXT: &str = "out";
@@ -343,7 +348,7 @@ fn find_file(run: &Path, cid: u64, slot: u8, only_finished: bool) -> Found {
 /// The file of a run holding the ends of its destinations that kept no bytes.
 pub const ENDS: &str = "ends";
 /// Bytes of a line of it.
-const END_LINE: usize = 32;
+pub(crate) const END_LINE: usize = 32;
 
 /// A run's [`ENDS`] file as read: the end record of each destination that has no file of
 /// its own. Read once by a reader that looks up many of a run's destinations.
@@ -362,7 +367,7 @@ impl Ends {
     /// Read a run's ends: every whole line, the first for a destination standing. A run
     /// with none, or whose file cannot be read, has no ends.
     pub fn read(run: &Path) -> Ends {
-        let read = fs::read(run.join(ENDS));
+        let read = fs::read(run.join(ENDS)).and_then(ends::lines);
         let unreadable = read
             .as_ref()
             .is_err_and(|e| e.kind() != io::ErrorKind::NotFound);
@@ -396,6 +401,7 @@ impl Ends {
         line[16..24].copy_from_slice(&end.offset.to_le_bytes());
         line[24] = end.kind as u8;
         line[25] = slot;
+        let _placing = ends::placing();
         fs::OpenOptions::new()
             .create(true)
             .append(true)

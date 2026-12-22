@@ -796,7 +796,7 @@ pub enum Debug {
         #[arg(required = true)]
         segments: Vec<PathBuf>,
     },
-    /// Write every sealed segment under a store back as it was before
+    /// Write every sealed segment and `ends` file under a store back as it was before
     /// `retention.compress`: the way back to a ttxd that reads no sealed segment. Only
     /// with ttxd stopped.
     Unseal {

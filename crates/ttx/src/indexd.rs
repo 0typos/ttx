@@ -1722,7 +1722,12 @@ fn one(
                     ttx_log::segment_id(path).is_none() && Id::from_legacy(stem).is_none()
                 });
             is_output.then(|| {
-                let size = fs::symlink_metadata(path).map_or(0, |metadata| metadata.len());
+                // Sealed or not, a run's ends are the same lines, and no change (P105).
+                let size = if name == ttx_log::piped::ENDS {
+                    ttx_log::logical_len(path).unwrap_or(0)
+                } else {
+                    fs::symlink_metadata(path).map_or(0, |metadata| metadata.len())
+                };
                 format!("{name}:{size}")
             })
         })
@@ -5643,6 +5648,17 @@ mod tests {
         // And one that expired as a file.
         let marker = dir.join("2-0.expired");
         fs::write(&marker, "retention: over the cap\n").expect("marker");
+
+        // And many that wrote nothing.
+        let nothing = Record {
+            ts_unix_ns: 3 * S,
+            offset: 0,
+            kind: Kind::End,
+            data: Vec::new(),
+        };
+        for cid in 100..400 {
+            ttx_log::piped::Ends::append(&dir, cid, 0, &nothing).expect("end");
+        }
         fs::write(dir.join(RUN_CLOSED), b"").expect("closed");
         let db = data.path().join("index").join("index.sqlite");
         fs::create_dir_all(data.path().join("index")).expect("mkdir");
@@ -5665,6 +5681,7 @@ mod tests {
                 .as_ref()
                 .is_some_and(|s| s.contains("2-0.expired:24") && s.contains("1-0.out:"))
         );
+        assert!(source.as_ref().is_some_and(|s| s.contains("ends:9600")));
         let soon = std::time::Instant::now() + Duration::from_secs(60);
         let moved = ttx_log::packs::pack(&dir, soon, &mut Default::default()).expect("pack");
         assert_eq!(moved, (2, false));
@@ -5678,6 +5695,12 @@ mod tests {
             .unwrap()
             .commit()
             .unwrap();
+
+        // Nor does sealing the run's ends (P105).
+        let ends = dir.join(ttx_log::piped::ENDS);
+        let sealing = ttx_log::Sealing::prepare(&ends, data.path()).unwrap();
+        assert!(sealing.expect("worth sealing").commit().unwrap());
+        assert!(fs::metadata(&ends).unwrap().len() < 9600);
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
         assert_eq!(idx.ingested(&key).unwrap(), source);
         assert_eq!(hits(&idx, "packedword"), 1);
