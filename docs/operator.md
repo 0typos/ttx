@@ -739,6 +739,27 @@ An unreadable or invalid marker leaves the recording subject to the
 unindexed limits above. Check indexer progress and storage health before
 lowering a cap to force space reclamation.
 
+The caps count what ttx holds, not what the disk has left. `--min-free`
+(`retention.min_free`, default 1G; zero is none) is a floor under the free
+space of the store's filesystem, whoever fills it. Each retention pass
+reads the free space; while it is under the floor, raw segments whose text
+is indexed expire in the raw cap's order (observed copies, then pipes,
+ptys, shells, oldest first within each) until as many bytes have gone as
+the filesystem was short, whatever room the caps have left. Their text
+stays searchable; only replay of what went is lost. The floor never takes
+a segment whose text is not indexed, the newest segment of a recording
+that may still grow, derived text or kept output. The free space is read
+again at the next pass rather than counted from what went, and a pass
+spends at most a second on it, so a filesystem that compresses takes
+several passes. Where a snapshot still holds the segments, expiring them
+frees nothing, and the floor goes on until no indexed raw is left: set
+`min_free = "0"` on a store kept under snapshots. A filesystem no larger
+than the floor, or one that reports no size, has no floor, and the daemon
+says so at start. A `retention-free-floor` notice says each pass how short
+the filesystem is and how many segments went. When it says none was left
+to expire, ttx can free no more by itself, and recording stops when the
+disk is full.
+
 A `ttx shell` is held twice: its own recording and the daemon's observed
 copy of the same terminal. Once the shell has exited and the daemon has its
 final upload, the observed copy is the first raw to expire when the store is

@@ -725,6 +725,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         retention::AtStart {
             output_max_age: opts.output_max_age,
             runs_cap: opts.runs_cap,
+            min_free: opts.min_free,
             compress: opts.compress,
         },
     )

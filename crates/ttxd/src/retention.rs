@@ -64,6 +64,10 @@ struct Pass {
     gone: Vec<(PathBuf, bool, Kind)>,
     /// How many went for their age.
     aged: usize,
+    /// How many went for the floor of free space (P102).
+    floored: usize,
+    /// Whether raw still held more than the floor allowed when the pass ended.
+    floor_unmet: bool,
     /// Raw bytes held, by kind.
     held: [u64; 3],
     /// Kept output held, which pipes count and the raw cap does not.
@@ -91,6 +95,9 @@ pub struct AtStart {
     /// Bytes one user's run records may hold; zero is no cap.
     pub runs_cap: u64,
 
+    /// Bytes the store's filesystem keeps free (P102); zero is no floor.
+    pub min_free: u64,
+
     /// Whether finished segments are sealed as zstd blocks (P86).
     pub compress: bool,
 }
@@ -107,8 +114,22 @@ pub fn spawn(
     let AtStart {
         output_max_age,
         runs_cap,
+        min_free,
         compress,
     } = at_start;
+    let filesystem = filesystem_bytes(&data);
+    if min_free != 0 && !floor_applies(min_free, filesystem) {
+        let why = format!(
+            "no floor of free space is kept (retention.min_free, {min_free} bytes): the \
+             store's filesystem {}",
+            filesystem.map_or_else(
+                || "would not say what it holds".to_owned(),
+                |(_, total)| format!("holds {total} bytes in all"),
+            )
+        );
+        eprintln!("ttxd: {why}");
+        health.emit("retention-free-floor", 1, &why);
+    }
     finish(&data);
     compress::clear(&data)?;
     let mut compressor = compress
@@ -175,6 +196,9 @@ pub fn spawn(
                 // A pack that cannot be read or written: what it holds is not counted or does
                 // not expire, the rest goes on, and the first is said once a pass.
                 let mut pack_failed = packing.pack_ended(&data, PACK_WITHIN, &mut removed, &packed.quiet).1;
+                // Measured each pass and never summed from what went: a filesystem that
+                // compresses frees less than a segment's length, and the next pass asks again.
+                let short = short_of(min_free, filesystem_bytes(&data));
                 let (policy, output_cap) = {
                     let status = storage
                         .lock()
@@ -182,6 +206,7 @@ pub fn spawn(
                     (
                         Policy {
                             runs_cap,
+                            short,
                             ..Policy::of(&status)
                         },
                         status.output_cap_bytes,
@@ -204,6 +229,18 @@ pub fn spawn(
                 )) {
                     Ok(pass) => {
                         notify(&health, &policy, &pass);
+                        if policy.short != 0 {
+                            health.emit(
+                                "retention-free-floor",
+                                1,
+                                &floor_notice(
+                                    min_free,
+                                    policy.short,
+                                    pass.floored,
+                                    pass.floor_unmet,
+                                ),
+                            );
+                        }
                         if let Some(failed) = &pass.failed {
                             health.emit(
                                 "retention-failed",
@@ -360,6 +397,49 @@ pub fn spawn(
             }
         })?;
     Ok(())
+}
+
+/// The most time one pass spends expiring for the floor: it holds the lock a mirror pass
+/// waits on, and a floor's worth of small segments is many markers to sync. What is left
+/// is asked for again at the next pass.
+const FLOOR_WITHIN: Duration = Duration::from_secs(1);
+
+/// Whether the floor `min_free` can be kept on a filesystem that answered `(available,
+/// total)` bytes (P102). Not on one that would not answer, that answers no size at all (a
+/// ramfs, a FUSE mount without statfs), or that is no larger than the floor: there it would
+/// take every logged recording for nothing.
+fn floor_applies(min_free: u64, filesystem: Option<(u64, u64)>) -> bool {
+    min_free != 0 && filesystem.is_some_and(|(_, total)| total > min_free)
+}
+
+/// Bytes the filesystem is short of the floor `min_free`, where one applies
+/// ([`floor_applies`]): nothing goes on a guess.
+fn short_of(min_free: u64, filesystem: Option<(u64, u64)>) -> u64 {
+    match filesystem {
+        Some((available, _)) if floor_applies(min_free, filesystem) => {
+            min_free.saturating_sub(available)
+        }
+        _ => 0,
+    }
+}
+
+/// What a pass says while the store's filesystem is `short` of its floor (P102): how many
+/// segments went for it, and whether raw gave up as much as was short (`unmet` if not).
+fn floor_notice(min_free: u64, short: u64, floored: usize, unmet: bool) -> String {
+    let went = match floored {
+        0 if unmet => "no recorded segment whose text is logged was left to expire".to_owned(),
+        0 => "what the other limits took this pass made up for it".to_owned(),
+        n => format!("{n} recorded segments expired, their text kept"),
+    };
+    let more = if unmet && floored != 0 {
+        ", and that was not enough this pass"
+    } else {
+        ""
+    };
+    format!(
+        "the store's filesystem is {short} bytes short of the {min_free} bytes it is to keep \
+         free (retention.min_free): {went}{more}"
+    )
 }
 
 /// Tell what a pass could not do, or did unlogged, naming the kind.
@@ -1588,8 +1668,12 @@ fn evict(
                 .is_ok_and(|since| since.as_secs() >= age)
     };
     let aging = candidates.iter().any(old);
+
+    // The floor of free space (P102): raw is to hold this much less than it does now.
+    let floor = (policy.short != 0).then(|| pass.raw().saturating_sub(policy.short));
     let over_limit = |pass: &Pass| {
         pass.raw() > policy.raw_cap
+            || floor.is_some_and(|floor| pass.raw() > floor)
             || Kind::ALL.into_iter().any(|kind| {
                 let cap = policy.kind_caps[kind as usize];
                 cap != 0 && pass.kind_held(kind) > cap
@@ -1733,6 +1817,18 @@ fn evict(
         open,
         now_ns,
     );
+    if let Some(floor) = floor {
+        take_for_floor(
+            &mut candidates,
+            floor,
+            policy.short,
+            &mut pass,
+            &terminals,
+            open,
+            now_ns,
+        );
+        pass.floor_unmet = pass.raw() > floor;
+    }
     pass
 }
 
@@ -1888,6 +1984,42 @@ fn take(
             pass.release(c);
             pass.gone.push((c.seg.clone(), c.rendered, c.kind));
         }
+    }
+}
+
+/// Let `candidates`, in the order they give way over the raw cap, go until the raw store
+/// holds no more than `floor`: the store's filesystem is `short` of the free space it is to
+/// keep (P102). Logged text only, however short: what the index has not read stays, and so
+/// does kept output. For no longer than [`FLOOR_WITHIN`]: the next pass asks again.
+fn take_for_floor(
+    candidates: &mut [Candidate],
+    floor: u64,
+    short: u64,
+    pass: &mut Pass,
+    terminals: &Path,
+    open: &Mutex<HashSet<Id>>,
+    now_ns: u128,
+) {
+    let why = format!(
+        "retention at {now_ns}: the store's filesystem was {short} bytes short of the free \
+         space it is to keep\n"
+    );
+    let until = std::time::Instant::now() + FLOOR_WITHIN;
+    for c in candidates.iter_mut() {
+        if pass.raw() <= floor || std::time::Instant::now() >= until {
+            break;
+        }
+        if c.output
+            || c.taken
+            || !c.rendered
+            || !may_go(c, terminals, open, None)
+            || !pass.went(c, &why)
+        {
+            continue;
+        }
+        c.taken = true;
+        pass.release(c);
+        pass.floored += 1;
     }
 }
 
@@ -2222,6 +2354,148 @@ mod tests {
                 .0
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn short_of_its_free_floor_the_store_gives_up_logged_raw_and_nothing_else() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let a = recording(data.path(), "A", &[1, 2, 3, 4], 100);
+        let b = recording(data.path(), "B", &[1, 2], 100);
+        rendered(data.path(), "A", 4);
+        let open = Mutex::default();
+        let pass = |short: u64, now_ns: u128| {
+            // Far under every cap: only the floor asks for anything.
+            let policy = Policy {
+                raw_cap: 1 << 30,
+                runs_cap: RUN_CAP,
+                short,
+                ..Policy::default()
+            };
+            let pass = evict(
+                data.path(),
+                &policy,
+                now_ns,
+                &open,
+                None,
+                None,
+                &mut Packed::default(),
+            );
+            assert_eq!(pass.failed, None);
+            assert!(pass.gone.is_empty(), "the caps took nothing");
+            assert_eq!(pass.floor_unmet, short == u64::MAX);
+            (pass.floored, pass.raw())
+        };
+
+        // On its floor: nothing goes.
+        assert_eq!(pass(0, 6), (0, 600));
+
+        // 150 short of 600 held: the two oldest logged go, and the third stays.
+        assert_eq!(pass(150, 7), (2, 400));
+        let why = fs::read_to_string(a.join(expired(1))).expect("marker");
+        assert!(why.contains("150 bytes short of the free space"), "{why}");
+        assert!(!a.join(seg(2)).exists() && a.join(seg(3)).exists());
+
+        // However short: never a newest segment, nor one whose text is not logged.
+        assert_eq!(pass(u64::MAX, 8), (1, 300));
+        assert!(a.join(seg(4)).exists());
+        assert!(b.join(seg(1)).exists() && b.join(seg(2)).exists());
+        assert_eq!(pass(u64::MAX, 9), (0, 300));
+    }
+
+    #[test]
+    fn the_floor_leaves_a_runs_kept_output_and_counts_what_a_cap_took_in_the_same_pass() {
+        use ttx_log::piped::{self, Kind as Part, Record};
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = data.path();
+        let run = root.join("runs/1000").join(Id::from_u128(1).to_string());
+        fs::create_dir_all(&run).expect("run");
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let mut bytes = Record {
+            ts_unix_ns: 1,
+            offset: 0,
+            kind: Part::Data,
+            data: vec![b'x'; 200],
+        }
+        .encode();
+        bytes.extend(
+            Record {
+                ts_unix_ns: 2,
+                offset: 200,
+                kind: Part::End,
+                data: Vec::new(),
+            }
+            .encode(),
+        );
+        let output = piped::path(&run, 1, 0);
+        fs::write(&output, bytes).expect("output");
+        segments(&run, &[1, 2], 100, now - 100);
+        logged(root, &run, 2);
+        fs::write(run.join(crate::runs::CLOSED), b"").expect("sealed");
+
+        // A terminal that gives nothing up keeps raw over the floor, so every candidate is
+        // asked, the output too.
+        recording(root, "B", &[1], 100);
+        let evict = |policy: Policy| {
+            evict(
+                root,
+                &policy,
+                u128::from(now) * 1_000_000_000,
+                &Mutex::default(),
+                None,
+                None,
+                &mut Packed::default(),
+            )
+        };
+
+        // The raw cap takes one segment, which is all the filesystem was short: the floor
+        // takes none, and is met.
+        let pass = evict(Policy {
+            raw_cap: 200,
+            short: 100,
+            ..Policy::default()
+        });
+        assert_eq!(
+            (pass.gone.len(), pass.floored, pass.floor_unmet),
+            (1, 0, false)
+        );
+
+        // However short, the run's last raw goes and its finished, logged output stays.
+        let pass = evict(Policy {
+            raw_cap: 1 << 30,
+            short: u64::MAX,
+            ..Policy::default()
+        });
+        assert_eq!((pass.floored, pass.raw(), pass.floor_unmet), (1, 100, true));
+        assert!(pass.output > 0 && output.exists());
+    }
+
+    #[test]
+    fn the_floor_asks_only_for_what_a_filesystem_that_answers_is_short() {
+        assert_eq!(short_of(100, Some((30, 1000))), 70);
+        assert_eq!(short_of(100, Some((100, 1000))), 0);
+        assert_eq!(short_of(100, Some((900, 1000))), 0);
+        assert_eq!(short_of(0, Some((0, 1000))), 0);
+
+        // One that would not say, says it has no size, or is no larger than the floor:
+        // nothing goes on a guess, or for a floor that cannot be kept.
+        assert_eq!(short_of(100, None), 0);
+        assert_eq!(short_of(100, Some((0, 0))), 0);
+        assert_eq!(short_of(100, Some((10, 100))), 0);
+        assert_eq!(short_of(100, Some((10, 101))), 90);
+
+        let said = floor_notice(100, 70, 0, true);
+        assert!(said.contains("no recorded segment"), "{said}");
+        assert!(!said.contains("  "), "{said}");
+        // The caps took enough in the same pass: not "none was left".
+        assert!(floor_notice(100, 70, 0, false).contains("made up for it"));
+        assert!(
+            floor_notice(100, 70, 3, false)
+                .ends_with("3 recorded segments expired, their text kept")
+        );
+        assert!(floor_notice(100, 70, 3, true).ends_with("not enough this pass"));
     }
 
     #[test]

@@ -108,6 +108,9 @@ struct Cli {
     /// Run records one user's runs may hold, kept output apart [default: 8G]
     #[arg(long, value_name = "SIZE", value_parser = size, help_heading = "Storage and retention")]
     runs_cap: Option<u64>,
+    /// Free space the store's filesystem keeps: under it the oldest logged recordings go [default: 1G]
+    #[arg(long, value_name = "SIZE", value_parser = size, help_heading = "Storage and retention")]
+    min_free: Option<u64>,
     /// Kept output one user's runs may hold [default: 4G]
     #[arg(long, value_name = "SIZE", value_parser = size, help_heading = "Storage and retention")]
     output_cap: Option<u64>,
@@ -226,6 +229,8 @@ struct RetentionFile {
     #[serde(default, deserialize_with = "size_key")]
     runs_cap: Option<u64>,
     #[serde(default, deserialize_with = "size_key")]
+    min_free: Option<u64>,
+    #[serde(default, deserialize_with = "size_key")]
     output_cap: Option<u64>,
     #[serde(default, deserialize_with = "size_key")]
     output_max: Option<u64>,
@@ -325,6 +330,9 @@ pub struct Options {
     pub output_max: u64,
     /// Bytes one user's run records may hold, each charged a floor; zero is no cap.
     pub runs_cap: u64,
+    /// Bytes the store's filesystem keeps free: under it logged raw expires, oldest first,
+    /// whatever the caps (P102); zero is no floor.
+    pub min_free: u64,
     /// Bytes of kept output one user's runs may hold.
     pub output_cap: u64,
     /// Seconds after it ended that kept output is kept; zero is no limit.
@@ -680,6 +688,7 @@ impl Options {
                 cli.no_indexer.then_some(None).or(cli.indexer.map(Some)),
             ),
             runs_cap: pick(s, "retention.runs_cap", 8 << 30, r.runs_cap, cli.runs_cap),
+            min_free: pick(s, "retention.min_free", 1 << 30, r.min_free, cli.min_free),
             output_cap: pick(
                 s,
                 "retention.output_cap",
@@ -1090,6 +1099,16 @@ pub(crate) const SETTINGS: &[Setting] = &[
         example: None,
     },
     Setting {
+        key: "retention.min_free",
+        takes: SIZE,
+        flag: "--min-free",
+        doc: "Free space the store's filesystem keeps, whoever fills it. Under it the oldest \
+              recorded terminal bytes whose text is logged expire, whatever room raw_cap has \
+              left, so the recorder can go on writing; search keeps their text. Zero is no \
+              floor.",
+        example: None,
+    },
+    Setting {
         key: "retention.output_cap",
         takes: SIZE,
         flag: "--output-cap",
@@ -1389,6 +1408,11 @@ impl Options {
             show_size(self.runs_cap),
         );
         row(
+            "retention.min_free",
+            "retention.min_free",
+            show_size(self.min_free),
+        );
+        row(
             "retention.output_cap",
             "retention.output_cap",
             show_size(self.output_cap),
@@ -1668,6 +1692,7 @@ mod tests {
                 kind_caps: [0, 2 << 30, 6 << 30],
                 kind_max_ages: [90 * 60, 3600, 30 * 86400],
                 runs_cap: 0,
+                short: 0,
             }
         );
         assert!(opts.sources.iter().all(|&(_, s)| s != Source::Flag));
@@ -1718,12 +1743,14 @@ mod tests {
         assert_eq!(
             (
                 example.runs_cap,
+                example.min_free,
                 example.output_cap,
                 example.output_max,
                 example.output_max_age
             ),
             (
                 defaults.runs_cap,
+                defaults.min_free,
                 defaults.output_cap,
                 defaults.output_max,
                 defaults.output_max_age
@@ -2228,6 +2255,7 @@ mod tests {
                 kind_caps: [0, 0, 6 << 30],
                 kind_max_ages: [90 * 60, 30 * 86400, 0],
                 runs_cap: 0,
+                short: 0,
             }
         );
         assert_eq!(

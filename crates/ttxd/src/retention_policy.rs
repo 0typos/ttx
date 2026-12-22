@@ -117,6 +117,11 @@ pub struct Policy {
     /// it expire oldest first, before their text is logged if need be. Set at the start
     /// alone, so no status reports it and no request changes it.
     pub runs_cap: u64,
+
+    /// Bytes the store's filesystem is short of its floor of free space (P102): logged raw
+    /// gives up as many, oldest first, whatever room the caps have left. Measured before
+    /// each pass and never a setting, so no status reports it and no request changes it.
+    pub short: u64,
 }
 
 impl Policy {
@@ -136,6 +141,7 @@ impl Policy {
                 status.shells_max_age_secs,
             ],
             runs_cap: 0,
+            short: 0,
         }
     }
 
@@ -171,6 +177,7 @@ impl Policy {
                 req.shells_max_age_secs,
             ],
             runs_cap: 0,
+            short: 0,
         };
         let expected = Policy {
             raw_cap: req.expected_raw_cap_bytes,
@@ -186,6 +193,7 @@ impl Policy {
                 req.expected_shells_max_age_secs,
             ],
             runs_cap: 0,
+            short: 0,
         };
         (proposed, expected)
     }
@@ -435,6 +443,7 @@ mod tests {
             kind_caps: [10, 30, 60],
             kind_max_ages: [3600, 0, 30 * 86400],
             runs_cap: 0,
+            short: 0,
         };
         assert_eq!(Policy::of(&status), want);
         let mut restarted = Policy::default();
@@ -456,6 +465,7 @@ mod tests {
                 kind_caps: [1, 2, 3],
                 kind_max_ages: [4, 5, 6],
                 runs_cap: 0,
+                short: 0,
             }
         );
         fs::write(dir.path().join(FILE), "v2\n7\n8\n1\n2\n3\n").unwrap();

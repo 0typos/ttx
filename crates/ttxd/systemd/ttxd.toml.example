@@ -95,6 +95,13 @@ raw_cap = "20G"
 # Flag: --runs-cap.
 runs_cap = "8G"
 
+# Free space the store's filesystem keeps, whoever fills it. Under it the oldest recorded
+# terminal bytes whose text is logged expire, whatever room raw_cap has left, so the
+# recorder can go on writing; search keeps their text. Zero is no floor.
+# Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
+# Flag: --min-free.
+min_free = "1G"
+
 # Kept output one user's runs may hold.
 # Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
 # Flag: --output-cap.
