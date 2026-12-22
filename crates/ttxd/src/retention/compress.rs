@@ -1,5 +1,6 @@
 //! Sealing finished segments (P86): each is rewritten once as zstd blocks, the same
-//! bytes at the same offsets, so the store is small on any filesystem.
+//! bytes at the same offsets, so the store is small on any filesystem. A finished run's
+//! ends go the same way (P105).
 //!
 //! Compressing is done outside the lock retention and delete hold, and a sealed file
 //! takes its segment's place under it: an expiry or a delete between the two would
@@ -13,19 +14,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ttx_id::Id;
+use ttx_log::piped::ENDS;
 use ttx_log::{Sealing, tombstone};
 
-use super::{QuietRuns, protect_newest};
+use super::{QuietRuns, protect_newest, run_owner};
 
 /// Segment bytes compressed in one pass: about eight seconds of one core at the level
 /// a segment is sealed at, beside capture.
 const BUDGET: u64 = 64 << 20;
 
+/// The most runs' ends sealed in one pass. They are small and each is synced on its own
+/// and renamed under the lock, so their number is what a backlog costs, not their bytes.
+const ENDS_A_PASS: usize = 256;
+
 /// Where sealed files are written before they take a segment's place: inside the
 /// store, so on its filesystem, and emptied at start.
 const SCRATCH: &str = "sealing";
 
-/// The segments already sealed or found not worth it, and the scratch directory.
+/// The files already sealed or found not worth it, and the scratch directory.
 pub(super) struct Compressor {
     scratch: PathBuf,
     /// Not looked at again: sealed, or left as it lies. Held to what the store has.
@@ -46,7 +52,7 @@ pub(super) fn clear(data: &Path) -> io::Result<()> {
 /// What one pass put in place.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Sealed {
-    pub segments: usize,
+    pub files: usize,
     pub before: u64,
     pub after: u64,
 }
@@ -64,7 +70,8 @@ impl Compressor {
         })
     }
 
-    /// Compress segments that can no longer grow, up to the pass's budget. Nothing in
+    /// Compress segments that can no longer grow, and the ends of closed runs, up to the
+    /// pass's budget. Nothing in
     /// the store changes: that is [`commit`](Self::commit), under the lock.
     pub(super) fn prepare(
         &mut self,
@@ -78,13 +85,16 @@ impl Compressor {
         let mut settled = HashSet::new();
         let mut prepared = Vec::new();
         let mut left = BUDGET;
+        let mut ends_left = ENDS_A_PASS;
         let raw = raw_dirs(data).into_iter().flat_map(|dir| {
             // A cache hit can only skip work. Any segment still needing
             // compression goes through all normal checks before sealing.
-            if let Some(seg) = quiet.unchanged(&dir)
-                && seg.iter().all(|s| self.settled.contains(s))
-            {
-                return seg.to_vec();
+            if let Some(seg) = quiet.unchanged(&dir) {
+                let mut files = seg.to_vec();
+                files.push(dir.join(ENDS));
+                if files.iter().all(|file| self.settled.contains(file)) {
+                    return files;
+                }
             }
             finished(&dir, data, open)
         });
@@ -94,7 +104,8 @@ impl Compressor {
                 settled.insert(segment);
                 continue;
             }
-            if left == 0 {
+            let ends = segment.ends_with(ENDS);
+            if left == 0 || (ends && ends_left == 0) {
                 continue;
             }
             // Avoid taking a lease on every settled log every minute.
@@ -109,9 +120,20 @@ impl Compressor {
             match Sealing::prepare(&segment, &self.scratch) {
                 Ok(Some(sealing)) => {
                     left = left.saturating_sub(sealing.len());
+                    ends_left -= usize::from(ends);
                     prepared.push(sealing);
                 }
                 Ok(None) => {
+                    settled.insert(segment);
+                }
+                // A closed run without ends. Should a late line make some, they are few.
+                // Asked of the file: a scratch directory that is gone says the same.
+                Err(e)
+                    if ends
+                        && e.kind() == io::ErrorKind::NotFound
+                        && fs::symlink_metadata(&segment)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+                {
                     settled.insert(segment);
                 }
                 // Gone meanwhile, or a name still in the scratch directory: next pass.
@@ -164,7 +186,7 @@ impl Compressor {
             };
             match placed {
                 Ok(true) => {
-                    sealed.segments += 1;
+                    sealed.files += 1;
                     sealed.before += before;
                     sealed.after += after;
                     self.settled.insert(segment);
@@ -201,7 +223,8 @@ fn raw_dirs(data: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The segments of `dir` nothing will write to again: every one but the newest, and
+/// The files of `dir` to seal: the segments nothing will write to again, and a closed
+/// run's ends, there or not. Of the segments every one but the newest, and
 /// the newest where retention's own rule says it cannot grow. In the text log, whose
 /// writer is the indexer, every one nothing holds open for writing: a log opened again
 /// starts a new segment. None of a deleted recording, and none that has expired.
@@ -232,6 +255,9 @@ fn finished(dir: &Path, data: &Path, open: &Mutex<HashSet<Id>>) -> Vec<PathBuf> 
         segments.pop();
     }
     segments.retain(|segment| !tombstone::expired_marker(segment).exists());
+    if !text && run_owner(dir).is_some() && dir.join(crate::runs::CLOSED).is_file() {
+        segments.push(dir.join(ENDS));
+    }
     segments
 }
 
@@ -260,15 +286,11 @@ mod tests {
     }
 
     fn segment(dir: &Path) -> PathBuf {
-        finished(dir, Path::new("/nowhere"), &Mutex::default())
-            .pop()
-            .or_else(|| {
-                fs::read_dir(dir)
-                    .expect("list")
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .find(|path| path.extension().is_some_and(|ext| ext == "seg"))
-            })
+        fs::read_dir(dir)
+            .expect("list")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "seg"))
             .expect("a segment")
     }
 
@@ -295,7 +317,7 @@ mod tests {
         assert_eq!(sizes(&closed), before, "nothing in place before the commit");
         let sealed = compressor.commit(prepared, data.path(), &open);
 
-        assert_eq!((sealed.segments, sealed.before), (1, before));
+        assert_eq!((sealed.files, sealed.before), (1, before));
         assert_eq!(sizes(&closed), sealed.after);
         assert!(sealed.after < before);
         assert_eq!(frames(&closed), written);
@@ -306,6 +328,108 @@ mod tests {
                 .is_empty(),
             "sealed once"
         );
+    }
+
+    /// The ends of `count` silent commands in the run at `dir`, and the bytes they take.
+    fn silent(dir: &Path, count: u64) -> u64 {
+        use ttx_log::piped::{Ends, Kind, Record};
+        for cid in 0..count {
+            let end = Record {
+                ts_unix_ns: cid,
+                offset: 0,
+                kind: Kind::End,
+                data: Vec::new(),
+            };
+            Ends::append(dir, cid, 0, &end).expect("end");
+        }
+        size(&dir.join(ENDS))
+    }
+
+    fn size(path: &Path) -> u64 {
+        fs::metadata(path).expect("meta").len()
+    }
+
+    #[test]
+    fn a_closed_runs_ends_are_sealed_and_an_open_or_deleted_runs_are_left() {
+        let data = tempfile::tempdir().expect("data");
+        let open = Mutex::default();
+        let (closed, _) = run(data.path(), "closed", true);
+        let (running, _) = run(data.path(), "running", false);
+        let (deleted, _) = run(data.path(), "deleted", true);
+        let (bare, _) = run(data.path(), "without", true);
+        let before = [&closed, &running, &deleted].map(|dir| silent(dir, 300));
+
+        let mut compressor = Compressor::new(data.path()).expect("compressor");
+        let prepared = compressor.prepare(data.path(), &open, &QuietRuns::default());
+        assert_eq!(
+            prepared
+                .iter()
+                .filter(|sealing| sealing.target().ends_with(ENDS))
+                .count(),
+            2
+        );
+        tombstone::mark(&deleted, "deleted").expect("tombstone");
+        compressor.commit(prepared, data.path(), &open);
+        assert_eq!(compressor.failed, None);
+
+        assert!(size(&closed.join(ENDS)) < before[0]);
+        assert_eq!(
+            ttx_log::logical_len(&closed.join(ENDS)).expect("length"),
+            before[0]
+        );
+        assert_eq!(size(&running.join(ENDS)), before[1]);
+        assert_eq!(size(&deleted.join(ENDS)), before[2]);
+        assert!(!bare.join(ENDS).exists());
+
+        // Settled, those without ends too, and they stay so over passes that take a quiet
+        // run's files from the cache and do not list it.
+        let mut quiet = QuietRuns::default();
+        for dir in [&closed, &bare] {
+            let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            fs::File::open(dir)
+                .and_then(|dir| dir.set_modified(long_ago))
+                .expect("age");
+            quiet.files(dir, super::super::Kind::Pipes).expect("list");
+            assert!(quiet.unchanged(dir).is_some(), "cached");
+        }
+        for _ in 0..3 {
+            compressor.prepare(data.path(), &open, &quiet);
+            assert!([&closed, &bare].iter().all(|dir| {
+                compressor.settled.contains(&dir.join(ENDS))
+                    && compressor.settled.contains(&segment(dir))
+            }));
+        }
+    }
+
+    #[test]
+    fn ends_are_not_settled_for_want_of_a_scratch_directory() {
+        let data = tempfile::tempdir().expect("data");
+        let (closed, _) = run(data.path(), "closed", true);
+        silent(&closed, 300);
+        let mut compressor = Compressor::new(data.path()).expect("compressor");
+        // Neither there nor to be made.
+        compressor.scratch = data.path().join("gone/scratch");
+        let prepared = compressor.prepare(data.path(), &Mutex::default(), &QuietRuns::default());
+        assert!(prepared.is_empty());
+        assert!(compressor.settled.is_empty());
+    }
+
+    #[test]
+    fn a_backlog_of_ends_is_spread_over_passes() {
+        let data = tempfile::tempdir().expect("data");
+        let open = Mutex::default();
+        for n in 0..=ENDS_A_PASS {
+            let dir = data.path().join("runs/1000").join(n.to_string());
+            fs::create_dir_all(&dir).expect("dir");
+            fs::write(dir.join(crate::runs::CLOSED), b"").expect("close");
+            fs::write(dir.join(ENDS), [0; 32 * 200]).expect("ends");
+        }
+        let mut compressor = Compressor::new(data.path()).expect("compressor");
+        let mut pass = || {
+            let prepared = compressor.prepare(data.path(), &open, &QuietRuns::default());
+            compressor.commit(prepared, data.path(), &open).files
+        };
+        assert_eq!([pass(), pass(), pass()], [ENDS_A_PASS, 1, 0]);
     }
 
     #[test]

@@ -693,7 +693,11 @@ take `compress` out of the file, which an older ttxd refuses as a key it does no
 before starting the older one. Unsealing needs about five times the sealed bytes free,
 and the caps count what files take: a store that filled to a cap while sealed loses its
 oldest recordings at the first pass after it is unsealed, unless the cap is raised first.
-The text log is sealed with the rest; anything under `owned/` is not.
+The text log is sealed with the rest; anything under `owned/` is not. A closed run's
+`ends` file (a line for each command that wrote nothing) is sealed too, where that saves
+a disk block. A ttx or ttxd without that form shows those commands' output as not known
+to have been followed until the store is unsealed, and its own `unseal` passes over them:
+unseal with the ttx of the release you are leaving.
 
 The daemon also [compacts sparse output packs](storage-design.md#expired-output-packs)
 after every output in the pack has expired and the file has been idle for

@@ -167,10 +167,10 @@ pub fn spawn(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let (Some(compressor), Some(sealing)) = (compressor.as_mut(), sealing) {
                     let sealed = compressor.commit(sealing, &data, &open);
-                    if sealed.segments > 0 {
+                    if sealed.files > 0 {
                         eprintln!(
-                            "ttxd: sealed {} segments, {} bytes in {}",
-                            sealed.segments, sealed.before, sealed.after
+                            "ttxd: sealed {} files, {} bytes in {}",
+                            sealed.files, sealed.before, sealed.after
                         );
                     }
                     if let Some(why) = compressor.failed.take() {
