@@ -195,7 +195,7 @@ pub fn spawn(
                 }
                 // A pack that cannot be read or written: what it holds is not counted or does
                 // not expire, the rest goes on, and the first is said once a pass.
-                let mut pack_failed = packing.pack_ended(&data, PACK_WITHIN, &mut removed, &packed.quiet).1;
+                let mut pack_failed = packing.pack_ended(&data, PACK_WITHIN, &mut removed, &packed).1;
                 // Measured each pass and never summed from what went: a filesystem that
                 // compresses frees less than a segment's length, and the next pass asks again.
                 let short = short_of(min_free, filesystem_bytes(&data));
@@ -1070,12 +1070,14 @@ impl Packing {
 
     /// Move ended output into packs (P72). Revisit partial runs and failures
     /// next round, giving later runs their turn even when one exhausts the budget.
+    /// Nothing goes into a pack that is set aside (P103): there it would be neither
+    /// counted nor expired, and loose it is both.
     fn pack_ended(
         &mut self,
         data: &Path,
         within: Duration,
         owed: &mut ttx_log::packs::Levelling,
-        quiet: &QuietRuns,
+        packed: &Packed,
     ) -> (usize, Option<String>) {
         let until = std::time::Instant::now() + within;
         let (mut moved, mut failed) = (0, None);
@@ -1083,7 +1085,7 @@ impl Packing {
             data,
             || std::time::Instant::now() < until,
             |run| {
-                if quiet.unchanged(run).is_some() {
+                if packed.quiet.unchanged(run).is_some() || packed.is_aside(run) {
                     return;
                 }
                 match ttx_log::packs::pack(run, until, owed) {
@@ -1266,6 +1268,19 @@ impl QuietRuns {
     }
 }
 
+/// How long a pack that could not be counted is left unread while it stands as it stood.
+const ASIDE: Duration = Duration::from_secs(50 * 60);
+
+/// A pack that could not be counted, set aside (P103).
+struct Aside {
+    /// The pack's stamp at the failure, and when that was.
+    stamp: FileStamp,
+    read: SystemTime,
+
+    /// What the count said, said again at each pass that does not read the pack.
+    why: String,
+}
+
 /// What each run holds in its pack and has not expired, counted again only for a pack
 /// that has changed: the packs of past hours are never read twice. Every writer of a pack
 /// holds the lock the pass does, so none changes under a count.
@@ -1273,11 +1288,22 @@ impl QuietRuns {
 struct Packed {
     quiet: QuietRuns,
     packs: HashMap<PathBuf, Counted>,
+
+    /// The packs that could not be counted, by the same rule as those that could: one is
+    /// read again once it has changed, and once `ASIDE` has passed.
+    aside: HashMap<PathBuf, Aside>,
+
     /// By run directory: the bytes of its records and when the last of them ended.
     runs: HashMap<PathBuf, (u64, u64)>,
 }
 
 impl Packed {
+    /// Whether the pack of the run at `run` is set aside, as the last count left it.
+    fn is_aside(&self, run: &Path) -> bool {
+        !self.aside.is_empty()
+            && ttx_log::packs::place(run).is_some_and(|(pack, _)| self.aside.contains_key(&pack))
+    }
+
     /// Try the oldest idle pack first. A busy pack goes behind the other
     /// candidates. Capture, deletion and packing share the caller's mirror lock.
     fn compact_one(
@@ -1331,8 +1357,11 @@ impl Packed {
 
     /// Count what has changed. A pack that cannot be read is left out, so nothing of it is
     /// counted or expired, and the first such error is returned once the rest is counted.
+    /// It is set aside as it stood (P103): its error is returned at each pass, from memory
+    /// while its stamp is the one it failed under and `ASIDE` has not passed.
     fn refresh(&mut self, data: &Path) -> std::io::Result<()> {
         let mut packs = HashMap::new();
+        let mut aside = HashMap::new();
         let mut changed = false;
         let result = ttx_log::packs::visit_packs(data, |uid, hour, pack| {
             let m = fs::symlink_metadata(&pack)?;
@@ -1352,21 +1381,35 @@ impl Packed {
                 packs.insert(pack, held);
                 return Ok(());
             }
+            if let Some(held) = self.aside.remove(&pack).filter(|a| {
+                a.stamp == stamp
+                    && a.read
+                        .duration_since(stamp.modified)
+                        .is_ok_and(|d| d > STILL)
+                    && a.read.elapsed().is_ok_and(|d| d < ASIDE)
+            }) {
+                let why = std::io::Error::other(held.why.clone());
+                aside.insert(pack, held);
+                return Err(why);
+            }
             changed = true;
             let read = SystemTime::now();
-            let live = ttx_log::packs::live(&pack)?;
-
-            // An unrelated copy must never charge a run and then
-            // direct expiry to its real pack in another hour.
-            if live
-                .iter()
-                .any(|(id, ..)| id.unix_millis() / 3_600_000 != hour)
-            {
-                return Err(std::io::Error::other(format!(
-                    "misplaced run in {}",
-                    pack.display()
-                )));
-            }
+            // What a writer cut short left reads to no one until a writer opens the pack,
+            // and none will while it is set aside: so one opens it here, once, first.
+            let live = live_of(&pack, hour).or_else(|e| {
+                ttx_log::packs::writer(&pack).map_err(|_| e)?;
+                live_of(&pack, hour)
+            });
+            let live = match live {
+                Ok(live) => live,
+                Err(e) => {
+                    // The journal has this text alone to find the pack by.
+                    let why = format!("{}: {e}", pack.display());
+                    let said = std::io::Error::other(why.clone());
+                    aside.insert(pack, Aside { stamp, read, why });
+                    return Err(said);
+                }
+            };
             let compact_after =
                 if live.is_empty() && ttx_log::packs::COMPACT_BYTES.contains(&m.len()) {
                     stamp.modified.checked_add(PACK_IDLE)
@@ -1392,6 +1435,7 @@ impl Packed {
             changed = true;
         }
         self.packs = packs;
+        self.aside = aside;
         if changed {
             self.runs = self
                 .packs
@@ -1405,6 +1449,24 @@ impl Packed {
         }
         result
     }
+}
+
+/// What each run holds unexpired in the pack at `pack`, which is `hour`'s.
+fn live_of(pack: &Path, hour: u64) -> std::io::Result<Vec<(Id, u64, u64)>> {
+    let live = ttx_log::packs::live(pack)?;
+
+    // An unrelated copy must never charge a run and then
+    // direct expiry to its real pack in another hour.
+    if live
+        .iter()
+        .any(|(id, ..)| id.unix_millis() / 3_600_000 != hour)
+    {
+        return Err(std::io::Error::other(format!(
+            "misplaced run in {}",
+            pack.display()
+        )));
+    }
+    Ok(live)
 }
 
 /// Give kept output's file way to an `.expired` marker saying why.
@@ -4074,19 +4136,14 @@ mod tests {
         let mut owed = packs::Levelling::default();
         let mut packing = Packing::default();
         assert_eq!(
-            packing.pack_ended(
-                data.path(),
-                Duration::ZERO,
-                &mut owed,
-                &QuietRuns::default()
-            ),
+            packing.pack_ended(data.path(), Duration::ZERO, &mut owed, &Packed::default()),
             (0, None)
         );
         let (moved, failed) = packing.pack_ended(
             data.path(),
             Duration::from_secs(60),
             &mut owed,
-            &QuietRuns::default(),
+            &Packed::default(),
         );
         assert_eq!(moved, 2);
         assert!(failed.is_some_and(|said| said.contains("pack ")));
@@ -4098,6 +4155,195 @@ mod tests {
         let mut packed = Packed::default();
         assert!(packed.refresh(data.path()).is_err());
         assert_eq!(packed.runs.len(), 2);
+    }
+
+    #[test]
+    fn a_pack_that_cannot_be_counted_is_left_unread_until_it_changes_or_its_time_is_up() {
+        use ttx_log::{packs, piped};
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = data.path();
+        let mut records = Vec::new();
+        piped::encode_into(&mut records, 1, 0, piped::Kind::Data, b"kept");
+        piped::encode_into(&mut records, 2, 4, piped::Kind::End, &[]);
+        let run = |hours: u64| {
+            let dir = root
+                .join("runs/1000")
+                .join(Id::from_parts(hours * 3_600_000, 1).to_string());
+            fs::create_dir_all(&dir).expect("run");
+            let (pack, id) = packs::place(&dir).expect("place");
+            packs::insert(
+                &packs::writer(&pack).expect("writer"),
+                &id,
+                5,
+                0,
+                2,
+                &records,
+            )
+            .expect("insert");
+            (dir, pack)
+        };
+        let ((good, _), (stuck, pack)) = (run(1), run(2));
+        let last_written = |pack: &Path, ago: Duration| {
+            fs::File::open(pack)
+                .and_then(|f| f.set_modified(SystemTime::now() - ago))
+                .expect("stamp");
+        };
+        let junk = |bytes: &[u8], ago: Duration| {
+            fs::write(&pack, bytes).expect("junk");
+            last_written(&pack, ago);
+        };
+        // Whether a count read the pack: one from memory says what memory was made to hold.
+        let recounted = |packed: &mut Packed| {
+            let said = packed.refresh(root).expect_err("damaged").to_string();
+            let read = said != "remembered";
+            assert!(read || packed.runs.keys().eq([&good]), "{said}");
+            if let Some(aside) = packed.aside.get_mut(&pack) {
+                aside.why = "remembered".into();
+            }
+            read
+        };
+
+        // It is read once and then said from memory, by its name: the rest is counted as
+        // before.
+        junk(
+            b"not a database, and long enough to be read as one",
+            3 * ASIDE,
+        );
+        let mut packed = Packed::default();
+        let said = packed.refresh(root).expect_err("damaged").to_string();
+        assert!(said.contains(pack.to_str().expect("utf-8")), "{said}");
+        assert!(recounted(&mut packed));
+        assert!(!recounted(&mut packed));
+        assert!(!recounted(&mut packed));
+
+        // What ended in its hour is not offered to it.
+        let loose = piped::path(&stuck, 6, 0);
+        fs::write(&loose, &records).expect("output");
+        let mut owed = packs::Levelling::default();
+        let within = Duration::from_secs(60);
+        assert_eq!(
+            Packing::default().pack_ended(root, within, &mut owed, &packed),
+            (0, None)
+        );
+
+        // Its time up, it is read again; and at once when it has changed.
+        packed.aside.get_mut(&pack).expect("aside").read -= ASIDE;
+        assert!(recounted(&mut packed));
+        assert!(!recounted(&mut packed));
+        junk(
+            b"still not a database, and long enough to be read as one",
+            ASIDE / 2,
+        );
+        assert!(recounted(&mut packed));
+        assert!(!recounted(&mut packed));
+
+        // Read too soon after its last write, a failure is believed no more than a count
+        // would be.
+        let aside = packed.aside.get_mut(&pack).expect("aside");
+        aside.read = aside.stamp.modified + STILL;
+        assert!(recounted(&mut packed));
+
+        // Repaired, it is counted, and its hour's output is packed again.
+        fs::remove_file(&pack).expect("remove");
+        run(2);
+        last_written(&pack, ASIDE);
+        packed.refresh(root).expect("count");
+        assert!(packed.aside.is_empty());
+        assert_eq!(packed.runs.len(), 2);
+        assert_eq!(
+            Packing::default().pack_ended(root, within, &mut owed, &packed),
+            (1, None)
+        );
+        assert!(!loose.exists());
+    }
+
+    #[test]
+    fn output_stays_loose_beside_a_pack_set_aside_and_a_cut_short_writer_sets_none_aside() {
+        use ttx_log::{packs, piped};
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = data.path();
+        let mut records = Vec::new();
+        piped::encode_into(&mut records, 1, 0, piped::Kind::Data, b"kept");
+        piped::encode_into(&mut records, 2, 4, piped::Kind::End, &[]);
+        let run = |hours: u64| {
+            let dir = root
+                .join("runs/1000")
+                .join(Id::from_parts(hours * 3_600_000, 1).to_string());
+            fs::create_dir_all(&dir).expect("run");
+            dir
+        };
+        let long_ago = |pack: &Path| {
+            fs::File::open(pack)
+                .and_then(|f| f.set_modified(SystemTime::now() - 3 * ASIDE))
+                .expect("stamp");
+        };
+
+        // A pack that can be written and not counted: it holds another hour's run.
+        let (elsewhere, here) = (run(1), run(2));
+        let (pack, _) = packs::place(&here).expect("place");
+        let (_, id) = packs::place(&elsewhere).expect("place");
+        packs::insert(
+            &packs::writer(&pack).expect("writer"),
+            &id,
+            5,
+            0,
+            2,
+            &records,
+        )
+        .expect("insert");
+        long_ago(&pack);
+        let loose = piped::path(&here, 6, 0);
+        fs::write(&loose, &records).expect("output");
+        let mut packed = Packed::default();
+        let said = packed.refresh(root).expect_err("misplaced").to_string();
+        assert!(said.contains("misplaced run"), "{said}");
+        // The writer's open before the second count changed its stamp, if it changed any.
+        long_ago(&pack);
+        assert!(packed.refresh(root).is_err());
+        let mut owed = packs::Levelling::default();
+        let within = Duration::from_secs(60);
+        assert_eq!(
+            Packing::default().pack_ended(root, within, &mut owed, &packed),
+            (0, None)
+        );
+        assert!(loose.exists());
+        fs::remove_file(&pack).expect("remove");
+        fs::remove_file(&loose).expect("remove");
+
+        // Mid-transaction, with pages spilled to the file: copied as it stands, the copy is
+        // what a killed writer leaves, and reads to no one until a writer opens it.
+        let cut = run(3);
+        let (path, id) = packs::place(&cut).expect("place");
+        let db = packs::writer(&path).expect("writer");
+        packs::insert(&db, &id, 5, 0, 2, &records).expect("insert");
+        db.execute_batch("pragma cache_size = 5; begin immediate;")
+            .expect("begin");
+        let big = piped::Record {
+            ts_unix_ns: 1,
+            offset: 0,
+            kind: piped::Kind::End,
+            data: vec![b'x'; 4000],
+        }
+        .encode();
+        for cid in 100..400 {
+            packs::insert(&db, &id, cid, 0, 2, &big).expect("insert");
+        }
+        let journal = |pack: &Path| {
+            let mut name = pack.to_owned().into_os_string();
+            name.push("-journal");
+            PathBuf::from(name)
+        };
+        let crashed = tempfile::tempdir().expect("tempdir");
+        let copy = crashed.path().join(path.strip_prefix(root).expect("under"));
+        fs::create_dir_all(copy.parent().expect("dir")).expect("packs");
+        fs::copy(&path, &copy).expect("pack");
+        fs::copy(journal(&path), journal(&copy)).expect("a journal mid-transaction");
+        assert!(packs::live(&copy).is_err());
+        let mut packed = Packed::default();
+        packed.refresh(crashed.path()).expect("count");
+        assert!(packed.aside.is_empty());
+        let there = crashed.path().join(cut.strip_prefix(root).expect("under"));
+        assert_eq!(packed.runs.get(&there), Some(&(records.len() as u64, 2)));
     }
 
     #[test]
@@ -4600,7 +4846,7 @@ mod tests {
         for _ in 0..4 {
             let start = std::time::Instant::now();
             assert_eq!(
-                packing.pack_ended(root, PACK_WITHIN, &mut removed, &packed.quiet),
+                packing.pack_ended(root, PACK_WITHIN, &mut removed, &packed),
                 (0, None)
             );
             let packed_at = start.elapsed();
