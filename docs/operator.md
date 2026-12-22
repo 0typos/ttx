@@ -936,7 +936,12 @@ it up. Bytes a command `splice`s, `sendfile`s or `copy_file_range`s there
 `--output-cap` (default 4G, about a week of a busy host's output with room to spare).
 Either takes it, and the command says it expired. A run's packed output goes together,
 by when the last of it ended, so the age can run up to a day over, never under. The
-first pass after an age is set or shortened takes everything past it at once. Its
+first pass after an age is set or shortened takes everything past it at once. An
+hour's pack that the daemon cannot read (`retention-pack` names it) expires nothing
+singly. It is left unread until it changes or 50 minutes pass, and removed whole once
+it has failed for 50 minutes and its last write is older than the age; its commands
+then show no output. With no age it stays until it is repaired or removed by hand.
+Kept output's
 text is searchable and names the command that wrote it; the dashboard shows
 it in the command's fold, and `ttx store export --store <run> --command <id>`
 gives it as a cast. It is kept as written, secrets included: mute what should not be, or

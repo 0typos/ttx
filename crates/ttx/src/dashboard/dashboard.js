@@ -483,7 +483,7 @@ const noticeKinds = {
     means: "The history indexer could not read some recordings and set them aside. Their contents are missing from search. It tries them again when they change, and within the hour.",
     act: "The daemon journal names each recording and the error. Check the disk for read errors." },
   "retention-pack": { title: "Command output maintenance failed",
-    means: "The recorder could not write, count or expire a pack of saved output. Output in a pack that cannot be counted does not expire. The recorder reads such a pack again when it changes, and within the hour.",
+    means: "The recorder could not write, count or expire a pack of saved output. Output in a pack that cannot be counted does not expire one piece at a time. The recorder reads such a pack again when it changes, and within the hour, and, if an output age is set, removes it whole once its last write is older than that.",
     act: "Check available storage and the daemon journal around this report, which names the pack." },
   "retention-free-floor": { title: "The store’s disk is low on free space", target: "usage",
     means: "Free space fell under retention.min_free. Cleanup expires the oldest replay recordings whose text is indexed, whatever the size limits allow, so recording can continue. Their text stays searchable.",

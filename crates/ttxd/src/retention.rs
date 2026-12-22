@@ -367,6 +367,21 @@ pub fn spawn(
                     })
                     .flatten();
 
+                // What a pack that cannot be counted holds goes with the pack, at the age
+                // its output would have gone at (P104). Said in the journal too: a notice
+                // of this kind within the minute is only counted.
+                let (gone, failed) = packed.remove_aged(&data, output_max_age, SystemTime::now());
+                for why in gone {
+                    let said = format!(
+                        "a pack of kept output that could not be counted was removed past the output age of {output_max_age} seconds: {why}"
+                    );
+                    eprintln!("ttxd: {said}");
+                    health.emit("retention-pack", 1, &said);
+                }
+                if let Some(failed) = failed {
+                    pack_failed.get_or_insert(failed);
+                }
+
                 // One attempt per minute, after both counts and all expiry.
                 if let Err(e) = packed.compact_one(&data, SystemTime::now(), filesystem_bytes) {
                     pack_failed.get_or_insert(format!("compact expired output: {e}"));
@@ -1277,6 +1292,9 @@ struct Aside {
     stamp: FileStamp,
     read: SystemTime,
 
+    /// When it first failed under this stamp, as far as this daemon has seen.
+    since: SystemTime,
+
     /// What the count said, said again at each pass that does not read the pack.
     why: String,
 }
@@ -1302,6 +1320,54 @@ impl Packed {
     fn is_aside(&self, run: &Path) -> bool {
         !self.aside.is_empty()
             && ttx_log::packs::place(run).is_some_and(|(pack, _)| self.aside.contains_key(&pack))
+    }
+
+    /// Remove each pack set aside whose last write was more than `max_age` seconds before
+    /// `now` (P104): output is packed after it has ended, so nothing in the pack ended
+    /// later, and all of it would have expired by its age had the pack been counted. Only
+    /// one that has failed as it stands for `ASIDE`, so at two counts that far apart: a
+    /// failure that passes costs no pack. No age, none removed. What each removed pack's
+    /// count had said, and the first failure; a pack that has changed since its count is
+    /// left to the next.
+    fn remove_aged(
+        &mut self,
+        data: &Path,
+        max_age: u64,
+        now: SystemTime,
+    ) -> (Vec<String>, Option<String>) {
+        let (mut gone, mut failed) = (Vec::new(), None);
+        let oldest = (max_age > 0)
+            .then(|| now.checked_sub(Duration::from_secs(max_age)))
+            .flatten();
+        let Some(oldest) = oldest else {
+            return (gone, failed);
+        };
+        let due: Vec<PathBuf> = self
+            .aside
+            .iter()
+            .filter(|(pack, aside)| {
+                aside.stamp.modified < oldest
+                    && now.duration_since(aside.since).is_ok_and(|d| d >= ASIDE)
+                    && tombstone::no_links(data, pack)
+            })
+            .map(|(pack, _)| pack.clone())
+            .collect();
+        for pack in due {
+            match remove_pack(&pack, self.aside[&pack].stamp) {
+                Ok(true) => {
+                    gone.extend(self.aside.remove(&pack).map(|aside| aside.why));
+                    // The pack is gone and said so, whatever of this fails.
+                    if let Err(e) = after_removal(data, &pack) {
+                        failed.get_or_insert(format!("after removing {}: {e}", pack.display()));
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    failed.get_or_insert(format!("remove {}: {e}", pack.display()));
+                }
+            }
+        }
+        (gone, failed)
     }
 
     /// Try the oldest idle pack first. A busy pack goes behind the other
@@ -1381,19 +1447,20 @@ impl Packed {
                 packs.insert(pack, held);
                 return Ok(());
             }
-            if let Some(held) = self.aside.remove(&pack).filter(|a| {
-                a.stamp == stamp
-                    && a.read
-                        .duration_since(stamp.modified)
-                        .is_ok_and(|d| d > STILL)
+            let failed = self.aside.remove(&pack).filter(|a| a.stamp == stamp);
+            if let Some(held) = failed.as_ref().filter(|a| {
+                a.read
+                    .duration_since(stamp.modified)
+                    .is_ok_and(|d| d > STILL)
                     && a.read.elapsed().is_ok_and(|d| d < ASIDE)
             }) {
                 let why = std::io::Error::other(held.why.clone());
-                aside.insert(pack, held);
+                aside.extend(failed.map(|held| (pack, held)));
                 return Err(why);
             }
             changed = true;
             let read = SystemTime::now();
+            let since = failed.map_or(read, |a| a.since);
             // What a writer cut short left reads to no one until a writer opens the pack,
             // and none will while it is set aside: so one opens it here, once, first.
             let live = live_of(&pack, hour).or_else(|e| {
@@ -1406,7 +1473,15 @@ impl Packed {
                     // The journal has this text alone to find the pack by.
                     let why = format!("{}: {e}", pack.display());
                     let said = std::io::Error::other(why.clone());
-                    aside.insert(pack, Aside { stamp, read, why });
+                    aside.insert(
+                        pack,
+                        Aside {
+                            stamp,
+                            read,
+                            since,
+                            why,
+                        },
+                    );
                     return Err(said);
                 }
             };
@@ -1449,6 +1524,70 @@ impl Packed {
         }
         result
     }
+}
+
+/// Unlink the pack at `pack` if it stands as `stamp` has it. Whether it went: one that
+/// has changed is another pack.
+fn remove_pack(pack: &Path, stamp: FileStamp) -> std::io::Result<bool> {
+    let meta = fs::symlink_metadata(pack)?;
+    if !meta.is_file() || meta.nlink() != 1 || FileStamp::from_meta(&meta)? != stamp {
+        return Ok(false);
+    }
+    fs::remove_file(pack)?;
+    Ok(true)
+}
+
+/// What is owed once the pack at `pack` has been removed: the journal a cut-short writer
+/// left beside it goes, the removal is made to last, and the indexer is told of each run
+/// of the pack's hour, which it holds settled by its directory's stamp and whose output
+/// it would otherwise keep the text of. The first failure, once all has been tried.
+fn after_removal(data: &Path, pack: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::NotFound;
+    let mut failure = None;
+
+    // A journal without its pack would refuse the hour's next pack.
+    let mut journal = pack.as_os_str().to_owned();
+    journal.push("-journal");
+    match fs::remove_file(&journal) {
+        Err(e) if e.kind() != NotFound => failure = Some(e),
+        _ => {}
+    }
+    let dir = pack.parent().unwrap_or(data);
+    if let Err(e) = fs::File::open(dir).and_then(|dir| dir.sync_all()) {
+        failure.get_or_insert(e);
+    }
+    let hour = pack
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(ttx_log::packs::hour);
+    let (Some(hour), Some(uid)) = (hour, dir.file_name()) else {
+        return failure.map_or(Ok(()), Err);
+    };
+    let runs = match fs::read_dir(data.join("runs").join(uid)) {
+        Ok(runs) => runs,
+        Err(e) if e.kind() == NotFound => return failure.map_or(Ok(()), Err),
+        Err(e) => return Err(failure.unwrap_or(e)),
+    };
+    for run in runs {
+        let of_hour = |name: &std::ffi::OsStr| {
+            Id::parse_canonical(name.to_str()?).filter(|id| id.unix_millis() / 3_600_000 == hour)
+        };
+        match run {
+            Ok(run) if of_hour(&run.file_name()).is_some() => {
+                match crate::server::recheck_one(&run.path()) {
+                    Err(e) if e.kind() != NotFound => {
+                        failure.get_or_insert(e);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                failure.get_or_insert(e);
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// What each run holds unexpired in the pack at `pack`, which is `hour`'s.
@@ -4226,16 +4365,21 @@ mod tests {
             (0, None)
         );
 
-        // Its time up, it is read again; and at once when it has changed.
-        packed.aside.get_mut(&pack).expect("aside").read -= ASIDE;
+        // Its time up, it is read again, and has failed since it first did; and at once
+        // when it has changed, which is a failure of its own.
+        let aside = packed.aside.get_mut(&pack).expect("aside");
+        aside.read -= ASIDE;
+        aside.since = SystemTime::UNIX_EPOCH;
         assert!(recounted(&mut packed));
         assert!(!recounted(&mut packed));
+        assert_eq!(packed.aside[&pack].since, SystemTime::UNIX_EPOCH);
         junk(
             b"still not a database, and long enough to be read as one",
             ASIDE / 2,
         );
         assert!(recounted(&mut packed));
         assert!(!recounted(&mut packed));
+        assert_ne!(packed.aside[&pack].since, SystemTime::UNIX_EPOCH);
 
         // Read too soon after its last write, a failure is believed no more than a count
         // would be.
@@ -4255,6 +4399,103 @@ mod tests {
             (1, None)
         );
         assert!(!loose.exists());
+    }
+
+    #[test]
+    fn a_pack_set_aside_goes_whole_once_its_last_write_is_past_the_output_age() {
+        use ttx_log::{packs, piped};
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = data.path();
+        let mut records = Vec::new();
+        piped::encode_into(&mut records, 1, 0, piped::Kind::Data, b"kept");
+        piped::encode_into(&mut records, 2, 4, piped::Kind::End, &[]);
+        let run = |hours: u64| {
+            let dir = root
+                .join("runs/1000")
+                .join(Id::from_parts(hours * 3_600_000, 1).to_string());
+            fs::create_dir_all(&dir).expect("run");
+            let (pack, id) = packs::place(&dir).expect("place");
+            let db = packs::writer(&pack).expect("writer");
+            packs::insert(&db, &id, 5, 0, 2, &records).expect("insert");
+            (dir, pack)
+        };
+        let hour = Duration::from_secs(3600);
+        let now = SystemTime::now();
+        let junk = |pack: &Path, bytes: &[u8]| {
+            fs::write(pack, bytes).expect("junk");
+            fs::File::open(pack)
+                .and_then(|f| f.set_modified(now - 3 * hour))
+                .expect("stamp");
+        };
+        let ((good, kept), (stuck, pack)) = (run(1), run(2));
+        fs::File::open(&kept)
+            .and_then(|f| f.set_modified(now - 3 * hour))
+            .expect("stamp");
+        junk(&pack, b"not a database, and long enough to be read as one");
+        let mut journal = pack.clone().into_os_string();
+        journal.push("-journal");
+        let mut packed = Packed::default();
+        assert!(packed.refresh(root).is_err());
+
+        // Not while it has failed for less than a pack is set aside for: a failure that
+        // passes costs no pack.
+        assert_eq!(packed.remove_aged(root, 2 * 3600, now), (Vec::new(), None));
+        assert!(packed.refresh(root).is_err());
+        let now = now + ASIDE;
+        assert_eq!(
+            packed.remove_aged(root, 2 * 3600, now - Duration::from_secs(60)),
+            (Vec::new(), None)
+        );
+
+        // Not with no age, nor before the age; and never a pack that could be counted.
+        assert_eq!(packed.remove_aged(root, 0, now), (Vec::new(), None));
+        assert_eq!(packed.remove_aged(root, 5 * 3600, now), (Vec::new(), None));
+        assert!(pack.exists());
+
+        // Nor one that has changed since it was counted: that is another pack.
+        junk(
+            &pack,
+            b"still not a database, and long enough to be read as one",
+        );
+        assert_eq!(packed.remove_aged(root, 2 * 3600, now), (Vec::new(), None));
+        assert!(pack.exists());
+
+        // Past the age as it was counted, it goes with its journal, and is said by name.
+        assert!(packed.refresh(root).is_err());
+        assert_eq!(packed.remove_aged(root, 2 * 3600, now), (Vec::new(), None));
+        let now = now + ASIDE;
+        fs::write(&journal, b"cut short").expect("journal");
+        let stamp = |dir: &Path| fs::metadata(dir).and_then(|m| m.modified()).expect("stamp");
+        for dir in [&good, &stuck] {
+            fs::File::open(dir)
+                .and_then(|d| d.set_modified(SystemTime::UNIX_EPOCH))
+                .expect("stamp");
+        }
+        let (gone, failed) = packed.remove_aged(root, 2 * 3600, now);
+        assert!(failed.is_none(), "{failed:?}");
+        assert!(
+            matches!(&gone[..], [why] if why.contains(pack.to_str().expect("utf-8"))),
+            "{gone:?}"
+        );
+        assert!(!pack.exists() && !Path::new(&journal).exists());
+        assert!(kept.exists());
+
+        // The indexer is told of its hour's runs, and of no other's.
+        assert_ne!(stamp(&stuck), SystemTime::UNIX_EPOCH);
+        assert_eq!(stamp(&good), SystemTime::UNIX_EPOCH);
+        packed.refresh(root).expect("count");
+        assert!(packed.aside.is_empty());
+        assert!(packed.runs.keys().eq([&good]));
+
+        // Its hour takes a pack again.
+        let loose = piped::path(&stuck, 6, 0);
+        fs::write(&loose, &records).expect("output");
+        let mut owed = packs::Levelling::default();
+        let within = Duration::from_secs(60);
+        assert_eq!(
+            Packing::default().pack_ended(root, within, &mut owed, &packed),
+            (1, None)
+        );
     }
 
     #[test]
