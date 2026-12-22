@@ -526,18 +526,19 @@ ttx store rebuild-index
 It says what is kept and lost, and does nothing until you type `rebuild the
 index`. Only root may ask (the command asks `sudo` itself). The recorder
 then checks that it would start by its configuration, stops as on a signal
-and starts itself again, and removes `index.sqlite`, its `-wal` and `-shm`
-and `index.scrub-owed` from `<data>/index` before the indexer is started.
+and starts itself again, and removes `index.sqlite`, its `-wal` and `-shm`,
+`index.scrub-owed` and `index.log-owed` from `<data>/index` before the
+indexer is started.
 Recordings, deletion records and corrections (`index/assertions/`) are not
 touched. If the database cannot be removed, the journal says why, nothing
 else is removed and the recorder starts all the same. A staged upgrade is
 refused while a rebuild waits for its start.
 
 This is a restart like any other: see
-[Restart with active commands](#restart-with-active-commands). A store that
-holds deletions ends its rebuild with one scrub of the new index, which
-needs free space of twice its size (the indexer says so when it lacks it).
-The command works on a sound index too, and loses the same things. Do not
+[Restart with active commands](#restart-with-active-commands). Deleted
+recordings are marked deleted in the new index without a scrub of it: the
+new file never held their text, so only its log is emptied. The
+command works on a sound index too, and loses the same things. Do not
 keep a copy of the old index: it would keep text deleted afterwards.
 
 ### Diagnose missing command output

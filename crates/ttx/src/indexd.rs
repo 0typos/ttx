@@ -1458,6 +1458,19 @@ fn newly_removed(ingested: Option<&str>, without: &str) -> bool {
 }
 
 fn scrub_if_owed(idx: &mut Index, owed: &Path) -> anyhow::Result<()> {
+    // A deletion of what the index never held (P101) owes only the log an emptying. First,
+    // so a scrub that fails below does not keep it waiting; a reader in the way is an
+    // error, as it is to the scrub, and the note stays for the next pass.
+    let log = log_owed(owed);
+    if log.exists() {
+        idx.empty_log()?;
+        match fs::remove_file(&log) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
     // Older indexers record the obligation in this file.
     if owed.exists() {
         idx.scrub()?;
@@ -1470,6 +1483,40 @@ fn scrub_if_owed(idx: &mut Index, owed: &Path) -> anyhow::Result<()> {
         idx.scrub_pending()?;
     }
     Ok(())
+}
+
+/// Leave the note that the log is owed an emptying, on the disk before the write it is
+/// for: unlike a scrub, nothing in the database says it is owed.
+fn owe_log(owed: &Path) -> std::io::Result<()> {
+    let log = log_owed(owed);
+    fs::File::create(&log)?.sync_all()?;
+    match log.parent() {
+        Some(parent) => fs::File::open(parent)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+/// The note, beside the one that says a scrub is owed, that only the index's log is owed
+/// an emptying: a deletion of what the index never held (P101).
+fn log_owed(owed: &Path) -> PathBuf {
+    owed.with_extension("log-owed")
+}
+
+/// Whether the index's file may have something of the recording `key` at `dir`: the index
+/// holds its stamp or its place, or it is a run its ledger of expiry names (P94: retired,
+/// its stamp and place gone, while full-text postings not yet merged away and other rows
+/// may remain), or that ledger cannot be read. Only what this denies is deleted without a
+/// scrub.
+fn may_hold(idx: &Index, key: &str, dir: &Path, run: bool) -> anyhow::Result<bool> {
+    if idx.holds(key)? {
+        return Ok(true);
+    }
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
+    else {
+        return Ok(true);
+    };
+    let unnamed = !run || matches!(ttx_log::expired::find(parent, name), Ok(None));
+    Ok(!unnamed)
 }
 
 /// Where a recording's derived text lives: by its directory under the
@@ -1600,10 +1647,20 @@ fn one(
         if text.exists() {
             fs::remove_dir_all(&text).with_context(|| format!("remove {}", text.display()))?;
         }
-        // Record the obligation for older indexers before the forget commits.
-        if idx.ingested(&key)?.as_deref() != Some(ttx_index::DELETED) {
-            fs::write(owed, b"")?;
+        if idx.ingested(&key)?.as_deref() == Some(ttx_index::DELETED) {
+            return Ok(());
         }
+
+        // What the index never held leaves no page to scrub, only a log to empty (P101).
+        // Each obligation is recorded before the forget commits, the scrub's for older
+        // indexers too.
+        if !may_hold(idx, &key, dir, run)? {
+            owe_log(owed)?;
+            if idx.forget_unheld(&key)? {
+                return Ok(());
+            }
+        }
+        fs::write(owed, b"")?;
         idx.forget(&key)?;
         return Ok(());
     }
@@ -1787,8 +1844,13 @@ fn one(
         && newly_removed(ingested.as_deref(), &without);
     if must_scrub {
         // Its text leaves the index as the run is derived again here, and the database's
-        // pages only with a scrub, which no tombstone asks for.
-        fs::write(owed, b"")?;
+        // pages only with a scrub, which no tombstone asks for. A run the index never held
+        // is read here for the first time, without what was removed: only the log is owed.
+        if ingested.is_some() || may_hold(idx, &key, dir, run)? {
+            fs::write(owed, b"")?;
+        } else {
+            owe_log(owed)?;
+        }
     }
     // The daemon also observes every `ttx shell`'s inner pty: the proxy's
     // spool is that recording, and this copy is left out of the index. The
@@ -4053,7 +4115,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_deletion_owes_one_scrub_and_a_nondirectory_text_path_is_reported() {
+    fn a_deletion_of_what_was_never_indexed_owes_only_the_log_and_a_bad_text_path_is_reported() {
         let data = tempfile::tempdir().expect("tempdir");
         let id = Id::now().to_string();
         let recording = data.path().join("terminals").join(&id);
@@ -4086,14 +4148,78 @@ mod tests {
         fs::remove_file(text).expect("remove malformed text path");
         ttx_log::tombstone::bury(&recording, "deleted").expect("tombstone");
         record(&mut idx).expect("forget recording");
-        assert!(owed.is_file());
+        // Nothing of it was ever committed: no page to scrub, and a log to empty.
+        let log = log_owed(&owed);
+        assert!(!owed.exists() && log.is_file());
         assert_eq!(
             idx.ingested(&id).unwrap().as_deref(),
             Some(ttx_index::DELETED)
         );
-        scrub_if_owed(&mut idx, &owed).expect("scrub");
+        assert!(!idx.scrub_pending().expect("none owed"));
+        scrub_if_owed(&mut idx, &owed).expect("empty the log");
+        let wal = fs::metadata(data.path().join("index.sqlite-wal")).expect("log");
+        assert_eq!(wal.len(), 0, "the log is emptied, not only checkpointed");
         record(&mut idx).expect("revisit tombstone");
-        assert!(!owed.exists());
+        assert!(!owed.exists() && !log.exists());
+    }
+
+    #[test]
+    fn a_deleted_recording_the_index_held_or_an_expiry_ledger_names_owes_the_whole_scrub() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let db = data.path().join("index.sqlite");
+        let owed = db.with_extension("scrub-owed");
+        let log = log_owed(&owed);
+        let mut idx = ingest::open(&db).expect("index");
+        let delete = |idx: &mut Index, recording: &Path| {
+            ttx_log::tombstone::bury(recording, "deleted").expect("tombstone");
+            one(
+                data.path(),
+                recording,
+                &ingest::Host::default(),
+                &ProxyPids::new(),
+                &ingest::Assertions::default(),
+                &owed,
+                idx,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+            )
+            .expect("forget recording");
+            let notes = (owed.exists(), log.exists());
+            scrub_if_owed(idx, &owed).expect("scrub");
+            assert!(!owed.exists() && !log.exists(), "{}", recording.display());
+            notes
+        };
+        let (whole, log_only) = ((true, false), (false, true));
+
+        // Indexed, then deleted: its text is in the file's pages.
+        let held = data.path().join("terminals").join(Id::now().to_string());
+        fs::create_dir_all(&held).expect("recording");
+        segment(&held, 1, "heldword");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        assert!(hits(&idx, "heldword") > 0);
+        assert_eq!(delete(&mut idx, &held), whole, "held");
+        assert_eq!(hits(&idx, "heldword"), 0);
+
+        // Runs the index has no row of. One a ledger names expired whole (P94): it was
+        // retired, and a page may still have it. One beside it that no line names.
+        let runs = data.path().join("runs/1000");
+        fs::create_dir_all(&runs).expect("runs");
+        let run = |name: &Id| {
+            let dir = runs.join(name.to_string());
+            fs::create_dir_all(&dir).expect("run");
+            dir
+        };
+        let (named, unnamed, unread) = (Id::now(), Id::now(), Id::now());
+        ttx_log::expired::append(&runs, &[&named.to_string()], 9).expect("ledger");
+        assert_eq!(delete(&mut idx, &run(&named)), whole, "named");
+        assert_eq!(delete(&mut idx, &run(&unnamed)), log_only, "unnamed");
+
+        // A ledger that cannot be read answers for nothing: the whole scrub. A link to
+        // itself, which root cannot open either.
+        let ledger = runs.join(ttx_log::expired::LEDGER);
+        fs::remove_file(&ledger).expect("ledger");
+        std::os::unix::fs::symlink(&ledger, &ledger).expect("loop");
+        assert_eq!(delete(&mut idx, &run(&unread)), whole, "unread");
     }
 
     #[test]

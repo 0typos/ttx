@@ -15,13 +15,14 @@ use crate::reset;
 const MARKER: &str = "rebuild-index";
 
 /// What goes, of `<data>/index`, in this order: the database, its write-ahead log and
-/// shared memory, and the note that the database owes a scrub. The corrections
-/// (`assertions/`) and the command journal's head stay.
-const GONE: [&str; 4] = [
+/// shared memory, and the notes that the database owes a scrub or its log an emptying. The
+/// corrections (`assertions/`) and the command journal's head stay.
+const GONE: [&str; 5] = [
     "index.sqlite",
     "index.sqlite-wal",
     "index.sqlite-shm",
     "index.scrub-owed",
+    "index.log-owed",
 ];
 
 /// Ask for the index of the store at `data` to be rebuilt at the next start, durably, and

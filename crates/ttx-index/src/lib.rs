@@ -1169,6 +1169,22 @@ impl Index {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let done = Self::replace_in(&tx, terminal, source, d, prefix, new_committed, partial)?;
+        tx.commit()?;
+        Ok(done)
+    }
+
+    /// [`Index::replace_from`] within the caller's write transaction, which the caller
+    /// commits: a replacement that must be one with what is decided or undone around it.
+    fn replace_in(
+        tx: &Transaction<'_>,
+        terminal: &str,
+        source: &str,
+        d: &Derived,
+        prefix: Option<&LivePrefix>,
+        new_committed: usize,
+        partial: bool,
+    ) -> Result<(i64, i64, bool), Error> {
         let data_version =
             tx.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
         if let Some(prefix) = prefix {
@@ -1225,8 +1241,8 @@ impl Index {
         // The call that finishes a replay compares all the recording's commands, as a whole
         // replacement does, so the journal sees the rows it removes.
         let tail = prefix.is_some() && !finishing;
-        journal::before_replace(&tx, terminal, source == DELETED, tail)?;
-        let place = Self::place(&tx, terminal)?;
+        journal::before_replace(tx, terminal, source == DELETED, tail)?;
+        let place = Self::place(tx, terminal)?;
 
         let mut remove =
             tx.prepare_cached("DELETE FROM submissions WHERE id=?1 AND terminal=?2")?;
@@ -1351,21 +1367,21 @@ impl Index {
                     &mut lines_cache,
                     &mut find_line,
                     &mut ins_line,
-                    &tx,
+                    tx,
                     c.text.as_deref(),
                 )?;
                 let dir_id = intern(
                     &mut dirs_cache,
                     &mut find_dir,
                     &mut ins_dir,
-                    &tx,
+                    tx,
                     c.cwd.as_deref(),
                 )?;
                 let stdio_id = intern(
                     &mut stdios_cache,
                     &mut find_stdio,
                     &mut ins_stdio,
-                    &tx,
+                    tx,
                     c.stdio.as_deref(),
                 )?;
                 let id_bytes = c.id.to_bytes();
@@ -1445,18 +1461,17 @@ impl Index {
         } else {
             &d.chunks
         };
-        let last_ref = Self::replace_chunks(&tx, place, chunks, last_ref, new_committed, partial)?;
+        let last_ref = Self::replace_chunks(tx, place, chunks, last_ref, new_committed, partial)?;
         tx.execute(
             "INSERT INTO ingested(terminal, source) VALUES (?1, ?2)
              ON CONFLICT(terminal) DO UPDATE SET source = excluded.source
              WHERE source IS NOT excluded.source",
             [terminal, source],
         )?;
-        journal::after_replace(&tx, terminal, source == DELETED, tail)?;
+        journal::after_replace(tx, terminal, source == DELETED, tail)?;
         tx.execute("DELETE FROM temp.derived_commands", [])?;
-        reclaim_displaced(&tx)?;
-        reclaim_lines(&tx)?;
-        tx.commit()?;
+        reclaim_displaced(tx)?;
+        reclaim_lines(tx)?;
         Ok((last_ref, data_version, replaying && partial))
     }
 
@@ -1683,6 +1698,64 @@ impl Index {
         }
         self.replace(terminal, DELETED, &Derived::default())?;
         Ok(true)
+    }
+
+    /// Whether this file holds anything of `terminal`: its stamp, a deletion's too, or its
+    /// place. A run that was retired (P94) has neither, while the file may still have
+    /// something of it (full-text postings not yet merged away, a directory or stdio row,
+    /// the journal's events): its ledger answers for that, and the caller asks it.
+    pub fn holds(&self, terminal: &str) -> Result<bool, Error> {
+        Self::held(&self.conn, terminal)
+    }
+
+    /// [`Index::holds`] on `conn`, which may be a transaction.
+    fn held(conn: &Connection, terminal: &str) -> Result<bool, Error> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ingested WHERE terminal = ?1)
+                 OR EXISTS(SELECT 1 FROM places WHERE key = ?1)",
+            [terminal],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Mark `terminal` deleted where this file never held anything of it (P101): no page
+    /// has its text, so no scrub is owed, and only the log is left to empty
+    /// ([`Index::empty_log`]). False, with nothing done, where the file [`Index::holds`] it.
+    /// One write transaction: another writer can neither index it between the check and
+    /// the mark nor see the scrub its row's trigger owes before that is taken back.
+    pub fn forget_unheld(&mut self, terminal: &str) -> Result<bool, Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if Self::held(&tx, terminal)? {
+            return Ok(false);
+        }
+        let owed: i64 = tx.query_row(
+            "SELECT owed FROM scrub_state WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Self::replace_in(&tx, terminal, DELETED, &Derived::default(), None, 0, false)?;
+        tx.execute(
+            "UPDATE scrub_state SET owed = ?1 WHERE singleton = 1",
+            [owed],
+        )?;
+        tx.commit()?;
+        self.live_prefixes.remove(terminal);
+        Ok(true)
+    }
+
+    /// Empty the write-ahead log, where a write cut short may have left text that no
+    /// committed page has. An error while another connection keeps the log from being
+    /// emptied, as from [`Index::scrub`].
+    pub fn empty_log(&mut self) -> Result<(), Error> {
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err(Error::Busy);
+        }
+        Ok(())
     }
 
     /// Drop a run that retention took whole (P94): what was derived from `terminal` goes as
@@ -5578,6 +5651,50 @@ mod tests {
         }
         assert!(!held(part), "a file still holds the long text's frame");
         drop(reader);
+    }
+
+    #[test]
+    fn only_a_deletion_of_what_the_file_never_held_is_taken_without_a_scrub() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("i.sqlite");
+        let mut idx = Index::open(&db).expect("open");
+
+        // A reader mid-transaction keeps the log from being emptied: an error, as a
+        // scrub's is, and emptied once it is gone.
+        let reader = Connection::open(&db).expect("reader");
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM ingested;")
+            .expect("hold a snapshot");
+        idx.conn
+            .busy_timeout(Duration::ZERO)
+            .expect("report the fixture's conflict immediately");
+        assert!(idx.forget_unheld("never").expect("never held"));
+        assert_eq!(idx.ingested("never").unwrap().as_deref(), Some(DELETED));
+        assert_eq!(idx.pending_scrub().expect("pending"), None);
+        assert!(matches!(idx.empty_log(), Err(Error::Busy)));
+        drop(reader);
+        idx.empty_log().expect("no other connection");
+        let log = std::fs::metadata(dir.path().join("i.sqlite-wal")).expect("log");
+        assert_eq!(log.len(), 0);
+
+        // Held by its stamp: refused, and left as it was.
+        idx.replace("held", "s1", &chunks(&[(seen("held", 1), "some words")]))
+            .expect("replace");
+        assert!(!idx.forget_unheld("held").expect("stamp"));
+        assert_eq!(idx.ingested("held").unwrap().as_deref(), Some("s1"));
+
+        // Held by its place alone, as the newest retired run is.
+        assert!(idx.retire("held").expect("retire"));
+        assert_eq!(idx.ingested("held").expect("ingested"), None);
+        assert!(!idx.forget_unheld("held").expect("place"));
+        assert_eq!(idx.pending_scrub().expect("pending"), None);
+
+        // A scrub that is owed stays owed through one that owes none.
+        assert!(idx.forget("held").expect("deletion"));
+        let owed = idx.pending_scrub().expect("pending");
+        assert!(owed.is_some());
+        assert!(idx.forget_unheld("another").expect("never held"));
+        assert_eq!(idx.pending_scrub().expect("pending"), owed);
     }
 
     #[test]
