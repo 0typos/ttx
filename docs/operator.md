@@ -894,7 +894,7 @@ the cap, SQLite rolls back that pack and the worker reports it as deferred.
 Free space and retry the restore. Allow extra room for other writers.
 
 Restore also expands the compressed rows of expired output (version 3
-packs). A client from before commit 0866baa (2026-12-22) shows those
+packs). A client from before commit e74e0c9 (2026-12-22) shows those
 outputs as never kept, not as expired, and a ttxd from before it refuses
 the pack. If a restore names a run whose
 expired rows are damaged, delete that run and restore again.

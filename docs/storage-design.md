@@ -357,7 +357,7 @@ of 16 MiB of linked records and 65,536 linked destinations keep restore
 on its smaller, single-decode path. These are experimental criteria.
 
 The test used isolated synthetic recordings and the release codec from
-`e3b0acbf01fa`. Each run listed 4,096 files in 264 KiB, with random
+`424dcc61b1ab`. Each run listed 4,096 files in 264 KiB, with random
 file-size replacements between runs. Eight runs an hour for seven days
 gave 1,344 outputs and 346.56 MiB of records per workload. Fixed windows
 started at midnight UTC on Monday. The daily workload maintained 24
@@ -591,7 +591,7 @@ allocation and concurrent writes can still affect available space.
 
 In release tests on 2026-12-16, 34,500 repeated 1 KiB outputs grew a
 3.02 MiB pack past the 128 MiB staging limit. The old preview in
-`621057e` predicted 37.50 MiB by adding expanded bytes to the file.
+`3ad97cd` predicted 37.50 MiB by adding expanded bytes to the file.
 The page estimate was 154.63 MiB and the restored length was 152.89 MiB.
 A forced 128 MiB database limit rolled back to the byte-identical version
 2 pack. Retrying at the estimated size recovered every row and passed
@@ -693,7 +693,7 @@ the mode first. It keeps full auto-vacuum, secure deletion and the
 extra directory sync on commit.
 
 The following are medians of five alternating release-build trials
-comparing the original writer with the header fix in `b839f3c2cb94`.
+comparing the original writer with the header fix in `145685e719d7`.
 Each trial used a fresh pack with 150 runs and eight 180 B records per
 run. Each timed operation opened the pack once per run. Writes are the
 process's `syscw` delta from Linux I/O accounting, including journals.
@@ -923,7 +923,7 @@ file holds about 10 GB more in other tables, which the scrub's VACUUM copies
 too, so its rebuild takes longer.
 
 The test host's index was migrated on 2026-12-19 by `just deploy
---migrate-index` at fcd6682. The carry committed within 40 s of the daemon's
+--migrate-index` at 3d8a93d. The carry committed within 40 s of the daemon's
 restart and the rebuild ended within 4 minutes, writing about 10 GB through
 the log. Root's smoke check passed 27 of 27 afterwards.
 
@@ -940,7 +940,7 @@ saving is 1.33 GB.
 
 Schema 12 keeps commands as compressed blocks of up to 1,024 in place of
 a row each (P111). Measured on synthetic indexes with the build before it
-(97c7f39) beside it, on btrfs; the live index is at the end.
+(f0938d8) beside it, on btrfs; the live index is at the end.
 
 The carry of 33,354,904 commands, in a release build:
 
@@ -985,7 +985,7 @@ with nothing changed 398 and 116 ms, 4 KB each; one command put in at the
 front 45 and 416 KB.
 
 The test host's index was migrated on 2026-12-23 by `just deploy
---migrate-index` at ff7d7e6. Searches answered that the index was being
+--migrate-index` at f965266. Searches answered that the index was being
 carried over for 77 s; the rebuild had ended within another 54 s. The
 recorder was offline for 2.4 s and resumed all 14 active commands. The index
 then held 31,975,517 commands in 67,357 blocks, 415 MB of them, and

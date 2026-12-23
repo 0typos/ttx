@@ -17,7 +17,7 @@ cap is independent of that setting.
 
 | Build | Final lines / 64 | Confirmed ends / 64 | Median stop | Median start | Median stop + start | Median RSS | Open FDs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Installed baseline `f301ddb58be1` | 0 | 0 | 6.32 ms | 21.44 ms | 27.67 ms | 355.0 MiB | 31 |
+| Installed baseline `acad986f1bcb` | 0 | 0 | 6.32 ms | 21.44 ms | 27.67 ms | 355.0 MiB | 31 |
 | Initial handoff, rewriting tails | 64 | 64 | 17.79 ms | 26.64 ms | 44.42 ms | 359.5 MiB | 96 |
 | Reuse unchanged tails, buffered encoding | 64 | 64 | 7.63 ms | 26.31 ms | 33.94 ms | 359.4 MiB | 96 |
 | Same with ring headroom | 64 | 64 | 7.47 ms | 26.43 ms | 33.59 ms | 359.4 MiB | 96 |
@@ -296,7 +296,7 @@ the stop, then stderr after takeover. Output search found all four
 markers under one command in one run with exit code zero. The command
 listing reported 198 B.
 
-Deploying `9e69908c1708` over `97ca5d56e62c` preserved the same pins and
+Deploying `695f3e1b4d61` over `610d5a21ddd2` preserved the same pins and
 resumed 7 of 7 active commands. A second synthetic writer's stdout on
 both sides of the deployment and its final stderr again resolved to one
 successful command. The capture sample after takeover showed zero
@@ -461,8 +461,8 @@ It publishes command notifications during a sweep as well as at the end.
 
 | Test host, one cold start per build | Recorder offline | Active commands resumed | First successful output search | Full sweep |
 | --- | ---: | ---: | ---: | ---: |
-| Restart of `9e69908c1708` | 1.213 s | 1 of 1 | 20.733 s | 39.938 s |
-| Deployment of `84bfe71a5310` | 1.199 s | 1 of 1 | 1.462 s | 26.185 s |
+| Restart of `695f3e1b4d61` | 1.213 s | 1 of 1 | 20.733 s | 39.938 s |
+| Deployment of `26bc978bdf87` | 1.199 s | 1 of 1 | 1.462 s | 26.185 s |
 
 In both runs a new process wrote a unique line 1.5 s after the probe
 observed a sweep in progress. Timing started when the writer exited.

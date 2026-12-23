@@ -1,4 +1,4 @@
--- The index as schema 11 made it (lib.rs and journal.rs at 97c7f39), verbatim: what the
+-- The index as schema 11 made it (lib.rs and journal.rs at f0938d8), verbatim: what the
 -- tests of carrying version 11 over and back start from. Not used outside tests.
 CREATE TABLE IF NOT EXISTS text_store (
     id INTEGER PRIMARY KEY,

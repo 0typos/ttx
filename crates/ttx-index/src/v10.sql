@@ -1,4 +1,4 @@
--- The index as schema 10 made it (lib.rs and journal.rs at d178bb5), verbatim: what the
+-- The index as schema 10 made it (lib.rs and journal.rs at de58b95), verbatim: what the
 -- test of carrying version 10 over starts from. Not used outside tests.
 CREATE TABLE IF NOT EXISTS text_chunks (
     id INTEGER PRIMARY KEY,
