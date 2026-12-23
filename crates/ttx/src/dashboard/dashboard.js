@@ -934,6 +934,35 @@ function renderService(storage, now = Date.now()) {
   ]));
 }
 
+// The store's volume as one bar: the store by part, as `ttx store status` has it, then what else
+// is on the volume and what is free. What ttx holds is given width enough to be seen. A part
+// that is not measured is counted with what else is there, and the name of that says so.
+function renderDisk({ disk, filesystem_available_bytes, filesystem_total_bytes }, now = Date.now()) {
+  const parts = [["recordings", "Recordings"], ["text", "Searchable text"], ["output", "Command output"], ["index", "Search index"], ["host_log", "Host log"], ["other", "Other ttx files"]]
+    .map(([part, name]) => [part, name, disk?.[`${part}_bytes`] ?? null]);
+  const measured = parts.every(([, , bytes]) => bytes !== null);
+  const [free, whole] = [Number(filesystem_available_bytes ?? 0), Number(filesystem_total_bytes ?? 0)];
+  const held = parts.reduce((sum, [, , bytes]) => sum + (bytes ?? 0), 0);
+  if (whole) parts.push(["beside", measured ? "Other files" : "Everything else", Math.max(0, whole - free - held)], ["free", "Free", free]);
+  const told = parts.map(([, name, bytes]) => `${name} ${bytes === null ? "—" : size(bytes)}`);
+  byId("disk").hidden = !whole;
+  byId("disk").setAttribute("aria-label", told.join(", "));
+  byId("disk").replaceChildren(...parts.map(([part, , bytes]) => {
+    const piece = Object.assign(document.createElement("i"), { className: part });
+    piece.style.flexGrow = bytes ?? 0;
+    piece.hidden = !bytes;
+    return piece;
+  }));
+  byId("disk-legend").replaceChildren(...parts.map(([part], at) => {
+    const item = document.createElement("span");
+    item.append(Object.assign(document.createElement("i"), { className: part }), told[at]);
+    return item;
+  }));
+  label("disk-total", measured
+    ? `ttx takes ${size(held)} on disk, in whole blocks and with files no limit covers, so more than the table counts. Large parts are measured about hourly: the oldest figure is ${span(Math.max(0, now - Date.parse(disk.oldest)))} old.`
+    : "What ttx takes on disk is not fully measured yet, or part of it could not be read.");
+}
+
 function renderStorage(storage) {
   latest = storage;
   renderCapture(storage.capture);
@@ -945,25 +974,7 @@ function renderStorage(storage) {
   label("text-used", size(latest.text_bytes));
   limitCell("raw-target", latest.raw_bytes, latest.raw_cap_bytes, "none");
   limitCell("text-target", latest.text_bytes, latest.text_cap_bytes, "none");
-  // The store's volume as one bar: each kind of recording, the searchable text, what else is on
-  // the volume, and what is free. What ttx holds is given width enough to be seen.
-  const parts = [["shells", kindNames.shells, latest.shells_bytes], ["ptys", kindNames.ptys, latest.ptys_bytes], ["pipes", "No terminal", latest.pipes_bytes], ["text", "Searchable text", latest.text_bytes]]
-    .map(([part, name, bytes]) => [part, name, Number(bytes ?? 0)]);
-  const [free, whole] = [Number(latest.filesystem_available_bytes ?? 0), Number(latest.filesystem_total_bytes ?? 0)];
-  if (whole) parts.push(["other", "Other files", Math.max(0, whole - free - parts.reduce((sum, [, , bytes]) => sum + bytes, 0))], ["free", "Free", free]);
-  byId("disk").hidden = !whole;
-  byId("disk").setAttribute("aria-label", parts.map(([, name, bytes]) => `${name} ${size(bytes)}`).join(", "));
-  byId("disk").replaceChildren(...parts.map(([part, , bytes]) => {
-    const piece = Object.assign(document.createElement("i"), { className: part });
-    piece.style.flexGrow = bytes;
-    piece.hidden = !bytes;
-    return piece;
-  }));
-  byId("disk-legend").replaceChildren(...parts.map(([part, name, bytes]) => {
-    const item = document.createElement("span");
-    item.append(Object.assign(document.createElement("i"), { className: part }), `${name} ${size(bytes)}`);
-    return item;
-  }));
+  renderDisk(latest);
   for (const k of kinds) {
     const cap = limitOf(latest, `${k}_cap_bytes`);
     // Each kind's share of the recordings; the pipes limit counts kept output beside its share.

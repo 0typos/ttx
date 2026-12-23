@@ -680,6 +680,7 @@ pub fn storage_json(storage: ttx_api::v1::StorageStatus) -> serde_json::Value {
         "restart": storage.restart.as_ref().map(restart_json),
         "index_progress": storage.index_progress.as_ref().map(progress_json),
         "service": storage.service.as_ref().map(service_json),
+        "disk": storage.disk.as_ref().map(disk_json),
         "raw_cap_bytes": storage.raw_cap_bytes.to_string(),
         "text_cap_bytes": storage.text_cap_bytes.to_string(),
         "raw_bytes": storage.raw_bytes.map(|n| n.to_string()),
@@ -2242,7 +2243,7 @@ mod tests {
         let full = crate::json::object("ttx.store.status/1", storage_fields(Some(&sampled)));
         crate::contract::assert_documented(&full);
         let dashboard = storage_json(sampled);
-        for key in ["index_progress", "service", "capture", "restart"] {
+        for key in ["index_progress", "service", "capture", "restart", "disk"] {
             assert_eq!(dashboard[key], full[key]);
         }
         assert_eq!(full["restart"]["offered"], 3);

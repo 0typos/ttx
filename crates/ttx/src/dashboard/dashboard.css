@@ -675,12 +675,14 @@ details.fold > summary:hover, .rail-heading:hover { color: var(--ink); }
 /* Storage: the volume as one bar, then one table that is both what is used and the retention limits. */
 .disk { display: flex; block-size: 1.1rem; margin-block: .9rem .4rem; border: 1px solid var(--stroke); border-radius: .3rem; overflow: hidden; }
 .disk i { min-inline-size: 3px; }
-.disk .free, .disk .other { min-inline-size: 0; }
-:is(.disk, .disk-legend) .shells { background: var(--cyan); }
-:is(.disk, .disk-legend) .ptys { background: var(--magenta); }
-:is(.disk, .disk-legend) .pipes { background: var(--yellow); }
+.disk .free, .disk .beside { min-inline-size: 0; }
+:is(.disk, .disk-legend) .recordings { background: var(--cyan); }
 :is(.disk, .disk-legend) .text { background: var(--ink); }
-:is(.disk, .disk-legend) .other { background: var(--stroke); }
+:is(.disk, .disk-legend) .output { background: var(--magenta); }
+:is(.disk, .disk-legend) .index { background: var(--yellow); }
+:is(.disk, .disk-legend) .host_log { background: var(--green); }
+:is(.disk, .disk-legend) .other { background: var(--muted); }
+:is(.disk, .disk-legend) .beside { background: var(--stroke); }
 .disk-legend { display: flex; flex-wrap: wrap; gap: .2rem 1rem; font: .74rem var(--mono); color: var(--muted); }
 .disk-legend i { display: inline-block; inline-size: .6rem; block-size: .6rem; margin-inline-end: .35rem; border-radius: 2px; }
 .disk-legend .free { border: 1px solid var(--stroke); }
