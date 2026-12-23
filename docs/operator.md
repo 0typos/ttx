@@ -371,14 +371,16 @@ the recorder keeps recording. Until it commits, command listings and searches
 answer that the index is being carried over. A carry that is refused or
 interrupted leaves the old schema, and the script restores the old release.
 Once the carry commits, the older `ttx` cannot read the index, so the script
-no longer restores it, even if a later check fails. The way back from schema
-12 is by hand, with `ttxd` stopped, from a checkout of the release that
-carried it: `cargo run --release -p ttx-index --example index-12-to-11 --
-<index.sqlite>`. It refuses an index with a damaged command block. The
+no longer restores it, even if a later check fails. The
 indexer then rebuilds the file to return the freed space, and indexing
 resumes when that finishes; a rebuild that cannot finish is retried after
 each indexing pass, as a deletion's scrub is. No copy of
 the old index is kept: it would keep text deleted afterwards.
+
+The way back from schema 12 is by hand, with `ttxd` stopped, from a checkout
+of the release that carried it: `cargo run --release -p ttx-index --example
+index-12-to-11 -- <index.sqlite>`. It refuses an index with a damaged command
+block, and needs about twice the older index's size free beside it.
 
 The script restores the old release on service failure. A failed continuity
 check alone leaves the working release running and returns 3. Check the

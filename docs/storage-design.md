@@ -936,6 +936,54 @@ The rebuild also compacted the other tables and merged the full-text
 index's segments, so not all of the 2.4 GB is the format. On btrfs the
 saving is 1.33 GB.
 
+## Command blocks, 2026-12-23
+
+Schema 12 keeps commands as compressed blocks of up to 1,024 in place of
+a row each (P111). Measured on synthetic indexes with the build before it
+(97c7f39) beside it, on btrfs; nothing here is from the live index.
+
+The carry of 33,354,904 commands, in a release build:
+
+| | |
+|---|---:|
+| Readers have the new index after | 105 s |
+| Carry and rebuild of the file | 145 and 155 s (two runs) |
+| Peak memory | 57 MB |
+| Peak space beside the file | 5,492 MB |
+| File | 8,873,099,264 -> 3,512,012,800 B |
+| On disk, `compsize -b` | 8,535,142,400 -> 3,512,012,800 B |
+| `Index::check` afterwards | 19.8 s |
+| Back to schema 11, by hand | 167 s, 14.8 GB beside the file |
+
+6,001 questions (listings with paging, searches, counts, lookups by id) over
+284,424 commands had the same answers. Milliseconds, rows then blocks:
+
+| | Median | 95th percentile | Slowest |
+|---|---:|---:|---:|
+| Listings | 3.61, 1.48 | 81.5, 14.2 | 291, 61 |
+| Searches | 4.30, 3.91 | 240, 85 | 457, 155 |
+
+Searches over the 33.4 million commands, same answers, milliseconds:
+
+| Search | Rows | Blocks |
+|---|---:|---:|
+| a common line | 6.3 | 3.6 |
+| a common line, a rare exit | 1,746 | 317 |
+| a prefix, a rare exit | 1,842 | 722 |
+| one line in 4,096, exit 1 | 27 | 57 |
+| one line in 4,096, an exit nothing has | 40 | 110 |
+| a rare line, exit 1 | 5.6 | 10.2 |
+| a common line, a rare exit, cold cache | 4,015 | 1,127 |
+
+Another 425 generated questions over the same two files had the same answers.
+The slowest search took 49 s as rows and 15 s as blocks, with eight runs of
+questions at once.
+
+An open terminal of 50,000 commands: the first write 463 ms and 34.9 MB as
+rows, 212 ms and 15.2 MB as blocks; ten more commands 92 and 70 KB; a replay
+with nothing changed 398 and 116 ms, 4 KB each; one command put in at the
+front 45 and 416 KB.
+
 ## Roadmap
 
 | Step | What | Gate |
