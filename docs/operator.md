@@ -699,6 +699,9 @@ a disk block. A ttx or ttxd without that form shows those commands' output as no
 to have been followed until the store is unsealed, and its own `unseal` passes over them:
 unseal with the ttx of the release you are leaving.
 
+With `compress` set the daemon also [compacts finished packs of kept
+output](#compact-saved-command-output), one a minute.
+
 The daemon also [compacts sparse output packs](storage-design.md#expired-output-packs)
 after every output in the pack has expired and the file has been idle for
 an hour. This runs independently of segment compression. It keeps each
@@ -783,7 +786,7 @@ reuses the matching prefix of its confirmed text archive. Earlier expiry
 can shift where chunks end, so the archive may retain overlapping lines
 at that boundary. The raw recording segments and
 derived-text archive are uncompressed unless `retention.compress` is set.
-Finished pipe output can also share identical chunks on request.
+With it, or on request, finished pipe output also shares identical chunks.
 
 ### Compact saved command output
 
@@ -794,7 +797,12 @@ packs. In the dashboard, a managing sign-in can open **Storage → Usage
 and limits → Compact command output**, choose an owner UID, preview
 savings and apply them. Changing the UID clears the preview.
 
-Compaction runs only on request. It shares unchanged parts of similar
+With `retention.compress` set the daemon does the same by itself: at most
+one pack a minute, the newest first, each once it has been idle for an
+hour, and the journal says which. Output that comes late to a compacted
+pack stays as it came until you compact on request. A busy pack is tried
+again after an hour, and one over a limit not until it changes. Without the setting, compaction runs only on request.
+It shares unchanged parts of similar
 outputs within each owner's hour and compresses them with Zstandard.
 It works on filesystems that support the store's SQLite locking and
 durability requirements. Capture, search order, replay timing, command
@@ -807,7 +815,8 @@ When large outputs compress better together, the worker can keep those
 raw and share only smaller outputs. This check can skip a useful rewrite
 on an uncompressed filesystem. See the [measured tradeoffs](storage-design.md#testing-the-savings-check-on-2026-12-16).
 
-Only one job runs at a time. A pack must have been idle for an hour.
+Only one requested job runs at a time, and the daemon starts none of its own
+meanwhile. A pack must have been idle for an hour.
 The worker reads large packs in batches. The [rewrite limits](storage-design.md#manual-output-compaction)
 are 256 MiB each for the pack file and live output, 64 MiB per destination
 and 128 MiB for the replacement file. Apply checks eligibility again, so
@@ -817,7 +826,8 @@ finish after the current pack. Completed packs stay committed. Retry busy
 or changed packs later. A pack over the size budget remains readable in
 its existing format.
 
-**Before downgrading** to an earlier ttx or ttxd, run
+**Before downgrading** to an earlier ttx or ttxd, take `compress` out of
+the file and restart ttxd, or it compacts again what you restore. Then run
 `ttx store compact --restore` to estimate the required space and
 `ttx store compact --restore --yes` to expand the shared records. Do this
 for each affected UID on the newer daemon. Resolve failures and deferred

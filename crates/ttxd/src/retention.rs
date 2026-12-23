@@ -22,7 +22,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::retention_policy::{PACK_IDLE, filesystem_bytes};
 use ttx_api::v1::StorageStatus;
@@ -33,6 +33,7 @@ use crate::owned;
 use crate::retention_policy::{Kind, Policy, kind_of, run_owner};
 
 mod compress;
+mod repack;
 mod retire;
 mod usage;
 
@@ -142,6 +143,7 @@ pub fn spawn(
             let mut removed = ttx_log::packs::Levelling::default();
             let mut packed = Packed::default();
             let mut packing = Packing::default();
+            let mut repacker = compress.then(repack::Repacker::default);
             let mut retiring = retire::Retiring::default();
             let mut usage = usage::Sampler::default();
             let first = usage.sample();
@@ -161,6 +163,18 @@ pub fn spawn(
                 let sealing = compressor
                     .as_mut()
                     .map(|compressor| compressor.prepare(&data, &open, &packed.quiet));
+                let repacking = repacker
+                    .as_mut()
+                    .filter(|_| !crate::server::compact::requested())
+                    .map_or(Ok(None), |repacker| {
+                        repacker.prepare(
+                            &data,
+                            &packed,
+                            SystemTime::now(),
+                            min_free,
+                            filesystem_bytes,
+                        )
+                    });
                 // A mirror pass and an eviction wait for each other.
                 let _pass = mirror
                     .lock()
@@ -181,6 +195,8 @@ pub fn spawn(
                         );
                     }
                 }
+                // Before the packing below, which may write to the pack that was rewritten.
+                let placed = place(&data, repacking).err();
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());
@@ -196,6 +212,9 @@ pub fn spawn(
                 // A pack that cannot be read or written: what it holds is not counted or does
                 // not expire, the rest goes on, and the first is said once a pass.
                 let mut pack_failed = packing.pack_ended(&data, PACK_WITHIN, &mut removed, &packed).1;
+                if let Some(why) = placed {
+                    pack_failed.get_or_insert(why);
+                }
                 // Measured each pass and never summed from what went: a filesystem that
                 // compresses frees less than a segment's length, and the next pass asks again.
                 let short = short_of(min_free, filesystem_bytes(&data));
@@ -411,6 +430,26 @@ pub fn spawn(
                 status.sampled_unix_ns = crate::health::unix_ns();
             }
         })?;
+    Ok(())
+}
+
+/// Put a prepared pack in its place and say so in the journal, with how long that held
+/// the lock. What went wrong in preparing or placing it.
+fn place(data: &Path, repacking: std::io::Result<Option<repack::Repacking>>) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("compact: {e}");
+    let Some(repacking) = repacking.map_err(failed)? else {
+        return Ok(());
+    };
+    let started = Instant::now();
+    if let Some(done) = repack::Repacker::commit(data, repacking).map_err(failed)? {
+        eprintln!(
+            "ttxd: compacted {}, {} bytes in {}, placed in {} ms",
+            done.path.display(),
+            done.before,
+            done.after,
+            started.elapsed().as_millis()
+        );
+    }
     Ok(())
 }
 

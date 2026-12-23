@@ -35,7 +35,7 @@ use crate::piped::{self, Found};
 /// directory is a run.
 pub const DIR: &str = "packs";
 
-/// New packs start raw. Only an explicit compaction creates a shared pack.
+/// New packs start raw. Only a [`Rewrite`] creates a shared pack.
 const VERSION: i64 = 1;
 
 const SCHEMA: &str = "
@@ -405,6 +405,16 @@ pub fn writer(path: &Path) -> io::Result<Connection> {
         }
     }
     Ok(db)
+}
+
+/// Whether the pack at `path` is in the shared form a [`Rewrite`] leaves. Asked through
+/// SQLite: a file of ours opened and closed beside it would drop this process's locks.
+pub fn compacted(path: &Path) -> io::Result<bool> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let db = Connection::open_with_flags(path, flags).map_err(maintenance_error)?;
+    db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .map(|version| version == shared::VERSION)
+        .map_err(maintenance_error)
 }
 
 /// Take from its pack what the run at `run` has there: of its command `cid`, or all of it

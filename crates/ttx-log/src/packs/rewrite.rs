@@ -59,7 +59,7 @@ impl Output {
     fn read(db: &Connection, row: &Row<'_>, decoder: &mut shared::Decoder) -> io::Result<Self> {
         let bytes: i64 = row.get(3).map_err(sql_error)?;
         if row.get_ref(8).map_err(sql_error)? == ValueRef::Integer(0) {
-            return Err(defer("single output exceeds 64 MiB"));
+            return Err(over("single output exceeds 64 MiB"));
         }
         Ok(Self {
             run: row.get(0).map_err(sql_error)?,
@@ -80,12 +80,18 @@ fn defer(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, reason)
 }
 
+/// The pack is past a limit, and will be for as long as it stands as it does.
+fn over(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::FileTooLarge, reason)
+}
+
 impl Rewrite {
     /// Bound total work and journal size independently of the batch size.
     pub const MAX_BYTES: u64 = 256 << 20;
 
     /// A dry run does the same work as an apply, using a read-only connection.
-    /// None means there was nothing worth changing.
+    /// None means there was nothing worth changing. `WouldBlock` is worth another try;
+    /// `FileTooLarge` is not until the pack changes.
     pub fn prepare(path: &Path, apply: bool, restore: bool) -> io::Result<Option<Self>> {
         let stamp = fs::symlink_metadata(path)?;
         if !stamp.is_file() || stamp.nlink() != 1 {
@@ -135,7 +141,7 @@ impl Rewrite {
             }
         } else {
             if stamp.len() > Self::MAX_BYTES {
-                return Err(defer("pack exceeds 256 MiB"));
+                return Err(over("pack exceeds 256 MiB"));
             }
             let Some((db, after)) = compact(&source, version, &stamp)? else {
                 return Ok(None);
@@ -279,7 +285,7 @@ fn batches(
         cursor = Some((last.run, last.cid, last.slot));
         total += size as u64;
         if total > Rewrite::MAX_BYTES {
-            return Err(defer("live output exceeds 256 MiB"));
+            return Err(over("live output exceeds 256 MiB"));
         }
         consume(batch, total)?;
     }
@@ -484,7 +490,7 @@ fn rebuild(source: &Connection, version: i64, limit: usize) -> io::Result<Option
     match populate(source, version, &mut db, limit) {
         Ok(0) => Ok(None),
         Ok(_) => Ok(Some(db)),
-        Err(e) if page_limit(&e) => Err(defer("rebuilt pack exceeds 128 MiB")),
+        Err(e) if page_limit(&e) => Err(over("rebuilt pack exceeds 128 MiB")),
         Err(e) => Err(e),
     }
 }

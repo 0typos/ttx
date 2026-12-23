@@ -137,6 +137,9 @@ delta = zstd 19 `--patch-from` the baseline:
 
 ## Manual output compaction
 
+The daemon runs the same rewrite by itself where `retention.compress` is
+set (P106), from its retention thread and on the packs still in version 1.
+
 The implemented format supersedes the baseline proposal above for pipe
 output. It operates entirely within a single SQLite pack. No particular
 filesystem, block sharing, mount option or external compression tool is
@@ -173,7 +176,8 @@ prototype, removing a baseline while forbidding database growth failed
 every time. Independent chunks removed that dependency. A rollback journal
 can still require free space.
 
-A single lower-priority worker reads in primary-key order. It closes
+A single lower-priority worker, or the retention thread for the daemon's
+own, reads in primary-key order. It closes
 the cursor after 512 destinations or reaching 2 MiB, finishing the last
 row. It encodes and compares batches outside the daemon writer lock.
 Each pass checks SQLite's data version on the same open connection
@@ -625,7 +629,7 @@ the second, none in the third. None failed.
 
 Btrfs already held these packs at 32% of their size, so it gains 24%
 where the format gains 47%. Packs written from now on stay version 1
-until compacted again: nothing compacts them on its own.
+until compacted again: nothing compacted them on its own until P106.
 
 ## Expired output packs
 

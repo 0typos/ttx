@@ -1,4 +1,5 @@
-//! Explicit, single-worker maintenance. Never run on a timer or the capture thread.
+//! Requested, single-worker maintenance, never on the capture thread. The retention
+//! thread compacts finished packs by itself (P106), and leaves off while a request runs.
 
 use std::fs;
 use std::io;
@@ -19,6 +20,11 @@ use crate::delete::Deleter;
 use crate::retention_policy::{PACK_IDLE, filesystem_bytes};
 
 static WORKER: Semaphore = Semaphore::const_new(1);
+/// Whether a request is compacting or previewing now.
+pub(crate) fn requested() -> bool {
+    WORKER.available_permits() == 0
+}
+
 type Progress = Result<CompactProgress, Status>;
 
 fn owner(uid: u32, requested: Option<u32>) -> Result<u32, Status> {
@@ -118,7 +124,12 @@ fn walk(
         report.checked += 1;
         match one(deleter, &path, request, now, report) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::FileTooLarge
+                ) =>
+            {
                 report.deferred += 1;
                 report.last_error = format!("{name}: {e}");
             }

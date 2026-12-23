@@ -65,7 +65,7 @@ use crate::sockets::Sockets;
 #[path = "server/access.rs"]
 mod access;
 #[path = "server/compact.rs"]
-mod compact;
+pub(crate) mod compact;
 #[path = "server/history.rs"]
 mod history;
 #[path = "server/keys.rs"]
