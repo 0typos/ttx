@@ -858,6 +858,12 @@ const RUN_CLOSED: &str = "closed";
 /// watches until the next sweep.
 const GIVEN_UP_A_SWEEP: usize = 4096;
 const TTY_OPEN: &str = ", tty open";
+/// Ends the stamp of a recording there is more to read of: a command's output still coming,
+/// or the rest of a replay after the slice that committed.
+const PENDING: &str = ", pending";
+/// Ends the stamp of a closed terminal read to its end, where the last record is cut short:
+/// nothing more will come of it. Not [`PENDING`], which a slice also leaves (P109).
+const TORN: &str = ", torn";
 
 /// Every recording directory in the store: observed terminals, then each uid's owned ones.
 fn recordings(data: &Path) -> (Vec<PathBuf>, bool) {
@@ -1487,12 +1493,12 @@ fn scrub_if_owed(idx: &mut Index, owed: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Leave the note that the log is owed an emptying, on the disk before the write it is
-/// for: unlike a scrub, nothing in the database says it is owed.
-fn owe_log(owed: &Path) -> std::io::Result<()> {
-    let log = log_owed(owed);
-    fs::File::create(&log)?.sync_all()?;
-    match log.parent() {
+/// Leave the note that a scrub is owed, or at [`log_owed`] that the log is owed an
+/// emptying. It is on the disk before the write it is for: where output was removed from a
+/// run that stays, nothing in the database says so.
+fn owe(note: &Path) -> std::io::Result<()> {
+    fs::File::create(note)?.sync_all()?;
+    match note.parent() {
         Some(parent) => fs::File::open(parent)?.sync_all(),
         None => Ok(()),
     }
@@ -1603,7 +1609,7 @@ fn forget_stale(data: &Path, dir: &Path, idx: &mut Index, owed: &Path) -> anyhow
             return Ok(());
         }
     }
-    fs::write(owed, b"")?;
+    owe(owed)?;
     idx.forget(&key)?;
     Ok(())
 }
@@ -1631,7 +1637,7 @@ fn one(
         open.remove(dir);
         settled.remove(dir);
         if idx.ingested(&key)?.is_some_and(|s| s != ttx_index::DELETED) {
-            fs::write(owed, b"")?;
+            owe(owed)?;
             idx.forget(&key)?;
         }
         return Ok(());
@@ -1657,12 +1663,12 @@ fn one(
         // Each obligation is recorded before the forget commits, the scrub's for older
         // indexers too.
         if !may_hold(idx, &key, dir, run)? {
-            owe_log(owed)?;
+            owe(&log_owed(owed))?;
             if idx.forget_unheld(&key)? {
                 return Ok(());
             }
         }
-        fs::write(owed, b"")?;
+        owe(owed)?;
         idx.forget(&key)?;
         return Ok(());
     }
@@ -1677,6 +1683,14 @@ fn one(
         return Ok(());
     }
     if text.join(COPY).exists() {
+        // The marker is on the disk before the index's own word must be: a power cut can
+        // take that back, and bring back what a preview had put in search (P109).
+        if idx
+            .ingested(&key)?
+            .is_some_and(|source| source != COPY && source != ttx_index::DELETED)
+        {
+            idx.replace(&key, COPY, &Derived::default())?;
+        }
         return Ok(());
     }
     // The host segments speak of observed terminals only: a spool may name
@@ -1783,7 +1797,10 @@ fn one(
     );
     let ingested = idx.ingested(&key)?.map(ingest::stamp::expand);
     let same_input = ingested.as_deref().is_some_and(|old| {
-        let old = old.strip_suffix(", pending").unwrap_or(old);
+        let old = old
+            .strip_suffix(PENDING)
+            .or_else(|| old.strip_suffix(TORN))
+            .unwrap_or(old);
         old.strip_suffix(TTY_OPEN).unwrap_or(old) == source
     });
     if observed && !ended {
@@ -1803,14 +1820,9 @@ fn one(
     }
 
     // A torn terminal tail only changes when its source changes. Run
-    // destinations, in contrast, have their own time-based deadline.
-    if !run
-        && ended
-        && ingested
-            .as_deref()
-            .and_then(|s| s.strip_suffix(", pending"))
-            == Some(&source)
-    {
+    // destinations, in contrast, have their own time-based deadline. A stop or a power cut
+    // between slices leaves the first of them, still pending, and the rest to be read.
+    if !run && ended && ingested.as_deref().and_then(|s| s.strip_suffix(TORN)) == Some(&source) {
         return Ok(());
     }
     let needs_marker = || {
@@ -1861,9 +1873,9 @@ fn one(
         // pages only with a scrub, which no tombstone asks for. A run the index never held
         // is read here for the first time, without what was removed: only the log is owed.
         if ingested.is_some() || may_hold(idx, &key, dir, run)? {
-            fs::write(owed, b"")?;
+            owe(owed)?;
         } else {
-            owe_log(owed)?;
+            owe(&log_owed(owed))?;
         }
     }
     // The daemon also observes every `ttx shell`'s inner pty: the proxy's
@@ -2073,7 +2085,8 @@ fn index_fed(
         .min();
     let provisional;
     let source = if pending.is_some() {
-        provisional = format!("{source}, pending");
+        let torn = ended && !key.starts_with("runs/");
+        provisional = format!("{source}{}", if torn { TORN } else { PENDING });
         provisional.as_str()
     } else {
         source
@@ -2929,6 +2942,21 @@ mod tests {
         index_after_restart(data, &dir, &host, &ProxyPids::new(), &mut idx).unwrap();
         assert!(marker.exists());
         assert!(!rendered.exists());
+        assert_eq!(hits(&idx, "copiedword"), 0);
+
+        // A power cut can take the index back to its preview while the marker stays.
+        let seen = ttx_index::Seen {
+            terminal: recording_key(data, &dir).unwrap().0,
+            first_unix_ns: 1,
+            last_unix_ns: 1,
+            kind: "committed".to_owned(),
+            from: None,
+            to: None,
+        };
+        idx.preview_text(&seen.terminal.clone(), &[(seen, "copiedword".to_owned())])
+            .unwrap();
+        assert_eq!(hits(&idx, "copiedword"), 1);
+        index_after_restart(data, &dir, &host, &ProxyPids::new(), &mut idx).unwrap();
         assert_eq!(hits(&idx, "copiedword"), 0);
     }
 
@@ -5426,7 +5454,7 @@ mod tests {
         fs::write(&raw, torn).unwrap();
         pass(data.path(), &db, &mut idx, &mut open).unwrap();
         assert!(!marker.exists());
-        assert!(idx.ingested(&key).unwrap().unwrap().ends_with(", pending"));
+        assert!(idx.ingested(&key).unwrap().unwrap().ends_with(TORN));
         let logged = || {
             fs::read_dir(marker.parent().unwrap())
                 .unwrap()
@@ -5449,6 +5477,46 @@ mod tests {
         pass(data.path(), &db, &mut idx, &mut open).unwrap();
         assert!(marker.exists());
         assert!(hits(&idx, "intact") > 0);
+    }
+
+    /// A stop, or a power cut that takes back the later commits, leaves the index with a
+    /// closed terminal's first slice, whatever its watermark says: the rest is read again.
+    #[test]
+    fn a_closed_terminal_left_at_a_slice_is_read_to_its_end() {
+        let data = tempfile::tempdir().unwrap();
+        let key = format!("owned/1000/{}", Id::from_u128(1));
+        let dir = data.path().join(&key);
+        fs::create_dir_all(&dir).unwrap();
+        segment(&dir, 1, "firstword");
+        segment(&dir, 2, "lastword");
+        fs::write(dir.join(PRIVATE_CLOSED), b"").unwrap();
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).unwrap();
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        let whole = idx.ingested(&key).unwrap().unwrap();
+        assert!(text_dir(data.path(), &dir).unwrap().join(RENDERED).exists());
+
+        let slice = Derived {
+            chunks: vec![(
+                ttx_index::Seen {
+                    terminal: key.clone(),
+                    first_unix_ns: 1,
+                    last_unix_ns: 1,
+                    kind: "committed".to_owned(),
+                    from: None,
+                    to: None,
+                },
+                "firstword-0".to_owned(),
+            )],
+            ..Derived::default()
+        };
+        idx.replace(&key, &format!("{whole}{PENDING}"), &slice)
+            .unwrap();
+        assert_eq!(hits(&idx, "lastword"), 0);
+
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).unwrap();
+        assert!(hits(&idx, "lastword") > 0, "the later slices were not read");
+        assert_eq!(idx.ingested(&key).unwrap().unwrap(), whole);
     }
 
     #[test]

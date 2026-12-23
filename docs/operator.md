@@ -2082,7 +2082,8 @@ followed by `changed` and `removed` records carrying a recording key, command
 ID, and cursor. Use `ttx index commands --store --id ID --json` to fetch the current
 details of a changed command. Save each cursor after processing its line,
 and resume in the same scope. With no cursor the stream starts at the
-current head. If the cursor expires or your recording access changes,
+current head. If the cursor expires, as every cursor does when the host
+restarts, or your recording access changes,
 get a fresh checkpoint first, refresh your view from command history,
 then consume notices buffered since that checkpoint or resume from it.
 The stream follows index refreshes. Read tokens limit it to the granted

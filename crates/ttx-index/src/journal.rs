@@ -41,6 +41,7 @@ const SCHEMA: &str = "
         removed INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS command_cursor_key (one INTEGER PRIMARY KEY CHECK (one = 1), secret BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS command_journal_boot (one INTEGER PRIMARY KEY CHECK (one = 1), boot TEXT NOT NULL);
     INSERT OR IGNORE INTO command_journal VALUES (1, randomblob(16), 0, 0);
     CREATE TRIGGER IF NOT EXISTS journal_dirty_insert AFTER INSERT ON executions
     BEGIN
@@ -231,6 +232,34 @@ pub(super) fn open(tx: &Transaction<'_>) -> Result<(), Error> {
         )?;
     }
     reset_if_dirty(tx)?;
+    if let Ok(boot) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+        new_epoch_after_boot(tx, boot.trim())?;
+    }
+    Ok(())
+}
+
+/// Start a generation nobody holds a cursor of, on the first opening under another boot.
+/// Commits are not synced one by one, so a power cut can take the journal back to before a
+/// cursor it gave out; its sequences would then name other changes, and the cursor's holder
+/// would miss them (P109). Random, as [`reset`]'s next epoch may itself have been taken back.
+fn new_epoch_after_boot(tx: &Transaction<'_>, boot: &str) -> Result<(), Error> {
+    let last: Option<String> = tx
+        .query_row("SELECT boot FROM command_journal_boot", [], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if last.as_deref() == Some(boot) {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO command_journal_boot VALUES (1, ?1)",
+        [boot],
+    )?;
+    // An index from before boots were kept goes on with its cursors.
+    if last.is_some() {
+        reset(tx)?;
+        tx.execute("UPDATE command_journal SET epoch = randomblob(16)", [])?;
+    }
     Ok(())
 }
 
@@ -1153,6 +1182,29 @@ mod tests {
         let commands = index.commands(10).expect("unchanged commands");
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].terminal, "a");
+    }
+
+    /// After a reboot the journal may be older than a cursor it gave out, and would number
+    /// other changes as that cursor did. Reopened under the same boot, a cursor holds.
+    #[test]
+    fn command_journal_expires_cursors_of_another_boot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("i.sqlite");
+        let mut index = Index::open(&path).expect("index");
+        replace(&mut index, "a", vec![command(1, 1, "first")]);
+        let cursor = index.command_changes(None, None, 1).expect("cursor").cursor;
+        drop(index);
+        let mut index = Index::open(&path).expect("reopened");
+        assert!(index.command_changes(Some(cursor), None, 1).is_ok());
+
+        let tx = index.conn.transaction().expect("transaction");
+        new_epoch_after_boot(&tx, "another boot").expect("next boot");
+        tx.commit().expect("commit");
+        replace(&mut index, "a", vec![command(2, 2, "other")]);
+        assert!(matches!(
+            index.command_changes(Some(cursor), None, 1),
+            Err(Error::CommandCursorExpired)
+        ));
     }
 
     #[test]

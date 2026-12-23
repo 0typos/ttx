@@ -86,6 +86,12 @@ pub const SCHEMA_VERSION: i64 = 11;
 /// transaction, and without a limit the file stays that large.
 const WAL_KEPT: i64 = 64 << 20;
 
+/// Pages the write-ahead log takes before they are copied into the database (P109). A page
+/// written again before then is copied once, and an open recording's are written again at
+/// nearly every pass: against SQLite's 1000, this halves what is copied. 32 MB, half of
+/// [`WAL_KEPT`], so an ordinary log is never cut back only to grow again.
+const LOG_PAGES: i64 = 8000;
+
 /// A chunk's text, held once: a zstd frame with a checksum, or the bytes themselves where
 /// that would not be smaller, which is exactly when `z` is `len` bytes long.
 macro_rules! text_store_sql {
@@ -976,6 +982,7 @@ impl Index {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "journal_size_limit", WAL_KEPT)?;
+        conn.pragma_update(None, "wal_autocheckpoint", LOG_PAGES)?;
         // Deleted text is overwritten, not left in free pages.
         conn.pragma_update(None, "secure_delete", "ON")?;
         text_store::register(&conn)?;
@@ -3363,6 +3370,35 @@ mod tests {
             kept <= WAL_KEPT as u64,
             "the log stayed at {kept} bytes after growing to {grown}"
         );
+    }
+
+    /// The log takes [`LOG_PAGES`] before it is copied into the database, and starts again
+    /// then: earlier, a page written at every pass is copied many times over; never, the
+    /// log grows without end.
+    #[test]
+    fn the_log_is_copied_once_it_holds_its_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("i.sqlite");
+        let idx = Index::open(&path).unwrap();
+        idx.conn
+            .execute_batch("CREATE TABLE again (n INTEGER); INSERT INTO again VALUES (0)")
+            .unwrap();
+        let mut write = idx.conn.prepare("UPDATE again SET n = n + 1").unwrap();
+        let frame = 4096 + 24;
+        let pages = || {
+            let log = std::fs::metadata(dir.path().join("i.sqlite-wal")).unwrap();
+            log.len() as i64 / frame
+        };
+
+        for _ in 0..LOG_PAGES / 2 {
+            write.execute([]).unwrap();
+        }
+        assert!(pages() >= LOG_PAGES / 2, "copied at {} pages", pages());
+
+        for _ in 0..2 * LOG_PAGES {
+            write.execute([]).unwrap();
+        }
+        assert!(pages() <= LOG_PAGES + 100, "grew to {} pages", pages());
     }
 
     /// An owner's few matches come back in order, newest or oldest first, when other

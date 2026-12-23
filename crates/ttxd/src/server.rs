@@ -4683,6 +4683,7 @@ fn takes(no_commands: bool, filtered: bool, any: bool, all_match: bool) -> bool 
 // within a minute, takes it in. Compare the assertion count too if that window matters.
 fn indexed_as_is(dir: &Path, source: &str) -> bool {
     if source.ends_with(", pending")
+        || source.ends_with(", torn")
         || !source.starts_with(&format!("rules {}, ", ttx_model::RULE_VERSION))
     {
         return false;
@@ -6278,6 +6279,7 @@ mod tests {
         let source = |rest: &str| format!("{rules}{rest}");
         assert!(indexed_as_is(dir.path(), &source("x, a.seg:10")));
         assert!(!indexed_as_is(dir.path(), &source("x, a.seg:10, pending")));
+        assert!(!indexed_as_is(dir.path(), &source("x, a.seg:10, torn")));
         assert!(
             !indexed_as_is(dir.path(), "rules 0, x, a.seg:10"),
             "older rules"
