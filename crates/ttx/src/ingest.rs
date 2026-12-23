@@ -1494,13 +1494,18 @@ pub(crate) fn history_request(
         .read_to_end(&mut input)?;
     anyhow::ensure!(input.len() <= LIMIT, "the request is too large");
     let req = ttx_api::v1::SearchChildRequest::decode(input.as_slice())?;
-    let idx = match Index::open_read(Path::new(db)) {
+    Ok((open_for_worker(Path::new(db))?, req))
+}
+
+/// Open the index for a worker of ttxd's, which exits with the status that tells ttxd so
+/// when the index is still being carried over from an earlier release's format.
+pub(crate) fn open_for_worker(db: &Path) -> anyhow::Result<Index> {
+    match Index::open_read(db) {
         Err(ttx_index::Error::OlderSchema { .. }) => {
             std::process::exit(index_notice::EXIT_INDEX_OLDER)
         }
-        opened => opened.context("open the index")?,
-    };
-    Ok((idx, req))
+        opened => opened.context("open the index"),
+    }
 }
 
 /// Take a deleted terminal out of the default index, if there is one, and

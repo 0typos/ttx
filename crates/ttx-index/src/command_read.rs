@@ -372,10 +372,13 @@ impl<'c> Commands<'c> {
             row.id.as_slice()
         ];
         let narrow = |value: Option<i64>| value.and_then(|value| u32::try_from(value).ok());
-        Ok(texts.query_row(asked, |texts| {
-            Ok(CommandRow {
+        let shown = texts.query_row(asked, |texts| {
+            let Some(terminal) = texts.get(0)? else {
+                return Ok(None);
+            };
+            Ok(Some(CommandRow {
                 id: row.id,
-                terminal: texts.get(0)?,
+                terminal,
                 start_ns: u64::try_from(row.start).unwrap_or(0),
                 end_ns: row.end.map(|n| u64::try_from(n).unwrap_or(0)),
                 text: texts.get(1)?,
@@ -389,8 +392,9 @@ impl<'c> Commands<'c> {
                 cid: row.cid.map(|cid| cid as u64),
                 container: texts.get(4)?,
                 output_bytes: row.output.and_then(|n| u64::try_from(n).ok()),
-            })
-        })?)
+            }))
+        })?;
+        shown.ok_or_else(|| Error::Damaged("a command block's recording is gone".into()))
     }
 }
 

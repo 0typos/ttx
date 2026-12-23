@@ -161,7 +161,7 @@ pub fn command_child(args: &[String]) -> anyhow::Result<()> {
             "the command export worker needs an index, recording, directory and command ID"
         );
     };
-    let index = ttx_index::Index::open_read(Path::new(db)).context("open history index")?;
+    let index = crate::ingest::open_for_worker(Path::new(db))?;
     let id = id.parse()?;
     let bounds = index.command_output_bounds(recording, id)?;
     // A run's command has no bounds in a terminal's output: what it wrote, where kept, is

@@ -779,9 +779,7 @@ fn history_child<T: Message + Default>(
                 .await
                 .map_err(|e| Status::unavailable(format!("wait for history query: {e}")))?;
             if status.code() == Some(index_notice::EXIT_INDEX_OLDER) {
-                return Err(Status::unavailable(
-                    "the index is being carried over to this release's format; try again later",
-                ));
+                return Err(index_older());
             }
             if !status.success() {
                 return Err(Status::unavailable("the history query failed"));
@@ -1000,6 +998,14 @@ fn start_export(
         .map_err(|e| Status::unavailable(format!("start export: {e}")))
 }
 
+/// What a question of the index is answered while the indexer carries it over from an
+/// earlier release's format.
+fn index_older() -> Status {
+    Status::unavailable(
+        "the index is being carried over to this release's format; try again later (if this lasts, ttxd's journal says why)",
+    )
+}
+
 /// Send a bounded cast stream and reap its child on completion or disconnect.
 async fn stream_export(
     mut child: Child,
@@ -1033,6 +1039,9 @@ async fn stream_export(
             .map_err(|e| Status::unavailable(format!("wait for export: {e}")))?;
         if !status.success() {
             check()?;
+            if status.code() == Some(index_notice::EXIT_INDEX_OLDER) {
+                return Err(index_older());
+            }
             let Some(reason) = status.code().and_then(ExportFailure::from_exit) else {
                 return Err(Status::failed_precondition(
                     "export could not read the complete selection",

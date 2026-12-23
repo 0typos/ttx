@@ -70,8 +70,23 @@ fn stored(
         last: row.get(2)?,
         n: row.get(3)?,
     };
-    let z = row.get_ref(5)?.as_blob().map_err(rusqlite::Error::from)?;
-    Ok((head, Block::unpack(head, terminal, row.get(4)?, z)))
+    Ok((
+        head,
+        unpack(head, terminal, row.get_ref(4)?, row.get_ref(5)?),
+    ))
+}
+
+/// Unpack a block's `raw` and `z` columns. A value of another type is damage as well.
+fn unpack(
+    head: Head,
+    terminal: Option<Id>,
+    raw: ValueRef<'_>,
+    z: ValueRef<'_>,
+) -> Result<Block, Error> {
+    let (ValueRef::Integer(raw), ValueRef::Blob(z)) = (raw, z) else {
+        return Err(Error::Damaged("a command block's columns".into()));
+    };
+    Block::unpack(head, terminal, raw, z)
 }
 
 /// The id a recording's commands' ids are derived from, of the recording `place`.
@@ -90,8 +105,7 @@ pub(super) fn open(conn: &Connection, head: Head, terminal: Option<Id>) -> Resul
     let row = rows
         .next()?
         .ok_or_else(|| Error::Damaged("a command block is gone".into()))?;
-    let z = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
-    Block::unpack(head, terminal, row.get(0)?, z)
+    unpack(head, terminal, row.get_ref(0)?, row.get_ref(1)?)
 }
 
 /// The recordings to look for an id in.
@@ -164,9 +178,22 @@ fn find_in(
     Ok(None)
 }
 
-/// Read every block whole, for damage SQLite's own check cannot see. The first is the error.
+/// Read every block whole, for damage SQLite's own check cannot see, and count what they
+/// have: a line of `block_has` gone would only leave commands out. The first is the error.
 pub(super) fn check(conn: &Connection) -> Result<(), Error> {
-    each(conn, |block| block.rows().map(drop))
+    let snapshot = conn.unchecked_transaction()?;
+    let mut expected = 0;
+    each(&snapshot, |block| {
+        expected += has(&block.rows()?, terminal(&snapshot, block.place)?).len();
+        Ok(())
+    })?;
+    let held: i64 = snapshot.query_row("SELECT count(*) FROM block_has", [], |row| row.get(0))?;
+    if usize::try_from(held) != Ok(expected) {
+        return Err(Error::Damaged(format!(
+            "command blocks have {expected} facts, and {held} are listed"
+        )));
+    }
+    Ok(())
 }
 
 /// Open every block in turn, up to the first error.
@@ -786,8 +813,9 @@ fn drop_lost_facts(
         match ids {
             Ok(ids) => still.extend::<Vec<IdBytes>>(ids),
 
-            // Its commands may be the ones: a rebuild, which mends it, starts over.
-            Err(Error::Damaged(_)) => return Ok(()),
+            // Nobody can read its commands, and it is written again with their facts: what
+            // was forgotten must not stay for its sake.
+            Err(Error::Damaged(_)) => {}
             Err(e) => return Err(e),
         }
     }
@@ -898,7 +926,7 @@ mod tests {
                     offset: start.offset + 1 + pick.below(5),
                     ..start
                 };
-                OutputBounds::new(start, to, Id::from_u128(1), Id::from_u128(2))
+                OutputBounds::new(start, to, Id::from_u128(1), Id::from_u128(9))
             })
             .flatten();
     }
@@ -1194,6 +1222,61 @@ mod tests {
                 index.forget(key).unwrap();
             }
         }
+    }
+
+    /// What is forgotten leaves nothing, whatever else of its time is damaged.
+    #[test]
+    fn two_damaged_recordings_of_one_time_leave_nothing_once_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("i.sqlite");
+        let mut index = Index::open(&path).unwrap();
+        let mut pick = Choices(11);
+        for key in KEYS {
+            let commands: Vec<_> = (0..200)
+                .map(|n| command(key, n, 1_000_000_000 * (n + 1), &mut pick))
+                .collect();
+            index.replace(key, "s", &derived(&commands)).unwrap();
+        }
+        let count = |table: &str| -> i64 {
+            Connection::open(&path)
+                .unwrap()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let beside = ["command_output_bounds", "execution_containers"];
+        for table in beside {
+            assert!(count(table) > 0, "no {table} to leave behind");
+        }
+
+        // Of the wrong type, which must be told like any other damage.
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE command_blocks SET z = 7", [])
+            .unwrap();
+        assert!(index.check().is_err_and(|e| e.is_damage()));
+        for key in KEYS {
+            assert!(index.forget(key).unwrap());
+        }
+        for table in beside.into_iter().chain(["command_blocks", "block_has"]) {
+            assert_eq!(count(table), 0, "{table}");
+        }
+        index.check().unwrap();
+    }
+
+    /// A block missing from `block_has` is left out of filtered listings without a word.
+    #[test]
+    fn the_check_tells_of_a_fact_no_longer_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("i.sqlite");
+        let mut index = Index::open(&path).unwrap();
+        let commands = [command(KEYS[0], 1, 50, &mut Choices(3))];
+        index.replace(KEYS[0], "s", &derived(&commands)).unwrap();
+        index.check().unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute("DELETE FROM block_has", [])
+            .unwrap();
+        assert!(index.check().is_err_and(|e| e.is_damage()));
     }
 
     /// Two recordings of one id, as a run and as a terminal, derive the same ids: the second
