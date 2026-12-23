@@ -150,6 +150,12 @@ impl Rewrite {
             return Err(over("pack exceeds 256 MiB"));
         }
         let before = stamp.len().min(stamp.blocks().saturating_mul(512));
+        let rows: bool = source
+            .query_row("SELECT EXISTS(SELECT 1 FROM output)", [], |row| row.get(0))
+            .map_err(sql_error)?;
+        if !rows {
+            return Ok(None);
+        }
         let Some(db) = frozen(&source, version)? else {
             return Ok(None);
         };
@@ -287,6 +293,9 @@ fn frozen(source: &Connection, version: i64) -> io::Result<Option<Connection>> {
             if run.replace(row.run) != Some(row.run) {
                 freeze_run(&tx, &std::mem::take(&mut rows))?;
             }
+            if rows.len() == spent::MAX_ROWS {
+                return Err(over("a run has too many expired rows"));
+            }
             rows.push(row);
         }
         Ok(())
@@ -310,9 +319,6 @@ fn freeze_run(db: &Connection, rows: &[Output]) -> io::Result<()> {
         return Ok(());
     };
     let mismatch = || io::Error::new(io::ErrorKind::InvalidData, "expired rows do not fit");
-    if rows.len() > spent::MAX_ROWS {
-        return Err(over("a run has too many expired rows"));
-    }
     let spent: Vec<spent::Row> = rows
         .iter()
         .map(|row| {
@@ -356,12 +362,11 @@ fn copy_spent(source: &Connection, db: &Connection) -> io::Result<()> {
         .prepare("INSERT INTO spent VALUES (?,?,?)")
         .map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
-        put.execute(params![
-            row.get::<_, [u8; 16]>(0).map_err(sql_error)?,
-            row.get::<_, i64>(1).map_err(sql_error)?,
-            row.get::<_, Vec<u8>>(2).map_err(sql_error)?
-        ])
-        .map_err(sql_error)?;
+        let run: [u8; 16] = row.get(0).map_err(sql_error)?;
+        let data: Option<Vec<u8>> = row.get(2).map_err(sql_error)?;
+        let data = data.ok_or_else(|| spent::damaged(&run))?;
+        put.execute(params![run, row.get::<_, i64>(1).map_err(sql_error)?, data])
+            .map_err(sql_error)?;
     }
     Ok(())
 }

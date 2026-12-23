@@ -420,9 +420,18 @@ fn a_restore_names_the_damaged_run_and_goes_on_once_that_is_deleted() {
     drop(preview);
     let name = a.file_name().unwrap().to_str().unwrap();
     assert!(restored(&path).unwrap_err().to_string().contains(name));
+
+    // Late rows that have expired wait for it too, and say why.
+    let late = run_at(root.path(), 1, 3);
+    let id = place(&late).unwrap().1;
+    insert(&writer(&path).unwrap(), &id, 1, 0, 5, &records("late")).unwrap();
+    expire(&late).unwrap();
+    let error = Rewrite::freeze(&path).err().unwrap();
+    assert!(error.to_string().contains(name), "{error}");
+
     remove(&a, None).unwrap();
     restored(&path).unwrap();
-    assert_eq!(count(&path, "output"), 600);
+    assert_eq!(count(&path, "output"), 601);
 }
 
 #[test]

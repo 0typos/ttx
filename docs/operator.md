@@ -704,11 +704,14 @@ output](#compact-saved-command-output), one a minute.
 
 The daemon also [compacts sparse output packs](storage-design.md#expired-output-packs)
 after every output in the pack has expired and the file has been idle for
-an hour. This runs independently of segment compression. It keeps each
+an hour. With `compress` set it compresses the rows left in such a pack
+instead: to about a sixth where runs have hundreds of commands, and to
+less gain the fewer they have. That needs free space of twice the pack,
+256 MiB and `min_free`. Either way it keeps each
 command's expiry record and original byte count. The retention limits and
 listed recording sizes stay the same. At most one pack is considered per
-minute. Busy packs and volumes with less than 256 MiB available are retried
-later. On a volume with snapshots, old blocks may stay allocated until the
+minute. Busy packs are retried later, and so are volumes without that
+space (256 MiB without `compress`). On a volume with snapshots, old blocks may stay allocated until the
 snapshots expire.
 
 Raw recordings come in three kinds. Shells are `ttx shell` recordings,
@@ -801,7 +804,9 @@ With `retention.compress` set the daemon does the same by itself: at most
 one pack a minute, the newest first, each once it has been idle for an
 hour, and the journal says which. Output that comes late to a compacted
 pack stays as it came until you compact on request. A busy pack is tried
-again after an hour, and one over a limit not until it changes. Without the setting, compaction runs only on request.
+again after an hour, and one over a limit not until it changes. After
+those it takes the packs where all output has expired, and compresses the
+rows that say so. Without the setting, compaction runs only on request.
 It shares unchanged parts of similar
 outputs within each owner's hour and compresses them with Zstandard.
 It works on filesystems that support the store's SQLite locking and
@@ -842,8 +847,9 @@ the cap, SQLite rolls back that pack and the worker reports it as deferred.
 Free space and retry the restore. Allow extra room for other writers.
 
 Restore also expands the compressed rows of expired output (version 3
-packs, which no release writes yet). A client from before version 3 shows
-those outputs as never kept, not as expired. If a restore names a run whose
+packs). A client from before commit 0866baa (2026-12-22) shows those
+outputs as never kept, not as expired, and a ttxd from before it refuses
+the pack. If a restore names a run whose
 expired rows are damaged, delete that run and restore again.
 
 Older clients cannot reconstruct shared records and older daemons refuse

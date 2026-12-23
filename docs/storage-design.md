@@ -640,6 +640,8 @@ It can leave substantial unused space on pages that still hold short
 expiry rows. A regular SQLite `VACUUM` packs those rows together without
 changing the file format or the retention policy.
 
+Where `retention.compress` is set, version 3 below takes the place of this.
+
 The daemon considers the oldest eligible pack after retention, under
 the same lock as other pack writers. It tries at most one per pass.
 Packs qualify after an idle hour, at 1–16 MiB, with no live records
@@ -744,7 +746,10 @@ A run's rows are in one of the two tables. Deleting a run
 takes its blob by key. Any other write to a run in `spent` first moves
 its rows back to `output`, in the same transaction.
 Neither compaction rewrites such a pack; a restore does, to version 1.
-No release writes this form yet.
+The daemon makes them where `retention.compress` is set, after the packs
+that hold live output, at most one a pass: in memory, read back and
+compared, then put in place under the lock as a compaction is. Late
+output keeps the pack from being done again until it has expired too.
 
 ## Search index measurements on 2026-12-16
 

@@ -402,7 +402,10 @@ pub fn spawn(
                 }
 
                 // One attempt per minute, after both counts and all expiry.
-                if let Err(e) = packed.compact_one(&data, SystemTime::now(), filesystem_bytes) {
+                // Where packs are compressed the repacker has those with nothing live too.
+                if repacker.is_none()
+                    && let Err(e) = packed.compact_one(&data, SystemTime::now(), filesystem_bytes)
+                {
                     pack_failed.get_or_insert(format!("compact expired output: {e}"));
                 }
                 drop(_pass);

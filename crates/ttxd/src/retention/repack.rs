@@ -1,5 +1,6 @@
 //! Compacting finished packs of kept output (P106): each is rewritten once in the shared
-//! form P83 gave on request, the newest first, at most one a pass.
+//! form P83 gave on request, the newest first, at most one a pass. After those, the rows
+//! of packs where all has expired are put into blobs (P107), each pack once.
 //!
 //! The rewrite is prepared and read back outside the lock retention, packing and delete
 //! hold, and published under it, where a pack that has changed since is left alone.
@@ -56,7 +57,8 @@ pub(super) struct Repacked {
 
 impl Repacker {
     /// Rewrite the newest finished pack in memory. The newest, since the oldest is the
-    /// first to expire. Nothing in the store changes: that is [`commit`](Self::commit).
+    /// first to expire, and one with nothing live after all that have. Nothing in the
+    /// store changes: that is [`commit`](Self::commit).
     /// `min_free` is the floor of free space the journal must not dip into (P102).
     pub(super) fn prepare(
         &mut self,
@@ -67,23 +69,24 @@ impl Repacker {
         space: fn(&Path) -> Option<(u64, u64)>,
     ) -> io::Result<Option<Repacking>> {
         self.tried.retain(|pack, _| packed.packs.contains_key(pack));
-        let mut due: Vec<(&PathBuf, FileStamp)> = packed
+        let mut due: Vec<(&PathBuf, FileStamp, bool)> = packed
             .packs
             .iter()
             .filter(|(pack, count)| {
                 let idle = now
                     .duration_since(count.stamp.modified)
                     .is_ok_and(|idle| idle >= PACK_IDLE);
-                // One with nothing live is `compact_one`'s.
-                idle && !count.runs.is_empty()
-                    && (LEAST + 1..=Rewrite::MAX_BYTES).contains(&count.stamp.len)
+                idle && (LEAST + 1..=Rewrite::MAX_BYTES).contains(&count.stamp.len)
                     && self.due(pack, count.stamp, now)
             })
-            .map(|(pack, count)| (pack, count.stamp))
+            .map(|(pack, count)| (pack, count.stamp, count.runs.is_empty()))
             .collect();
-        due.sort_by_key(|(pack, _)| std::cmp::Reverse(pack.file_name().and_then(hour)));
+        due.sort_by_key(|(pack, _, expired)| {
+            let hour = pack.file_name().and_then(hour);
+            (*expired, std::cmp::Reverse(hour))
+        });
         let started = Instant::now();
-        for (path, stamp) in due {
+        for (path, stamp, expired) in due {
             if started.elapsed() >= WITHIN {
                 break;
             }
@@ -98,7 +101,7 @@ impl Repacker {
 
             // Compacted before, here or on request: what came late to it stays as it came.
             if !tombstone::no_links(data, path)
-                || packs::compacted(path).map_err(|e| named(path, &e))?
+                || (!expired && packs::compacted(path).map_err(|e| named(path, &e))?)
             {
                 self.settle(path, stamp, None);
                 continue;
@@ -107,7 +110,12 @@ impl Repacker {
             if room.is_none_or(|(free, _)| free < 2 * stamp.len + RESERVE + min_free) {
                 return Ok(None);
             }
-            match Rewrite::prepare(path, true, false) {
+            let rewrite = if expired {
+                Rewrite::freeze(path)
+            } else {
+                Rewrite::prepare(path, true, false)
+            };
+            match rewrite {
                 Ok(Some(rewrite)) => {
                     return Ok(Some(Repacking {
                         path: path.clone(),
@@ -291,6 +299,57 @@ mod tests {
         assert!(!packs::compacted(&path).unwrap());
         let left = packs::packed(&run).unwrap();
         assert!(left.len() == 19 && left.iter().all(|output| output.cid != 7));
+    }
+
+    #[test]
+    fn expired_packs_are_frozen_after_the_live_ones_and_once() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let long_idle = |path: &Path| touch(path, NOW - Duration::from_secs(2 * HOUR));
+        let (live, ..) = pack(data, 10);
+        let expired: Vec<(PathBuf, PathBuf)> = [11, 12]
+            .map(|hour| {
+                let (path, run, _) = pack(data, hour);
+                let short = piped::Record {
+                    ts_unix_ns: 1,
+                    offset: 0,
+                    kind: piped::Kind::Data,
+                    data: b"a line".to_vec(),
+                }
+                .encode();
+                let (_, id) = packs::place(&run).unwrap();
+                let db = packs::writer(&path).unwrap();
+                db.execute_batch("BEGIN").unwrap();
+                for cid in 20..1000 {
+                    packs::insert(&db, &id, cid, 0, cid, &short).unwrap();
+                }
+                db.execute_batch("COMMIT").unwrap();
+                drop(db);
+
+                // The one of 11 was compacted while it had something live.
+                if hour == 11 {
+                    let shared = Rewrite::prepare(&path, true, false).unwrap().unwrap();
+                    shared.commit().unwrap();
+                }
+                packs::expire(&run).unwrap();
+                long_idle(&path);
+                (path, run)
+            })
+            .into();
+        let listed = |run: &Path| packs::packed(run).unwrap();
+        let before: Vec<_> = expired.iter().map(|(_, run)| listed(run)).collect();
+        assert_eq!(before[0].len(), 1000);
+
+        let mut repacker = Repacker::default();
+        assert_eq!(one(&mut repacker, data, at(0)), Some(live));
+        for (path, _) in expired.iter().rev() {
+            assert_eq!(one(&mut repacker, data, at(0)).as_ref(), Some(path));
+        }
+        for ((path, run), before) in expired.iter().zip(before) {
+            assert_eq!(listed(run), before);
+            long_idle(path);
+        }
+        assert_eq!(one(&mut Repacker::default(), data, at(0)), None);
     }
 
     /// Otherwise a start would spend a pass on each before it reached one that gains.

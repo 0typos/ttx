@@ -1131,8 +1131,8 @@ pub(crate) const SETTINGS: &[Setting] = &[
               about a fifth of the size, on any filesystem, read and searched as before. A \
               ttxd older than this cannot read such a segment; `ttx debug unseal` over the \
               store, with ttxd stopped, writes them back. Finished packs of kept output are \
-              compacted too: `ttx store compact --restore --yes` undoes that, once ttxd runs \
-              without this.",
+              compacted too, and the rows left of expired output: `ttx store compact --restore \
+              --yes` undoes that, once ttxd runs without this.",
         example: Some("true"),
     },
     Setting {

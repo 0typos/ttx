@@ -37,8 +37,16 @@ pub(super) struct Row {
     pub kind: Option<u8>,
 }
 
-fn damaged() -> io::Error {
+fn unreadable() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "damaged expired output rows")
+}
+
+/// The same with the run's name: deleting it is what lets the rest of its pack go on.
+pub(super) fn damaged(run: &[u8; 16]) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("run {}: damaged expired output rows", Id::from_bytes(*run)),
+    )
 }
 
 pub(super) fn enabled(db: &Connection) -> io::Result<bool> {
@@ -93,10 +101,10 @@ pub(super) fn decode(count: i64, data: &[u8]) -> io::Result<Vec<Row>> {
     let count = usize::try_from(count)
         .ok()
         .filter(|count| (1..=MAX_ROWS).contains(count))
-        .ok_or_else(damaged)?;
-    let raw = zstd::bulk::decompress(data, count * WIDTH).map_err(|_| damaged())?;
+        .ok_or_else(unreadable)?;
+    let raw = zstd::bulk::decompress(data, count * WIDTH).map_err(|_| unreadable())?;
     if raw.len() != count * WIDTH {
-        return Err(damaged());
+        return Err(unreadable());
     }
     let integer = |column: usize, i: usize| {
         i64::from_le_bytes(std::array::from_fn(|byte| {
@@ -111,7 +119,7 @@ pub(super) fn decode(count: i64, data: &[u8]) -> io::Result<Vec<Row>> {
         ended_ns = ended_ns.wrapping_add(integer(1, i));
         let flags = small(2, i);
         if flags > SEEN + KIND {
-            return Err(damaged());
+            return Err(unreadable());
         }
         rows.push(Row {
             cid,
@@ -123,7 +131,7 @@ pub(super) fn decode(count: i64, data: &[u8]) -> io::Result<Vec<Row>> {
         });
     }
     if !in_order(&rows) {
-        return Err(damaged());
+        return Err(unreadable());
     }
     Ok(rows)
 }
@@ -153,7 +161,7 @@ pub(super) fn of(db: &Connection, run: &[u8; 16]) -> io::Result<Vec<Row>> {
         })
         .map_err(other)?;
     blob.map_or(Ok(Vec::new()), |(count, data)| {
-        decode(count, &data.ok_or_else(damaged)?)
+        decode(count, &data.ok_or_else(unreadable)?)
     })
 }
 
@@ -211,12 +219,7 @@ pub(super) fn thaw_all(db: &Connection) -> io::Result<()> {
         match thaw(db, &run) {
             Ok(true) => {}
             Err(e) if e.kind() != io::ErrorKind::InvalidData => return Err(e),
-            Ok(false) | Err(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("run {}: damaged expired output rows", Id::from_bytes(run)),
-                ));
-            }
+            Ok(false) | Err(_) => return Err(damaged(&run)),
         }
     }
     db.execute_batch("DROP TABLE spent")
