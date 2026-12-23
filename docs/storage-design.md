@@ -940,7 +940,7 @@ saving is 1.33 GB.
 
 Schema 12 keeps commands as compressed blocks of up to 1,024 in place of
 a row each (P111). Measured on synthetic indexes with the build before it
-(97c7f39) beside it, on btrfs; nothing here is from the live index.
+(97c7f39) beside it, on btrfs; the live index is at the end.
 
 The carry of 33,354,904 commands, in a release build:
 
@@ -983,6 +983,21 @@ An open terminal of 50,000 commands: the first write 463 ms and 34.9 MB as
 rows, 212 ms and 15.2 MB as blocks; ten more commands 92 and 70 KB; a replay
 with nothing changed 398 and 116 ms, 4 KB each; one command put in at the
 front 45 and 416 KB.
+
+The test host's index was migrated on 2026-12-23 by `just deploy
+--migrate-index` at ff7d7e6. Searches answered that the index was being
+carried over for 77 s; the rebuild had ended within another 54 s. The
+recorder was offline for 2.4 s and resumed all 14 active commands. The index
+then held 31,975,517 commands in 67,357 blocks, 415 MB of them, and
+`Index::check` found nothing wrong in 26.5 s.
+
+| Live index | Before | After |
+|---|---:|---:|
+| File | 10,887,196,672 B | 4,555,169,792 B |
+| Btrfs zstd, `compsize -b` disk usage | 11,247,587,328 B | 3,309,211,648 B |
+
+The rebuild wrote the other tables anew too, so not all of that is the
+format. Before it, 9.7 GB of the file lay uncompressed on btrfs.
 
 ## Roadmap
 
