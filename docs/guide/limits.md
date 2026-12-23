@@ -1,0 +1,20 @@
+[ttx](../../README.md) · Guide: [Sessions](sessions.md) · [Finding things](finding.md) · [Input and processes](input.md) · [What is recorded](capture.md) · [Dashboard](dashboard.md) · [Agents](agents.md) · [Limits](limits.md) · [Roadmap](roadmap.md)
+
+# Limits
+
+- Linux only, with a root daemon that loads eBPF programs (`CAP_SYS_ADMIN`
+  and a kernel with BTF). One host; there is no fleet view.
+- Managed sessions record the proxy stream. A full writer queue can refuse
+  frames and reports a gap. Kernel capture can lose events across terminals.
+  A recording size alone cannot establish continuity or visible output.
+- Without shell integration (OSC 133), command boundaries are inferred, and
+  a command's output is cut from the session by its echoed line or by time.
+- Output that commands `splice`, `sendfile` or `copy_file_range` is kept on
+  x86-64 only.
+- What looks like a secret is hidden from command lines and environments by
+  a guess. Command output is kept as written: mute or `ttx private` what
+  should not be.
+- Raw segments are compressed only with `retention.compress = true`, which older binaries
+  cannot read, and are not deduplicated.
+- Typing into an ordinary terminal (`TIOCSTI`) can land in the middle of
+  what someone is typing; prefer a `ttx shell`.
