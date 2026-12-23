@@ -142,6 +142,10 @@
               <p class="meta">Open a command to inspect its output or jump to the session replay.</p>
             </div>
             <div class="tape-tools">
+                    <div class="filter-mode" role="group" aria-label="List commands">
+                      <button type="button" data-order="newest" aria-pressed="true">Newest first</button>
+                      <button type="button" data-order="process" aria-pressed="false" title="Each command under the one it was given to, or that started it">By process</button>
+                    </div>
                     <label>Sort <select class="sort" aria-label="Sort loaded commands">
                       <option value="newest">Newest started</option>
                       <option value="oldest">Oldest started</option>
@@ -265,6 +269,10 @@
                     <button type="button" data-filter="open" aria-pressed="false">Still open <span></span></button>
                   </div>
                   <div class="tape-tools">
+                    <div class="filter-mode" role="group" aria-label="List commands">
+                      <button type="button" data-order="newest" aria-pressed="true">Newest first</button>
+                      <button type="button" data-order="process" aria-pressed="false" title="Each command under the one it was given to, or that started it">By process</button>
+                    </div>
                     <label>Sort <select class="sort" aria-label="Sort loaded commands">
                       <option value="newest">Newest started</option>
                       <option value="oldest">Oldest started</option>
@@ -671,6 +679,7 @@
           </details>
           <button class="icon text-toggle prompt-toggle" type="button" aria-pressed="false" aria-label="Show the shell's prompt in outputs" hidden>Prompt</button>
         </div>
+        <p class="command-path meta" aria-label="How this command was given" hidden></p>
         <p class="command-status meta" role="status">Loading…</p>
         <div class="preview-tools toolbar" hidden>
           <button type="button" class="secondary preview-side">Show tail</button>

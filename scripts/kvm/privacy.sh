@@ -305,9 +305,23 @@ said TTX-ROLLBACK-FAULT
 said TTX-ROLLBACK-RESUME
 a 'echo HELD-ROLLBACK'
 kept HELD-ROLLBACK
+# The proxy names a program that writes or is typed to in its own recording, never one
+# that ran while it was paused.
+for name in OPENPROG DARKPROG; do
+    cat /bin/bash >"/tmp/HELD$name"
+    chmod +x "/tmp/HELD$name"
+done
+a 'held=/tmp/HELD; ${held}OPENPROG -c "echo up; sleep 0.3; echo down"' 0.7
+for _ in {1..60}; do
+    if grep -raqF HELDOPENPROG "$data/owned"; then break; fi
+    settle 0.05
+done
+grep -raqF HELDOPENPROG "$data/owned" || fail 'the proxy did not name its program'
 ask 0 'pts1 paused' ttx capture pause pts1
 settle 0.5
 private_output HELD-FIRST
+a '${held}DARKPROG -c "echo up; sleep 0.3; echo down"' 0.7
+dark DARKPROG
 for cycle in initial levels restart killed; do
     if [[ $cycle == levels ]]; then
         ttx capture level shells
@@ -326,6 +340,7 @@ for cycle in initial levels restart killed; do
     pause_reason attached
     private_output "HELD-$cycle"
 done
+! grep -raqF DARKPROG "$data/owned" || fail "the proxy named a program while paused"
 printf '\035d' >&7
 settle 0.6
 ask 0 'pts0 tracked again' ttx capture track pts0

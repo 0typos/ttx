@@ -1,7 +1,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { plainText, styledText, unicodePage, pictured, hexDump, clip, visible, blankReason, interruptions, pipeSummary, isRelay, inputSource, inputSources, isSent, inputText } = require("./terminal.js");
+const { plainText, styledText, unicodePage, pictured, hexDump, clip, visible, blankReason, interruptions, pipeSummary, isRelay, isConversation, commandsGiven, inputPath, inputSource, inputSources, isSent, inputText } = require("./terminal.js");
 
 test("a fragmented control cannot make replay pause on its payload", () => {
   const scan = { prefix: "" };
@@ -180,6 +180,25 @@ test("a relay is told from a command that only talks to a cluster", () => {
     assert.equal(isRelay(line), true, line);
   }
   for (const line of ["kubectl get pods", "ssh-keygen -t ed25519", "sudo -u ssh ls", "grep ssh notes", "", null]) assert.equal(isRelay(line), false, line);
+});
+
+test("a program that is talked to is told from one that is run", () => {
+  for (const line of ["ssh box", "psql shop", "python3", "python3.13 -i", "/usr/bin/bash --norc", "node", "psql -h db -U app shop", "mysql -uroot -p shop", "sqlite3 a.db", "redis-cli -h cache -p 6379", "sftp box"]) assert.equal(isConversation(line), true, line);
+  for (const line of ["python3 build.py", "bash -c ls", "bash -lc ls", "node -e 1", "node --eval=1", "python3 -V", "psql -c 'select 1'", "psql -f up.sql shop", "mysql -e 'show tables'", "mysql -Ne 'select 1' shop", "mysql shop < up.sql", "sqlite3 a.db .dump", "redis-cli get k", "redis-cli -h cache get k", "mongosh --eval 1", "sftp -b batch box", "constructor", "make", "", null]) assert.equal(isConversation(line), false, line);
+});
+
+test("the path of a command names who gave it and what held the terminal, and marks what is inferred", () => {
+  const path = (item, holders) => inputPath({ method: "osc133", ...item }, holders).map(step => step.text + (step.inferred ? "?" : "")).join(" > ");
+  assert.equal(path({ sender: "keyboard" }), "keyboard > ttx shell > its shell");
+  assert.equal(path({ sender: "uid1000/bot", ppid: 9 }, [{ command: "bash" }, { command: "ssh far" }]), "uid1000/bot, sent > this terminal > bash > ssh far > the shell inside it?");
+  assert.equal(path({ sender: "via sshd", ppid: 9 }), "via sshd > this terminal > process group 9 > the shell inside it?");
+  assert.equal(path({ sender: null }), "sender not recorded > this terminal > its shell");
+  assert.deepEqual(inputPath({ method: "kernel-argv", ppid: 9 }), []);
+});
+
+test("a group counts its commands by who gave them", () => {
+  assert.equal(commandsGiven([{ sender: "uid1000/bot" }, { sender: "keyboard" }, { sender: "keyboard" }, { sender: null }]),
+    "4 commands: 2 keyboard, 1 from uid1000/bot, 1 sender not recorded");
 });
 
 test("an input says what it was and who gave it without inventing either", () => {

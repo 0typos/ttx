@@ -295,7 +295,12 @@ summary.command-head:hover, .command-fold[open] > .command-head { background: va
 [data-state=fail] .command-name { color: var(--magenta); }
 .command-when { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: end; }
 .command-container { display: block; color: var(--cyan); }
-.command-sender { display: block; color: var(--yellow); }
+.command-sender { display: block; color: var(--cyan); }
+.command-sender[data-sent] { color: var(--yellow); }
+.command-given { display: block; }
+.command-path { margin: .3rem 0 0; font: .8rem var(--mono); overflow-wrap: anywhere; }
+.path-step { color: var(--ink); }
+.path-step i { margin-inline-start: .4rem; padding: 0 .3rem; border: 1px dashed var(--stroke); font-style: normal; font-size: .72rem; color: var(--muted); }
 .command-meta { min-inline-size: 5.5em; font-family: var(--mono); white-space: nowrap; text-align: end; color: var(--state); }
 .command-body { margin: 0 0 .5rem 1.8rem; padding: .3rem 0 .1rem .9rem; border-inline-start: 2px solid var(--state); }
 .confirm, .over-target { color: var(--yellow); }

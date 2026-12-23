@@ -612,6 +612,62 @@ const Transcript = (() => {
     return ["kubectl", "docker", "podman"].includes(program) && words.some(word => word === "exec" || word === "attach");
   }
 
+  // Clients with a prompt of their own, and how many operands leave them at it: with one more,
+  // a statement or a script, they do that and exit.
+  const CLIENTS = { psql: 2, mysql: 1, mariadb: 1, sqlite3: 1, "redis-cli": 0, mongosh: 1, sftp: 1, ftp: 2, gdb: 2, lldb: 1, bc: Infinity, irb: 0, ghci: Infinity };
+
+  // Whether a client's arguments leave it at its prompt.
+  function atPrompt(rest, operands) {
+    let given = 0;
+    for (let i = 0; i < rest.length; i++) {
+      if (/^(-[cefbV]|-[ABNrst]+e|--?(command|execute|eval|file|batch|version|help|list)\b)/.test(rest[i]) || /^\d*[<|]/.test(rest[i])) return false;
+      // These take the next word.
+      if (/^(-[hpPuUanSsd]|-(cmd|init|separator|nullvalue)|--(host|port|user|username|pass|dbname))$/.test(rest[i])) i++;
+      else if (!rest[i].startsWith("-")) given++;
+    }
+    return given <= operands;
+  }
+
+  // Whether a command line starts something that is talked to line by line: a relay, a client
+  // with a prompt of its own, or an interpreter given nothing to run. A guess from the line
+  // alone, by which its inputs are opened unasked.
+  function isConversation(command) {
+    if (isRelay(command)) return true;
+    const [program = "", ...rest] = (command ?? "").trim().split(/\s+/);
+    const name = program.split("/").at(-1);
+    if (Object.hasOwn(CLIENTS, name)) return atPrompt(rest, CLIENTS[name]);
+    return /^(python[\d.]*|node|bash|zsh|fish|sh)$/.test(name) && rest.every(word => word.startsWith("-") && !/^-\w*[cemphV]/.test(word) && !/^--(eval|print|version|help|command)/.test(word));
+  }
+
+  // Who gave the commands a process was given, the most first: "3 commands: 2 keyboard, 1 from uid1000/bot".
+  function commandsGiven(commands) {
+    const counts = new Map();
+    for (const { sender } of commands) {
+      const who = isSent(sender) ? `from ${sender}` : sender || "sender not recorded";
+      counts.set(who, (counts.get(who) ?? 0) + 1);
+    }
+    const givers = [...counts].sort((a, b) => b[1] - a[1]).map(([who, n]) => `${n} ${who}`).join(", ");
+    return `${commands.length} ${commands.length === 1 ? "command" : "commands"}: ${givers}`;
+  }
+
+  // The steps a terminal's command went through to what ran it. `holders` are the commands it was
+  // given through, outermost first, where they are listed. The recording states every step but what is `inferred`.
+  function inputPath({ method, sender, ppid }, holders = []) {
+    if (method === "kernel-argv") return [];
+    const steps = [sender === "keyboard" ? { text: "keyboard" }
+      : isSent(sender) ? { text: `${sender}, sent` }
+      : sender ? { text: sender, title: "This terminal cannot tell typed from sent" }
+      : { text: "sender not recorded" }];
+    // Only a terminal ttx runs has a keyboard of its own to tell from a sender.
+    steps.push({ text: sender === "keyboard" ? "ttx shell" : "this terminal" });
+    if (ppid != null) {
+      for (const { command } of holders) steps.push({ text: command ?? "a command without its text" });
+      if (!holders.length) steps.push({ text: `process group ${ppid}`, title: "The command that held the terminal is not listed here" });
+      steps.push({ text: "the shell inside it", inferred: true, title: "Told by the marks it wrote: what ran there was not seen" });
+    } else if (method === "osc133") steps.push({ text: "its shell" });
+    return steps;
+  }
+
   // Who gave a command one input of the ttx.inputs/1 document.
   function inputSource({ source, principal, through, mixed }) {
     const who = source === "keyboard" ? "keyboard"
@@ -649,6 +705,6 @@ const Transcript = (() => {
     return { note: `${given}, but the terminal did not show the same text` };
   }
 
-  return { plainText, styledText, clip, pictured, unicodePage, hexDump, visible, blankReason, noOutput, interruptions, pipeSummary, isRelay, inputSource, inputSources, isSent, inputText };
+  return { plainText, styledText, clip, pictured, unicodePage, hexDump, visible, blankReason, noOutput, interruptions, pipeSummary, isRelay, isConversation, commandsGiven, inputPath, inputSource, inputSources, isSent, inputText };
 })();
 if (typeof module !== "undefined") module.exports = Transcript;

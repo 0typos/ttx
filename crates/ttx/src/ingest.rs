@@ -530,6 +530,9 @@ pub struct CommandsArgs {
     /// With --store: JSON records.
     #[arg(long, requires = "store")]
     pub json: bool,
+    /// Each command under the one it was given to, as at an ssh, or that started it.
+    #[arg(long, conflicts_with_all = ["json", "id"])]
+    pub by_process: bool,
     /// With --store: which recordings and commands to list.
     #[command(flatten)]
     pub filters: Filters,
@@ -549,7 +552,8 @@ pub fn commands(args: CommandsArgs) -> anyhow::Result<()> {
             && args.filters.active()?.is_none(),
         "--recording, --match, --id, --json and filters need --store"
     );
-    print_commands(&open(&db_or_default(args.db)?)?.commands(50)?, false)
+    let rows = open(&db_or_default(args.db)?)?.commands(50)?;
+    print_commands(&rows, false, args.by_process)
 }
 
 /// The authorized command-history request `ttx index commands --store` makes.
@@ -599,6 +603,7 @@ fn scaled_nanos(value: Option<u64>, unit: u64, flag: &str) -> anyhow::Result<Opt
 
 /// List the newest matching commands or inspect one invocation.
 fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
+    let by_process = args.by_process;
     let (request, json) = command_selectors(args)?;
     let detail = request.command_id.is_some();
     let mut reply = newest_commands(request, |req| {
@@ -632,6 +637,8 @@ fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
                         "directory": c.cwd,
                         "attribution": c.method,
                         "principal": c.principal,
+                        "pid": c.pid,
+                        "ppid": c.ppid,
                         "container": c.container.as_deref().filter(|id| ttx_frame::valid_container(id)),
                         "output_bytes": c.output_bytes,
                     },
@@ -670,7 +677,7 @@ fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    print_commands(&rows, true)?;
+    print_commands(&rows, true, by_process)?;
     if let Some(output) = output
         && let Some(row) = rows.first()
     {
@@ -772,11 +779,50 @@ pub(crate) fn list_store(
     })
 }
 
-/// Print the selected commands in chronological order.
-fn print_commands(rows: &[CommandRow], show_recording: bool) -> anyhow::Result<()> {
+/// `rows`, which are newest first, in the order they ran, each with how many commands hold it.
+/// Grouped, one stands under the command it was given to or that started it: the newest before
+/// it whose `pid` is its `ppid`, as a number comes round again. One whose holder is not among
+/// `rows` stands alone.
+fn in_order(rows: &[CommandRow], by_process: bool) -> Vec<(usize, &CommandRow)> {
+    if !by_process {
+        return rows.iter().rev().map(|row| (0, row)).collect();
+    }
+    let mut holders: HashMap<(&str, u32), usize> = HashMap::new();
+    let mut held: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut waiting = Vec::new();
+    for (i, row) in rows.iter().enumerate().rev() {
+        let holder = row
+            .ppid
+            .and_then(|pid| holders.get(&(row.terminal.as_str(), pid)));
+        match holder {
+            Some(&holder) => held.entry(holder).or_default().push(i),
+            None => waiting.push((0, i)),
+        }
+        if let Some(pid) = row.pid {
+            holders.insert((&row.terminal, pid), i);
+        }
+    }
+
+    // Taken from the end, so what comes first goes in last.
+    waiting.reverse();
+    let mut ordered = Vec::with_capacity(rows.len());
+    while let Some((depth, i)) = waiting.pop() {
+        ordered.push((depth, &rows[i]));
+        let within = held.remove(&i).unwrap_or_default();
+        waiting.extend(within.into_iter().rev().map(|i| (depth + 1, i)));
+    }
+    ordered
+}
+
+/// Print the selected commands in chronological order, or `by_process`.
+fn print_commands(
+    rows: &[CommandRow],
+    show_recording: bool,
+    by_process: bool,
+) -> anyhow::Result<()> {
     let out = std::io::stdout();
     let mut out = out.lock();
-    for c in rows.iter().rev() {
+    for (depth, c) in in_order(rows, by_process) {
         if show_recording {
             write!(out, "{}  ", crate::client::clean(&c.terminal))?;
         }
@@ -787,15 +833,17 @@ fn print_commands(rows: &[CommandRow], show_recording: bool) -> anyhow::Result<(
         let exit = c.exit.map_or_else(|| "-".to_owned(), |e| e.to_string());
         writeln!(
             out,
-            "{}  {}  {:>8}  {:>4}  {:<14}  {}{}{}  {}",
+            "{}  {}  {:>8}  {:>4}  {:<14}  {}{}{}{}  {}",
             Id::from_bytes(c.id),
             crate::time(c.start_ns),
             took,
             exit,
             crate::client::clean(&c.method),
+            "  ".repeat(depth),
+            // Grouped, a command given to another says who gave it even where that is the keyboard.
             c.principal
                 .as_deref()
-                .filter(|p| *p != "keyboard" && !p.starts_with("via "))
+                .filter(|p| depth > 0 || (*p != "keyboard" && !p.starts_with("via ")))
                 .map_or_else(String::new, |p| format!("[{}] ", crate::client::clean(p))),
             c.container
                 .as_deref()
@@ -1977,6 +2025,58 @@ pub(crate) fn host_facts(host: &Path) -> Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listing_by_process_puts_each_command_under_the_one_it_was_given_to() {
+        let row = |start_ns, terminal: &str, text: &str, pid, ppid| CommandRow {
+            id: [0; 16],
+            terminal: terminal.into(),
+            start_ns,
+            end_ns: None,
+            text: Some(text.into()),
+            exit: None,
+            cwd: None,
+            method: "osc133".into(),
+            principal: None,
+            pid,
+            ppid,
+            stdio: None,
+            cid: None,
+            container: None,
+            output_bytes: None,
+        };
+        // 7 comes round again, and is another terminal's too.
+        let mut rows = vec![
+            row(1, "a", "ssh one", Some(7), None),
+            row(2, "a", "bash", Some(8), Some(7)),
+            row(3, "b", "elsewhere", None, Some(7)),
+            row(4, "a", "deep", None, Some(8)),
+            row(5, "a", "shallow", None, Some(7)),
+            row(6, "a", "ssh two", Some(7), None),
+            row(7, "a", "later", None, Some(7)),
+        ];
+        rows.reverse();
+        let list = |by_process| {
+            in_order(&rows, by_process)
+                .into_iter()
+                .map(|(depth, row)| (depth, row.text.as_deref().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            list(true),
+            [
+                (0, "ssh one"),
+                (1, "bash"),
+                (2, "deep"),
+                (1, "shallow"),
+                (0, "elsewhere"),
+                (0, "ssh two"),
+                (1, "later"),
+            ]
+        );
+        assert_eq!(list(false).len(), 7);
+        assert!(list(false).iter().all(|(depth, _)| *depth == 0));
+    }
 
     #[test]
     fn a_match_request_without_filters_is_refused() {

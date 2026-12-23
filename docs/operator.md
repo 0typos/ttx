@@ -958,14 +958,50 @@ private shells and recordings begun before this was built.
 An open command has **Input by input**: each line it was given while it ran,
 whether it was typed or who sent it, and what it brought. It opens by itself
 for a relay (`ssh`, `mosh`, `telnet`, `kubectl exec`, `docker exec`), whose far
-side is otherwise one stretch of output. Where the far side's shell marks its
-commands, each is a command of its own instead, and one that was sent says
-**from** whom on its row. Typed keys are counted, never kept: the line shown is
+side is otherwise one stretch of output, and for a program with a prompt of its
+own (`psql`, `python3` with nothing to run). Where the far side's shell marks its
+commands, each is a command of its own instead, [listed under the
+relay](#what-was-given-to-a-program), and one that was sent says **from** whom on
+its row. Typed keys are counted, never kept: the line shown is
 the one the terminal showed. Sent text is given only where the terminal showed
 exactly that; anything else, such as a password for the far side, is said to
 have been sent and not given. An input given before the last was answered is
 marked, since the output could belong to either. Of a very long command only the
 latest part is read. An observed terminal does not say who gave an input.
+
+### What was given to a program
+
+A command typed or sent while a program such as `ssh`, `sudo -s` or a second shell
+held the terminal is kept with the process group of that program. The list has
+**Newest first**, each command alone in time order, and **By process**, each under
+the one it was given to; that one counts them by who gave them
+(`3 commands: 2 keyboard, 1 from uid1000/bot`), of those that are listed. An open
+command shows the path it took: `uid1000/bot, sent → this terminal → ssh staging →
+the shell inside it`. All of it is what was recorded except the last step, marked
+**inferred**: the far shell is known by the marks it writes (OSC 133), and what ran
+there was not seen. `ttx index commands --by-process` lists the same in a terminal.
+
+For this a `ttx shell` records in its own recording, each time the terminal
+changes hands, the process group that has it, the time, and the name of the program
+that leads the group: no arguments and no bytes. Nothing of it is written while the
+session is paused or private. For other terminals the daemon has it from the kernel.
+
+What it does not tell:
+
+- One program is one level: an `ssh` started from within the far side is not seen
+  here, so its commands stand beside the far side's own.
+- A far shell without marks has no commands of its own. Read it by **Input by input**.
+- A `ttx shell` looks as it reads output and input, so a program that neither writes
+  nor is typed to is not named, and a very short one can be missed.
+- Input that does not pass the terminal (`ssh host < script`, a pipe) is not an input
+  to anything here.
+- One line that runs two programs (`ssh a; ssh b`) holds what was given to either.
+- A `ttx shell` takes commands from marks alone. Where its own shell marks nothing, a far
+  side's marked commands are listed, with no command to stand under.
+- Recordings closed before this was built stay flat. A `ttx shell` open across the
+  upgrade does too, since it goes on as the program it was started as. An observed
+  terminal that is open is read again as far as its recording is kept, so its earlier
+  commands are grouped as well.
 
 At level `pipes` the daemon records
 the commands that are started without a terminal in a login user's session,
@@ -2103,7 +2139,9 @@ word that is everywhere answers at once. A filter that few hits pass takes as
 long as the history it has to read, and prints what it finds on the way.
 
 Command listings keep the existing table format unless you pass `--json`.
-`--match` filters on a literal command input substring. `--id` selects one
+`--by-process` puts each command, indented, under the one it was
+[given to](#what-was-given-to-a-program) or that started it, of the 50 listed, and
+names who gave it. `--match` filters on a literal command input substring. `--id` selects one
 invocation and includes its indexed output preview when available. A missing
 preview does not imply the command produced no output. Use the search hit's
 replay command or export the recording to inspect its retained terminal bytes.

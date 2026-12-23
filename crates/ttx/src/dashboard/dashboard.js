@@ -4,7 +4,7 @@
 const linkedCode = new URLSearchParams(location.hash.slice(1)).get("code");
 if (linkedCode !== null) history.replaceState(null, "", location.pathname + location.search);
 const byId = (id) => document.getElementById(id);
-const { plainText, styledText, pictured, clip, isRelay, inputSource, inputSources, isSent, inputText } = Transcript;
+const { plainText, styledText, pictured, clip, isConversation, commandsGiven, inputPath, inputSource, inputSources, isSent, inputText } = Transcript;
 const units = "BKMGT";
 const api = async (path, init = {}) => {
   const response = await fetch(path, {
@@ -172,12 +172,13 @@ const sorts = {
   process: started,
 };
 
-// Commands under the command that started them: what one source program ran, directly or
-// through a shell it started. Told by each command's process and its parent's, where the
-// record has them (a run's commands); the rest stand alone. Newest first at each level but
+// Commands under the command that started them, or that they were given to: what one source
+// program ran, directly or through a shell it started, and what was typed or sent to the shell
+// a program such as `ssh` held. Told by each command's process and its parent's, where the
+// record has them; the rest stand alone. Newest first at each level but
 // the first below a parent, which reads in the order it ran.
 const processDepth = new WeakMap();
-function byProcess(commands) {
+function startedUnder(commands) {
   const of = (item, pid) => pid == null ? null : `${item.recording}\n${pid}`;
   // A process number comes round again: a command's parent is the newest holder of the number started before it.
   const ordered = commands.toSorted((a, b) => started(b, a));
@@ -190,16 +191,21 @@ function byProcess(commands) {
       list.push(item);
     }
   }
+  const parents = new Map();
   const kids = new Map();
   const roots = [];
   for (const item of ordered) {
     const parent = made.get(of(item, item.ppid))?.findLast(other => other !== item && started(other, item) >= 0);
     if (parent) {
+      parents.set(item, parent);
       let list = kids.get(parent);
       if (!list) kids.set(parent, list = []);
       list.push(item);
     } else roots.push(item);
   }
+  return { parents, kids, roots };
+}
+function byProcess(commands, { kids, roots }) {
   const out = [];
   const walk = (item, depth) => {
     // A number reused within what is loaded could make a loop: each row is listed once.
@@ -209,7 +215,7 @@ function byProcess(commands) {
     item.depth = depth;
     for (const kid of kids.get(item) ?? []) walk(kid, depth + 1);
   };
-  for (const root of roots.reverse()) walk(root, 0);
+  for (const root of roots.toReversed()) walk(root, 0);
   // Anything a loop kept out of the roots still has its row.
   for (const item of commands) if (processDepth.get(item) !== out) walk(item, 0);
   return out;
@@ -2846,7 +2852,8 @@ function commandEntries(id, commands, keepExpanded = false) {
   // viewer chose another order.
   const order = id === "history-commands" ? "newest"
     : sortBy === "newest" && id === "terminal-commands" && commands.length && commands.every(item => item.method === "kernel-argv") ? "process" : sortBy;
-  const shown = order === "process" ? byProcess(commands) : order === "newest" ? commands : commands.toSorted(sorts[order]);
+  const under = startedUnder(commands);
+  const shown = order === "process" ? byProcess(commands, under) : order === "newest" ? commands : commands.toSorted(sorts[order]);
   // By start time, neighbours within a millisecond are one moment, and within a second need its fraction.
   const within = (a, b, ns) => a && b && (order === "newest" || order === "oldest")
     && (BigInt(a.started_ns) - BigInt(b.started_ns)) ** 2n < ns * ns;
@@ -2906,8 +2913,21 @@ function commandEntries(id, commands, keepExpanded = false) {
     when.textContent = [output, item.ended_ms == null ? null : span(item.ended_ms - item.started_ms), clock(item.started_ms) + fraction].filter(Boolean).join(" · ");
     if (item.container_label) when.append(Object.assign(document.createElement("span"),
       { className: "command-container", textContent: item.container_label, title: item.container }));
-    if (isSent(item.sender)) when.append(Object.assign(document.createElement("span"),
-      { className: "command-sender", textContent: `from ${item.sender}`, title: "Sent to the terminal, not typed at its keyboard" }));
+    // What a command of a terminal was given there, whoever gave it. A run's children were started, not given.
+    const holders = [];
+    for (let up = under.parents.get(item); up && !holders.includes(up); up = under.parents.get(up)) holders.unshift(up);
+    const given = item.method === "kernel-argv" ? [] : under.kids.get(item) ?? [];
+    row.given = { holders, count: given.length };
+    if (given.length) when.append(Object.assign(document.createElement("span"),
+      { className: "command-given", textContent: commandsGiven(given), title: "Commands given to this one while it held the terminal, of those listed" }));
+    // Within a group every command says who gave it; elsewhere `keyboard` on most would say nothing.
+    const sent = isSent(item.sender);
+    if (sent || (order === "process" && item.sender && (holders.length || given.length))) {
+      const from = Object.assign(document.createElement("span"), { className: "command-sender", textContent: sent ? `from ${item.sender}` : item.sender,
+        title: sent ? "Sent to the terminal, not typed at its keyboard" : "Who gave the return that submitted it" });
+      from.toggleAttribute("data-sent", sent);
+      when.append(from);
+    }
     const moment = neighbours.some(other => within(item, other, 1000000n));
     when.title = commandTime(item) + (moment ? " · started within a millisecond of its neighbour: their order is not certain" : "");
     if (moment) row.dataset.moment = ""; else delete row.dataset.moment;
@@ -2917,6 +2937,7 @@ function commandEntries(id, commands, keepExpanded = false) {
     if (session) when.prepend(Object.assign(document.createElement("b"), { className: "command-session", textContent: session, title: session }));
     row.querySelector(".command-name").title = item.command ?? "";
     row.querySelector(".command-meta").textContent = exitOf(item);
+    showPath(outputPanels.get(row.querySelector(".command-fold")));
     previous.delete(key);
     if (row !== position) list.insertBefore(row, position);
     position = row.nextElementSibling;
@@ -3832,8 +3853,9 @@ function openCommand(item, fold) {
     // A run's command had no terminal to be given input at.
     inputs.hidden = item.method === "kernel-argv";
     inputs.ontoggle = () => { if (inputs.open) loadInputs(panel); };
-    // A relay is read by its inputs first. Anything else is one result, and its output comes first.
-    if (!inputs.hidden && isRelay(item.command)) {
+    // A conversation is read by its inputs first. Anything else is one result, and its output comes
+    // first; so does that of a relay whose far side marked its commands, which are rows of their own.
+    if (!inputs.hidden && isConversation(item.command) && !fold.parentElement.given?.count) {
       element.querySelector(".command-status").before(inputs);
       inputs.open = true;
     }
@@ -4212,9 +4234,25 @@ function showOutput(panel, value = panel.text) {
   element.querySelector("[data-copy=output]").hidden = output.hidden;
 }
 
+// How an open command reached the process that ran it: who gave it, the program that held the
+// terminal, and the shell inside that. What the recording does not state says it is inferred.
+function showPath(panel) {
+  if (!panel) return;
+  const line = panel.element.querySelector(".command-path");
+  const steps = inputPath(panel.item, panel.fold.parentElement?.given?.holders);
+  // Typed at the shell itself is the plain case, which the metadata line already says.
+  line.hidden = !steps.length || (panel.item.ppid == null && !isSent(panel.item.sender));
+  line.replaceChildren(...steps.flatMap(({ text, inferred, title = "" }, i) => {
+    const step = Object.assign(document.createElement("span"), { className: "path-step", textContent: text, title });
+    if (inferred) step.append(Object.assign(document.createElement("i"), { textContent: "inferred" }));
+    return i ? [" → ", step] : [step];
+  }));
+}
+
 // What is known about a command besides its output, in a fold that starts closed.
 function showFacts(panel) {
   const { element, item } = panel;
+  showPath(panel);
   const env = replays.get(item.recording)?.env;
   const names = Object.keys(env ?? {}).sort();
   const endedBy = { open: "Still open", unknown: "End recorded without exit status",
@@ -4241,7 +4279,10 @@ function showFacts(panel) {
     ["Session", item.recording],
     ["Command id", item.id],
     ["Found by", item.method],
-    ["Process", item.pid == null ? null : `pid ${item.pid}${item.ppid == null ? "" : `, started by pid ${item.ppid}`}`],
+    ["Process", item.pid == null ? null : item.method === "kernel-argv" ? `pid ${item.pid}${item.ppid == null ? "" : `, started by pid ${item.ppid}`}`
+      : `process group ${item.pid}`],
+    ["Given to", item.ppid == null || item.method === "kernel-argv" ? null
+      : `process group ${item.ppid}, which held the terminal`],
     ["Output went to", item.stdio],
     ["Output", panel.source],
     ["Environment", item.method === "kernel-argv" ? null : env === undefined ? "Shown once this session's replay has loaded"
@@ -6228,17 +6269,21 @@ byId("label-form").addEventListener("submit", async event => {
     label("label-status", error.message);
   }
 });
-for (const select of document.querySelectorAll(".sort")) {
-  select.value = sortBy;
-  select.addEventListener("change", () => {
-    sortBy = select.value;
-    try { localStorage.setItem("ttx-sort", sortBy); } catch {}
-    for (const other of document.querySelectorAll(".sort")) other.value = sortBy;
-    commandEntries("commands", feedRows);
-    tapeSnapshot = "";
-    if (watched.length) renderTape();
-  });
+function showSort() {
+  for (const select of document.querySelectorAll(".sort")) select.value = sortBy;
+  for (const choice of document.querySelectorAll("[data-order]")) choice.setAttribute("aria-pressed", String(choice.dataset.order === sortBy));
 }
+function setSort(order) {
+  sortBy = order;
+  try { localStorage.setItem("ttx-sort", sortBy); } catch {}
+  showSort();
+  commandEntries("commands", feedRows);
+  tapeSnapshot = "";
+  if (watched.length) renderTape();
+}
+for (const select of document.querySelectorAll(".sort")) select.addEventListener("change", () => setSort(select.value));
+for (const choice of document.querySelectorAll("[data-order]")) choice.addEventListener("click", () => setSort(choice.dataset.order));
+showSort();
 setFeed(feedLimit);
 for (const toggle of document.querySelectorAll(".feed-runs")) {
   toggle.setAttribute("aria-pressed", String(feedRuns));

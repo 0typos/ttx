@@ -137,6 +137,13 @@ receiving chunks. A partial stream cannot establish completeness.
   pipe or socket that the daemon followed to its end, or were closed. It
   is absent where that is not known, so "wrote nothing" is
   `output_bytes == 0`, never absence.
+- A listed command's `ppid` is what it came from: for a run's command the
+  process that started it, for a terminal's the process group that held the
+  terminal when it was given there, as an `ssh`'s. That one's own `pid` is the
+  same number, set once a command was given to it. Numbers come round again,
+  so take the newest command of that recording with that `pid` that started
+  no later. Both are absent for a command given to the terminal's own shell,
+  and for those indexed before this was kept.
 - `ListStoreCommands` and `SearchStore` take a recording start window,
   `started_since_unix_ns` (inclusive) and `started_before_unix_ns`
   (exclusive): a recording's start is the time in its id, kept to the

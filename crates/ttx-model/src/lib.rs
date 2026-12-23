@@ -24,6 +24,7 @@
 mod osc;
 
 pub use osc::{Mark, Scanner};
+use std::collections::VecDeque;
 use ttx_id::Id;
 
 /// Bump when derivation changes what it produces from the same evidence: every recording is
@@ -188,6 +189,9 @@ pub struct Command {
     pub principal: Option<String>,
     /// For a run's command: the process it was, and the process that started it. What one
     /// source program started, directly or through a shell it ran, is told by these.
+    /// For a terminal's command that was given to a program another command ran (the far
+    /// side of `ssh`, a nested shell), `ppid` is the process group that held the terminal,
+    /// and `pid` of the command that ran it is the same number (P116).
     pub pid: Option<u32>,
     pub ppid: Option<u32>,
     /// For a run's command: where its standard output and error pointed as it started,
@@ -202,101 +206,204 @@ pub struct Command {
     pub output_bytes: Option<u64>,
 }
 
-/// Feed one terminal's evidence in order; take the records at the end.
-#[derive(Clone)]
-pub struct Deriver {
-    terminal: Id,
+/// The most levels kept apart. A program can hand its terminal round as often as it likes.
+const LEVELS: usize = 8;
+
+/// The commands given to one holder of the terminal: the session's own shell, or a process
+/// group in front of it, whose prompts, lines and markers are its own and not the shell's
+/// (P116). A command here says nothing of when the one that runs beneath it began or ended.
+#[derive(Clone, Default)]
+struct Level {
+    /// The process group that holds the terminal; `None` for the session's shell, and for
+    /// everything where the holder is not known.
+    group: Option<u32>,
+
     cwd: Option<String>,
-    open: Option<Command>,
+
+    /// The command running at this level, an index into `commands`.
+    open: Option<usize>,
+
     open_witness: Option<Id>,
+
     /// Submissions not yet claimed by a command, oldest first (indices
     /// into `submissions`).
-    unclaimed: std::collections::VecDeque<usize>,
+    unclaimed: VecDeque<usize>,
+
     /// Those of them given at a prompt with nothing after it. The next prompt drops them: a
     /// shell runs nothing for one, so no later command is theirs.
     blank: Vec<usize>,
-    /// The submission whose line is still on screen, waiting for the
-    /// cursor to leave it.
-    awaiting: Option<usize>,
-    /// Each command's claimed submission (index), for text that arrives
-    /// after the command starts.
-    claims: Vec<Option<usize>>,
-    submissions: Vec<Submission>,
-    commands: Vec<Command>,
-    /// A run's commands, which overlap: kept apart from a terminal's one-at-a-time list
-    /// until the end, with the processes still running by tgid.
-    launches: Vec<Command>,
-    running: std::collections::HashMap<u32, usize>,
+
     /// Any OSC 133 marker seen: the shell reports its own commands.
     marked: bool,
-    procs: std::collections::HashMap<u32, Fact>,
-    /// The session leader on this terminal.
-    shell: Option<u32>,
-    foreground: Option<u32>,
+
     /// The open weak command's job: its process group (the first one
     /// other than the shell's to exec), how many processes exec'd in it,
     /// the first one's exit, and whether the foreground left the shell.
     job: Option<u32>,
+
     job_execs: u32,
+
     lead: Option<u32>,
+
     lead_exit: Option<i32>,
+
     left_shell: bool,
-    /// The markers came from a program under the session shell (a nested
-    /// shell, ssh to an integrated host): they stop counting once the
-    /// foreground is back with the session shell.
-    marked_by_child: bool,
-    asserts: Vec<Assert>,
-    /// The principal of the last queue submission not yet executed.
-    queued_by: Option<String>,
+
     /// The prompt's text up to the input start (OSC 133 B), cut from the
     /// front of a submitted line (decision 25e: the command is what was
     /// typed, not the prompt).
     prompt: Option<String>,
-    /// Submissions that existed at the last B, and whether a command ran
+
+    /// Submissions that existed at the last B, and whether no command ran
     /// since: a prompt repainted before the command ran (zsh reset-prompt,
     /// transient prompts) keeps the return typed at it.
     at_b: usize,
-    ran_since_b: bool,
+
+    at_prompt: bool,
+}
+
+impl Level {
+    /// A new command is to run: its job is not known yet.
+    fn no_job(&mut self) {
+        self.job = None;
+        self.job_execs = 0;
+        self.lead = None;
+        self.lead_exit = None;
+    }
+}
+
+/// Feed one terminal's evidence in order; take the records at the end.
+#[derive(Clone)]
+pub struct Deriver {
+    terminal: Id,
+
+    /// The session's shell first, then who it handed the terminal to, and so on. Never empty.
+    levels: Vec<Level>,
+
+    /// The submission whose line is still on screen, waiting for the
+    /// cursor to leave it.
+    awaiting: Option<usize>,
+
+    /// Each command's claimed submission (index), for text that arrives
+    /// after the command starts.
+    claims: Vec<Option<usize>>,
+
+    submissions: Vec<Submission>,
+
+    /// In the order they started, the ones still running among them.
+    commands: Vec<Command>,
+
+    /// A run's commands, which overlap: kept apart from a terminal's
+    /// until the end, with the processes still running by tgid.
+    launches: Vec<Command>,
+
+    running: std::collections::HashMap<u32, usize>,
+
+    procs: std::collections::HashMap<u32, Fact>,
+
+    /// The session leader on this terminal.
+    shell: Option<u32>,
+
+    /// The group in the foreground; `None` again once its leader ended.
+    foreground: Option<u32>,
+
+    /// The group the terminal was last handed to, whether or not its leader still runs: the
+    /// rest of a pipeline (`true | ssh host`) goes on holding it.
+    held: Option<u32>,
+
+    /// The groups in front of the shell that marked their commands: a level is dropped when
+    /// its group gives the terminal up, and the group can have it back (`fg`).
+    marking: std::collections::HashSet<u32>,
+
+    /// The recording itself says who holds the terminal, as a `ttx shell`'s does. Its
+    /// commands come from marks alone: such a recording never had any by guess.
+    stated: bool,
+
+    asserts: Vec<Assert>,
+
+    /// The principal of the last queue submission not yet executed.
+    queued_by: Option<String>,
 }
 
 impl Deriver {
     pub fn new(terminal: Id) -> Deriver {
         Deriver {
             terminal,
-            cwd: None,
-            open: None,
-            open_witness: None,
-            unclaimed: std::collections::VecDeque::new(),
-            blank: Vec::new(),
+            levels: vec![Level::default()],
             awaiting: None,
             claims: Vec::new(),
             submissions: Vec::new(),
             commands: Vec::new(),
             launches: Vec::new(),
             running: std::collections::HashMap::new(),
-            marked: false,
             procs: std::collections::HashMap::new(),
             shell: None,
             foreground: None,
-            job: None,
-            job_execs: 0,
-            lead: None,
-            lead_exit: None,
-            left_shell: false,
-            marked_by_child: false,
+            held: None,
+            marking: std::collections::HashSet::new(),
+            stated: false,
             asserts: Vec::new(),
             queued_by: None,
-            prompt: None,
-            at_b: 0,
-            // As if a command had just ended: the first B opens an input.
-            ran_since_b: true,
+        }
+    }
+
+    /// The process group in front of the session's shell, where that is known.
+    pub fn front(&self) -> Option<u32> {
+        let shell = self.shell?;
+        self.held.filter(|group| *group != shell)
+    }
+
+    /// The level of whoever holds the terminal now.
+    fn level(&mut self) -> &mut Level {
+        let front = self.front();
+        let known = self.levels.last().is_some_and(|top| top.group == front);
+        if front.is_some() && !known && self.levels.len() < LEVELS {
+            self.levels.push(Level {
+                group: front,
+                marked: front.is_some_and(|group| self.marking.contains(&group)),
+                ..Level::default()
+            });
+        }
+        self.top()
+    }
+
+    /// The last level, whoever holds the terminal.
+    fn top(&mut self) -> &mut Level {
+        self.levels
+            .last_mut()
+            .expect("invariant: the shell's level is never dropped")
+    }
+
+    /// Where a command given now runs. A nested shell that has not said starts where it was
+    /// run; a far side that has not is another host's, and not known.
+    fn cwd(&self) -> Option<String> {
+        for level in self.levels.iter().rev() {
+            if level.cwd.is_some() || level.group.is_some_and(|group| self.relays(group)) {
+                return level.cwd.clone();
+            }
+        }
+        None
+    }
+
+    /// Whether process `pid` is a relay client.
+    fn relays(&self, pid: u32) -> bool {
+        matches!(self.procs.get(&pid), Some(Fact::Exec { comm, .. })
+            if RELAY_COMMANDS.contains(&comm.as_str()))
+    }
+
+    /// Whoever held the terminal above level `keep` holds it no more: what still ran there
+    /// ended, with no exit seen.
+    fn drop_above(&mut self, keep: usize, unix_ns: u64) {
+        while self.levels.len() > keep + 1 {
+            self.close(unix_ns, None);
+            self.levels.pop();
         }
     }
 
     /// The line as it stood when input started: the prompt.
     pub fn prompt(&mut self, line: &str) {
         let p = line.trim_end();
-        self.prompt = (!p.is_empty()).then(|| p.to_owned());
+        self.level().prompt = (!p.is_empty()).then(|| p.to_owned());
     }
 
     /// A correction, applied in order after derivation.
@@ -304,33 +411,68 @@ impl Deriver {
         self.asserts.push(a);
     }
 
+    /// A fact the recording itself states. The first of them can be lost with the segment it
+    /// was in, so each names the shell anew.
+    pub fn stated(&mut self, unix_ns: u64, fact: Fact) {
+        self.stated = true;
+        if let Fact::Exec { sid, .. } = fact {
+            self.shell.get_or_insert(sid);
+        }
+        self.fact(unix_ns, fact);
+    }
+
     /// A process fact about this terminal, in time order with the rest.
     pub fn fact(&mut self, unix_ns: u64, fact: Fact) {
         match &fact {
-            Fact::Exec { pid, pgid, sid, .. } => {
+            Fact::Exec {
+                pid,
+                pgid,
+                sid,
+                comm,
+                ..
+            } => {
                 if pid == sid {
                     self.shell = Some(*pid);
                 }
-                // A process in the shell's own group is the prompt's or a
-                // substitution's, not the job's.
-                if self.open.is_some() && Some(*pgid) != self.shell {
-                    match self.job {
+                // Another program, or another process of that number, has yet to mark.
+                let same = matches!(self.procs.get(pid), Some(Fact::Exec { comm: was, .. })
+                    if was == comm);
+                if !same {
+                    self.marking.remove(pid);
+                }
+                // A process in the group that holds a level is the prompt's or a
+                // substitution's, or one more of the job that runs beneath it.
+                let above = self
+                    .levels
+                    .iter()
+                    .position(|level| level.group == Some(*pgid))
+                    .unwrap_or(self.levels.len());
+                let own = Some(*pgid) == self.shell;
+                let runs = self.levels[..above]
+                    .iter_mut()
+                    .rfind(|level| level.open.is_some())
+                    .filter(|_| !own);
+                if let Some(level) = runs {
+                    match level.job {
                         None => {
-                            self.job = Some(*pgid);
-                            self.lead = Some(*pid);
-                            self.job_execs = 1;
+                            level.job = Some(*pgid);
+                            level.lead = Some(*pid);
+                            level.job_execs = 1;
                         }
-                        Some(j) if j == *pgid => self.job_execs += 1,
+                        Some(j) if j == *pgid => level.job_execs += 1,
                         Some(_) => {}
                     }
                 }
                 self.procs.insert(*pid, fact);
             }
             Fact::Exit { pid, status } => {
-                if self.lead == Some(*pid) {
-                    self.lead_exit = Some(exit_code(*status));
+                for level in &mut self.levels {
+                    if level.lead == Some(*pid) {
+                        level.lead_exit = Some(exit_code(*status));
+                    }
                 }
                 if self.shell == Some(*pid) {
+                    self.drop_above(0, unix_ns);
                     self.close(unix_ns, None);
                     self.shell = None;
                 }
@@ -346,27 +488,31 @@ impl Deriver {
             }
             Fact::Handoff { pgrp } => {
                 self.foreground = Some(*pgrp);
+                self.held = Some(*pgrp);
                 if Some(*pgrp) == self.shell {
-                    if self.weak_open() && self.left_shell {
+                    self.drop_above(0, unix_ns);
+                    if self.weak_open() && self.levels[0].left_shell {
                         self.close(unix_ns, None);
                     }
-                    if self.marked_by_child {
-                        self.marked = false;
-                        self.marked_by_child = false;
-                        self.unclaimed.clear();
-                    }
                 } else {
-                    self.left_shell = true;
+                    // Back with a nested shell: its own job gave the terminal up.
+                    let back = self.levels.iter().position(|l| l.group == Some(*pgrp));
+                    if let Some(level) = back {
+                        self.drop_above(level, unix_ns);
+                    }
+                    self.levels[0].left_shell = true;
+                    self.level();
                 }
             }
             Fact::Gap => self.gap(unix_ns),
         }
     }
 
+    /// Whether the session's shell runs a command its markers did not tell of.
     fn weak_open(&self) -> bool {
-        self.open
-            .as_ref()
-            .is_some_and(|c| c.method < Method::Osc133)
+        self.levels[0]
+            .open
+            .is_some_and(|i| self.commands[i].method < Method::Osc133)
     }
 
     /// The method a return starts a command with, on an unmarked terminal.
@@ -374,21 +520,32 @@ impl Deriver {
         let shell = self.shell?;
         // No handoff seen: the shell has held the foreground throughout.
         let fg = self.foreground.unwrap_or(shell);
-        if fg == shell {
-            // `exec ssh host` keeps the session leader's pid.
-            return match self.procs.get(&shell) {
-                Some(Fact::Exec { comm, .. }) if RELAY_COMMANDS.contains(&comm.as_str()) => {
-                    Some(Method::QuietAfterCr)
-                }
-                _ => Some(Method::FgShellCr),
-            };
+        if self.relays(fg) {
+            // Also `exec ssh host`, which keeps the session leader's pid.
+            Some(Method::QuietAfterCr)
+        } else {
+            (fg == shell).then_some(Method::FgShellCr)
         }
-        match self.procs.get(&fg) {
-            Some(Fact::Exec { comm, .. }) if RELAY_COMMANDS.contains(&comm.as_str()) => {
-                Some(Method::QuietAfterCr)
-            }
-            _ => None,
+    }
+
+    /// Start a command at the level of whoever holds the terminal, after the one before it
+    /// there; `claim` is the submission it is linked to.
+    fn begin(&mut self, mut command: Command, claim: Option<usize>, witness: Option<Id>) {
+        self.close(command.start_ns, None);
+        let i = self.commands.len();
+        let top = self.levels.len() - 1;
+        if let Some(group) = self.levels[top].group {
+            // One line can run several (`ssh a; ssh b`): it goes by the first one's number,
+            // and so does all that was given to any of them.
+            let runs = self.levels[top - 1].open;
+            command.ppid = Some(runs.map_or(group, |i| *self.commands[i].pid.get_or_insert(group)));
         }
+        let level = &mut self.levels[top];
+        level.no_job();
+        level.open_witness = witness;
+        level.open = Some(i);
+        self.claims.push(claim);
+        self.commands.push(command);
     }
 
     pub fn mark(&mut self, at: Coord, unix_ns: u64, mark: Mark) {
@@ -397,37 +554,30 @@ impl Deriver {
 
     /// Derive a marker using its terminal byte for identity and opening for clipping.
     pub fn mark_at(&mut self, at: Coord, opening: Option<Coord>, unix_ns: u64, mark: Mark) {
+        let cwd = self.cwd();
+        let level = self.level();
         if !matches!(mark, Mark::Cwd(_)) {
-            if !self.marked {
-                self.marked_by_child = self
-                    .shell
-                    .is_some_and(|s| self.foreground.is_some_and(|f| f != s));
+            level.marked = true;
+            if let Some(group) = level.group {
+                self.marking.insert(group);
             }
-            self.marked = true;
         }
+        let level = self.top();
         match mark {
             Mark::Executed { cmdline } => {
-                self.ran_since_b = true;
-                self.close(unix_ns, None);
-                self.open_witness = opening.map(|opening| opening.segment);
-                self.job = None;
-                self.job_execs = 0;
-                self.lead = None;
-                self.lead_exit = None;
+                level.at_prompt = false;
+                let unclaimed = level.unclaimed.clone();
+                let claim = level.unclaimed.pop_front();
                 // The command is linked to its first line, but any of the returns not
                 // claimed yet may be the one that ran it, so who gave it is known only
                 // where they agree.
-                let mut givers = self
-                    .unclaimed
+                let mut givers = unclaimed
                     .iter()
                     .map(|&i| self.submissions[i].principal.as_ref());
                 let first = givers.next().flatten();
                 let principal = first.filter(|p| givers.all(|g| g == Some(p))).cloned();
-                let claim = self.unclaimed.pop_front();
-                self.claims.push(claim);
                 let sub = claim.map(|i| &self.submissions[i]);
-                let text = cmdline.or_else(|| sub.and_then(|s| s.text.clone()));
-                self.open = Some(Command {
+                let command = Command {
                     container: None,
                     output_bytes: None,
                     id: command_id(self.terminal, at, unix_ns),
@@ -435,9 +585,9 @@ impl Deriver {
                     start_ns: unix_ns,
                     end_ns: None,
                     output: None,
-                    text,
+                    text: cmdline.or_else(|| sub.and_then(|s| s.text.clone())),
                     exit: None,
-                    cwd: self.cwd.clone(),
+                    cwd,
                     method: Method::Osc133,
                     submission: sub.map(|s| s.id),
                     principal,
@@ -445,7 +595,8 @@ impl Deriver {
                     ppid: None,
                     stdio: None,
                     cid: None,
-                });
+                };
+                self.begin(command, claim, opening.map(|opening| opening.segment));
             }
             Mark::Finished { exit } => {
                 if let (Some(_), Some(opening)) = (exit, opening) {
@@ -460,24 +611,27 @@ impl Deriver {
             // wrong command. Returns at this prompt come after it.
             Mark::PromptStart => {
                 self.close(unix_ns, None);
-                if self.ran_since_b {
-                    self.unclaimed.clear();
+                let level = self.level();
+                if level.at_prompt {
+                    let (at_b, blank) = (level.at_b, &level.blank);
+                    level.unclaimed.retain(|i| *i >= at_b && !blank.contains(i));
                 } else {
-                    let (at_b, blank) = (self.at_b, &self.blank);
-                    self.unclaimed.retain(|i| *i >= at_b && !blank.contains(i));
+                    level.unclaimed.clear();
                 }
-                self.blank.clear();
+                level.blank.clear();
             }
             // Only the first B after a command (or the start) opens a new
             // input: a repainted prompt's B must not move past the return
             // already typed at it.
             Mark::InputStart => {
-                if self.ran_since_b {
-                    self.at_b = self.submissions.len();
-                    self.ran_since_b = false;
+                let given = self.submissions.len();
+                let level = self.level();
+                if !level.at_prompt {
+                    level.at_b = given;
+                    level.at_prompt = true;
                 }
             }
-            Mark::Cwd(path) => self.cwd = Some(path),
+            Mark::Cwd(path) => level.cwd = Some(path),
         }
     }
 
@@ -490,10 +644,7 @@ impl Deriver {
     /// The recorder started `argv` in `cwd` (an agent-owned terminal's
     /// direct execution): a command, exact from its start.
     pub fn executed(&mut self, at: Coord, unix_ns: u64, argv: &[String], cwd: &str) {
-        self.close(unix_ns, None);
-        self.open_witness = Some(at.segment);
-        self.claims.push(None);
-        self.open = Some(Command {
+        let command = Command {
             container: None,
             output_bytes: None,
             id: command_id(self.terminal, at, unix_ns),
@@ -511,7 +662,8 @@ impl Deriver {
             ppid: None,
             stdio: None,
             cid: None,
-        });
+        };
+        self.begin(command, None, Some(at.segment));
     }
 
     /// A run's argument frame: a launcher started `argv` in `cwd` as process `tgid`. A
@@ -579,10 +731,10 @@ impl Deriver {
 
     /// Close a direct execution at its exit frame, when that coordinate is known.
     pub fn exited_at(&mut self, at: Option<Coord>, unix_ns: u64, status: i32) {
-        if self
+        self.drop_above(0, unix_ns);
+        if self.levels[0]
             .open
-            .as_ref()
-            .is_some_and(|c| c.method == Method::ExecArgv)
+            .is_some_and(|i| self.commands[i].method == Method::ExecArgv)
         {
             if let Some(at) = at {
                 self.set_output_bounds(Method::ExecArgv, at, at.segment);
@@ -608,30 +760,35 @@ impl Deriver {
         if self.awaiting.is_none() {
             self.awaiting = Some(i);
         }
-        let method = if self.marked {
-            None
-        } else {
-            self.weak_method()
-        };
+        // The foreground's leader ended and nobody took the terminal back: it is the shell's
+        // again as far as anyone can tell, unless what still holds it marks its prompts.
+        let top = &self.levels[self.levels.len() - 1];
+        if self.foreground.is_none() && !(top.group.is_some() && top.marked) {
+            self.drop_above(0, unix_ns);
+            self.held = None;
+        }
+        let known = self.shell.is_some();
+        self.level();
+        // A shell that marks says what it runs: a far side in front of it that marks nothing
+        // has no commands told apart.
+        let marked = self.stated || self.levels.iter().any(|level| level.marked);
+        let method = if marked { None } else { self.weak_method() };
         let Some(method) = method else {
             // On an unmarked terminal whose shell is known, a return that
             // starts no command was typed to a child (a REPL, `read`): no
             // later marker may claim it.
-            if self.marked || self.shell.is_none() {
-                self.unclaimed.push_back(i);
+            if marked || !known {
+                self.level().unclaimed.push_back(i);
             }
             return;
         };
-        self.close(unix_ns, None);
-        self.claims.push(Some(i));
+        let cwd = self.cwd();
+        let level = self.level();
         // Returns typed to children before this command belong to nothing.
-        self.unclaimed.clear();
-        self.job = None;
-        self.job_execs = 0;
-        self.lead = None;
-        self.lead_exit = None;
-        self.left_shell = false;
-        self.open = Some(Command {
+        level.unclaimed.clear();
+        level.left_shell = false;
+        let command = Command {
+            cwd,
             container: None,
             output_bytes: None,
             id: command_id(self.terminal, at, unix_ns),
@@ -641,7 +798,6 @@ impl Deriver {
             output: None,
             text: None,
             exit: None,
-            cwd: self.cwd.clone(),
             method,
             submission: Some(self.submissions[i].id),
             principal: self.submissions[i].principal.clone(),
@@ -649,7 +805,8 @@ impl Deriver {
             ppid: None,
             stdio: None,
             cid: None,
-        });
+        };
+        self.begin(command, Some(i), None);
     }
 
     /// Whether a submission is waiting for the cursor to leave its line.
@@ -664,10 +821,11 @@ impl Deriver {
             return;
         };
         let mut line = line.trim_end();
-        if let Some(rest) = self.prompt.as_deref().and_then(|p| line.strip_prefix(p)) {
+        let level = self.level();
+        if let Some(rest) = level.prompt.as_deref().and_then(|p| line.strip_prefix(p)) {
             line = rest.trim_start();
             if line.is_empty() {
-                self.blank.push(i);
+                level.blank.push(i);
             }
         }
         if !line.trim().is_empty() {
@@ -677,12 +835,14 @@ impl Deriver {
 
     /// Evidence was lost: whatever was open ends without an outcome.
     pub fn gap(&mut self, unix_ns: u64) {
+        self.drop_above(0, unix_ns);
         self.close(unix_ns, None);
         self.queued_by = None;
-        self.blank.clear();
-        self.unclaimed.clear();
         self.awaiting = None;
-        self.ran_since_b = true;
+        let shell = &mut self.levels[0];
+        shell.blank.clear();
+        shell.unclaimed.clear();
+        shell.at_prompt = false;
     }
 
     /// The recording is closed, so nothing more will be read: what still ran ended unseen,
@@ -690,8 +850,8 @@ impl Deriver {
     /// no exit known. Without this such a command stays open for good (its launcher left
     /// first, say, or the exit event was lost).
     pub fn ended(&mut self, unix_ns: u64) {
-        let open_from = self.open.as_ref().map_or(unix_ns, |c| c.start_ns);
-        self.close(unix_ns.max(open_from), None);
+        self.drop_above(0, unix_ns);
+        self.close(unix_ns, None);
         for i in std::mem::take(&mut self.running).into_values() {
             if let Some(c) = self.launches.get_mut(i) {
                 c.end_ns = Some(unix_ns.max(c.start_ns));
@@ -699,13 +859,15 @@ impl Deriver {
         }
     }
 
-    /// The records, a command still open last with no end.
+    /// The records in the order they started, those still open with no end.
     pub fn finish(mut self) -> (Vec<Submission>, Vec<Command>) {
-        if let Some(mut c) = self.open.take() {
-            if c.exit.is_none() && self.job_execs == 1 {
-                c.exit = self.lead_exit;
+        for level in &self.levels {
+            if let Some(i) = level.open
+                && level.job_execs == 1
+            {
+                let c = &mut self.commands[i];
+                c.exit = c.exit.or(level.lead_exit);
             }
-            self.commands.push(c);
         }
         // A command that started before its submission's line was read
         // takes the line now.
@@ -749,11 +911,22 @@ impl Deriver {
                 let Some(i) = self.commands.iter().position(|c| c.start == at) else {
                     return;
                 };
-                if i == 0 {
+                // The one before it that was given to the same program: a command may have
+                // others inside it, and those are not before it. A run's are told apart
+                // by their processes and stand as they started.
+                let c = &self.commands[i];
+                let run = c.method == Method::KernelArgv;
+                let Some(before) = self.commands[..i]
+                    .iter()
+                    .rposition(|prev| run || prev.ppid == c.ppid)
+                else {
                     return;
-                }
+                };
                 let c = self.commands.remove(i);
-                let prev = &mut self.commands[i - 1];
+                let prev = &mut self.commands[before];
+                if !run {
+                    prev.pid = prev.pid.or(c.pid);
+                }
                 prev.end_ns = c.end_ns;
                 prev.output = None;
                 prev.output_bytes = None;
@@ -777,8 +950,9 @@ impl Deriver {
                     return;
                 }
                 // The command the return fell inside ends there; the new one
-                // takes the rest of it, or runs to the next command.
-                let inside = self.commands.iter().position(|c| {
+                // takes the rest of it, or runs to the next command. Of commands
+                // one inside the other it fell in the innermost, which started last.
+                let inside = self.commands.iter().rposition(|c| {
                     c.start_ns <= sub.unix_ns && c.end_ns.is_none_or(|e| sub.unix_ns < e)
                 });
                 let next_start = self
@@ -787,10 +961,10 @@ impl Deriver {
                     .map(|c| c.start_ns)
                     .filter(|&t| t > sub.unix_ns)
                     .min();
-                let (end_ns, exit, cwd) = match inside {
+                let (end_ns, exit, cwd, pid, ppid) = match inside {
                     Some(i) => {
                         let c = &mut self.commands[i];
-                        let taken = (c.end_ns, c.exit, c.cwd.clone());
+                        let taken = (c.end_ns, c.exit, c.cwd.clone(), c.pid, c.ppid);
                         c.end_ns = Some(sub.unix_ns);
                         c.output = None;
                         c.output_bytes = None;
@@ -798,7 +972,7 @@ impl Deriver {
                         c.exit = None;
                         taken
                     }
-                    None => (next_start, None, None),
+                    None => (next_start, None, None, None, None),
                 };
                 let new = Command {
                     container: None,
@@ -814,8 +988,8 @@ impl Deriver {
                     method: Method::Asserted,
                     submission: Some(sub.id),
                     principal: sub.principal.clone(),
-                    pid: None,
-                    ppid: None,
+                    pid,
+                    ppid,
                     stdio: None,
                     cid: None,
                 };
@@ -832,9 +1006,11 @@ impl Deriver {
     /// Capture output between matching explicit boundaries. Keep the command ID anchored
     /// on the terminator of C, while output starts immediately after that byte.
     fn set_output_bounds(&mut self, method: Method, to: Coord, last_witness: Id) {
-        let (Some(command), Some(first_witness)) = (self.open.as_mut(), self.open_witness) else {
+        let level = self.top();
+        let (Some(open), Some(first_witness)) = (level.open, level.open_witness) else {
             return;
         };
+        let command = &mut self.commands[open];
         if command.method != method {
             return;
         }
@@ -848,22 +1024,19 @@ impl Deriver {
         command.output = OutputBounds::new(from, to, first_witness, last_witness);
     }
 
-    /// End the open command; `exit` overrides one already known. A weak
+    /// End the command open at the top level; `exit` overrides one already known. A weak
     /// command takes its job's exit only when the job was one process: a
     /// pipeline's status is its last member's, which exec order cannot
     /// tell.
     fn close(&mut self, unix_ns: u64, exit: Option<i32>) {
-        self.open_witness = None;
-        if let Some(mut c) = self.open.take() {
-            c.end_ns = Some(unix_ns);
+        let level = self.top();
+        level.open_witness = None;
+        if let Some(i) = level.open.take() {
+            let lead = level.lead_exit.filter(|_| level.job_execs == 1);
+            let c = &mut self.commands[i];
+            c.end_ns = Some(unix_ns.max(c.start_ns));
             // A shell's own report wins; without one, the exit frames.
-            if c.exit.is_none() && self.job_execs == 1 {
-                c.exit = self.lead_exit;
-            }
-            if exit.is_some() {
-                c.exit = exit;
-            }
-            self.commands.push(c);
+            c.exit = exit.or(c.exit).or(lead);
         }
     }
 }
@@ -1382,6 +1555,333 @@ mod tests {
         let methods: Vec<_> = cmds.iter().map(|c| c.method).collect();
         assert_eq!(methods, vec![Method::Osc133, Method::FgShellCr]);
         assert_eq!(cmds[0].submission, Some(subs[1].id), "fish's own return");
+    }
+
+    /// A local shell that ran `ssh` (pid 200), which holds the terminal.
+    fn in_ssh(marked: bool) -> Deriver {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        d.mark(at(1), 1, Mark::Cwd("/here".into()));
+        if marked {
+            d.mark(at(1), 1, Mark::PromptStart);
+            d.mark(at(2), 2, Mark::InputStart);
+        }
+        d.enter(at(3), 3, Some("keyboard".into()));
+        d.submitted_line("ssh staging");
+        if marked {
+            d.mark_at(at(4), Some(at(4)), 4, Mark::Executed { cmdline: None });
+        }
+        d.fact(5, Fact::Handoff { pgrp: 200 });
+        d.fact(6, exec(200, 100, 100, "ssh"));
+        d
+    }
+
+    /// A line `text` given at offset and time `n`, by a shell that marks: run, and ended
+    /// with `exit` where that is given.
+    fn marked_line(d: &mut Deriver, n: u64, text: &str, exit: Option<i32>) {
+        d.mark(at(n), n, Mark::PromptStart);
+        d.mark(at(n + 1), n + 1, Mark::InputStart);
+        d.enter(at(n + 2), n + 2, Some("uid1000/bot".into()));
+        d.submitted_line(text);
+        d.mark(at(n + 3), n + 3, Mark::Executed { cmdline: None });
+        if exit.is_some() {
+            d.mark(at(n + 4), n + 4, Mark::Finished { exit });
+        }
+    }
+
+    /// What tells commands inside another from it: text, when it ended, exit, and the two
+    /// process numbers.
+    type Shape<'a> = (&'a str, Option<u64>, Option<i32>, Option<u32>, Option<u32>);
+
+    fn shape(commands: &[Command]) -> Vec<Shape<'_>> {
+        commands
+            .iter()
+            .map(|c| {
+                let text = c.text.as_deref().unwrap_or_default();
+                (text, c.end_ns, c.exit, c.pid, c.ppid)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_far_side_that_marks_its_commands_does_not_end_the_ssh_they_run_in() {
+        let mut d = in_ssh(true);
+        d.mark(at(9), 9, Mark::Cwd("/far".into()));
+        marked_line(&mut d, 10, "hostname", Some(0));
+        marked_line(&mut d, 20, "exit", None);
+        d.fact(
+            30,
+            Fact::Exit {
+                pid: 200,
+                status: 0x300,
+            },
+        );
+        d.fact(31, Fact::Handoff { pgrp: 100 });
+        d.mark_at(at(32), Some(at(32)), 32, Mark::Finished { exit: Some(3) });
+        marked_line(&mut d, 40, "ls", Some(0));
+        let (_, cmds) = d.finish();
+        assert_eq!(
+            shape(&cmds),
+            [
+                ("ssh staging", Some(32), Some(3), Some(200), None),
+                ("hostname", Some(14), Some(0), None, Some(200)),
+                ("exit", Some(31), None, None, Some(200)),
+                ("ls", Some(44), Some(0), None, None),
+            ]
+        );
+        assert_eq!(cmds[0].principal.as_deref(), Some("keyboard"));
+        assert_eq!(cmds[1].principal.as_deref(), Some("uid1000/bot"));
+        let cwds: Vec<_> = cmds.iter().map(|c| c.cwd.as_deref()).collect();
+        assert_eq!(
+            cwds,
+            [Some("/here"), Some("/far"), Some("/far"), Some("/here")]
+        );
+        assert!(cmds[0].output.is_some(), "all that ssh wrote is its output");
+    }
+
+    #[test]
+    fn a_shell_that_marks_nothing_keeps_its_ssh_open_over_the_lines_given_to_it() {
+        let mut d = in_ssh(false);
+        d.enter(at(10), 10, None);
+        d.submitted_line("remote$ uptime");
+        d.enter(at(20), 20, None);
+        d.submitted_line("remote$ exit");
+        d.fact(30, Fact::Handoff { pgrp: 100 });
+        d.enter(at(40), 40, None);
+        let (_, cmds) = d.finish();
+        assert_eq!(
+            shape(&cmds),
+            [
+                ("ssh staging", Some(30), None, Some(200), None),
+                ("remote$ uptime", Some(20), None, None, Some(200)),
+                ("remote$ exit", Some(30), None, None, Some(200)),
+                ("", None, None, None, None),
+            ]
+        );
+        assert_eq!(cmds[1].cwd, None, "the far side's directory is not known");
+    }
+
+    /// The evidence of the `ssh` itself is lost: what it runs is still told apart.
+    #[test]
+    fn after_a_gap_inside_ssh_its_commands_end_by_their_own_marks() {
+        let mut d = in_ssh(true);
+        d.fact(8, Fact::Gap);
+        marked_line(&mut d, 10, "hostname", Some(0));
+        marked_line(&mut d, 20, "uptime", Some(1));
+        d.fact(31, Fact::Handoff { pgrp: 100 });
+        d.mark(at(32), 32, Mark::Finished { exit: Some(3) });
+        let (_, cmds) = d.finish();
+        assert_eq!(
+            shape(&cmds),
+            [
+                ("ssh staging", Some(8), None, None, None),
+                ("hostname", Some(14), Some(0), None, Some(200)),
+                ("uptime", Some(24), Some(1), None, Some(200)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pipeline_whose_leader_ended_still_holds_the_terminal() {
+        let mut d = in_ssh(true);
+        d.fact(
+            9,
+            Fact::Exit {
+                pid: 200,
+                status: 0,
+            },
+        );
+        marked_line(&mut d, 10, "hostname", Some(0));
+        d.fact(31, Fact::Handoff { pgrp: 100 });
+        d.mark(at(32), 32, Mark::Finished { exit: Some(3) });
+        let (_, cmds) = d.finish();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!((cmds[0].end_ns, cmds[0].exit), (Some(32), Some(3)));
+        assert_eq!((cmds[1].end_ns, cmds[1].exit), (Some(14), Some(0)));
+    }
+
+    #[test]
+    fn a_stopped_ssh_ends_and_goes_on_under_the_fg_that_resumed_it() {
+        let mut d = in_ssh(true);
+        marked_line(&mut d, 10, "make", None);
+        d.fact(20, Fact::Handoff { pgrp: 100 });
+        d.mark(at(21), 21, Mark::Finished { exit: Some(148) });
+        marked_line(&mut d, 30, "fg", None);
+        d.fact(35, Fact::Handoff { pgrp: 200 });
+        // The end of the far side's `make`, which nothing here is open for.
+        d.mark(at(36), 36, Mark::Finished { exit: Some(0) });
+        marked_line(&mut d, 40, "uptime", Some(0));
+        let (_, cmds) = d.finish();
+        assert_eq!(
+            shape(&cmds),
+            [
+                ("ssh staging", Some(21), Some(148), Some(200), None),
+                ("make", Some(20), None, None, Some(200)),
+                ("fg", None, None, Some(200), None),
+                ("uptime", Some(44), Some(0), None, Some(200)),
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_given_to_a_far_side_that_marks_nothing_are_no_commands_under_a_shell_that_marks() {
+        let mut d = in_ssh(true);
+        d.enter(at(10), 10, None);
+        d.submitted_line("remote$ uptime");
+        d.enter(at(20), 20, None);
+        d.submitted_line("remote$ exit");
+        d.fact(30, Fact::Handoff { pgrp: 100 });
+        d.mark(at(31), 31, Mark::Finished { exit: Some(0) });
+        marked_line(&mut d, 40, "ls", Some(0));
+        let (subs, cmds) = d.finish();
+        assert_eq!(
+            shape(&cmds),
+            [
+                ("ssh staging", Some(31), Some(0), None, None),
+                ("ls", Some(44), Some(0), None, None),
+            ]
+        );
+        assert_eq!(cmds[1].submission, Some(subs[3].id), "its own return");
+    }
+
+    /// The local shell marks nothing, so only what the far side did before says that it does.
+    #[test]
+    fn a_far_side_known_to_mark_has_each_command_once_after_fg_and_after_a_gap() {
+        for gap in [false, true] {
+            let mut d = in_ssh(false);
+            marked_line(&mut d, 10, "hostname", Some(0));
+            if gap {
+                d.fact(20, Fact::Gap);
+            } else {
+                d.fact(20, Fact::Handoff { pgrp: 100 });
+                d.enter(at(30), 30, None);
+                d.submitted_line("fg");
+                d.fact(35, Fact::Handoff { pgrp: 200 });
+            }
+            // Resumed at its prompt, which it does not draw again.
+            d.enter(at(42), 42, None);
+            d.submitted_line("uptime");
+            d.mark(at(43), 43, Mark::Executed { cmdline: None });
+            d.mark(at(44), 44, Mark::Finished { exit: Some(0) });
+            let (_, cmds) = d.finish();
+            let far: Vec<_> = cmds
+                .iter()
+                .filter(|c| c.ppid.is_some())
+                .map(|c| (c.text.as_deref(), c.method))
+                .collect();
+            assert_eq!(
+                far,
+                [
+                    (Some("hostname"), Method::Osc133),
+                    (Some("uptime"), Method::Osc133)
+                ],
+                "gap: {gap}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_that_runs_two_holds_what_was_given_to_either() {
+        let mut d = in_ssh(true);
+        marked_line(&mut d, 10, "hostname", Some(0));
+        d.fact(20, Fact::Handoff { pgrp: 100 });
+        d.fact(21, Fact::Handoff { pgrp: 300 });
+        marked_line(&mut d, 30, "uptime", Some(0));
+        d.fact(40, Fact::Handoff { pgrp: 100 });
+        d.mark(at(41), 41, Mark::Finished { exit: Some(0) });
+        let (_, cmds) = d.finish();
+        assert_eq!(
+            shape(&cmds),
+            [
+                ("ssh staging", Some(41), Some(0), Some(200), None),
+                ("hostname", Some(14), Some(0), None, Some(200)),
+                ("uptime", Some(34), Some(0), None, Some(200)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stated_holder_names_the_shell_and_starts_no_guessed_command() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        // The segment that named the shell expired.
+        d.stated(1, Fact::Handoff { pgrp: 200 });
+        d.stated(1, exec(200, 0, 100, "ssh"));
+        marked_line(&mut d, 10, "hostname", Some(0));
+        d.stated(20, Fact::Handoff { pgrp: 100 });
+        // `ttx shell python3`, say: nothing marks, and nothing did before.
+        d.enter(at(30), 30, None);
+        let (_, cmds) = d.finish();
+        assert_eq!(
+            shape(&cmds),
+            [("hostname", Some(14), Some(0), None, Some(200))]
+        );
+    }
+
+    #[test]
+    fn an_ssh_run_in_a_nested_shell_is_inside_both() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        marked_line(&mut d, 1, "fish", None);
+        d.fact(5, Fact::Handoff { pgrp: 200 });
+        marked_line(&mut d, 10, "ssh staging", None);
+        d.fact(15, Fact::Handoff { pgrp: 300 });
+        marked_line(&mut d, 20, "uptime", Some(0));
+        d.fact(30, Fact::Handoff { pgrp: 200 });
+        d.mark(at(31), 31, Mark::Finished { exit: Some(255) });
+        d.fact(40, Fact::Handoff { pgrp: 100 });
+        d.mark(at(41), 41, Mark::Finished { exit: Some(0) });
+        let (_, cmds) = d.finish();
+        assert_eq!(
+            shape(&cmds),
+            [
+                ("fish", Some(41), Some(0), Some(200), None),
+                ("ssh staging", Some(31), Some(255), Some(300), Some(200)),
+                ("uptime", Some(24), Some(0), None, Some(300)),
+            ]
+        );
+    }
+
+    #[test]
+    fn corrections_keep_to_the_level_of_the_command_they_name() {
+        let run = |assert: Assert| {
+            let mut d = in_ssh(true);
+            marked_line(&mut d, 10, "hostname", Some(0));
+            marked_line(&mut d, 20, "uptime", None);
+            d.enter(at(25), 25, None);
+            d.submitted_line("y");
+            d.fact(31, Fact::Handoff { pgrp: 100 });
+            d.mark(at(32), 32, Mark::Finished { exit: Some(3) });
+            marked_line(&mut d, 40, "ls", Some(0));
+            d.assert(assert);
+            d.finish().1
+        };
+        let ssh = ("ssh staging", Some(32), Some(3), Some(200), None);
+        let hostname = ("hostname", Some(14), Some(0), None, Some(200));
+        let uptime = ("uptime", Some(31), None, None, Some(200));
+        let ls = ("ls", Some(44), Some(0), None, None);
+        // The first of its level has nothing before it to be part of.
+        assert_eq!(
+            shape(&run(Assert::Merge(at(13)))),
+            [ssh, hostname, uptime, ls]
+        );
+        assert_eq!(
+            shape(&run(Assert::Merge(at(43)))),
+            [
+                ("ssh staging\nls", Some(44), Some(0), Some(200), None),
+                hostname,
+                uptime
+            ]
+        );
+        assert_eq!(
+            shape(&run(Assert::Split(at(25)))),
+            [
+                ssh,
+                hostname,
+                ("uptime", Some(25), None, None, Some(200)),
+                ("y", Some(31), None, None, Some(200)),
+                ls
+            ]
+        );
     }
 
     #[test]

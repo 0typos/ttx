@@ -979,3 +979,60 @@ test("inputs are asked for again when the server was busy, and an older daemon i
   assert.equal(await page.evaluate(() => window.inputReads), 2);
   assert.deepEqual(errors, []);
 });
+
+test("commands given to a program sit under it, with who gave each and the path it took", async t => {
+  const { page, errors } = await dashboard(t, { multiple: true });
+  await page.addInitScript(() => {
+    const original = window.fetch;
+    window.fetch = async (url, options) => {
+      const answer = await original(url, options);
+      if (!/^\/api\/(status|commands|history|terminals)/.test(url)) return answer;
+      const text = await answer.text();
+      const whole = JSON.parse(text);
+      const add = commands => {
+        const base = commands.find(item => item.id === "c1");
+        if (!base) return;
+        Object.assign(base, { command: "ssh far", method: "osc133", sender: "keyboard", pid: 4200, ppid: null });
+        const nested = (id, command, sender, after) => ({ ...base, id, command, sender, pid: null, ppid: 4200,
+          started_ms: base.started_ms + after, started_ns: String(BigInt(base.started_ns) + BigInt(after) * 1000000n), ended_ms: base.started_ms + after + 100 });
+        commands.push(nested("n1", "hostname", "keyboard", 500), nested("n2", "uptime", "uid1000/bot", 900));
+        commands.sort((a, b) => b.started_ms - a.started_ms);
+        window.nested = commands;
+      };
+      if (whole.commands) add(whole.commands);
+      const id = url.split("?")[0].split("/")[3];
+      const one = /^\/api\/commands\//.test(url) && window.nested?.find(item => item.id === id);
+      return Response.json(one || whole);
+    };
+  });
+  await page.goto("http://127.0.0.1/");
+  await page.locator("#recordings .session-row").first().waitFor({ state: "attached" });
+  await selectRecording(page);
+  const rows = page.locator("#terminal-commands .command-entry");
+  const names = () => rows.locator(".command-name").allInnerTexts();
+  await rows.nth(3).waitFor();
+  assert.deepEqual(await names(), ["uptime", "hostname", "ssh far", "make clean"]);
+  await page.locator("#command-tools [data-order=process]").click();
+  assert.deepEqual(await names(), ["ssh far", "hostname", "uptime", "make clean"]);
+  assert.deepEqual(await rows.evaluateAll(list => list.map(row => row.dataset.depth ?? "")), ["", "1", "1", ""]);
+  assert.equal(await page.locator("#command-tools .sort").inputValue(), "process");
+  assert.equal(await rows.nth(0).locator(".command-given").innerText(), "2 commands: 1 keyboard, 1 from uid1000/bot");
+  assert.equal(await rows.nth(1).locator(".command-sender").innerText(), "keyboard");
+  const uptime = rows.nth(2);
+  if (!await uptime.locator(".command-fold").evaluate(fold => fold.open)) await uptime.locator(".command-head").click();
+  const path = uptime.locator(".command-path");
+  await path.waitFor();
+  assert.match(await path.innerText(), /uid1000\/bot, sent → this terminal → ssh far → the shell inside it\s*inferred/);
+  if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT + "-process.png" });
+
+  // Its commands are listed, so the relay does not divide the same bytes a second time unasked.
+  const relay = rows.nth(0);
+  if (!await relay.locator(".command-fold").evaluate(fold => fold.open)) await relay.locator(".command-head").click();
+  await relay.locator(".command-inputs").waitFor();
+  assert.equal(await relay.locator(".command-path").isVisible(), false);
+  assert.equal(await relay.locator(".command-inputs").evaluate(fold => fold.open), false);
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT + "-process-narrow.png" });
+  assert.deepEqual(errors, []);
+});

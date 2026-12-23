@@ -561,3 +561,111 @@ fn the_daemons_copy_of_an_owned_terminal_is_left_to_the_spool() {
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0]["metadata"]["recording"], owned.to_string());
 }
+
+/// Wait until the shell has drawn `n` prompts.
+fn prompts(shown: &std::sync::Mutex<Vec<u8>>, n: usize) {
+    let start = std::time::Instant::now();
+    loop {
+        let seen = shown.lock().expect("output");
+        let drawn = seen.windows(7).filter(|w| *w == b"\x1b]133;B").count();
+        if drawn >= n {
+            return;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "{drawn} of {n} prompts: {}",
+            String::from_utf8_lossy(&seen)
+        );
+        drop(seen);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// `ttx shell` says which program holds its terminal, so what is typed to a shell inside the
+/// shell belongs to that shell's own process, which ends with its own exit code.
+#[test]
+fn commands_given_to_a_shell_in_a_ttx_shell_are_held_by_its_process() {
+    use std::io::{Read, Write};
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let spool = tmp.path().join("spool");
+    let mut shell = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env("XDG_RUNTIME_DIR", tmp.path())
+        .env("TTX_SPOOL", &spool)
+        .env("TTX_SOCKET", tmp.path().join("no-daemon"))
+        .env(
+            "PS1",
+            "\\[\\e]133;D;$?\\a\\e]133;A\\a\\]$ \\[\\e]133;B\\a\\]",
+        )
+        .env("PS0", "\\e]133;C\\a")
+        .args(["shell", "bash", "--norc", "--noprofile", "-i"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut out = shell.stdout.take().expect("stdout");
+    let sink = shown.clone();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = out.read(&mut buf) {
+            sink.lock().expect("output").extend_from_slice(&buf[..n]);
+        }
+    });
+    let mut keys = shell.stdin.take().expect("stdin");
+    for (i, line) in [
+        "echo before",
+        "bash --norc --noprofile -i",
+        "echo inside",
+        "exit 3",
+        "echo after",
+        // The shell has the terminal between these two for no time that is seen.
+        "bash --norc --noprofile -i; bash --norc --noprofile -i",
+        "echo first",
+        "exit 4",
+        "echo second",
+        "exit 5",
+    ]
+    .iter()
+    .enumerate()
+    {
+        prompts(&shown, i + 1);
+        write!(keys, "{line}\r").expect("type");
+    }
+    prompts(&shown, 11);
+    drop(keys);
+    shell.wait().expect("wait");
+    reader.join().expect("reader");
+
+    let db = tmp.path().join("index.sqlite");
+    let (db, spool) = (db.to_str().expect("utf-8"), spool.to_str().expect("utf-8"));
+    ttx(&["index", "build", "--db", db, spool]);
+    let index = ttx_index::Index::open(std::path::Path::new(db)).expect("open");
+    let rows = index.commands(20).expect("commands");
+    let row = |text: &str| {
+        rows.iter()
+            .find(|r| r.text.as_deref() == Some(text))
+            .unwrap_or_else(|| panic!("no {text}: {rows:?}"))
+    };
+    let nested = row("bash --norc --noprofile -i");
+    assert_eq!((nested.exit, nested.ppid), (Some(3), None), "{rows:?}");
+    assert!(nested.pid.is_some(), "{rows:?}");
+    for text in ["echo inside", "exit 3"] {
+        assert_eq!(row(text).ppid, nested.pid, "{rows:?}");
+        assert!(row(text).end_ns <= nested.end_ns, "{rows:?}");
+    }
+    assert_eq!(row("echo inside").exit, Some(0), "{rows:?}");
+    for text in ["echo before", "echo after"] {
+        assert_eq!(
+            (row(text).exit, row(text).ppid),
+            (Some(0), None),
+            "{rows:?}"
+        );
+    }
+    let both = row("bash --norc --noprofile -i; bash --norc --noprofile -i");
+    assert_eq!((both.exit, both.ppid), (Some(5), None), "{rows:?}");
+    for text in ["echo first", "exit 4", "echo second", "exit 5"] {
+        assert_eq!(row(text).ppid, both.pid, "{rows:?}");
+    }
+    assert_eq!(rows.len(), 10, "{rows:?}");
+}

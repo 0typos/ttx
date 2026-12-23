@@ -18,6 +18,8 @@ const STEP_BYTES: usize = 1 << 20;
 
 /// What a frame told the deriver.
 enum Step {
+    /// A `ttx shell`'s own word on what holds its terminal, in its place among its frames.
+    Fact(u64, Fact),
     Gap(u64),
     Mark {
         at: Coord,
@@ -41,6 +43,7 @@ enum Step {
 impl Step {
     fn apply(&self, deriver: &mut Deriver) {
         match self {
+            Step::Fact(unix_ns, fact) => deriver.stated(*unix_ns, fact.clone()),
             Step::Gap(unix_ns) => deriver.gap(*unix_ns),
             Step::Mark {
                 at,
@@ -77,7 +80,8 @@ impl Step {
             Step::Executed { argv, cwd, .. } => {
                 cwd.len() + argv.iter().map(String::len).sum::<usize>()
             }
-            Step::Gap(_) | Step::Exited(..) => 0,
+            Step::Fact(_, Fact::Exec { comm, .. }) => comm.len(),
+            Step::Fact(..) | Step::Gap(_) | Step::Exited(..) => 0,
         }
     }
 }
@@ -237,6 +241,16 @@ impl Derivation {
             self.steps
                 .push_back((self.now.reached.unwrap_or_default(), step));
         }
+    }
+
+    /// A fact the recording's own frame states, unlike those that come from the host's log.
+    pub(super) fn stated(&mut self, unix_ns: u64, fact: Fact) {
+        self.step(Step::Fact(unix_ns, fact));
+    }
+
+    /// The process group in front of the terminal's shell, for the facts known by now.
+    pub(super) fn front(&self) -> Option<u32> {
+        self.now.deriver.front()
     }
 
     pub(super) fn gap(&mut self, unix_ns: u64) {

@@ -18,6 +18,7 @@ mod dashboard;
 mod detach;
 mod exec;
 mod export;
+mod front;
 mod grant;
 mod indexd;
 mod ingest;

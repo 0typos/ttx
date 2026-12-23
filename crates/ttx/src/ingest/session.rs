@@ -734,6 +734,7 @@ impl Session {
                                     let before = r.peek(texts)?;
                                     chunks.rendered(texts, screen_start, at);
                                     *screen_start = Some(ScreenStart {
+                                        front: deriver.front(),
                                         lines: screen_lines(&before).map(str::to_owned).collect(),
                                         at,
                                         from: (segment.to_bytes(), offset),
@@ -744,7 +745,12 @@ impl Session {
                                 if !r.on_alternate()? {
                                     let after = r.peek(texts)?;
                                     chunks.rendered(texts, screen_start, at);
-                                    if let Some(start) = screen_start.take() {
+                                    // The far side's last command never said it ended: this
+                                    // is the end of the `ssh` it ran in.
+                                    let front = deriver.front();
+                                    if let Some(start) =
+                                        screen_start.take().filter(|start| start.front == front)
+                                    {
                                         chunks.command_screen(start, &after, at);
                                     }
                                 }
@@ -790,6 +796,24 @@ impl Session {
                 if let Some(process) = e.process.as_ref().filter(|_| self.run) {
                     deriver.run().launch_exited(process.tgid, at, e.exit_code);
                 }
+            }
+            // A `ttx shell` saying what holds its terminal. The daemon's facts of the terminals
+            // it observes are in the host's log, never here.
+            Some(Body::Ctty(v1::Ctty {
+                process: Some(p), ..
+            })) if !self.run => {
+                let fact = Fact::Exec {
+                    pid: p.tgid,
+                    ppid: p.ppid,
+                    pgid: p.pgid,
+                    sid: p.sid,
+                    comm: p.comm,
+                };
+                deriver.stated(at, fact);
+            }
+            Some(Body::Handoff(h)) if !self.run && h.ret == 0 && h.target_pgrp > 0 => {
+                let pgrp = h.target_pgrp.unsigned_abs();
+                deriver.stated(at, Fact::Handoff { pgrp });
             }
             // A run: a command started without a terminal, as the kernel saw it started.
             Some(Body::Args(a)) if self.run => {
@@ -1038,6 +1062,8 @@ fn derive(mut deriver: Deriver, chunks: Chunks, sizes: &Sizes, ended_ns: Option<
 
 /// Primary-screen lines present when an explicit shell command began.
 struct ScreenStart {
+    /// The process group it was given to, where that was not the terminal's shell.
+    front: Option<u32>,
     lines: VecDeque<String>,
     at: u64,
     from: ([u8; 16], u64),
@@ -2159,6 +2185,7 @@ mod tests {
     fn committed_scrolls_account_for_old_rows_in_order() {
         let mut chunks = Chunks::new("terminal");
         let mut start = Some(ScreenStart {
+            front: None,
             lines: ["first", "second"].map(str::to_owned).into(),
             at: 1,
             from: ([0; 16], 0),

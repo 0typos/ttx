@@ -485,6 +485,17 @@ impl Browser {
             if let Some(principal) = &row.principal {
                 lines.push((TEXT, format!("Sent by      {principal}")));
             }
+            // A run's command has a parent too, but nothing was given to that at a terminal.
+            if let Some(group) = row.ppid.filter(|_| row.method != "kernel-argv") {
+                let holder = rows
+                    .iter()
+                    .filter(|r| r.recording == row.recording && r.pid == Some(group))
+                    .filter(|r| r.start_ns <= row.start_ns)
+                    .max_by_key(|r| r.start_ns)
+                    .and_then(|r| r.text.clone());
+                let holder = holder.unwrap_or_else(|| format!("process group {group}"));
+                lines.push((TEXT, format!("Given to     {holder}")));
+            }
             lines.push((OUTPUT, "\nCommand output preview".into()));
             lines.push((
                 TEXT,

@@ -37,6 +37,7 @@ use ttx_id::Id;
 
 use ttx_log::{Rotating, origin};
 
+use crate::front::Front;
 use crate::spool::{Delivery, start_writer};
 use ttx_proxy::Spool;
 use ttx_proxy::control::{self, Control};
@@ -259,6 +260,8 @@ fn run_as(
         }
     }
     let mut relay = Relay {
+        front: Front::new(pid),
+        index,
         bootstrap: private.then_some(pid),
         queue,
         line: Line::default(),
@@ -298,6 +301,7 @@ fn run_as(
         stopping: None,
         reaped: false,
     };
+    relay.record_leader(pid, String::from_utf8_lossy(&relay.shell_comm).into_owned());
     let status = match raw {
         Ok(_raw) => relay.run(pid, &wake),
         Err(e) => Err(e),
@@ -523,7 +527,23 @@ fn pin_answer(pin: Option<Pin>) -> Vec<u8> {
     })
 }
 
+/// Whether any process of `group` is left, one that ended and was not waited for included.
+fn group_runs(group: u32) -> bool {
+    let Ok(group) = libc::pid_t::try_from(group) else {
+        return false;
+    };
+    // SAFETY: signal 0 only asks whether the group is there.
+    let answer = unsafe { libc::killpg(group, 0) };
+    answer == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 struct Relay {
+    /// Who holds the terminal, as the recording says it.
+    front: Front,
+
+    /// The terminal's number.
+    index: i32,
+
     /// A private terminal's first process, the one this proxy vouches for,
     /// once.
     bootstrap: Option<u32>,
@@ -701,6 +721,7 @@ impl Relay {
             }
 
             if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                let before = self.foreground();
                 match read(self.master(), &mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
@@ -716,11 +737,16 @@ impl Relay {
                             if let Some(control) = &self.control {
                                 control.publish_output(&buf[..n]);
                             }
-                            self.spool.record(frame(Body::Output(v1::Output {
-                                data: buf[..n].to_vec(),
-                                total: u32::try_from(n).unwrap_or(u32::MAX),
-                                ..v1::Output::default()
-                            })));
+                            let after = self.foreground();
+                            let turn = self.front.output(&buf[..n], before, after);
+                            let (shown, rest) = buf[..n].split_at(turn.map_or(0, |(at, _)| at));
+                            self.record_output(shown);
+                            if let Some((_, group)) = turn {
+                                self.record_front(group);
+                            } else if let Some(group) = self.front.renamed() {
+                                self.name_front(group);
+                            }
+                            self.record_output(rest);
                         }
                         if let Some(clients) = self.clients.as_mut() {
                             // What is not recorded reaches only clients dark too (`set_dark`).
@@ -856,6 +882,7 @@ impl Relay {
                 if pause != self.paused {
                     self.spool.record(tracking_marker(pause, arg));
                     self.paused = pause;
+                    self.front.forget();
                     // Input arriving behind this request in the same pass is judged by it.
                     c.take_input(self.input_refusal());
                     if let Some(clients) = self.clients.as_mut() {
@@ -1054,6 +1081,7 @@ impl Relay {
             self.raw_taint = Some(self.line.executed());
         }
         let enters = if inj.raw { enters(&inj.bytes) } else { 1 };
+        self.note_receiver(enters > 0);
         self.spool.record(frame(Body::Input(v1::Input {
             total: len,
             len,
@@ -1118,6 +1146,7 @@ impl Relay {
                 ..v1::Input::default()
             }
         };
+        self.note_receiver(input.enters > 0);
         if !self.paused {
             self.spool.record(frame(Body::Input(input)));
         }
@@ -1259,6 +1288,7 @@ impl Relay {
         } else {
             u32::try_from(data.len()).unwrap_or(u32::MAX)
         };
+        self.note_receiver(!withheld && enters(data) > 0);
         if !self.paused {
             self.spool.record(frame(Body::Input(v1::Input {
                 total: len,
@@ -1296,6 +1326,86 @@ impl Relay {
         }
         let (job, start, from) = self.typed.job.filter(|_| foreground_leader)?;
         (pid == job && control::stat_of(pid) == Some((self.shell_pgrp, fg, start))).then_some(from)
+    }
+
+    /// The process group that holds the terminal.
+    fn foreground(&self) -> Option<u32> {
+        // SAFETY: tcgetpgrp on the master reports the slave's foreground.
+        let group = unsafe { libc::tcgetpgrp(self.master()) };
+        u32::try_from(group).ok().filter(|group| *group > 0)
+    }
+
+    fn record_output(&self, data: &[u8]) {
+        if !data.is_empty() {
+            self.spool.record(frame(Body::Output(v1::Output {
+                data: data.to_vec(),
+                total: u32::try_from(data.len()).unwrap_or(u32::MAX),
+                ..v1::Output::default()
+            })));
+        }
+    }
+
+    /// Record which process an input about to be recorded goes to, where that is news.
+    /// `line` where it ends a line: its program may have been seen before it was one.
+    fn note_receiver(&mut self, line: bool) {
+        let Some(group) = self.foreground().filter(|_| !self.paused) else {
+            return;
+        };
+        if self.front.take(group) {
+            self.record_front(group);
+        } else if line {
+            self.name_front(group);
+        }
+    }
+
+    /// Record that `group` holds the terminal, and its leader's name.
+    fn record_front(&mut self, group: u32) {
+        if let Some(between) = self.front.between(group_runs) {
+            self.record_handoff(between);
+        }
+        self.record_handoff(group);
+        self.name_front(group);
+    }
+
+    fn record_handoff(&self, group: u32) {
+        self.spool.record(frame(Body::Handoff(v1::Handoff {
+            tty: Some(self.tty()),
+            target_pgrp: i32::try_from(group).unwrap_or(0),
+            ..v1::Handoff::default()
+        })));
+    }
+
+    /// Record the name of the leader of `group`, which holds the terminal, where that is
+    /// news. A leader that has ended has none.
+    fn name_front(&mut self, group: u32) {
+        if let Ok(comm) = std::fs::read(format!("/proc/{group}/comm")) {
+            let comm = String::from_utf8_lossy(comm.trim_ascii_end()).into_owned();
+            if self.front.named(&comm) {
+                self.record_leader(group, comm);
+            }
+        }
+    }
+
+    /// Record the name of the process that leads `group` on this terminal.
+    fn record_leader(&self, group: u32, comm: String) {
+        self.spool.record(frame(Body::Ctty(v1::Ctty {
+            process: Some(v1::Process {
+                pid: group,
+                tgid: group,
+                pgid: group,
+                sid: self.shell_pgrp,
+                comm,
+                ..v1::Process::default()
+            }),
+            tty: Some(self.tty()),
+        })));
+    }
+
+    fn tty(&self) -> v1::TtyRef {
+        v1::TtyRef {
+            tty_ptr: 0,
+            index: self.index,
+        }
     }
 
     /// Record the slave's line flags and size when either changed.

@@ -468,7 +468,8 @@ pub struct CommandRow {
     pub cwd: Option<String>,
     pub method: String,
     pub principal: Option<String>,
-    /// A run's command: the process it was and the one that started it.
+    /// A run's command: the process it was and the one that started it. A terminal's: `ppid` is
+    /// the process group it was given to, `pid` its own once a command was given to that.
     pub pid: Option<u32>,
     pub ppid: Option<u32>,
     /// A run's command: where its output pointed, in words.

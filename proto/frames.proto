@@ -358,6 +358,10 @@ message Exit {
   int32 exit_code = 3;
 }
 
+// The terminal went to another process group. A `ttx shell` says so in its own recording,
+// as its proxy found it (P116): without a caller, before the output it read once the shell
+// had the terminal back and after the output it read as a program took it, with a Ctty frame
+// for the group's leader. Between two looks a short program goes unseen.
 message Handoff {
   Process caller = 1;
   TtyRef tty = 2;
@@ -378,7 +382,8 @@ message Held {
   bool whole = 2;
 }
 
-// A session leader acquired a controlling terminal.
+// A session leader acquired a controlling terminal. In a `ttx shell`'s own recording: its
+// shell, and the leader of each group the terminal went to.
 message Ctty {
   Process process = 1;
   TtyRef tty = 2;
