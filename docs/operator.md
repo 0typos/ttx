@@ -841,8 +841,13 @@ Apply checks free space again and caps database growth. If the pack hits
 the cap, SQLite rolls back that pack and the worker reports it as deferred.
 Free space and retry the restore. Allow extra room for other writers.
 
+Restore also expands the compressed rows of expired output (version 3
+packs, which no release writes yet). A client from before version 3 shows
+those outputs as never kept, not as expired. If a restore names a run whose
+expired rows are damaged, delete that run and restore again.
+
 Older clients cannot reconstruct shared records and older daemons refuse
-version 2 packs. Installing the new binaries alone never converts a pack.
+packs of a later version. Installing the new binaries alone never converts a pack.
 
 ### Open the local dashboard
 

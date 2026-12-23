@@ -16,7 +16,7 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Row, params};
 
-use super::{VERSION, initialize, maintenance_error as sql_error, recognized, shared};
+use super::{VERSION, initialize, maintenance_error as sql_error, recognized, shared, spent};
 use cost::Cost;
 
 const SMALL: usize = 4096;
@@ -38,6 +38,9 @@ pub struct Rewrite {
 enum Candidate {
     Image(Connection),
     Links(Option<Vec<Output>>),
+
+    /// A restore of version 3: its rows are few and small, and go back in place.
+    Spent,
 }
 
 /// One live or expired destination, with the original signed SQLite keys.
@@ -93,34 +96,14 @@ impl Rewrite {
     /// None means there was nothing worth changing. `WouldBlock` is worth another try;
     /// `FileTooLarge` is not until the pack changes.
     pub fn prepare(path: &Path, apply: bool, restore: bool) -> io::Result<Option<Self>> {
-        let stamp = fs::symlink_metadata(path)?;
-        if !stamp.is_file() || stamp.nlink() != 1 {
-            return Err(io::Error::other(
-                "expected a regular pack with a single link",
-            ));
-        }
-        let access = if apply {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-        } else {
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-        };
-        let source =
-            Connection::open_with_flags(path, access.union(OpenFlags::SQLITE_OPEN_NOFOLLOW))
-                .map_err(sql_error)?;
-        source.busy_timeout(Duration::ZERO).map_err(sql_error)?;
-        source
-            .execute_batch(
-                "PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA; PRAGMA secure_delete=ON;",
-            )
-            .map_err(sql_error)?;
-        let version = generation(&source)?;
-        if !recognized(&source).map_err(sql_error)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unrecognized output pack",
-            ));
-        }
-        let (candidate, after) = if restore {
+        let (source, stamp, version) = open(path, apply)?;
+        let (candidate, after) = if spent::enabled(&source)? {
+            // Late output of a pack in this form stays raw until it has expired too.
+            if !restore {
+                return Ok(None);
+            }
+            (Candidate::Spent, stamp.len() + spent_growth(&source)?)
+        } else if restore {
             if !shared::enabled(&source)? {
                 return Ok(None);
             }
@@ -158,6 +141,32 @@ impl Rewrite {
         }))
     }
 
+    /// Put the rows of a pack with nothing live into blobs, a run each (P107), once the
+    /// rest of the pack is known to have expired. None where something is live, or too
+    /// little would be saved. Always for an apply.
+    pub fn freeze(path: &Path) -> io::Result<Option<Self>> {
+        let (source, stamp, version) = open(path, true)?;
+        if stamp.len() > Self::MAX_BYTES {
+            return Err(over("pack exceeds 256 MiB"));
+        }
+        let before = stamp.len().min(stamp.blocks().saturating_mul(512));
+        let Some(db) = frozen(&source, version)? else {
+            return Ok(None);
+        };
+        let after = file_size(&db)?;
+        if before.saturating_sub(after) < (before / 20).max(16384) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            path: path.to_owned(),
+            source,
+            stamp,
+            version,
+            candidate: Candidate::Image(db),
+            after,
+        }))
+    }
+
     /// Pack lengths, estimated for a links-only restore. The filesystem can charge different amounts.
     pub fn sizes(&self) -> (u64, u64) {
         (self.stamp.len(), self.after)
@@ -167,7 +176,7 @@ impl Rewrite {
     /// after reserving journal and capture space. Images already have an
     /// exact length. This limit lasts only for the writer connection.
     pub fn limit_restore(&self, bytes: u64) -> io::Result<()> {
-        if !matches!(self.candidate, Candidate::Links(_)) {
+        if matches!(self.candidate, Candidate::Image(_)) {
             return Ok(());
         }
         let pages = bytes / page_size(&self.source)?;
@@ -211,8 +220,150 @@ impl Rewrite {
                 Err(e) if page_limit(&e) => Err(defer("restore exceeded available space")),
                 result => result,
             },
+            Candidate::Spent => match restore_spent(&mut self.source) {
+                Err(e) if page_limit(&e) => Err(defer("restore exceeded available space")),
+                result => result,
+            },
         }
     }
+}
+
+/// Open a pack for a rewrite, never waiting for another connection: the connection, the
+/// file as it stands and the generation read on it.
+fn open(path: &Path, apply: bool) -> io::Result<(Connection, fs::Metadata, i64)> {
+    let stamp = fs::symlink_metadata(path)?;
+    if !stamp.is_file() || stamp.nlink() != 1 {
+        return Err(io::Error::other(
+            "expected a regular pack with a single link",
+        ));
+    }
+    let access = if apply {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let source = Connection::open_with_flags(path, access.union(OpenFlags::SQLITE_OPEN_NOFOLLOW))
+        .map_err(sql_error)?;
+    source.busy_timeout(Duration::ZERO).map_err(sql_error)?;
+    source
+        .execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA; PRAGMA secure_delete=ON;",
+        )
+        .map_err(sql_error)?;
+    let version = generation(&source)?;
+    if !recognized(&source).map_err(sql_error)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unrecognized output pack",
+        ));
+    }
+    Ok((source, stamp, version))
+}
+
+/// The pack with every run's rows in a blob, read back and compared; none if a row is
+/// live. Runs already in blobs go over as they lie.
+fn frozen(source: &Connection, version: i64) -> io::Result<Option<Connection>> {
+    let live: bool = source
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM output WHERE records IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if live {
+        return Ok(None);
+    }
+    let mut db = memory()?;
+    initialize(&db)?;
+    let tx = db.transaction().map_err(sql_error)?;
+    tx.execute_batch(spent::SCHEMA).map_err(sql_error)?;
+    let mut run = None;
+    let mut rows: Vec<Output> = Vec::new();
+    let filled = batches(source, version, Scan::All, |batch, _| {
+        for row in batch {
+            if row.records.is_some() {
+                return Err(defer("output pack changed"));
+            }
+            if run.replace(row.run) != Some(row.run) {
+                freeze_run(&tx, &std::mem::take(&mut rows))?;
+            }
+            rows.push(row);
+        }
+        Ok(())
+    })
+    .and_then(|_| freeze_run(&tx, &rows))
+    .and_then(|()| copy_spent(source, &tx));
+    match filled {
+        Err(e) if page_limit(&e) => return Err(over("rebuilt pack exceeds 128 MiB")),
+        filled => filled?,
+    }
+    if generation(source)? != version {
+        return Err(defer("output pack changed"));
+    }
+    tx.commit().map_err(sql_error)?;
+    Ok(Some(db))
+}
+
+/// One run's rows, in key order, to a blob that decodes to the same.
+fn freeze_run(db: &Connection, rows: &[Output]) -> io::Result<()> {
+    let Some(first) = rows.first() else {
+        return Ok(());
+    };
+    let mismatch = || io::Error::new(io::ErrorKind::InvalidData, "expired rows do not fit");
+    if rows.len() > spent::MAX_ROWS {
+        return Err(over("a run has too many expired rows"));
+    }
+    let spent: Vec<spent::Row> = rows
+        .iter()
+        .map(|row| {
+            Ok(spent::Row {
+                cid: row.cid,
+                slot: row.slot,
+                bytes: row.bytes,
+                ended_ns: row.ended_ns,
+                seen: row.seen,
+                kind: row
+                    .kind
+                    .map(u8::try_from)
+                    .transpose()
+                    .map_err(|_| mismatch())?,
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    let data = spent::encode(&spent)?;
+    db.prepare_cached("INSERT INTO spent VALUES (?,?,?)")
+        .and_then(|mut put| put.execute(params![first.run, rows.len() as i64, data]))
+        .map_err(sql_error)?;
+    if spent::of(db, &first.run)? != spent {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+/// The blobs a pack in version 3 has already. A run in both tables is refused by the key.
+fn copy_spent(source: &Connection, db: &Connection) -> io::Result<()> {
+    if !spent::enabled(source)? {
+        return Ok(());
+    }
+    let mut query = source
+        .prepare(&format!(
+            "SELECT run,rows,CASE WHEN {} THEN data END FROM spent ORDER BY run",
+            spent::fits()
+        ))
+        .map_err(sql_error)?;
+    let mut rows = query.query([]).map_err(sql_error)?;
+    let mut put = db
+        .prepare("INSERT INTO spent VALUES (?,?,?)")
+        .map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        put.execute(params![
+            row.get::<_, [u8; 16]>(0).map_err(sql_error)?,
+            row.get::<_, i64>(1).map_err(sql_error)?,
+            row.get::<_, Vec<u8>>(2).map_err(sql_error)?
+        ])
+        .map_err(sql_error)?;
+    }
+    Ok(())
 }
 
 /// Check the stored and expanded lengths in SQLite before it materializes
@@ -396,6 +547,27 @@ fn restore(db: &mut Connection, version: i64, rows: Option<Vec<Output>>) -> io::
     tx.execute_batch("DROP TABLE content").map_err(sql_error)?;
     tx.pragma_update(None, "user_version", VERSION)
         .map_err(sql_error)?;
+    tx.commit().map_err(sql_error)?;
+    file_size(db)
+}
+
+/// What rows out of their blobs take in `output`, at more than the 55 B measured.
+fn spent_growth(db: &Connection) -> io::Result<u64> {
+    db.query_row(
+        &format!(
+            "SELECT coalesce(sum(min(max(rows,0),{})),0) FROM spent",
+            spent::MAX_ROWS
+        ),
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|rows| u64::try_from(rows).unwrap_or(0).saturating_mul(80))
+    .map_err(sql_error)
+}
+
+fn restore_spent(db: &mut Connection) -> io::Result<u64> {
+    let tx = db.transaction().map_err(sql_error)?;
+    spent::thaw_all(&tx)?;
     tx.commit().map_err(sql_error)?;
     file_size(db)
 }

@@ -11,11 +11,15 @@
 //! A row is a destination. Its `records` hold or reconstruct the original loose file
 //! ([`crate::piped`]), checked by `crc` when read. Expiry empties `records` and keeps the
 //! row (P74), so "expired" still reads apart from "never kept".
+//! Once nothing in a pack is live, such rows can lie compressed, a run in one blob (P107).
 
 mod rewrite;
 mod shared;
+mod spent;
 #[cfg(test)]
 mod tests_shared;
+#[cfg(test)]
+mod tests_spent;
 
 pub use rewrite::Rewrite;
 
@@ -111,6 +115,10 @@ pub struct Pack {
     db: Connection,
     run: [u8; 16],
     decoder: std::cell::RefCell<shared::Decoder>,
+
+    /// The run's rows out of its blob, with the state of the pack they were read in: a run
+    /// is asked for one destination at a time.
+    spent: std::cell::RefCell<Option<(i64, Vec<spent::Row>)>>,
 }
 
 impl Pack {
@@ -130,6 +138,7 @@ impl Pack {
             db,
             run,
             decoder: std::cell::RefCell::new(shared::Decoder::new()?),
+            spent: std::cell::RefCell::default(),
         }))
     }
 
@@ -137,7 +146,52 @@ impl Pack {
     /// A pack that cannot be read now (its writer died mid-transaction, or it is damaged)
     /// and records that fail their checksum are `Found::Unreadable`.
     pub fn find(&self, cid: u64, slot: u8) -> Found {
-        self.lookup(cid, slot).unwrap_or(Found::Unreadable)
+        let found = match self.lookup(cid, slot) {
+            Ok(Found::None) => self.missed(|| self.lookup(cid, slot), cid, slot),
+            found => found,
+        };
+        found.unwrap_or(Found::Unreadable)
+    }
+
+    /// No row, asked again in one snapshot with the run's blob: a row can go from one to
+    /// the other between two reads (P107). A row found needs none of this.
+    fn missed(
+        &self,
+        again: impl Fn() -> io::Result<Found>,
+        cid: u64,
+        slot: u8,
+    ) -> io::Result<Found> {
+        let snapshot = self.db.unchecked_transaction().map_err(other)?;
+        match again()? {
+            Found::None if known(&snapshot)? == spent::VERSION => Ok(
+                if self.spent(&snapshot, |rows| {
+                    rows.binary_search_by_key(&(cid as i64, slot), |row| (row.cid, row.slot))
+                        .is_ok()
+                })? {
+                    Found::Expired
+                } else {
+                    Found::None
+                },
+            ),
+            found => Ok(found),
+        }
+    }
+
+    /// Look at the run's rows in its blob, decoded once for each state of the pack.
+    fn spent<T>(
+        &self,
+        snapshot: &Connection,
+        look: impl FnOnce(&[spent::Row]) -> T,
+    ) -> io::Result<T> {
+        let state = snapshot
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .map_err(other)?;
+        let mut held = self.spent.borrow_mut();
+        let rows = match held.take() {
+            Some((then, rows)) if then == state => rows,
+            _ => spent::of(snapshot, &self.run)?,
+        };
+        Ok(look(&held.insert((state, rows)).1))
     }
 
     /// Hold the row cursor through every chunk lookup.
@@ -164,16 +218,22 @@ impl Pack {
     /// Capture only needs to know whether to protect an existing destination.
     /// A busy or damaged pack must be treated as possibly containing it.
     pub fn may_contain(&self, cid: u64, slot: u8) -> bool {
-        self.db
-            .busy_timeout(Duration::ZERO)
-            .and_then(|()| {
-                self.db.query_row(
+        // Whether there is a row, never what it holds.
+        let row = || {
+            self.db
+                .query_row(
                     "SELECT EXISTS(SELECT 1 FROM output WHERE run=? AND cid=? AND slot=?)",
                     params![self.run, cid as i64, slot],
                     |row| row.get(0),
                 )
-            })
-            .unwrap_or(true)
+                .map(|there| if there { Found::Expired } else { Found::None })
+                .map_err(other)
+        };
+        self.db
+            .busy_timeout(Duration::ZERO)
+            .map_err(other)
+            .and_then(|()| self.missed(row, cid, slot))
+            .map_or(true, |found| !matches!(found, Found::None))
     }
 
     /// Whether this run has any rows, including expired output. Check one
@@ -184,19 +244,38 @@ impl Pack {
         self.db
             .busy_timeout(std::time::Duration::ZERO)
             .map_err(other)?;
-        self.db
+        let snapshot = self.db.unchecked_transaction().map_err(other)?;
+        let version = known(&snapshot)?;
+        let rows: bool = snapshot
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM output WHERE run = ?1)",
                 params![self.run],
                 |row| row.get(0),
             )
-            .map_err(other)
+            .map_err(other)?;
+        Ok(rows || (version == spent::VERSION && spent::holds(&snapshot, &self.run)?))
     }
 
     /// The run's packed destinations.
     pub fn list(&self) -> io::Result<Vec<Output>> {
-        let mut rows = self
-            .db
+        let snapshot = self.db.unchecked_transaction().map_err(other)?;
+        if known(&snapshot)? == spent::VERSION {
+            let spent: Vec<Output> = self.spent(&snapshot, |rows| {
+                rows.iter()
+                    .map(|row| Output {
+                        cid: row.cid as u64,
+                        slot: row.slot,
+                        bytes: row.bytes as u64,
+                        ended_ns: row.ended_ns as u64,
+                        expired: true,
+                    })
+                    .collect()
+            })?;
+            if !spent.is_empty() {
+                return Ok(spent);
+            }
+        }
+        let mut rows = snapshot
             .prepare(
                 "select cid, slot, bytes, ended_ns, records is null from output where run = ?1",
             )
@@ -214,6 +293,21 @@ impl Pack {
         .collect::<Result<_, _>>()
         .map_err(other)
     }
+}
+
+/// The pack's form, or an error for one this build does not know: its rows may lie where
+/// nothing here looks, which is not to be taken for there being none.
+fn known(db: &Connection) -> io::Result<i64> {
+    let version = db
+        .prepare_cached("PRAGMA user_version")
+        .and_then(|mut query| query.query_row([], |row| row.get(0)))
+        .map_err(other)?;
+    if !(0..=spent::VERSION).contains(&version) {
+        return Err(io::Error::other(format!(
+            "unrecognized output pack (version {version})"
+        )));
+    }
+    Ok(version)
 }
 
 /// Destinations visible only in the pack. A loose file or its expiry
@@ -396,7 +490,7 @@ pub fn writer(path: &Path) -> io::Result<Connection> {
     match version {
         0 => initialize(&db)?,
         VERSION => {}
-        shared::VERSION if recognized(&db).map_err(other)? => {}
+        shared::VERSION | spent::VERSION if recognized(&db).map_err(other)? => {}
         _ => {
             return Err(io::Error::other(format!(
                 "{}: unrecognized output pack (version {version})",
@@ -430,6 +524,17 @@ pub fn remove(run: &Path, cid: Option<u64>) -> io::Result<()> {
     let db = writer(&path)?;
     let tx = db.unchecked_transaction().map_err(other)?;
     let cid = cid.map(|n| n as i64);
+    if spent::enabled(&tx)? {
+        match cid {
+            None => spent::forget(&tx, &id)?,
+
+            // One that is not there writes nothing.
+            Some(cid) if spent::of(&tx, &id)?.iter().any(|row| row.cid == cid) => {
+                spent::thaw(&tx, &id)?;
+            }
+            Some(_) => {}
+        }
+    }
     let (predicate, keys) = match &cid {
         Some(_) => ("run=? AND cid=?", params![id, cid]),
         None => ("run=?", params![id]),
@@ -476,18 +581,26 @@ pub fn retire(pack: &Path, ids: &[[u8; 16]]) -> io::Result<bool> {
     let db = writer(pack)?;
     let tx = db.unchecked_transaction().map_err(other)?;
     let shared = shared::enabled(&tx)?;
+    let spent = spent::enabled(&tx)?;
     for id in ids {
+        if spent {
+            spent::forget(&tx, id)?;
+        }
         if shared {
             shared::release(&tx, "run=?", params![id])?;
         }
         tx.execute("DELETE FROM output WHERE run=?", params![id])
             .map_err(other)?;
     }
-    let empty: bool = tx
-        .query_row("SELECT NOT EXISTS(SELECT 1 FROM output)", [], |row| {
-            row.get(0)
-        })
-        .map_err(other)?;
+    let empty = |table: &str| {
+        tx.query_row(
+            &format!("SELECT NOT EXISTS(SELECT 1 FROM {table})"),
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(other)
+    };
+    let empty = empty("output")? && (!spent || empty("spent")?);
     tx.commit().map_err(other)?;
     drop(db);
     if empty {
@@ -507,7 +620,8 @@ fn reader(pack: &Path) -> io::Result<Connection> {
     let version: i64 = db
         .query_row("pragma user_version", [], |row| row.get(0))
         .map_err(other)?;
-    if version != VERSION && (version != shared::VERSION || !recognized(&db).map_err(other)?) {
+    let later = matches!(version, shared::VERSION | spent::VERSION);
+    if version != VERSION && !(later && recognized(&db).map_err(other)?) {
         return Err(io::Error::other(format!(
             "{}: unrecognized output pack (version {version})",
             pack.display()
@@ -626,8 +740,12 @@ fn recognized_with_raw_version(db: &Connection, raw: i64) -> rusqlite::Result<bo
               AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='content')
               AND (SELECT group_concat(name||pk,',' ORDER BY cid) FROM pragma_table_xinfo('content'))
                   ='id1,refs0,bytes0,data0,inverse0'
+            WHEN ?3 THEN (SELECT count(*) FROM sqlite_schema)=3
+              AND EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sqlite_autoindex_spent_1' AND tbl_name='spent')
+              AND (SELECT group_concat(name||pk,',' ORDER BY cid) FROM pragma_table_xinfo('spent'))
+                  ='run1,rows0,data0'
             ELSE 0 END",
-        [raw, shared::VERSION],
+        [raw, shared::VERSION, spent::VERSION],
         |r| r.get(0),
     )
 }
@@ -643,7 +761,9 @@ fn compact(path: &Path, bytes: u64) -> rusqlite::Result<bool> {
         "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;
          PRAGMA synchronous=EXTRA; PRAGMA secure_delete=ON;",
     )?;
-    if !recognized(&db)? {
+    // In version 3 most rows are in blobs, which this neither counts nor carries over.
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version == spent::VERSION || !recognized(&db)? {
         return Ok(false);
     }
 
@@ -896,6 +1016,7 @@ pub fn pack(
         // Most batches are in a current, raw-only pack. One version read
         // per batch keeps a second primary-key lookup off that path.
         let shared = shared::enabled(&rows)?;
+        spent::thaw(&rows, &id)?;
         for (cid, slot, end, records) in batch.iter() {
             if shared {
                 shared::release(
@@ -986,6 +1107,7 @@ fn take_markers(
     use std::time::UNIX_EPOCH;
     let rows = db.unchecked_transaction().map_err(other)?;
     let shared = shared::enabled(&rows)?;
+    spent::thaw(&rows, id)?;
     for (cid, slot, _, meta) in expired {
         // When it expired: when it ended is not kept.
         let at = meta
@@ -1069,6 +1191,7 @@ pub fn insert(
         insert(&tx, run, cid, slot, ended_ns, records)?;
         return tx.commit().map_err(other);
     }
+    spent::thaw(db, run)?;
     shared::release(
         db,
         "run=? AND cid=? AND slot=?",

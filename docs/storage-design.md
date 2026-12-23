@@ -724,6 +724,28 @@ It syncs the directory before accepting output. A crash during setup may
 leave an unused empty file. Only the published pack receives records,
 using the original on-disk rollback journal and durability settings.
 
+### Version 3: expired rows in blobs
+
+A pack with no live output can hold its rows compressed (P107):
+
+    CREATE TABLE spent(run BLOB PRIMARY KEY NOT NULL,
+                       rows INTEGER NOT NULL, data BLOB NOT NULL)
+
+`output` stays beside it, and output that comes late goes there as in
+version 1. `data` is one zstd frame with a checksum over 35 bytes a row,
+in `(cid, slot)` order: `cid` and `ended_ns` as differences from the row
+before, `bytes` and `seen`, each a little-endian i64 with the first bytes
+of all rows together, then the second and so on; then `slot`, `kind` and
+a byte of flags (1: `seen` is known, 2: `kind` is). `rows` is at
+most 262,144, and with the length of `data`, which it also bounds, is
+checked before anything is read into memory. `crc` is not kept.
+
+A run's rows are in one of the two tables. Deleting a run
+takes its blob by key. Any other write to a run in `spent` first moves
+its rows back to `output`, in the same transaction.
+Neither compaction rewrites such a pack; a restore does, to version 1.
+No release writes this form yet.
+
 ## Search index measurements on 2026-12-16
 
 The main SQLite file occupied 6.25 GiB on the test filesystem, excluding
