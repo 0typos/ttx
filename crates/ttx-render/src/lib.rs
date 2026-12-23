@@ -34,8 +34,31 @@ pub struct Text {
     pub text: String,
 }
 
+/// An emulator's state between two bytes of its stream, from which [`Ghostty::restore`]
+/// goes on. The text beside it outlives a library that no longer reads `state`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Checkpoint {
+    pub cols: u16,
+
+    pub rows: u16,
+
+    /// The library's own form of the whole terminal; empty when it could not be taken.
+    pub state: Vec<u8>,
+
+    /// The start of a line whose end is still on the screen.
+    pub carry: String,
+
+    /// Bytes received and not yet given to the emulator.
+    pub pending: Vec<u8>,
+
+    /// What the primary screen showed, `carry` included.
+    pub screen: String,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("the checkpoint's state has another size than it says")]
+    Checkpoint,
     #[error("{call} failed with {code}")]
     Ghostty { call: &'static str, code: i32 },
     #[error("terminal grid {cols} by {rows} exceeds the renderer's {max_cells}-cell limit")]
@@ -56,6 +79,9 @@ pub trait Render {
     /// `feed`), and what the screen shows now is returned as provisional
     /// text, which later output may change. The stream goes on.
     fn peek(&mut self, out: &mut Vec<Text>) -> Result<Vec<Text>, Error>;
+    /// The state to go on from later. Lines already scrolled off go to `out`, as from
+    /// `feed`. The stream goes on.
+    fn checkpoint(&mut self, out: &mut Vec<Text>) -> Result<Checkpoint, Error>;
     /// The logical line the cursor is on (soft wraps joined, trailing
     /// blanks trimmed), or `None` on the alternate screen, where a line is
     /// not a command line.

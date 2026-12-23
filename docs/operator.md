@@ -509,11 +509,11 @@ the detail. Recording goes on; search answers from what it can still read,
 or fails. The indexer is started again every five minutes, checks first, and
 stops again. Nothing is removed for you.
 
-The index is derived, so it can be built again, but not all of it. A rebuild
-reads the raw recordings and the saved text again. What is lost for good is
-on-screen text of terminals whose raw has already expired and which never
-scrolled off, and the command journal's position, so a subscriber starts
-over. Deleted recordings stay deleted: their records are kept outside the
+The index is derived, so it can be built again. A rebuild reads the raw
+recordings, the saved text and the saved screens (below) again. What is lost
+for good is the command journal's position, so a subscriber starts over.
+Where a version before 2026-12-22 let raw expire, text that was still on an
+open terminal's screen at that moment is lost too. Deleted recordings stay deleted: their records are kept outside the
 index. Expect search to lag for as long as a first indexing of the store.
 
 Check the disk first (`dmesg`, SMART, the filesystem's own scrub): an index
@@ -1021,7 +1021,13 @@ its last row) and its rows in the index. What stays is one 64-byte line in
 that the run expired, and when, where it would otherwise say there is no such recording;
 an export of it says only that there is none. The run is in no listing. A run with
 anything unexpired keeps its directory and its expiry records as before. A
-terminal's derived text outlives its raw, up to the text cap. The run cap is therefore what bounds the index's growth from
+terminal's derived text outlives its raw, up to the text cap. While a terminal is open,
+what it showed at the end of each finished segment is kept beside that text
+(`text/…/<segment>.screen`, a few kilobytes each, readable by root only), so lines still
+on its screen are not lost with the raw that drew them. Such a file goes once a later
+segment's raw has expired, when the terminal ends, or with the recording. It can hold
+text the terminal has erased since, an editor's screen included, for that long after the
+raw itself went; search does not read it. The run cap is therefore what bounds the index's growth from
 agents' and tools' commands: at about 0.17 GB of run records and 0.48 GB of
 index a day (measured on a test host where an agent app polls git every few seconds, December 2026), 8G is about seven weeks of
 runs and an index near 23 GB. Raise it for a longer history. `ttx store delete <run id>` removes

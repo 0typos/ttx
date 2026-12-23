@@ -11,8 +11,9 @@ use ttx_index::{COMMAND_SCREEN, Derived, Seen};
 use ttx_log::Reader;
 use ttx_log::unsearchable::{self, Unsearchable};
 use ttx_model::{Command, Coord, Deriver, Fact, Mark, Scanner};
-use ttx_render::{Ghostty, Kind, Render, Text};
+use ttx_render::{Checkpoint, Ghostty, Kind, Render, Text};
 
+use super::screens;
 use crate::stops_capture;
 
 /// Lines per chunk: small enough that a hit points somewhere useful, large
@@ -52,6 +53,14 @@ pub(crate) struct Session {
     /// What root's rules keep out of search here: a run's commands, as their argument frames
     /// and the daemon's note beside them say; a terminal's spans, as its marker frames say.
     unsearchable: Unsearchable,
+    /// Where the screens at the ends of its segments are kept, for a terminal's: without
+    /// it none are taken.
+    screens: Option<PathBuf>,
+    /// The screens taken and not yet handed over, by the segment that ended.
+    taken: Vec<(Id, v1::Screen)>,
+    /// The last segment whose end was dealt with: a pass that finds nothing after it meets
+    /// that end again.
+    ended_segment: Option<Id>,
 }
 
 /// A run's command whose output is kept in its run's directory (decision 33).
@@ -299,7 +308,91 @@ impl Session {
             piped_cids: HashSet::new(),
             sizes: Sizes::default(),
             unsearchable: Unsearchable::default(),
+            screens: None,
+            taken: Vec::new(),
+            ended_segment: None,
         })
+    }
+
+    /// Go on from the screens kept in `text` where raw has expired, and take one at the end
+    /// of every segment another follows.
+    pub(crate) fn with_screens(&mut self, text: &Path) {
+        self.screens = Some(text.to_owned());
+    }
+
+    /// The screens taken since the last call, by the segment that ended.
+    pub(crate) fn take_screens(&mut self) -> Vec<(Id, v1::Screen)> {
+        std::mem::take(&mut self.taken)
+    }
+
+    /// `segment` was read to its end, and another follows it.
+    fn segment_ended(&mut self, segment: Id) -> anyhow::Result<()> {
+        if self.screens.is_none() || self.ended_segment == Some(segment) {
+            return Ok(());
+        }
+        let screen = if self.unsearchable.is_open() {
+            // Kept out of search, and the screen starts afresh after it: a blank one says so.
+            v1::Screen {
+                cols: self.size.0.into(),
+                rows: self.size.1.into(),
+                ..Default::default()
+            }
+        } else {
+            let at = self.r.checkpoint(&mut self.texts)?;
+            self.chunks
+                .rendered(&mut self.texts, &mut self.screen_start, self.last);
+            self.chunks.screen(at, self.last)
+        };
+        self.ended_segment = Some(segment);
+        self.taken.push((segment, screen));
+        Ok(())
+    }
+
+    /// Before the first frame of `segment`: when the raw just before it went unread, go on
+    /// from the screen kept for its end.
+    fn resume(&mut self, segment: Id, expired: &[Id]) -> anyhow::Result<()> {
+        let unread = expired
+            .iter()
+            .filter(|&&id| id < segment && self.last_segment.is_none_or(|read| read < id))
+            .max();
+        let Some(screen) = self
+            .screens
+            .as_deref()
+            .zip(unread)
+            .filter(|_| !self.unsearchable.is_open())
+            .and_then(|(text, &unread)| screens::load(text, unread))
+        else {
+            return Ok(());
+        };
+        let narrow = |n: u32| u16::try_from(n).unwrap_or(u16::MAX);
+        let checkpoint = Checkpoint {
+            cols: narrow(screen.cols),
+            rows: narrow(screen.rows),
+            state: screen.state,
+            carry: screen.carry,
+            pending: screen.pending,
+            screen: screen.shown,
+        };
+        self.r = match Ghostty::restore(&checkpoint) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("ttx indexd: a kept screen of {}: {e}", self.chunks.terminal);
+                return Ok(());
+            }
+        };
+        self.size = (checkpoint.cols, checkpoint.rows);
+        self.texts.clear();
+        self.screen_start = None;
+        self.last = screen.unix_ns;
+        let chunks = &mut self.chunks;
+        chunks.kind = Kind::Committed;
+        chunks.buf = screen.lines;
+        chunks.line_count = screen.line_count as usize;
+        chunks.first = screen.first_unix_ns;
+        chunks.last = screen.last_unix_ns;
+        chunks.from = screen.from.as_ref().and_then(frame_at);
+        chunks.current = screen.current.as_ref().and_then(frame_at);
+        Ok(())
     }
 
     /// Feed every frame of `segments` (sorted) not fed before, with the
@@ -350,6 +443,9 @@ impl Session {
                 }
                 self.torn = true;
                 offset = 0;
+                if let Some(segment) = ttx_log::segment_id(seg) {
+                    self.segment_ended(segment)?;
+                }
                 continue;
             }
             let mut reader =
@@ -365,6 +461,9 @@ impl Session {
                 })
             {
                 self.evidence_gap();
+            }
+            if self.last_segment != Some(segment) {
+                self.resume(segment, expired)?;
             }
             self.torn = false;
             self.last_segment = Some(segment);
@@ -396,6 +495,9 @@ impl Session {
                 if fed >= budget {
                     return Ok(true);
                 }
+            }
+            if Some(seg) != segments.last() {
+                self.segment_ended(segment)?;
             }
         }
         Ok(false)
@@ -967,6 +1069,11 @@ fn screen_lines(texts: &[Text]) -> impl Iterator<Item = &str> {
         .filter(|line| !line.is_empty())
 }
 
+/// The output frame a kept screen names.
+fn frame_at(at: &v1::Coord) -> Option<([u8; 16], u64)> {
+    Some((at.segment.as_slice().try_into().ok()?, at.offset))
+}
+
 /// Lines gathered into chunks of [`CHUNK_LINES`], one kind per chunk.
 struct Chunks {
     terminal: String,
@@ -1019,6 +1126,31 @@ impl Chunks {
             out: self.out[first - self.released..].to_vec(),
             released: first,
             hidden: self.hidden,
+        }
+    }
+
+    /// The renderer's state `at` the end of a segment, with the lines not yet in a chunk.
+    /// Only lines that scrolled off wait for one.
+    fn screen(&self, at: Checkpoint, unix_ns: u64) -> v1::Screen {
+        let coord = |(segment, offset): ([u8; 16], u64)| v1::Coord {
+            segment: segment.to_vec(),
+            offset,
+            byte: 0,
+        };
+        v1::Screen {
+            cols: at.cols.into(),
+            rows: at.rows.into(),
+            state: at.state,
+            carry: at.carry,
+            pending: at.pending,
+            shown: at.screen,
+            lines: self.buf.clone(),
+            line_count: u32::try_from(self.line_count).unwrap_or(u32::MAX),
+            first_unix_ns: self.first,
+            last_unix_ns: self.last,
+            from: self.from.map(coord),
+            current: self.current.map(coord),
+            unix_ns,
         }
     }
 
@@ -1082,7 +1214,7 @@ impl Chunks {
             self.buf.push_str(line);
             self.line_count += 1;
             self.last = at;
-            if self.line_count == CHUNK_LINES {
+            if self.line_count >= CHUNK_LINES {
                 self.flush();
             }
         }

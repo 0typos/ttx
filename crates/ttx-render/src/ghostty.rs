@@ -1,6 +1,6 @@
 //! [`Render`] over libghostty-vt's C ABI.
 
-use crate::{Error, Kind, Render, Text};
+use crate::{Checkpoint, Error, Kind, Render, Text};
 
 #[allow(
     non_upper_case_globals,
@@ -22,6 +22,8 @@ const SLICE: usize = 4096;
 /// The maximum emulator grid and the maximum uncommitted wrapped line.
 const MAX_CELLS: u32 = 1 << 20;
 const MAX_CARRY: usize = 64 << 10;
+/// The longest unfinished escape sequence kept so that a checkpoint can carry it.
+static MAX_CONTINUATION: usize = 1 << 20;
 /// Leaving the alternate screen: DECSET 1049, 1047, and 47 resets.
 const ALT_LEAVE: [&[u8]; 3] = [b"\x1b[?1049l", b"\x1b[?1047l", b"\x1b[?47l"];
 /// CAN aborts any sequence in progress, so a stream cut mid-sequence can be
@@ -76,17 +78,15 @@ impl Ghostty {
             carry: String::new(),
             alt_tail: Vec::new(),
         };
-        // Scrollback is harvested and cleared after every slice, so no
-        // limit can evict a row before it is read.
-        for opt in [
-            ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
-            ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-        ] {
-            // SAFETY: valid handle; NULL clears the limit.
-            check("ghostty_terminal_set", unsafe {
-                ffi::ghostty_terminal_set(g.term, opt, std::ptr::null())
-            })?;
-        }
+        g.lift_scrollback_limits()?;
+        // SAFETY: valid handle; CONTINUATION_MAX_BYTES takes a size_t pointer.
+        check("ghostty_terminal_set", unsafe {
+            ffi::ghostty_terminal_set(
+                g.term,
+                ffi::GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+                (&raw const MAX_CONTINUATION).cast(),
+            )
+        })?;
 
         // Set the reset default too. Applications can still disable grapheme
         // mode via DECRST until the next full terminal reset (RIS).
@@ -104,6 +104,123 @@ impl Ghostty {
             )
         })?;
         Ok(g)
+    }
+
+    /// Scrollback is harvested and cleared after every slice, so no limit may
+    /// evict a row before it is read.
+    fn lift_scrollback_limits(&self) -> Result<(), Error> {
+        for opt in [
+            ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
+            ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+        ] {
+            // SAFETY: valid handle; NULL clears the limit.
+            check("ghostty_terminal_set", unsafe {
+                ffi::ghostty_terminal_set(self.term, opt, std::ptr::null())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The emulator `checkpoint` was taken from, to go on where it stood. A state this
+    /// library cannot read, from another version of it, gives a fresh emulator showing
+    /// the checkpoint's text.
+    pub fn restore(checkpoint: &Checkpoint) -> Result<Ghostty, Error> {
+        match Ghostty::decode(checkpoint) {
+            Ok(g) => Ok(g),
+            Err(_) => {
+                let mut g = Ghostty::new(checkpoint.cols, checkpoint.rows)?;
+                g.write(checkpoint.screen.replace('\n', "\r\n").as_bytes());
+                g.alt_tail = checkpoint.pending.clone();
+                Ok(g)
+            }
+        }
+    }
+
+    fn decode(checkpoint: &Checkpoint) -> Result<Ghostty, Error> {
+        let (cols, rows) = grid_size(checkpoint.cols, checkpoint.rows)?;
+        let state = &checkpoint.state;
+        let mut decoder: ffi::GhosttySnapshotDecoder = std::ptr::null_mut();
+        // SAFETY: NULL selects the default allocator; the bytes outlive the decoder, freed
+        // below.
+        check("ghostty_snapshot_decoder_new_buf", unsafe {
+            ffi::ghostty_snapshot_decoder_new_buf(
+                std::ptr::null(),
+                &mut decoder,
+                state.as_ptr(),
+                state.len(),
+            )
+        })?;
+        let mut term: ffi::GhosttyTerminal = std::ptr::null_mut();
+        let retain = true;
+        // SAFETY: a valid decoder, options of the types the header gives, and a valid out
+        // pointer. The decoder is freed once and does not own the terminal.
+        let decoded = unsafe {
+            let decoded = check(
+                "ghostty_snapshot_decoder_set",
+                ffi::ghostty_snapshot_decoder_set(
+                    decoder,
+                    ffi::GHOSTTY_SNAPSHOT_DECODER_OPT_MAX_CONTINUATION_BYTES,
+                    (&raw const MAX_CONTINUATION).cast(),
+                ),
+            )
+            .and_then(|()| {
+                check(
+                    "ghostty_snapshot_decoder_set",
+                    ffi::ghostty_snapshot_decoder_set(
+                        decoder,
+                        ffi::GHOSTTY_SNAPSHOT_DECODER_OPT_RETAIN_CONTINUATION,
+                        (&raw const retain).cast(),
+                    ),
+                )
+            })
+            .and_then(|()| {
+                check(
+                    "ghostty_snapshot_decoder_decode",
+                    ffi::ghostty_snapshot_decoder_decode(decoder, &mut term),
+                )
+            });
+            ffi::ghostty_snapshot_decoder_free(decoder);
+            decoded
+        };
+        decoded?;
+        let g = Ghostty {
+            term,
+            cols,
+            carry: checkpoint.carry.clone(),
+            alt_tail: checkpoint.pending.clone(),
+        };
+        g.lift_scrollback_limits()?;
+        // SAFETY: COLS and ROWS write a uint16_t.
+        let size: (u16, u16) = unsafe {
+            (
+                g.get(ffi::GHOSTTY_TERMINAL_DATA_COLS)?,
+                g.get(ffi::GHOSTTY_TERMINAL_DATA_ROWS)?,
+            )
+        };
+        if size != (cols, rows) {
+            return Err(Error::Checkpoint);
+        }
+        Ok(g)
+    }
+
+    /// The emulator's whole state, in the library's own form.
+    fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        // SAFETY: valid handle and out pointers; NULL selects the default allocator.
+        check("ghostty_snapshot_encode_alloc", unsafe {
+            ffi::ghostty_snapshot_encode_alloc(self.term, std::ptr::null(), &mut ptr, &mut len)
+        })?;
+        if ptr.is_null() {
+            return Ok(Vec::new());
+        }
+        // SAFETY: the library returned a buffer of len bytes, freed with the same (default)
+        // allocator.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+            ffi::ghostty_free(std::ptr::null(), ptr.cast(), len);
+            Ok(bytes)
+        }
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -428,6 +545,46 @@ impl Render for Ghostty {
         };
         push(&mut now, Kind::Screen, &text);
         Ok(now)
+    }
+
+    fn checkpoint(&mut self, out: &mut Vec<Text>) -> Result<Checkpoint, Error> {
+        // On the primary screen this leaves no scrollback to carry.
+        self.harvest(out)?;
+        // SAFETY: ROWS writes a uint16_t.
+        let rows = unsafe { self.get(ffi::GHOSTTY_TERMINAL_DATA_ROWS)? };
+        let mut checkpoint = Checkpoint {
+            cols: self.cols,
+            rows,
+            // An unfinished sequence over the limit cannot be encoded: the text stands alone.
+            state: self.encode().unwrap_or_default(),
+            carry: self.carry.clone(),
+            pending: self.alt_tail.clone(),
+            screen: String::new(),
+        };
+        // Finishing a copy reads the primary screen under an alternate one, and shows that
+        // the state can be read back.
+        let shown = match Ghostty::decode(&checkpoint) {
+            Ok(mut copy) => {
+                let mut shown = Vec::new();
+                copy.finish(&mut shown)?;
+                shown.retain(|text| text.kind != Kind::AlternateScreen);
+                shown
+            }
+            Err(_) => {
+                checkpoint.state.clear();
+                if self.on_alternate()? {
+                    Vec::new()
+                } else {
+                    self.peek(out)?
+                }
+            }
+        };
+        checkpoint.screen = shown
+            .into_iter()
+            .map(|text| text.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(checkpoint)
     }
 }
 
@@ -830,5 +987,99 @@ mod tests {
         );
         g.feed(b"\x1b[?1049h", &mut out).expect("feed");
         assert_eq!(g.cursor_line().expect("line"), None);
+    }
+
+    /// Everything a stream shows, when its emulator is replaced at `cut` by one restored
+    /// from a checkpoint.
+    fn resumed(
+        cols: u16,
+        rows: u16,
+        stream: &[u8],
+        cut: usize,
+        size: Option<(u16, u16)>,
+        through: impl Fn(Checkpoint) -> Checkpoint,
+    ) -> (Vec<Text>, Option<String>) {
+        let mut out = Vec::new();
+        let mut g = Ghostty::new(cols, rows).expect("new");
+        g.feed(&stream[..cut], &mut out).expect("feed");
+        let checkpoint = through(g.checkpoint(&mut out).expect("checkpoint"));
+        drop(g);
+        let mut g = Ghostty::restore(&checkpoint).expect("restore");
+        if let Some((cols, rows)) = size {
+            g.resize(cols, rows).expect("resize");
+        }
+        g.feed(&stream[cut..], &mut out).expect("feed");
+        let line = g.cursor_line().expect("line");
+        g.finish(&mut out).expect("finish");
+        (out, line)
+    }
+
+    #[test]
+    fn a_restored_checkpoint_goes_on_as_the_emulator_it_was_taken_from() {
+        let streams: &[&[u8]] = &[
+            // Wraps, a line of exactly the width, wide cells, clusters, an unfinished title.
+            "l1\r\nl2\r\nl3\r\nplain \x1b[31mred\x1b[0m é ✓\r\n\x1b]0;title\x07after\r\n\
+             0123456789\r\n0123456789ab\r\n界界界界界界\r\n👩‍💻Q\r12\r\naaaa bbbbb ccccc ddddd eeeee\r\nlast"
+                .as_bytes(),
+            // The saved cursor, margins, origin mode, insert mode, no wrapping.
+            b"one\r\ntwo\x1b7\r\nthree\x1b8 more\r\n\x1b[2;3r\x1b[?6h\x1b[Hin\r\nthe\r\nregion\r\nnow\
+              \x1b[?6l\x1b[r\x1b[4;1H\x1b[4habc\rxyz\x1b[4l\r\n\x1b[?7l0123456789abcdef\x1b[?7h\r\nend",
+            // Each way onto the alternate screen and back, with the primary under it.
+            b"a\r\nb\r\nc\r\nd\r\ne\x1b[?1049h\x1b[2J\x1b[Heditor\r\nx\r\ny\r\nz\r\nw\x1b[?1049l f\r\n\
+              \x1b[?1047h\x1b[Hpager\x1b[?1047lg\r\n\x1b[?47h\x1b[Hold\x1b[?47lh\r\ni",
+            // Tab stops, line drawing, a style and a link left open.
+            b"\x1b[3g\x1b[4G\x1bH\r\tx\r\n\x1b(0lqqk\x1b(B ok\r\n\x1b]8;;http://a/\x1b\\ln\x1b]8;;\x1b\\\r\n\x1b[1mb\r\n\
+              c\r\nd\x1b[m\r\ne",
+        ];
+        for (n, stream) in streams.iter().enumerate() {
+            for (cols, rows) in [(10, 4), (7, 2), (40, 12)] {
+                for size in [None, Some((13, 5)), Some((5, 3))] {
+                    for cut in 0..=stream.len() {
+                        let mut want = Vec::new();
+                        let mut g = Ghostty::new(cols, rows).expect("new");
+                        g.feed(&stream[..cut], &mut want).expect("feed");
+                        if let Some((cols, rows)) = size {
+                            g.resize(cols, rows).expect("resize");
+                        }
+                        g.feed(&stream[cut..], &mut want).expect("feed");
+                        let line = g.cursor_line().expect("line");
+                        g.finish(&mut want).expect("finish");
+                        let (got, got_line) = resumed(cols, rows, stream, cut, size, |c| c);
+                        assert_eq!(
+                            (joined(&got), got_line),
+                            (joined(&want), line),
+                            "stream {n}, {cols}x{rows}, then {size:?}, cut at {cut}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_from_another_library_version_still_shows_its_text() {
+        let stream = b"one\r\ntwo\r\nthree\r\n\x1b[?1049heditor";
+        let (out, _) = resumed(20, 10, stream, stream.len(), None, |mut c| {
+            assert_eq!(c.screen, "one\ntwo\nthree");
+            c.state[8] ^= 0xff;
+            c
+        });
+        assert_eq!(all(&out, Kind::Screen), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn a_sequence_too_long_to_carry_leaves_the_text() {
+        let mut g = Ghostty::new(20, 4).expect("new");
+        let mut out = Vec::new();
+        g.feed(b"shown\r\n\x1b]0;", &mut out).expect("feed");
+        g.feed(&vec![b'x'; MAX_CONTINUATION + 1], &mut out)
+            .expect("feed");
+        let checkpoint = g.checkpoint(&mut out).expect("checkpoint");
+        assert!(checkpoint.state.is_empty());
+        assert_eq!(checkpoint.screen, "shown");
+        // The emulator itself is unharmed.
+        g.feed(b"\x07more", &mut out).expect("feed");
+        g.finish(&mut out).expect("finish");
+        assert_eq!(all(&out, Kind::Screen), "shown\nmore");
     }
 }

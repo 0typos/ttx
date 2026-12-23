@@ -53,6 +53,9 @@ pub struct TextLog {
     /// The order key of the last chunk logged: chunks are final once
     /// flushed, so a replay re-renders them and only later ones are new.
     last_chunk: Option<ChunkKey>,
+    /// The frame the last chunk found on opening was cut in, and the digests of the chunks
+    /// cut there which a replay has not met yet: it cuts them again, or others.
+    seam: Option<Seam>,
     command_screens: HashSet<CommandScreenKey>,
     /// Where a command's output is logged, by its destination: its place among the logged
     /// chunks, and in `piped`.
@@ -86,6 +89,9 @@ pub struct TextLog {
 /// that ends past the last logged is logged (its seam lines twice, rather
 /// than none).
 type ChunkKey = ([u8; 16], u64, u32);
+
+/// A frame, and the digests of the chunks logged as cut in it.
+type Seam = (([u8; 16], u64), Vec<u64>);
 
 /// A command's opening and closing frame, independent of the text watermark.
 type CommandScreenKey = (([u8; 16], u64), ([u8; 16], u64));
@@ -140,6 +146,7 @@ impl TextLog {
             recovered: Vec::new(),
             changed: false,
             last_chunk: None,
+            seam: None,
             command_screens: HashSet::new(),
             destinations: HashMap::new(),
             unmatched_alternate_screens: HashMap::new(),
@@ -257,6 +264,11 @@ impl TextLog {
                                 .push((seen.kind.clone(), digest));
                         } else if !matches!(seen.kind.as_str(), PIPED | LEGACY_PIPED) {
                             log.last_chunk = Some((seg, off, c.ordinal));
+                            let digest = log.keys.hash_one((&seen, &c.text));
+                            match &mut log.seam {
+                                Some((at, texts)) if *at == (seg, off) => texts.push(digest),
+                                seam => *seam = Some(((seg, off), vec![digest])),
+                            }
                         }
                         let place = log.note(&seen, &c.text);
                         if let Some(texts) = texts.as_deref_mut() {
@@ -355,9 +367,10 @@ impl TextLog {
     /// Log the session's final chunks not handled yet. A session replaying
     /// retained raw (after a restart, or an idle drop) produces logged text
     /// again, cut elsewhere: a chunk cut in a frame before the last logged
-    /// one's cut frame holds only logged lines and is skipped; one cut in
-    /// that frame or later is logged unless the entire prefix matches a
-    /// confirmed archive, so shifted cuts can overlap without losing lines.
+    /// one's cut frame holds only logged lines and is skipped, and so is one
+    /// logged just so in that frame; any other cut there or
+    /// later is logged unless the entire prefix matches a confirmed archive,
+    /// so shifted cuts can overlap without losing lines.
     /// Screen snapshots can also be added to older
     /// recordings that already logged their ordinary chunks. `chunks` starts at the
     /// session's final chunk number `first`: those before it were handled already.
@@ -420,7 +433,8 @@ impl TextLog {
                         }
                     })
             } else {
-                matches!(mode, ChunkMode::Backfill)
+                let met = self.met_at_seam((key.0, key.1), chunk);
+                met || matches!(mode, ChunkMode::Backfill)
                     || matching
                     || self.last_chunk.is_some_and(|k| (key.0, key.1) < (k.0, k.1))
             };
@@ -460,6 +474,17 @@ impl TextLog {
             self.fed_key = Some(key);
         }
         Ok(())
+    }
+
+    /// Whether this chunk was logged as cut in the last frame logged before this session,
+    /// each of them met once.
+    fn met_at_seam(&mut self, at: ([u8; 16], u64), chunk: &(Seen, String)) -> bool {
+        let Some((_, texts)) = self.seam.as_mut().filter(|(seam, _)| *seam == at) else {
+            return false;
+        };
+        let digest = self.keys.hash_one(chunk);
+        let met = texts.iter().position(|held| *held == digest);
+        met.map(|i| texts.swap_remove(i)).is_some()
     }
 
     /// How many of the session's final chunks were logged or found logged already.
@@ -1001,13 +1026,13 @@ mod tests {
             assert_eq!(logged(dir.path()), all);
         }
 
-        // The same words after a different cut may be distinct lines.
+        // The same words after a different cut may be distinct lines; the other two are not.
         let mut shifted = all.clone();
         shifted[0].0.first_unix_ns = 0;
         let mut resumed = reopen();
         resumed.chunks(0, &shifted, ChunkMode::Intact).unwrap();
         resumed.sync().unwrap();
-        assert_eq!(logged(dir.path()), [all, shifted].concat());
+        assert_eq!(logged(dir.path()), [&all[..], &shifted[..1]].concat());
     }
 
     #[test]
@@ -1029,18 +1054,20 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_prefix_is_not_used_to_skip_replayed_output() {
+    fn a_frame_whose_confirmation_was_lost_is_confirmed_and_not_logged_twice() {
         let dir = tempfile::tempdir().unwrap();
         let reopen = || TextLog::open(dir.path(), "t").unwrap();
 
         // The last complete frame survived, but its confirmation did not.
-        let (all, ..) = interrupted_before_sync(dir.path());
+        let (all, before, _) = interrupted_before_sync(dir.path());
         let mut resumed = reopen();
         resumed.chunks(0, &all, ChunkMode::Intact).unwrap();
         resumed.sync().unwrap();
-        assert_eq!(
-            logged(dir.path()),
-            [all[0].clone(), all[1].clone(), all[1].clone()]
+        assert_eq!(logged(dir.path()), all);
+        let sidecar = fs::read(dir.path().join(CONFIRMED)).unwrap();
+        assert_ne!(
+            sidecar, before,
+            "synced and vouched for before raw may expire"
         );
     }
 
@@ -1110,7 +1137,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_logs_each_chunk_once_and_a_replay_repeats_only_the_seam() {
+    fn a_session_logs_each_chunk_once_and_so_does_a_replay() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (f1, f2) = (Id::from_u128(1).to_bytes(), Id::from_u128(2).to_bytes());
         // Three chunks cut while frame 1 rendered (one frame can commit many
@@ -1144,14 +1171,12 @@ mod tests {
         assert_eq!(ordinals, [0, 1, 2, 0, 1]);
 
         // A replay after expiry: frame 1 is before the last logged cut
-        // frame and is skipped; frame 2 is the seam, logged again.
+        // frame and is skipped; what frame 2, the seam, holds already is not logged again.
         let mut log = TextLog::open(dir.path(), "t").expect("text log");
         log.chunks(0, &chunks, ChunkMode::AfterExpiry)
             .expect("replayed");
         log.sync().expect("sync");
-        let mut want = chunks.clone();
-        want.extend(chunks[3..].iter().cloned());
-        assert_eq!(logged(dir.path()), want);
+        assert_eq!(logged(dir.path()), chunks);
     }
 
     #[test]

@@ -91,7 +91,9 @@ flowchart TD
   whether it was observed, inferred or asserted, so a guess is never shown
   as a fact.
 - **Replay** reads the raw segments. When retention expires them, the
-  derived text stays searchable and replay of that part ends. A run's
+  derived text stays searchable and replay of that part ends. An open
+  terminal's screen at the end of each segment is kept until it cannot be
+  needed, so rendering can go on without the raw before it. A run's
   derived text is the exception: once all of a sealed run's raw has
   expired, its text goes too, and its commands leave search and listings.
 

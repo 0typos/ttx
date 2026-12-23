@@ -989,7 +989,8 @@ impl Index {
         )?;
         // The index is derived: a layout older than 9 is dropped and rebuilt by
         // the next `ttx index build`. Versions 9 and 10 are carried over, since a
-        // rebuild cannot derive again what expired raw showed and never scrolled off.
+        // rebuild cannot derive again what expired raw showed and never scrolled off, where
+        // it expired before screens were kept (P108).
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         check_schema_version(version)?;

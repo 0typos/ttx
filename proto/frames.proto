@@ -455,3 +455,30 @@ message Assertion {
   // assertions leave terminal empty so earlier readers skip them.
   optional string recording = 11;
 }
+
+// How rendering a terminal stood where one of its segments ended. Not a frame of any
+// segment: a file of its own beside the terminal's derived text, kept only while the
+// segments after that one may have to be rendered without it.
+message Screen {
+  uint32 cols = 1;
+  uint32 rows = 2;
+  // The emulator, in its library's own form. Empty, or no longer read by a later version
+  // of the library: `shown` stands in for it.
+  bytes state = 3;
+  // The start of a line whose end is still on the screen.
+  string carry = 4;
+  // Bytes received and not yet given to the emulator.
+  bytes pending = 5;
+  // The text of the primary screen, `carry` included.
+  string shown = 6;
+  // Lines that scrolled off and were not yet enough for a chunk, when they did, and the
+  // output frame they began in.
+  string lines = 7;
+  uint32 line_count = 8;
+  uint64 first_unix_ns = 9;
+  uint64 last_unix_ns = 10;
+  Coord from = 11;
+  // The last output frame rendered, and its time.
+  Coord current = 12;
+  uint64 unix_ns = 13;
+}

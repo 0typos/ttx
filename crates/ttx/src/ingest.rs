@@ -30,6 +30,7 @@ use crate::client::clean;
 
 mod bindings;
 mod proxy;
+pub(crate) mod screens;
 mod session;
 pub(crate) mod stamp;
 

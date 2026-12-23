@@ -993,8 +993,9 @@ const REBUILD_WORDS: &str = "rebuild the index";
 const REBUILD_ASKS: &str = "\
 This removes the search index and reads every recording again.
 Kept: every recording, what was deleted, and corrections.
-Lost for good: on-screen text of terminals whose raw recording has expired,
-and the command journal's position (a subscriber starts over).
+Lost for good: the command journal's position (a subscriber starts over), and
+text an open terminal still showed when a version before 2026-12-22 let its
+raw recording expire.
 The recorder restarts, and search lags as long as a first indexing.
 Check the disk first: an index rebuilt on a failing disk is damaged again.
 ";

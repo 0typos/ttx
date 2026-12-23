@@ -205,6 +205,8 @@ struct Open {
     indexed_prefix: Option<ttx_index::LivePrefix>,
     rendered: Option<String>,
     writer: Option<WriterScan>,
+    /// The kept screens before this segment's end were removed.
+    screens_from: Option<Id>,
 }
 
 /// Time until we can take a change, and until another full scan is due.
@@ -1817,7 +1819,14 @@ fn one(
             // for an earlier segment already existed.
             !rendered_through(dir, &text, &segments)
         } else {
-            segments.len() > 1 && !text.join(RENDERED).is_file()
+            // One rendered before screens were kept (P108) is rendered once more, while
+            // all its raw is there.
+            let screenless = || {
+                !run && expired.is_empty()
+                    && ttx_log::tombstone::rendered(dir, &text)
+                        .is_some_and(|end| !ingest::screens::path(&text, end).is_file())
+            };
+            segments.len() > 1 && (!text.join(RENDERED).is_file() || screenless())
         }
     };
     if ingested.as_deref() == Some(source.as_str()) && !needs_marker() {
@@ -1884,6 +1893,7 @@ fn one(
         if !committed_copy {
             idx.replace(&key, COPY, &Derived::default())?;
         }
+        ingest::screens::prune(&text, None)?;
         write_atomic(&text.join(COPY), b"")?;
         return Ok(());
     }
@@ -1944,6 +1954,9 @@ fn index_one(
             if let Some(first) = segments.first().and_then(|p| ttx_log::segment_id(p)) {
                 session.seed(dir, first);
             }
+            if !key.starts_with("runs/") {
+                session.with_screens(text);
+            }
             open.insert(
                 dir.to_owned(),
                 Open {
@@ -1955,6 +1968,7 @@ fn index_one(
                     indexed_prefix: None,
                     rendered: None,
                     writer: None,
+                    screens_from: None,
                 },
             );
         }
@@ -2096,6 +2110,7 @@ fn index_fed(
             u64::try_from(since.as_nanos()).ok()
         });
     let o = open.get_mut(dir).context("open terminal")?;
+    let screens = o.session.take_screens();
     let released = o.session.released();
     // A session that let go of final chunks adds only what follows them to the index, unless
     // raw has expired and the text comes from the log.
@@ -2175,6 +2190,10 @@ fn index_fed(
     }
     log.records(&derived.submissions, &derived.commands)?;
     log.sync()?;
+    // Before the watermark can let a segment expire, what it left on the screen is kept.
+    for (segment, screen) in &screens {
+        ingest::screens::save(text, *segment, screen, expired.is_empty())?;
+    }
     // Closing a recording does not complete outstanding destinations.
     let eligible = segments.len().saturating_sub(usize::from(!ended));
     let done = {
@@ -2313,6 +2332,25 @@ fn index_fed(
         }
     }
 
+    // A terminal may have to go on from the end of the newest segment that expired before
+    // its first retained one, and from no earlier.
+    if !key.starts_with("runs/")
+        && let Some(needed) = segments
+            .first()
+            .and_then(|p| segment_id(p))
+            .and_then(|first| expired.iter().copied().filter(|id| *id < first).max())
+    {
+        let pruned = open.get_mut(dir).map(|o| &mut o.screens_from);
+        if pruned.as_deref() != Some(&Some(needed)) {
+            ingest::screens::prune(text, Some(needed))?;
+        }
+        if let Some(pruned) = pruned {
+            *pruned = Some(needed);
+        }
+    }
+
+    // Closed with a torn tail it stays pending, until no raw of it is left.
+    let complete = ended && (segments.is_empty() || (done_name.is_some() && pending.is_none()));
     // Retention trusts this marker as soon as it appears. Advance it only
     // once both the derived log and the index transaction have succeeded.
     if let Some(name) = done_name
@@ -2324,6 +2362,11 @@ fn index_fed(
         if let Some(o) = open.get_mut(dir) {
             o.rendered = Some(name);
         }
+    }
+    // An ended terminal's last screen is logged, and the marker says so: a replay logs no
+    // text again, and needs no screen to go on from.
+    if complete && !key.starts_with("runs/") {
+        ingest::screens::prune(text, None)?;
     }
     Ok(Fed::Indexed)
 }
@@ -2372,11 +2415,17 @@ fn list_dirs(dir: &Path) -> (Vec<PathBuf>, bool) {
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_as(path, bytes, 0o666)
+}
+
+/// `write_atomic`, for a file made with `mode` (less the umask).
+pub(crate) fn write_atomic_as(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut f = fs::File::options()
         .write(true)
         .create(true)
         .truncate(true)
+        .mode(mode)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)?;
     f.write_all(bytes)?;
@@ -2391,6 +2440,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use ttx_frame::v1::{self, frame::Body};
 
     fn output(at: u64, data: &[u8]) -> Vec<u8> {
@@ -4100,6 +4150,7 @@ mod tests {
                 indexed_prefix: None,
                 rendered: None,
                 writer: None,
+                screens_from: None,
             },
         )]);
         super::pass(
@@ -5084,6 +5135,279 @@ mod tests {
         assert!(hits(&idx, "newword") > 0, "derived again from raw");
     }
 
+    /// `count` lines, each a word of its own.
+    fn filler(word: &str, count: usize) -> String {
+        (0..count).map(|n| format!("{word}{n}\r\n")).collect()
+    }
+
+    /// The segments 10 and 20 of a terminal 60 rows tall: a chunk was cut in the second, so
+    /// the first may expire, while the line `stillshown` from it is still on the screen.
+    fn tall(dir: &Path) -> PathBuf {
+        let first = dir.join(format!("{}.seg", Id::from_u128(10)));
+        let mut w = ttx_log::Writer::create(&first, Id::from_u128(10)).expect("segment");
+        let size = ttx_frame::encode(&v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: 10,
+                unix_ns: 10,
+            }),
+            body: Some(Body::State(v1::State {
+                cols: 80,
+                rows: 60,
+                ..Default::default()
+            })),
+        });
+        w.append(&size).expect("size");
+        let lines = filler("early", 40) + "stillshown\r\n";
+        w.append(&output(11, lines.as_bytes())).expect("append");
+        w.sync().expect("sync");
+        raw(dir, 20, &[filler("later", 52).as_bytes()]);
+        first
+    }
+
+    /// A segment of `dir` holding `frames`, each written at the segment's own time.
+    fn raw(dir: &Path, at: u64, frames: &[&[u8]]) -> PathBuf {
+        let id = Id::from_u128(u128::from(at));
+        let path = dir.join(format!("{id}.seg"));
+        let mut w = ttx_log::Writer::create(&path, id).expect("segment");
+        for (n, bytes) in (0..).zip(frames) {
+            w.append(&output(at + n, bytes)).expect("append");
+        }
+        w.sync().expect("sync");
+        path
+    }
+
+    fn expire(segment: &Path) {
+        fs::write(ttx_log::tombstone::expired_marker(segment), "retention").expect("expire");
+        fs::remove_file(segment).expect("evict");
+    }
+
+    /// The kept screens in `text`, by segment.
+    fn kept_screens(text: &Path) -> Vec<u128> {
+        let mut out: Vec<u128> = fs::read_dir(text)
+            .expect("text directory")
+            .filter_map(|e| {
+                let path = e.expect("entry").path();
+                let id = path.file_stem()?.to_str()?.parse::<Id>().ok()?;
+                (path.extension()? == "screen").then(|| u128::from_be_bytes(id.to_bytes()))
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// An open recording in a new store, and its text directory.
+    struct Terminal {
+        root: tempfile::TempDir,
+        dir: PathBuf,
+        text: PathBuf,
+        db: PathBuf,
+    }
+
+    impl Terminal {
+        fn new() -> Self {
+            let root = tempfile::tempdir().expect("store");
+            let dir = root
+                .path()
+                .join("owned/1000")
+                .join(Id::from_u128(1).to_string());
+            fs::create_dir_all(&dir).expect("recording");
+            let text = text_dir(root.path(), &dir).expect("text directory");
+            let db = root.path().join("index.sqlite");
+            Self {
+                root,
+                dir,
+                text,
+                db,
+            }
+        }
+
+        /// One pass by an indexer just started, on the index there is.
+        fn restarted(&self) -> Index {
+            let mut idx = ingest::open(&self.db).expect("index");
+            pass(self.root.path(), &self.db, &mut idx, &mut HashMap::new()).expect("pass");
+            idx
+        }
+
+        /// The same on an empty index.
+        fn rebuilt(&self) -> Index {
+            let mut idx = ingest::open(&self.root.path().join("rebuilt.sqlite")).expect("index");
+            pass(self.root.path(), &self.db, &mut idx, &mut HashMap::new()).expect("rebuild");
+            idx
+        }
+
+        fn rendered(&self) -> String {
+            fs::read_to_string(self.text.join(RENDERED)).expect("watermark")
+        }
+    }
+
+    #[test]
+    fn a_line_still_on_the_screen_outlives_its_raw_through_a_restart_and_a_rebuild() {
+        let t = Terminal::new();
+        let first = tall(&t.dir);
+        // The next segment's header is not written yet.
+        let next = t.dir.join(format!("{}.seg", Id::from_u128(30)));
+        fs::File::create(&next).expect("next");
+        assert_eq!(hits(&t.restarted(), "stillshown"), 1);
+        assert_eq!(kept_screens(&t.text), [10, 20]);
+        let mode = fs::metadata(ingest::screens::path(&t.text, Id::from_u128(10)))
+            .expect("screen")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "only root reads what a terminal showed");
+        assert_eq!(t.rendered(), first.file_name().unwrap().to_string_lossy());
+
+        expire(&first);
+        fs::remove_file(&next).expect("the empty segment");
+        raw(&t.dir, 30, &[b"addedlater\r\n"]);
+        for idx in [t.restarted(), t.rebuilt()] {
+            assert_eq!(hits(&idx, "stillshown"), 1);
+            assert_eq!(hits(&idx, "addedlater"), 1);
+        }
+
+        // Closed: what it showed is logged whole, and no screen is kept.
+        fs::write(t.dir.join(PRIVATE_CLOSED), b"").expect("close");
+        fs::remove_file(t.root.path().join("rebuilt.sqlite")).expect("drop the index");
+        for idx in [t.restarted(), t.rebuilt()] {
+            assert_eq!(hits(&idx, "stillshown"), 1);
+            assert_eq!(hits(&idx, "addedlater"), 1);
+        }
+        assert!(kept_screens(&t.text).is_empty());
+    }
+
+    #[test]
+    fn lines_are_counted_once_however_often_a_terminal_is_rendered_from_a_kept_screen() {
+        let t = Terminal::new();
+        let mut last = None;
+        let word = |n: u64, line: u64| format!("word{n}x{line}");
+        for n in 1..=5_u64 {
+            // Not a whole number of chunks, so one is always under way at a boundary.
+            let lines: String = (0..45).map(|l| word(n, l) + "\r\n").collect();
+            let segment = raw(&t.dir, n * 10, &[lines.as_bytes()]);
+            t.restarted();
+            // Twice: a replay meets the frame the last chunk was cut in again.
+            let idx = t.restarted();
+            for (m, l) in (1..=n).flat_map(|m| (0..45).map(move |l| (m, l))) {
+                assert_eq!(hits(&idx, &word(m, l)), 1, "{} after {n}", word(m, l));
+            }
+            if let Some(last) = last.replace(segment) {
+                expire(&last);
+            }
+        }
+        // Only the screens a later rendering can need stay.
+        t.restarted();
+        assert_eq!(kept_screens(&t.text), [40]);
+    }
+
+    #[test]
+    fn a_terminal_rendered_before_screens_were_kept_gets_them_once() {
+        let t = Terminal::new();
+        tall(&t.dir);
+        t.restarted();
+        let path = ingest::screens::path(&t.text, Id::from_u128(10));
+        fs::remove_file(&path).expect("as an earlier version left it");
+        let idx = t.restarted();
+        assert_eq!(hits(&idx, "stillshown"), 1);
+        let kept = fs::metadata(&path).expect("kept now").ino();
+        t.restarted();
+        assert_eq!(fs::metadata(&path).expect("kept").ino(), kept);
+        assert!(!t.text.join(COPY).exists());
+    }
+
+    #[test]
+    fn a_terminal_closed_with_a_torn_tail_keeps_no_screen_past_its_raw() {
+        let t = Terminal::new();
+        let first = tall(&t.dir);
+        let second = t.dir.join(format!("{}.seg", Id::from_u128(20)));
+        let mut torn = fs::read(&second).expect("raw");
+        torn.extend_from_slice(&[1, 0, 0]);
+        fs::write(&second, torn).expect("tear");
+        fs::write(t.dir.join(PRIVATE_CLOSED), b"").expect("close");
+        t.restarted();
+        assert_eq!(kept_screens(&t.text), [10]);
+        expire(&first);
+        t.restarted();
+        assert_eq!(
+            kept_screens(&t.text),
+            [10],
+            "its tail may yet be rendered again"
+        );
+        expire(&second);
+        t.restarted();
+        assert!(kept_screens(&t.text).is_empty());
+    }
+
+    #[test]
+    fn a_damaged_screen_file_costs_only_its_own_lines() {
+        let t = Terminal::new();
+        let first = tall(&t.dir);
+        t.restarted();
+        expire(&first);
+        assert_eq!(hits(&t.rebuilt(), "stillshown"), 1);
+        for bytes in [b"".as_slice(), b"\xff\xff\xff"] {
+            fs::write(ingest::screens::path(&t.text, Id::from_u128(10)), bytes).expect("damage");
+            let _ = fs::remove_file(t.root.path().join("rebuilt.sqlite"));
+            let idx = t.rebuilt();
+            assert_eq!(hits(&idx, "stillshown"), 0);
+            assert_eq!(hits(&idx, "later51"), 1);
+        }
+    }
+
+    #[test]
+    fn a_screen_kept_inside_a_hidden_span_holds_no_text() {
+        use ttx_log::unsearchable;
+        let t = Terminal::new();
+        let mark = |at: u64, kind: &str| {
+            ttx_frame::encode(&v1::Frame {
+                time: Some(v1::Time {
+                    mono_ns: at,
+                    unix_ns: at,
+                }),
+                body: Some(Body::Marker(v1::Marker {
+                    kind: kind.into(),
+                    reason: "7".into(),
+                    ..Default::default()
+                })),
+            })
+        };
+        let write = |at: u64, frames: [Vec<u8>; 3]| {
+            let id = Id::from_u128(u128::from(at));
+            let path = t.dir.join(format!("{id}.seg"));
+            let mut w = ttx_log::Writer::create(&path, id).expect("segment");
+            for frame in frames {
+                w.append(&frame).expect("append");
+            }
+            w.sync().expect("sync");
+            path
+        };
+        let first = write(
+            10,
+            [
+                output(10, b"visibleword\r\n"),
+                mark(11, unsearchable::MARK_OPEN),
+                output(12, b"secretword\r\n"),
+            ],
+        );
+        unsearchable::span(&t.dir, true, 7, (Id::from_u128(10), 40), 11).expect("note");
+        write(
+            20,
+            [
+                output(20, b"stillsecret\r\n"),
+                mark(21, unsearchable::MARK_CLOSE),
+                output(22, b"afterword\r\n"),
+            ],
+        );
+        t.restarted();
+        let kept = fs::read(ingest::screens::path(&t.text, Id::from_u128(10))).expect("screen");
+        assert!(kept.len() < 16, "a grid size and nothing else: {kept:?}");
+        expire(&first);
+        for idx in [t.restarted(), t.rebuilt()] {
+            assert_eq!(hits(&idx, "visibleword"), 1);
+            assert_eq!(hits(&idx, "afterword"), 1);
+            assert_eq!(hits(&idx, "secretword"), 0);
+            assert_eq!(hits(&idx, "stillsecret"), 0);
+        }
+    }
+
     #[test]
     fn a_closed_torn_tail_is_provisional_and_repair_with_the_old_stamp_restores_progress() {
         let data = tempfile::tempdir().unwrap();
@@ -5458,6 +5782,8 @@ mod tests {
         let mut next = ttx_log::Rotating::open(&text).expect("next derived segment");
         next.sync().expect("sync");
         fs::write(ttx_log::tombstone::expired_marker(&log), "retention").expect("mark text");
+        // What the terminal still shows is not the log's to forget: here nothing was kept.
+        ingest::screens::prune(&text, None).expect("no screens");
 
         // An unreadable sibling must not keep expired text searchable.
         let damaged = text.join("damaged.seg");
