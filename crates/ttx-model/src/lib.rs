@@ -30,7 +30,8 @@ use ttx_id::Id;
 /// then read again.
 // Still 8 though the prompt is read only up to the cursor since 2026-12-23: a closed
 // recording indexed before keeps a command text that lost its first key (`ree -h`) until it
-// is read again, which was not worth reading every store again for.
+// is read again, which was not worth reading every store again for. Nor was who gave each
+// line (P115), nor a return at an empty prompt no longer taken for the next command's.
 pub const RULE_VERSION: u32 = 8;
 
 /// Foreground commands whose far side is across a network hop: a return
@@ -162,7 +163,8 @@ pub struct Submission {
     pub unix_ns: u64,
     /// The line on screen when the carriage return arrived.
     pub text: Option<String>,
-    /// Who submitted it, when the proxy's queue typed it.
+    /// Who submitted it, where the recording says: a sender's name, `keyboard`, or `via` the
+    /// program that wrote it to an observed terminal.
     pub principal: Option<String>,
 }
 
@@ -182,7 +184,7 @@ pub struct Command {
     pub cwd: Option<String>,
     pub method: Method,
     pub submission: Option<Id>,
-    /// Who submitted it, where the record says (decision 25c).
+    /// Who submitted it, where the recording says (decision 25c), as in [`Submission`].
     pub principal: Option<String>,
     /// For a run's command: the process it was, and the process that started it. What one
     /// source program started, directly or through a shell it ran, is told by these.
@@ -210,6 +212,9 @@ pub struct Deriver {
     /// Submissions not yet claimed by a command, oldest first (indices
     /// into `submissions`).
     unclaimed: std::collections::VecDeque<usize>,
+    /// Those of them given at a prompt with nothing after it. The next prompt drops them: a
+    /// shell runs nothing for one, so no later command is theirs.
+    blank: Vec<usize>,
     /// The submission whose line is still on screen, waiting for the
     /// cursor to leave it.
     awaiting: Option<usize>,
@@ -262,6 +267,7 @@ impl Deriver {
             open: None,
             open_witness: None,
             unclaimed: std::collections::VecDeque::new(),
+            blank: Vec::new(),
             awaiting: None,
             claims: Vec::new(),
             submissions: Vec::new(),
@@ -408,6 +414,15 @@ impl Deriver {
                 self.job_execs = 0;
                 self.lead = None;
                 self.lead_exit = None;
+                // The command is linked to its first line, but any of the returns not
+                // claimed yet may be the one that ran it, so who gave it is known only
+                // where they agree.
+                let mut givers = self
+                    .unclaimed
+                    .iter()
+                    .map(|&i| self.submissions[i].principal.as_ref());
+                let first = givers.next().flatten();
+                let principal = first.filter(|p| givers.all(|g| g == Some(p))).cloned();
                 let claim = self.unclaimed.pop_front();
                 self.claims.push(claim);
                 let sub = claim.map(|i| &self.submissions[i]);
@@ -425,7 +440,7 @@ impl Deriver {
                     cwd: self.cwd.clone(),
                     method: Method::Osc133,
                     submission: sub.map(|s| s.id),
-                    principal: sub.and_then(|s| s.principal.clone()),
+                    principal,
                     pid: None,
                     ppid: None,
                     stdio: None,
@@ -448,9 +463,10 @@ impl Deriver {
                 if self.ran_since_b {
                     self.unclaimed.clear();
                 } else {
-                    let at_b = self.at_b;
-                    self.unclaimed.retain(|&i| i >= at_b);
+                    let (at_b, blank) = (self.at_b, &self.blank);
+                    self.unclaimed.retain(|i| *i >= at_b && !blank.contains(i));
                 }
+                self.blank.clear();
             }
             // Only the first B after a command (or the start) opens a new
             // input: a repainted prompt's B must not move past the return
@@ -465,8 +481,8 @@ impl Deriver {
         }
     }
 
-    /// A line or argv the proxy's queue admitted for `principal`; the next
-    /// exec the recorder starts is that submission's.
+    /// An argv the proxy's queue admitted for `principal`; the next exec the recorder starts
+    /// is that submission's.
     pub fn queued(&mut self, principal: &str) {
         self.queued_by = Some(principal.to_owned());
     }
@@ -579,14 +595,14 @@ impl Deriver {
     /// after it (the echo follows the keys): see [`Deriver::submitted_line`].
     /// A return typed while an earlier one still waits for its line is
     /// typeahead: its echo comes after output nobody can tell apart from
-    /// it, so its text stays unknown.
-    pub fn enter(&mut self, at: Coord, unix_ns: u64) {
+    /// it, so its text stays unknown. `principal` is who gave it, where the recording says.
+    pub fn enter(&mut self, at: Coord, unix_ns: u64, principal: Option<String>) {
         self.submissions.push(Submission {
             id: id(b's', self.terminal, at, unix_ns),
             at,
             unix_ns,
             text: None,
-            principal: self.queued_by.take(),
+            principal,
         });
         let i = self.submissions.len() - 1;
         if self.awaiting.is_none() {
@@ -650,6 +666,9 @@ impl Deriver {
         let mut line = line.trim_end();
         if let Some(rest) = self.prompt.as_deref().and_then(|p| line.strip_prefix(p)) {
             line = rest.trim_start();
+            if line.is_empty() {
+                self.blank.push(i);
+            }
         }
         if !line.trim().is_empty() {
             self.submissions[i].text = Some(line.to_owned());
@@ -660,6 +679,7 @@ impl Deriver {
     pub fn gap(&mut self, unix_ns: u64) {
         self.close(unix_ns, None);
         self.queued_by = None;
+        self.blank.clear();
         self.unclaimed.clear();
         self.awaiting = None;
         self.ran_since_b = true;
@@ -938,7 +958,7 @@ mod tests {
         let mut d = Deriver::new(Id::from_u128(1));
         d.mark(at(1), 10, Mark::Cwd("/src".into()));
         d.mark(at(2), 20, Mark::PromptStart);
-        d.enter(at(3), 30);
+        d.enter(at(3), 30, None);
         d.submitted_line("$ make");
         d.mark(
             at(4),
@@ -1003,7 +1023,7 @@ mod tests {
     #[test]
     fn without_a_marker_command_line_the_submitted_line_is_the_text() {
         let mut d = Deriver::new(Id::from_u128(1));
-        d.enter(at(3), 30);
+        d.enter(at(3), 30, None);
         d.submitted_line("$ ls -l   ");
         d.mark(at(4), 40, Mark::Executed { cmdline: None });
         let (_, cmds) = d.finish();
@@ -1045,8 +1065,8 @@ mod tests {
     fn typeahead_never_links_a_command_to_another_commands_return() {
         let mut d = Deriver::new(Id::from_u128(1));
         // `ls⏎pwd⏎` typed before any echo.
-        d.enter(at(1), 10);
-        d.enter(at(2), 11);
+        d.enter(at(1), 10, None);
+        d.enter(at(2), 11, None);
         d.submitted_line("$ ls");
         d.mark(at(3), 20, Mark::Executed { cmdline: None });
         d.mark(at(4), 30, Mark::Finished { exit: Some(0) });
@@ -1066,7 +1086,7 @@ mod tests {
     #[test]
     fn a_command_started_before_its_line_was_read_still_gets_it() {
         let mut d = Deriver::new(Id::from_u128(1));
-        d.enter(at(1), 10);
+        d.enter(at(1), 10, None);
         d.mark(at(2), 20, Mark::Executed { cmdline: None });
         d.submitted_line("$ make");
         let (_, cmds) = d.finish();
@@ -1077,20 +1097,57 @@ mod tests {
     fn a_continuation_line_does_not_attach_to_the_next_command() {
         let mut d = Deriver::new(Id::from_u128(1));
         d.mark(at(1), 1, Mark::PromptStart);
-        d.enter(at(2), 10);
+        d.enter(at(2), 10, None);
         d.submitted_line("$ echo 'one");
-        d.enter(at(3), 11);
+        d.enter(at(3), 11, None);
         d.submitted_line("> two'");
         d.mark(at(4), 20, Mark::Executed { cmdline: None });
         d.mark(at(5), 30, Mark::Finished { exit: Some(0) });
         d.mark(at(6), 31, Mark::PromptStart);
-        d.enter(at(7), 40);
+        d.enter(at(7), 40, None);
         d.submitted_line("$ pwd");
         d.mark(at(8), 50, Mark::Executed { cmdline: None });
         let (subs, cmds) = d.finish();
         assert_eq!(cmds[0].submission, Some(subs[0].id));
         assert_eq!(cmds[1].submission, Some(subs[2].id));
         assert_eq!(cmds[1].text.as_deref(), Some("$ pwd"));
+    }
+
+    /// A shell with bash's markers: no command mark for a return at an empty prompt.
+    #[test]
+    fn a_return_at_an_empty_prompt_is_not_the_next_commands() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.mark(at(1), 1, Mark::PromptStart);
+        d.mark(at(2), 2, Mark::InputStart);
+        d.prompt("$ ");
+        d.enter(at(3), 10, Some("keyboard".into()));
+        d.submitted_line("$ ");
+        d.mark(at(4), 11, Mark::PromptStart);
+        d.mark(at(5), 12, Mark::InputStart);
+        d.enter(at(6), 20, Some("uid1000/bot".into()));
+        d.submitted_line("$ make");
+        d.mark(at(7), 21, Mark::Executed { cmdline: None });
+        let (subs, cmds) = d.finish();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].submission, Some(subs[1].id));
+        assert_eq!(cmds[0].text.as_deref(), Some("make"));
+        assert_eq!(cmds[0].principal.as_deref(), Some("uid1000/bot"));
+    }
+
+    #[test]
+    fn a_command_of_lines_two_gave_names_neither() {
+        for (last, principal) in [("keyboard", Some("keyboard")), ("uid1000/bot", None)] {
+            let mut d = Deriver::new(Id::from_u128(1));
+            d.mark(at(1), 1, Mark::PromptStart);
+            d.enter(at(2), 10, Some("keyboard".into()));
+            d.submitted_line("$ echo 'one");
+            d.enter(at(3), 11, Some(last.into()));
+            d.submitted_line("> two'");
+            d.mark(at(4), 20, Mark::Executed { cmdline: None });
+            let (subs, cmds) = d.finish();
+            assert_eq!(cmds[0].submission, Some(subs[0].id));
+            assert_eq!(cmds[0].principal.as_deref(), principal, "then {last}");
+        }
     }
 
     fn exec(pid: u32, ppid: u32, sid: u32, comm: &str) -> Fact {
@@ -1107,7 +1164,7 @@ mod tests {
     fn without_markers_a_return_to_the_shell_starts_a_command_ended_by_the_handoff_back() {
         let mut d = Deriver::new(Id::from_u128(1));
         d.fact(1, exec(100, 1, 100, "bash"));
-        d.enter(at(1), 10);
+        d.enter(at(1), 10, None);
         d.submitted_line("$ false");
         // bash's child takes the foreground, execs, exits 1; bash takes it back.
         d.fact(11, Fact::Handoff { pgrp: 200 });
@@ -1121,9 +1178,9 @@ mod tests {
         );
         d.fact(14, Fact::Handoff { pgrp: 100 });
         // A builtin: no handoff, ends at the next return.
-        d.enter(at(2), 20);
+        d.enter(at(2), 20, None);
         d.submitted_line("$ cd /");
-        d.enter(at(3), 30);
+        d.enter(at(3), 30, None);
         let (subs, cmds) = d.finish();
         let got: Vec<_> = cmds
             .iter()
@@ -1146,7 +1203,7 @@ mod tests {
         d.fact(1, exec(100, 1, 100, "bash"));
         d.fact(2, exec(200, 100, 100, "python3"));
         d.fact(3, Fact::Handoff { pgrp: 200 });
-        d.enter(at(1), 10);
+        d.enter(at(1), 10, None);
         let (subs, cmds) = d.finish();
         assert_eq!((subs.len(), cmds.len()), (1, 0));
     }
@@ -1157,9 +1214,9 @@ mod tests {
         d.fact(1, exec(100, 1, 100, "bash"));
         d.fact(2, exec(200, 100, 100, "ssh"));
         d.fact(3, Fact::Handoff { pgrp: 200 });
-        d.enter(at(1), 10);
+        d.enter(at(1), 10, None);
         d.submitted_line("remote$ uptime");
-        d.enter(at(2), 20);
+        d.enter(at(2), 20, None);
         let (_, cmds) = d.finish();
         assert_eq!(cmds.len(), 2);
         assert!(cmds.iter().all(|c| c.method == Method::QuietAfterCr));
@@ -1171,7 +1228,7 @@ mod tests {
         let mut d = Deriver::new(Id::from_u128(1));
         d.fact(1, exec(100, 1, 100, "fish"));
         d.mark(at(1), 5, Mark::PromptStart);
-        d.enter(at(2), 10);
+        d.enter(at(2), 10, None);
         d.mark(
             at(3),
             11,
@@ -1196,7 +1253,7 @@ mod tests {
     fn assertions_reject_merge_and_split_by_coordinate() {
         let run = |asserts: &[Assert]| {
             let mut d = Deriver::new(Id::from_u128(1));
-            d.enter(at(1), 10);
+            d.enter(at(1), 10, None);
             d.submitted_line("$ make");
             d.mark(
                 at(2),
@@ -1205,7 +1262,7 @@ mod tests {
                     cmdline: Some("make".into()),
                 },
             );
-            d.enter(at(3), 15);
+            d.enter(at(3), 15, None);
             d.submitted_line("y");
             d.mark(at(4), 20, Mark::Finished { exit: Some(0) });
             d.mark(at(4), 25, Mark::PromptStart);
@@ -1253,7 +1310,7 @@ mod tests {
         d.fact(1, exec(100, 1, 100, "bash"));
         // A builtin, while PROMPT_COMMAND's $(starship) runs in the shell's
         // own group and fails.
-        d.enter(at(1), 10);
+        d.enter(at(1), 10, None);
         d.fact(
             11,
             Fact::Exec {
@@ -1272,7 +1329,7 @@ mod tests {
             },
         );
         // `false | true`: two processes in one job group.
-        d.enter(at(2), 20);
+        d.enter(at(2), 20, None);
         d.fact(21, Fact::Handoff { pgrp: 200 });
         for (pid, comm) in [(200, "false"), (201, "true")] {
             d.fact(
@@ -1308,9 +1365,9 @@ mod tests {
         d.fact(2, exec(200, 100, 100, "fish"));
         d.fact(3, Fact::Handoff { pgrp: 200 });
         // A return typed to a REPL-like child before fish drew anything.
-        d.enter(at(0), 5);
+        d.enter(at(0), 5, None);
         d.mark(at(1), 8, Mark::InputStart);
-        d.enter(at(1), 10);
+        d.enter(at(1), 10, None);
         d.mark(
             at(2),
             11,
@@ -1320,7 +1377,7 @@ mod tests {
         );
         d.mark(at(3), 12, Mark::Finished { exit: Some(0) });
         d.fact(13, Fact::Handoff { pgrp: 100 });
-        d.enter(at(4), 20);
+        d.enter(at(4), 20, None);
         let (subs, cmds) = d.finish();
         let methods: Vec<_> = cmds.iter().map(|c| c.method).collect();
         assert_eq!(methods, vec![Method::Osc133, Method::FgShellCr]);
@@ -1331,7 +1388,7 @@ mod tests {
     fn exec_ssh_in_place_of_the_shell_is_a_relay() {
         let mut d = Deriver::new(Id::from_u128(1));
         d.fact(1, exec(100, 1, 100, "ssh"));
-        d.enter(at(1), 10);
+        d.enter(at(1), 10, None);
         let (_, cmds) = d.finish();
         assert_eq!(cmds[0].method, Method::QuietAfterCr);
     }
@@ -1340,10 +1397,10 @@ mod tests {
     fn the_prompt_is_cut_from_a_submitted_line_when_it_leads_it() {
         let mut d = Deriver::new(Id::from_u128(1));
         d.prompt("me@host /tmp> ");
-        d.enter(at(1), 10);
+        d.enter(at(1), 10, None);
         d.submitted_line("me@host /tmp> make check");
         // A line that does not start with it is kept whole.
-        d.enter(at(2), 20);
+        d.enter(at(2), 20, None);
         d.submitted_line("> continuation");
         let (subs, _) = d.finish();
         assert_eq!(subs[0].text.as_deref(), Some("make check"));
@@ -1378,7 +1435,7 @@ mod tests {
     fn a_foreground_leader_ending_unreclaimed_hands_the_line_back() {
         let mut d = Deriver::new(Id::from_u128(1));
         d.fact(1, exec(100, 1, 100, "bash"));
-        d.enter(at(1), 10);
+        d.enter(at(1), 10, None);
         d.fact(11, Fact::Handoff { pgrp: 200 });
         d.fact(12, exec(200, 100, 100, "vim"));
         d.fact(
@@ -1389,7 +1446,7 @@ mod tests {
             },
         );
         // No reclaim seen: the next return is the shell's again.
-        d.enter(at(2), 20);
+        d.enter(at(2), 20, None);
         let (_, cmds) = d.finish();
         assert_eq!(cmds.len(), 2);
         assert_eq!(cmds[0].end_ns, Some(20));
@@ -1400,7 +1457,7 @@ mod tests {
         let mut d = Deriver::new(Id::from_u128(1));
         d.mark(at(1), 1, Mark::PromptStart);
         d.mark(at(2), 2, Mark::InputStart);
-        d.enter(at(3), 10);
+        d.enter(at(3), 10, None);
         d.submitted_line("make");
         // zsh reset-prompt in zle-line-finish, twice: A and B again, then C.
         d.mark(at(4), 11, Mark::PromptStart);

@@ -162,7 +162,8 @@ pub struct Filters {
     /// Commands run in this directory.
     #[arg(long, value_name = "PATH")]
     pub directory: Option<String>,
-    /// Commands attributed to this principal.
+    /// Commands given by this sender: its name as shown, `keyboard`, or `via PROGRAM` for
+    /// what a program wrote to an observed terminal.
     #[arg(long, value_name = "NAME")]
     pub principal: Option<String>,
     /// Commands that started at or after this time: Unix seconds, or an age (2h, 7d) for
@@ -794,6 +795,7 @@ fn print_commands(rows: &[CommandRow], show_recording: bool) -> anyhow::Result<(
             crate::client::clean(&c.method),
             c.principal
                 .as_deref()
+                .filter(|p| *p != "keyboard" && !p.starts_with("via "))
                 .map_or_else(String::new, |p| format!("[{}] ", crate::client::clean(p))),
             c.container
                 .as_deref()

@@ -483,7 +483,7 @@ impl Browser {
             }
             lines.push((TEXT, format!("Attribution  {}", row.method)));
             if let Some(principal) = &row.principal {
-                lines.push((TEXT, format!("Principal    {principal}")));
+                lines.push((TEXT, format!("Sent by      {principal}")));
             }
             lines.push((OUTPUT, "\nCommand output preview".into()));
             lines.push((
@@ -930,7 +930,7 @@ mod tests {
         let lines = browser.preview();
         assert!(lines.contains(&(TEXT, "Duration     1.250s".into())));
         assert!(lines.contains(&(TEXT, "Exit status  7".into())));
-        assert!(lines.contains(&(TEXT, "Principal    local".into())));
+        assert!(lines.contains(&(TEXT, "Sent by      local".into())));
         assert!(lines.contains(&(TEXT, "Press Enter to load attributed output.".into())));
 
         browser.command = Some(StoreCommand {

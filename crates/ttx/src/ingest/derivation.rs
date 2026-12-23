@@ -28,7 +28,7 @@ enum Step {
     Prompt(String),
     Line(String),
     Queued(String),
-    Enter(Coord, u64),
+    Enter(Coord, u64, Option<String>),
     Executed {
         at: Coord,
         unix_ns: u64,
@@ -51,7 +51,7 @@ impl Step {
             Step::Prompt(line) => deriver.prompt(line),
             Step::Line(line) => deriver.submitted_line(line),
             Step::Queued(principal) => deriver.queued(principal),
-            Step::Enter(at, unix_ns) => deriver.enter(*at, *unix_ns),
+            Step::Enter(at, unix_ns, sender) => deriver.enter(*at, *unix_ns, sender.clone()),
             Step::Executed {
                 at,
                 unix_ns,
@@ -73,10 +73,11 @@ impl Step {
                 _ => 0,
             },
             Step::Prompt(text) | Step::Line(text) | Step::Queued(text) => text.len(),
+            Step::Enter(_, _, sender) => sender.as_ref().map_or(0, String::len),
             Step::Executed { argv, cwd, .. } => {
                 cwd.len() + argv.iter().map(String::len).sum::<usize>()
             }
-            Step::Gap(_) | Step::Enter(..) | Step::Exited(..) => 0,
+            Step::Gap(_) | Step::Exited(..) => 0,
         }
     }
 }
@@ -263,8 +264,8 @@ impl Derivation {
         self.step(Step::Queued(principal));
     }
 
-    pub(super) fn enter(&mut self, at: Coord, unix_ns: u64) {
-        self.step(Step::Enter(at, unix_ns));
+    pub(super) fn enter(&mut self, at: Coord, unix_ns: u64, sender: Option<String>) {
+        self.step(Step::Enter(at, unix_ns, sender));
     }
 
     pub(super) fn executed(&mut self, at: Coord, unix_ns: u64, argv: Vec<String>, cwd: String) {
@@ -354,7 +355,7 @@ mod tests {
     fn frame(d: &mut Derivation, n: u64, at: u64, facts: &[(u64, Fact)]) {
         d.frame(at, facts);
         match n % 7 {
-            0 | 3 => d.enter(coord(n), at),
+            0 | 3 => d.enter(coord(n), at, Some(format!("uid{n}/bot"))),
             1 | 4 => d.submitted_line(format!("$ line {n}")),
             5 if n.is_multiple_of(5) => d.mark_at(coord(n), None, at, Mark::Cwd(format!("/{n}"))),
             _ => {}

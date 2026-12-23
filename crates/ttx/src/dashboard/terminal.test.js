@@ -1,7 +1,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { plainText, styledText, unicodePage, pictured, hexDump, clip, visible, blankReason, interruptions, pipeSummary, isRelay, inputSource, inputText } = require("./terminal.js");
+const { plainText, styledText, unicodePage, pictured, hexDump, clip, visible, blankReason, interruptions, pipeSummary, isRelay, inputSource, inputSources, isSent, inputText } = require("./terminal.js");
 
 test("a fragmented control cannot make replay pause on its payload", () => {
   const scan = { prefix: "" };
@@ -190,6 +190,10 @@ test("an input says what it was and who gave it without inventing either", () =>
   assert.equal(inputSource(queued), "from uid1000/bot");
   assert.equal(inputSource({ ...queued, mixed: true }), "from uid1000/bot, and another before it");
   assert.equal(inputSource({ source: "unknown", principal: null }), "source not recorded");
+  assert.equal(inputSource({ source: "unknown", principal: null, through: "tmux: server" }), "via tmux: server");
+  assert.equal(inputSources([{ source: null }, queued, typed, { ...typed, mixed: true }]), "2 keyboard, 1 from uid1000/bot");
+  assert.deepEqual(["uid1000/bot", "root pid 7 (ttx)", "keyboard", "via kitty", "", null].map(isSent),
+    [true, true, false, false, false, false]);
   assert.deepEqual(inputText(typed), { text: "ls" });
   assert.deepEqual(inputText({ ...unshown, line: "cd /tmp", returns: 3 }), { text: "cd /tmp", note: "+2 more lines" });
   assert.deepEqual(inputText({ ...queued, sent: "\x03", line: null, returns: 0 }), { text: "␃" });

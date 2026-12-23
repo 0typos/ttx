@@ -31,6 +31,27 @@ struct Writer {
     principal: String,
 }
 
+/// Who gave an input, as the command it submits says it: `keyboard` where the terminal's own
+/// proxy read it from one; the name of a sender; or `via` the program that wrote it to an
+/// observed terminal (a terminal emulator, tmux, sshd), which cannot tell typed from sent.
+/// None where the recording does not say. No sender's name begins like the other two: each
+/// starts with a uid or `root pid`.
+pub(crate) fn sent_by(input: &v1::Input) -> Option<String> {
+    match v1::Source::try_from(input.source) {
+        Ok(v1::Source::Keyboard) => Some("keyboard".into()),
+        Ok(v1::Source::Queue | v1::Source::Api) => {
+            (!input.principal.is_empty()).then(|| input.principal.clone())
+        }
+        _ => through(input).map(|program| format!("via {program}")),
+    }
+}
+
+/// The program that wrote an input to an observed terminal.
+fn through(input: &v1::Input) -> Option<&str> {
+    let writer = input.writer.as_ref()?;
+    (!writer.comm.is_empty()).then_some(&writer.comm)
+}
+
 /// Bytes given to the terminal, of which only sent ones are known.
 #[derive(Default)]
 struct Keys {
@@ -38,6 +59,10 @@ struct Keys {
     enters: u64,
     sent: Vec<u8>,
     writer: Option<Writer>,
+
+    /// The program that wrote the last of them, where the terminal was only observed. No part
+    /// of who the writer is: one program may write by threads of several names.
+    through: Option<String>,
 
     /// More than one writer gave them.
     mixed: bool,
@@ -52,6 +77,7 @@ impl Keys {
         self.sent.extend_from_slice(sent);
         self.mixed |= self.writer.as_ref().is_some_and(|before| before != writer);
         self.writer = Some(writer.clone());
+        self.through = through(input).map(str::to_owned);
     }
 
     /// The sent text, where every byte is known and of one line at most.
@@ -186,6 +212,7 @@ impl Exchange {
             "at_ms": (self.at != 0).then_some(self.at / 1_000_000),
             "source": writer.map(|w| w.source),
             "principal": writer.map(|w| &w.principal).filter(|p| !p.is_empty()),
+            "through": writer.filter(|w| w.source == "unknown").and(keys.through.as_deref()),
             "mixed": keys.mixed, "withheld": self.withheld, "overlap": self.overlap,
             "bytes": told.then_some(keys.len), "returns": keys.enters,
             "sent": (told && !keys.sent.is_empty()).then_some(sent),
@@ -526,6 +553,31 @@ mod tests {
         assert_eq!(queued["sent"], "uptime\r");
         assert_eq!(queued["sent_shown"], true);
         assert_eq!(document["total"], 2);
+    }
+
+    /// An emulator that writes by two threads is still one writer.
+    #[test]
+    fn an_observed_input_names_the_program_it_came_through() {
+        let by = |program: &str, enters| v1::Input {
+            source: v1::Source::Unknown.into(),
+            writer: Some(v1::Writer {
+                comm: program.into(),
+                ..v1::Writer::default()
+            }),
+            ..keys(1, enters)
+        };
+        let document = read(vec![
+            Out("far$ "),
+            In(by("kitty", 0)),
+            Out("w"),
+            In(by("kitty:io", 1)),
+            Out("\r\n1 user\r\nfar$ "),
+        ]);
+        let input = document["inputs"].as_array().unwrap().last().unwrap();
+        assert_eq!(input["line"], "w");
+        assert_eq!(input["source"], "unknown");
+        assert_eq!(input["through"], "kitty:io");
+        assert_eq!(input["mixed"], false);
     }
 
     /// Keys and their return can come before any echo, across a network most of all.

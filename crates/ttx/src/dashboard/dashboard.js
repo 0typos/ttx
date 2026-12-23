@@ -4,7 +4,7 @@
 const linkedCode = new URLSearchParams(location.hash.slice(1)).get("code");
 if (linkedCode !== null) history.replaceState(null, "", location.pathname + location.search);
 const byId = (id) => document.getElementById(id);
-const { plainText, styledText, pictured, clip, isRelay, inputSource, inputText } = Transcript;
+const { plainText, styledText, pictured, clip, isRelay, inputSource, inputSources, isSent, inputText } = Transcript;
 const units = "BKMGT";
 const api = async (path, init = {}) => {
   const response = await fetch(path, {
@@ -2906,7 +2906,7 @@ function commandEntries(id, commands, keepExpanded = false) {
     when.textContent = [output, item.ended_ms == null ? null : span(item.ended_ms - item.started_ms), clock(item.started_ms) + fraction].filter(Boolean).join(" · ");
     if (item.container_label) when.append(Object.assign(document.createElement("span"),
       { className: "command-container", textContent: item.container_label, title: item.container }));
-    if (item.sender) when.append(Object.assign(document.createElement("span"),
+    if (isSent(item.sender)) when.append(Object.assign(document.createElement("span"),
       { className: "command-sender", textContent: `from ${item.sender}`, title: "Sent to the terminal, not typed at its keyboard" }));
     const moment = neighbours.some(other => within(item, other, 1000000n));
     when.title = commandTime(item) + (moment ? " · started within a millisecond of its neighbour: their order is not certain" : "");
@@ -3974,7 +3974,7 @@ async function loadInputs(panel) {
 }
 
 function showInputs(fold, { inputs, total, earlier, late, unsubmitted, open }) {
-  fold.querySelector(".inputs-count").textContent = total ? `· ${late ? "last " : ""}${count(total, "input")}` : "· none";
+  fold.querySelector(".inputs-count").textContent = total ? `· ${late ? "last " : ""}${count(total, "input")}${earlier ? "" : `: ${inputSources(inputs)}`}` : "· none";
   fold.querySelector(".inputs-note").textContent = [
     total ? "" : "No line was given to this command at its terminal. Where the far side's shell marks its commands, each is listed as a command of its own.",
     earlier ? `Showing the last ${total - earlier} of ${total} inputs.` : "",
@@ -4223,11 +4223,12 @@ function showFacts(panel) {
   const countSource = { "destination-ends": "followed streams", "terminal-bounds": "terminal output bounds" };
   const evidence = element.querySelector(".output-evidence");
   const method = item.method === "kernel-argv" ? "Process capture" : item.method === "osc133" ? "Shell markers" : item.method;
-  evidence.textContent = [bytes, method, item.end_reason === "unknown" ? "Exit unknown" : ""].filter(Boolean).join(" · ");
+  evidence.textContent = [bytes, method, !item.sender ? "" : isSent(item.sender) ? `From ${item.sender}` : item.sender === "keyboard" ? "Keyboard" : item.sender, item.end_reason === "unknown" ? "Exit unknown" : ""].filter(Boolean).join(" · ");
   const facts = [
     ["Command", item.command],
     ["Prompt", panel.prompt ? styledText(panel.prompt) : panel.typed],
-    ["Sent by", item.sender],
+    ["Sent by", item.sender?.startsWith("via ") ? `${item.sender}: this terminal cannot tell typed from sent`
+      : item.sender || (item.method === "kernel-argv" ? null : "Not known from the index")],
     ["Started", timestamp(item.started_ms)],
     ["Ended", item.ended_ms == null ? null : timestamp(item.ended_ms)],
     ["Took", item.ended_ms == null ? null : span(item.ended_ms - item.started_ms)],

@@ -15,6 +15,7 @@ use ttx_render::{Checkpoint, Ghostty, Kind, Render, Text};
 
 use super::derivation::Derivation;
 use super::screens;
+use crate::inputs::sent_by;
 use crate::stops_capture;
 
 /// Lines per chunk: small enough that a hit points somewhere useful, large
@@ -855,13 +856,10 @@ impl Session {
                     || i.source == i32::from(v1::Source::Api);
                 if i.enters > 0 {
                     // Inside a full-screen program a return is not a
-                    // submission to the shell. A queued line names its
-                    // principal on its own submission and nowhere else.
+                    // submission to the shell. A line names who gave it on
+                    // its own submission and nowhere else.
                     if !i.withheld && !r.on_alternate()? {
-                        if queued {
-                            deriver.queued(i.principal);
-                        }
-                        deriver.enter(coord(0), at);
+                        deriver.enter(coord(0), at, sent_by(&i));
                     }
                 } else if queued && !i.raw {
                     // An agent's argv: the exec frame comes next.
@@ -2097,6 +2095,64 @@ mod tests {
             assert_eq!(derived.commands.len(), 1);
             assert_eq!(derived.commands[0].principal.as_deref(), principal);
         }
+    }
+
+    /// The commands say it, not only the lines.
+    #[test]
+    fn a_line_says_who_gave_it() {
+        let from = |source: v1::Source, principal: &str, program: &str| v1::Input {
+            source: source.into(),
+            principal: principal.into(),
+            writer: Some(v1::Writer {
+                comm: program.into(),
+                ..v1::Writer::default()
+            }),
+            enters: 1,
+            ..v1::Input::default()
+        };
+        let mut session = Session::new(&Id::from_u128(1).to_string()).expect("session");
+        let inputs = [
+            from(v1::Source::Keyboard, "", ""),
+            from(v1::Source::Queue, "uid1000/bot", ""),
+            from(v1::Source::Api, "uid1000/ci", ""),
+            from(v1::Source::Unknown, "", "tmux: server"),
+            from(v1::Source::Unknown, "", ""),
+        ];
+        let ran = || {
+            Body::Output(v1::Output {
+                data: b"\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07".to_vec(),
+                ..v1::Output::default()
+            })
+        };
+        let timeline = inputs.into_iter().flat_map(|i| [Body::Input(i), ran()]);
+        for (offset, body) in (1..).zip(timeline) {
+            let frame = v1::Frame {
+                time: Some(v1::Time {
+                    mono_ns: offset,
+                    unix_ns: offset,
+                }),
+                body: Some(body),
+            };
+            session
+                .frame(Id::from_u128(2), offset, frame, &[])
+                .expect("frame");
+        }
+        let derived = session.finish(&[]).expect("finish");
+        let who: Vec<_> = derived
+            .commands
+            .iter()
+            .map(|c| c.principal.as_deref())
+            .collect();
+        assert_eq!(
+            who,
+            [
+                Some("keyboard"),
+                Some("uid1000/bot"),
+                Some("uid1000/ci"),
+                Some("via tmux: server"),
+                None,
+            ]
+        );
     }
 
     #[test]

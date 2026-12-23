@@ -2150,7 +2150,13 @@ recording.
 
 Metadata filters combine with each other and with recording and input
 selectors, and `ttx store prune` takes the same ones. `--exit`,
-`--directory`, and `--principal` take exact values. `--since` (inclusive)
+`--directory`, and `--principal` take exact values. A command's principal is
+who gave the return that submitted it: a sender's name, `keyboard`, or
+`via PROGRAM` for what a program (a terminal emulator, `tmux: server`) wrote to
+an observed terminal, which cannot tell typed from sent. `keyboard` is not
+proof of a person: `tmux send-keys` or `xdotool` arrive there too. A command
+whose lines different senders gave names none, and commands indexed before this
+was kept have only senders' names. `--since` (inclusive)
 and `--before` (exclusive) compare command start times, in Unix seconds or
 as an age (`2h`, `7d`) meaning that long ago. `--min-duration-ms` matches
 completed commands that ran at least that many milliseconds. `--command

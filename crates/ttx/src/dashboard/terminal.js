@@ -613,12 +613,27 @@ const Transcript = (() => {
   }
 
   // Who gave a command one input of the ttx.inputs/1 document.
-  function inputSource({ source, principal, mixed }) {
+  function inputSource({ source, principal, through, mixed }) {
     const who = source === "keyboard" ? "keyboard"
       : principal ? "from " + principal
-      : source === "queue" || source === "api" ? "sent, sender not recorded" : "source not recorded";
+      : source === "queue" || source === "api" ? "sent, sender not recorded"
+      : through ? `via ${through}` : "source not recorded";
     return mixed ? `${who}, and another before it` : who;
   }
+
+  // How many inputs each gave, the most first: "2 keyboard, 1 from uid1000/bot".
+  function inputSources(inputs) {
+    const counts = new Map();
+    for (const input of inputs.filter(input => input.source)) {
+      const who = inputSource({ ...input, mixed: false });
+      counts.set(who, (counts.get(who) ?? 0) + 1);
+    }
+    return [...counts].sort((a, b) => b[1] - a[1]).map(([who, n]) => `${n} ${who}`).join(", ");
+  }
+
+  // Whether a command's sender is someone who sent it, and not the keyboard or the program
+  // that an observed terminal's input came through.
+  const isSent = sender => Boolean(sender) && sender !== "keyboard" && !sender.startsWith("via ");
 
   // What one input was: its text, a note on what is not shown, or both. Typed keys are only
   // counted, so a typed line is the one the terminal showed.
@@ -634,6 +649,6 @@ const Transcript = (() => {
     return { note: `${given}, but the terminal did not show the same text` };
   }
 
-  return { plainText, styledText, clip, pictured, unicodePage, hexDump, visible, blankReason, noOutput, interruptions, pipeSummary, isRelay, inputSource, inputText };
+  return { plainText, styledText, clip, pictured, unicodePage, hexDump, visible, blankReason, noOutput, interruptions, pipeSummary, isRelay, inputSource, inputSources, isSent, inputText };
 })();
 if (typeof module !== "undefined") module.exports = Transcript;

@@ -83,8 +83,9 @@ the inputs the command was given at its terminal, oldest first, each with what
 was written from then until the next. It also answers for a command that is
 still running or has no exact bounds. `source` is `keyboard`, `queue`, `api`
 or `unknown` (an observed terminal), and null on a first entry that holds what
-was written before any input. `principal` names a sender, and `mixed` says
-another gave part of the same line. `line` is the line the terminal showed and
+was written before any input. `principal` names a sender, `through` the program
+that wrote to an observed terminal, and `mixed` says another gave part of the
+same line. `line` is the line the terminal showed and
 `prompt` what stood before it; typed keys themselves are only counted. `sent`
 is the text of a send, given only where the terminal's line is exactly that
 text, or for a control key alone. Otherwise it may be a password, so it is null
