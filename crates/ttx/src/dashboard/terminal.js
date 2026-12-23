@@ -639,6 +639,25 @@ const Transcript = (() => {
     return /^(python[\d.]*|node|bash|zsh|fish|sh)$/.test(name) && rest.every(word => word.startsWith("-") && !/^-\w*[cemphV]/.test(word) && !/^--(eval|print|version|help|command)/.test(word));
   }
 
+  // Whether a command line has ttx show a session on its terminal, and how. That session's own
+  // recording has the commands given in it, so the terminal it was shown on lists none of them.
+  // `null` for what only manages sessions, or has its output or its session elsewhere.
+  function showsSession(command) {
+    const [, verb, rest] = /^\s*(?:(?:\w+=\S*|exec|sudo)\s+)*(?:\S*\/)?ttx\s+(shell|attach|exec|replay)(?:\s+(.*))?$/s.exec(command ?? "") ?? [];
+    if (!verb || /(^|\s)(-h|--help|-d|--detach|--agent|--session\b\S*|--no-pty)(\s|$)/.test(rest ?? "")) return null;
+    if (verb === "shell" && /^(list|stop|group|help)(\s|$)/.test(rest ?? "")) return null;
+    return verb === "exec" && /[|>&]/.test(rest ?? "") ? null : verb;
+  }
+
+  // The session that a `ttx shell` or `ttx exec` command began: the only one recorded of its own
+  // that began in the command's first seconds. `null` where none is listed, or more than one.
+  function sessionBegun({ command, started_ms, ended_ms }, rows) {
+    if (!["shell", "exec"].includes(showsSession(command))) return null;
+    const until = Math.min(ended_ms ?? Infinity, started_ms + 5000);
+    const begun = rows.filter(row => row.recording.startsWith("owned/") && row.created_ms >= started_ms && row.created_ms <= until);
+    return begun.length === 1 ? begun[0] : null;
+  }
+
   // Who gave the commands a process was given, the most first: "3 commands: 2 keyboard, 1 from uid1000/bot".
   function commandsGiven(commands) {
     const counts = new Map();
@@ -705,6 +724,6 @@ const Transcript = (() => {
     return { note: `${given}, but the terminal did not show the same text` };
   }
 
-  return { plainText, styledText, clip, pictured, unicodePage, hexDump, visible, blankReason, noOutput, interruptions, pipeSummary, isRelay, isConversation, commandsGiven, inputPath, inputSource, inputSources, isSent, inputText };
+  return { plainText, styledText, clip, pictured, unicodePage, hexDump, visible, blankReason, noOutput, interruptions, pipeSummary, isRelay, isConversation, showsSession, sessionBegun, commandsGiven, inputPath, inputSource, inputSources, isSent, inputText };
 })();
 if (typeof module !== "undefined") module.exports = Transcript;

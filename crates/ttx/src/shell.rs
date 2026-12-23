@@ -37,7 +37,7 @@ use ttx_id::Id;
 
 use ttx_log::{Rotating, origin};
 
-use crate::front::Front;
+use crate::front::{Front, Turn};
 use crate::spool::{Delivery, start_writer};
 use ttx_proxy::Spool;
 use ttx_proxy::control::{self, Control};
@@ -739,10 +739,18 @@ impl Relay {
                             }
                             let after = self.foreground();
                             let turn = self.front.output(&buf[..n], before, after);
-                            let (shown, rest) = buf[..n].split_at(turn.map_or(0, |(at, _)| at));
-                            self.record_output(shown);
-                            if let Some((_, group)) = turn {
-                                self.record_front(group);
+                            let mut rest = &buf[..n];
+                            if let Some(Turn { back, at, group }) = turn {
+                                let between = self.front.between(group_runs);
+                                if let Some(between) = between {
+                                    self.record_output(&rest[..back]);
+                                    self.record_handoff(between);
+                                }
+                                let from = between.map_or(0, |_| back);
+                                self.record_output(&rest[from..at]);
+                                self.record_handoff(group);
+                                self.name_front(group);
+                                rest = &rest[at..];
                             } else if let Some(group) = self.front.renamed() {
                                 self.name_front(group);
                             }
@@ -1352,21 +1360,17 @@ impl Relay {
             return;
         };
         if self.front.take(group) {
-            self.record_front(group);
+            if let Some(between) = self.front.between(group_runs) {
+                self.record_handoff(between);
+            }
+            self.record_handoff(group);
+            self.name_front(group);
         } else if line {
             self.name_front(group);
         }
     }
 
-    /// Record that `group` holds the terminal, and its leader's name.
-    fn record_front(&mut self, group: u32) {
-        if let Some(between) = self.front.between(group_runs) {
-            self.record_handoff(between);
-        }
-        self.record_handoff(group);
-        self.name_front(group);
-    }
-
+    /// Record that `group` holds the terminal.
     fn record_handoff(&self, group: u32) {
         self.spool.record(frame(Body::Handoff(v1::Handoff {
             tty: Some(self.tty()),

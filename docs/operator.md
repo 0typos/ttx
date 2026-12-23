@@ -986,6 +986,14 @@ changes hands, the process group that has it, the time, and the name of the prog
 that leads the group: no arguments and no bytes. Nothing of it is written while the
 session is paused or private. For other terminals the daemon has it from the kernel.
 
+The terminal a `ttx shell` was opened in lists that one command, not the commands given in
+it. Those are in the session's own recording, with who gave each, and the open command
+leads there. The same goes for `ttx attach` and `ttx replay`, and for `ttx exec` at a
+terminal. What they wrote is still the outer command's output, and is still found by
+search. Both list them where evidence of the terminal's programs was lost while the session
+ran, where `sudo ttx shell` or `exec ttx shell` was run within another `ttx shell`, and in
+terminals closed before this was built.
+
 What it does not tell:
 
 - One program is one level: an `ssh` started from within the far side is not seen

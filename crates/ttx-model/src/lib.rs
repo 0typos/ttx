@@ -40,6 +40,9 @@ pub const RULE_VERSION: u32 = 8;
 /// rule 3; the daemon's default list).
 pub const RELAY_COMMANDS: &[&str] = &["ssh", "mosh-client", "telnet", "et", "kubectl"];
 
+/// The recorder's own program: a session it runs or shows has a recording of its own.
+const RECORDER: &str = "ttx";
+
 /// A process fact from the host's evidence, about this terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fact {
@@ -391,6 +394,30 @@ impl Deriver {
             if RELAY_COMMANDS.contains(&comm.as_str()))
     }
 
+    /// Whether ttx holds the terminal: `ttx shell`, `attach`, `exec` or `replay`. The marks that
+    /// pass through are another session's, whose own recording has its commands, with who gave
+    /// them. Here they are what ttx wrote (P117).
+    fn shows_session(&self) -> bool {
+        let is_ttx = |pid: u32| {
+            matches!(self.procs.get(&pid), Some(Fact::Exec { comm, .. })
+                if comm.as_str() == RECORDER)
+        };
+        // `exec ttx shell` keeps the session leader's pid.
+        let Some(group) = self.front() else {
+            return self.shell.is_some_and(is_ttx);
+        };
+        // Also behind another program that leads the group: `sudo ttx shell`, or a script that
+        // ends in it. Not beside a relay or a shell with marks of its own, for which a `ttx`
+        // is something else that runs there.
+        let within = || {
+            let mut members = self.procs.iter().filter_map(|(pid, fact)| {
+                matches!(fact, Fact::Exec { pgid, .. } if *pgid == group).then_some(*pid)
+            });
+            members.clone().any(is_ttx) && !members.any(|pid| self.relays(pid))
+        };
+        is_ttx(group) || (!self.marking.contains(&group) && within())
+    }
+
     /// Whoever held the terminal above level `keep` holds it no more: what still ran there
     /// ended, with no exit seen.
     fn drop_above(&mut self, keep: usize, unix_ns: u64) {
@@ -504,7 +531,14 @@ impl Deriver {
                     self.level();
                 }
             }
-            Fact::Gap => self.gap(unix_ns),
+            Fact::Gap => {
+                // Its end can be among what was lost, and nothing else would tell: rather a
+                // session's commands here too than the shell's own nowhere.
+                self.procs.retain(
+                    |_, fact| !matches!(fact, Fact::Exec { comm, .. } if comm.as_str() == RECORDER),
+                );
+                self.gap(unix_ns);
+            }
         }
     }
 
@@ -517,7 +551,7 @@ impl Deriver {
 
     /// The method a return starts a command with, on an unmarked terminal.
     fn weak_method(&self) -> Option<Method> {
-        let shell = self.shell?;
+        let shell = self.shell.filter(|_| !self.shows_session())?;
         // No handoff seen: the shell has held the foreground throughout.
         let fg = self.foreground.unwrap_or(shell);
         if self.relays(fg) {
@@ -554,6 +588,9 @@ impl Deriver {
 
     /// Derive a marker using its terminal byte for identity and opening for clipping.
     pub fn mark_at(&mut self, at: Coord, opening: Option<Coord>, unix_ns: u64, mark: Mark) {
+        if self.shows_session() {
+            return;
+        }
         let cwd = self.cwd();
         let level = self.level();
         if !matches!(mark, Mark::Cwd(_)) {
@@ -761,9 +798,10 @@ impl Deriver {
             self.awaiting = Some(i);
         }
         // The foreground's leader ended and nobody took the terminal back: it is the shell's
-        // again as far as anyone can tell, unless what still holds it marks its prompts.
+        // again as far as anyone can tell, unless what still holds it marks its prompts or is ttx.
         let top = &self.levels[self.levels.len() - 1];
-        if self.foreground.is_none() && !(top.group.is_some() && top.marked) {
+        let marks = top.group.is_some() && top.marked;
+        if self.foreground.is_none() && !marks && !self.shows_session() {
             self.drop_above(0, unix_ns);
             self.held = None;
         }
@@ -1882,6 +1920,138 @@ mod tests {
                 ls
             ]
         );
+    }
+
+    /// The session has a recording of its own, with who gave each command. Here they would be
+    /// the same commands again, with this terminal's directory and no sender (P117).
+    #[test]
+    fn commands_of_a_session_that_ttx_shows_are_not_this_terminals() {
+        for leader in ["ttx", "sudo"] {
+            let mut d = Deriver::new(Id::from_u128(1));
+            d.fact(1, exec(100, 1, 100, "bash"));
+            d.mark(at(0), 1, Mark::Cwd("/here".into()));
+            marked_line(&mut d, 1, "ttx shell --name ops", None);
+            d.fact(5, exec(200, 100, 100, leader));
+            d.fact(
+                6,
+                Fact::Exec {
+                    pid: 201,
+                    ppid: 200,
+                    pgid: 200,
+                    sid: 100,
+                    comm: "ttx".into(),
+                },
+            );
+            d.fact(7, Fact::Handoff { pgrp: 200 });
+            d.mark(at(8), 8, Mark::Cwd("/there".into()));
+            marked_line(&mut d, 10, "make", Some(0));
+            marked_line(&mut d, 20, "exit", None);
+            d.fact(31, Fact::Handoff { pgrp: 100 });
+            d.mark(at(32), 32, Mark::Finished { exit: Some(3) });
+            marked_line(&mut d, 40, "ls", Some(0));
+            let (_, cmds) = d.finish();
+            assert_eq!(
+                shape(&cmds),
+                [
+                    ("ttx shell --name ops", Some(32), Some(3), None, None),
+                    ("ls", Some(44), Some(0), None, None),
+                ],
+                "{leader}"
+            );
+            assert_eq!(cmds[1].cwd.as_deref(), Some("/here"), "{leader}");
+        }
+    }
+
+    #[test]
+    fn a_ttx_whose_end_was_lost_does_not_keep_the_shells_commands_from_it() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        marked_line(&mut d, 1, "ttx shell", None);
+        d.fact(5, exec(200, 100, 100, "ttx"));
+        d.fact(6, Fact::Handoff { pgrp: 200 });
+        d.fact(7, Fact::Gap);
+        marked_line(&mut d, 10, "cd /x", Some(0));
+        marked_line(&mut d, 20, "pwd", Some(0));
+        let (_, cmds) = d.finish();
+        let texts: Vec<_> = cmds.iter().map(|c| c.text.as_deref().unwrap()).collect();
+        assert_eq!(texts, ["ttx shell", "cd /x", "pwd"]);
+    }
+
+    /// A script leaves some `ttx` running, then goes to another host.
+    #[test]
+    fn a_ttx_beside_a_relay_does_not_take_the_far_sides_commands() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        let member = |pid, comm: &str| Fact::Exec {
+            pid,
+            ppid: 200,
+            pgid: 200,
+            sid: 100,
+            comm: comm.into(),
+        };
+        d.fact(1, exec(100, 1, 100, "bash"));
+        marked_line(&mut d, 1, "./work.sh", None);
+        d.fact(5, Fact::Handoff { pgrp: 200 });
+        d.fact(6, exec(200, 100, 100, "work.sh"));
+        d.fact(7, member(201, "ttx"));
+        d.fact(8, member(202, "ssh"));
+        marked_line(&mut d, 10, "hostname", Some(0));
+        let (_, cmds) = d.finish();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[1].text.as_deref(), Some("hostname"));
+    }
+
+    /// `echo x | ttx exec ssh box`: the group goes on without its leader.
+    #[test]
+    fn a_return_after_the_leader_of_ttxs_pipeline_ended_is_still_the_sessions() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        marked_line(&mut d, 1, "echo x | ttx exec ssh box", None);
+        d.fact(5, Fact::Handoff { pgrp: 200 });
+        d.fact(6, exec(200, 100, 100, "echo"));
+        let ttx = Fact::Exec {
+            pid: 201,
+            ppid: 100,
+            pgid: 200,
+            sid: 100,
+            comm: "ttx".into(),
+        };
+        d.fact(7, ttx);
+        let status = 0;
+        d.fact(8, Fact::Exit { pid: 200, status });
+        marked_line(&mut d, 10, "hostname", Some(0));
+        d.fact(20, Fact::Exit { pid: 201, status });
+        d.fact(21, Fact::Handoff { pgrp: 100 });
+        d.mark(at(22), 22, Mark::Finished { exit: Some(3) });
+        let (_, cmds) = d.finish();
+        let whole = ("echo x | ttx exec ssh box", Some(22), Some(3), None, None);
+        assert_eq!(shape(&cmds), [whole]);
+    }
+
+    #[test]
+    fn exec_ttx_in_place_of_the_shell_leaves_the_session_its_commands() {
+        for marks in [true, false] {
+            let mut d = Deriver::new(Id::from_u128(1));
+            d.fact(1, exec(100, 1, 100, "bash"));
+            if marks {
+                marked_line(&mut d, 1, "exec ttx shell", None);
+            } else {
+                d.enter(at(3), 3, None);
+                d.submitted_line("exec ttx shell");
+            }
+            d.fact(5, exec(100, 1, 100, "ttx"));
+            if marks {
+                marked_line(&mut d, 10, "make", Some(0));
+            } else {
+                d.enter(at(10), 10, None);
+                d.submitted_line("$ make");
+            }
+            let (_, cmds) = d.finish();
+            assert_eq!(
+                shape(&cmds),
+                [("exec ttx shell", None, None, None, None)],
+                "marks: {marks}"
+            );
+        }
     }
 
     #[test]

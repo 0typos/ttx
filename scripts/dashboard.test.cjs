@@ -1031,6 +1031,18 @@ test("commands given to a program sit under it, with who gave each and the path 
   await relay.locator(".command-inputs").waitFor();
   assert.equal(await relay.locator(".command-path").isVisible(), false);
   assert.equal(await relay.locator(".command-inputs").evaluate(fold => fold.open), false);
+
+  // A command that shows a session says where that session's commands are.
+  const shown = await page.evaluate(() => {
+    const element = document.createElement("div");
+    element.innerHTML = '<p class="command-path" hidden></p>';
+    const began = recordingRows[0].created_ms;
+    recordingRows.push({ recording: "owned/1000/ops", label: "ops", created_ms: began + 200 });
+    showPath({ element, item: { command: "ttx shell --name ops", method: "osc133", started_ms: began, ended_ms: null } });
+    recordingRows.pop();
+    return [element.innerText, element.querySelector("button")?.textContent];
+  });
+  assert.deepEqual(shown, ["The commands given in it are in that session's own recording: ops", "ops"]);
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT + "-process-narrow.png" });

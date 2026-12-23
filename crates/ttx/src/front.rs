@@ -12,6 +12,20 @@ use ttx_model::{Coord, Mark, Scanner};
 /// The most groups kept beneath the holder.
 const BENEATH: usize = 8;
 
+/// A new holder of the terminal, found as output was read, with how much of that output came
+/// before it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Turn {
+    /// How much came before the shell said a command ended: where whoever held the terminal
+    /// between the last holder and this one ([`Front::between`]) had it back. `at` where the
+    /// output does not say.
+    pub(crate) back: usize,
+
+    pub(crate) at: usize,
+
+    pub(crate) group: u32,
+}
+
 /// The process group last recorded as holding the terminal.
 pub(crate) struct Front {
     /// The shell's own group.
@@ -59,13 +73,13 @@ impl Front {
     }
 
     /// `data` was read, and these groups held the terminal just before and just after.
-    /// Answers the new holder, with how much of `data` came before it.
+    /// Answers the new holder.
     pub(crate) fn output(
         &mut self,
         data: &[u8],
         before: Option<u32>,
         after: Option<u32>,
-    ) -> Option<(usize, u32)> {
+    ) -> Option<Turn> {
         self.chunk += 1;
         let chunk = self.chunk;
         let start = Coord {
@@ -93,7 +107,9 @@ impl Front {
             // It took the terminal since: the shell's word that it runs may still be unread.
             return None;
         };
-        self.take(group).then_some((at.unwrap_or(0), group))
+        let at = at.unwrap_or(0);
+        let back = ended.map_or(at, |ended| at.min(ended));
+        self.take(group).then_some(Turn { back, at, group })
     }
 
     /// `group` holds the terminal as something is typed: whether that is news to record.
@@ -156,6 +172,14 @@ mod tests {
     const RUNS: &[u8] = b"ssh far\r\n\x1b]133;C\x07";
     const PROMPT: &[u8] = b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07";
 
+    fn turn(at: usize, group: u32) -> Option<Turn> {
+        Some(Turn {
+            back: at,
+            at,
+            group,
+        })
+    }
+
     fn held_by_ssh() -> Front {
         let mut front = Front::new(10);
         assert!(front.take(20));
@@ -167,10 +191,10 @@ mod tests {
         // The far prompt came with the same read, or with the next one.
         let mut front = Front::new(10);
         let both = [RUNS, PROMPT].concat();
-        assert_eq!(front.output(&both, SSH, SSH), Some((RUNS.len(), 20)));
+        assert_eq!(front.output(&both, SSH, SSH), turn(RUNS.len(), 20));
         let mut front = Front::new(10);
         assert_eq!(front.output(RUNS, SHELL, SHELL), None);
-        assert_eq!(front.output(PROMPT, SSH, SSH), Some((0, 20)));
+        assert_eq!(front.output(PROMPT, SSH, SSH), turn(0, 20));
         assert_eq!(front.output(PROMPT, SSH, SSH), None, "said once");
     }
 
@@ -179,24 +203,37 @@ mod tests {
         let mut front = Front::new(10);
         assert_eq!(front.output(b"ssh far\r\n", SHELL, SSH), None);
         let mark = b"\x1b]133;C\x07";
-        assert_eq!(front.output(mark, SSH, SSH), Some((mark.len(), 20)));
+        assert_eq!(front.output(mark, SSH, SSH), turn(mark.len(), 20));
     }
 
     #[test]
     fn the_shell_has_the_terminal_back_before_it_says_the_command_ended() {
-        assert_eq!(held_by_ssh().output(PROMPT, SSH, SHELL), Some((0, 10)));
+        assert_eq!(held_by_ssh().output(PROMPT, SSH, SHELL), turn(0, 10));
         // The far side's last command ran and never said it ended.
         let mark: &[u8] = b"\x1b]133;C\x07";
         let last = [mark, b"exit\r\n", PROMPT].concat();
         let at = mark.len() + 6;
-        assert_eq!(held_by_ssh().output(&last, SSH, SHELL), Some((at, 10)));
+        assert_eq!(held_by_ssh().output(&last, SSH, SHELL), turn(at, 10));
         // A line typed ahead runs at once: both markers are the shell's.
         let ahead = [PROMPT, RUNS].concat();
-        assert_eq!(held_by_ssh().output(&ahead, SHELL, SHELL), Some((0, 10)));
+        assert_eq!(held_by_ssh().output(&ahead, SHELL, SHELL), turn(0, 10));
         // A marker that began in an earlier read.
         let mut front = held_by_ssh();
         assert_eq!(front.output(b"bye\x1b]133", SSH, SSH), None);
-        assert_eq!(front.output(b";D;0\x07", SHELL, SHELL), Some((0, 10)));
+        assert_eq!(front.output(b";D;0\x07", SHELL, SHELL), turn(0, 10));
+    }
+
+    /// The next command was typed ahead, so one read has the end of the last, the prompt and
+    /// the start of the next: what the shell says there is not the last holder's.
+    #[test]
+    fn a_line_typed_ahead_leaves_the_shell_its_markers_between_two_programs() {
+        let mut front = held_by_ssh();
+        let bye = b"bye\r\n";
+        let data = [bye, PROMPT, RUNS].concat();
+        let turn = front.output(&data, Some(30), Some(30));
+        let (back, at, group) = (bye.len(), data.len(), 30);
+        assert_eq!(turn, Some(Turn { back, at, group }));
+        assert_eq!(front.between(|_| false), Some(10));
     }
 
     #[test]

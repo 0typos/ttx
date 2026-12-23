@@ -4,7 +4,7 @@
 const linkedCode = new URLSearchParams(location.hash.slice(1)).get("code");
 if (linkedCode !== null) history.replaceState(null, "", location.pathname + location.search);
 const byId = (id) => document.getElementById(id);
-const { plainText, styledText, pictured, clip, isConversation, commandsGiven, inputPath, inputSource, inputSources, isSent, inputText } = Transcript;
+const { plainText, styledText, pictured, clip, isConversation, showsSession, sessionBegun, commandsGiven, inputPath, inputSource, inputSources, isSent, inputText } = Transcript;
 const units = "BKMGT";
 const api = async (path, init = {}) => {
   const response = await fetch(path, {
@@ -4239,6 +4239,14 @@ function showOutput(panel, value = panel.text) {
 function showPath(panel) {
   if (!panel) return;
   const line = panel.element.querySelector(".command-path");
+  // One given to an `ssh` ran on another host, and its commands are listed here.
+  if (panel.item.method !== "kernel-argv" && panel.item.ppid == null && showsSession(panel.item.command)) {
+    const begun = sessionBegun(panel.item, recordingRows);
+    line.hidden = false;
+    line.replaceChildren("The commands given in it are in that session's own recording",
+      ...(begun ? [": ", button(begun.label ?? `…${begun.recording.slice(-6)}`, () => openSession(begun.recording))] : ["."]));
+    return;
+  }
   const steps = inputPath(panel.item, panel.fold.parentElement?.given?.holders);
   // Typed at the shell itself is the plain case, which the metadata line already says.
   line.hidden = !steps.length || (panel.item.ppid == null && !isSent(panel.item.sender));

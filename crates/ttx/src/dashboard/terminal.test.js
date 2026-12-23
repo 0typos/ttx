@@ -1,7 +1,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { plainText, styledText, unicodePage, pictured, hexDump, clip, visible, blankReason, interruptions, pipeSummary, isRelay, isConversation, commandsGiven, inputPath, inputSource, inputSources, isSent, inputText } = require("./terminal.js");
+const { plainText, styledText, unicodePage, pictured, hexDump, clip, visible, blankReason, interruptions, pipeSummary, isRelay, isConversation, showsSession, sessionBegun, commandsGiven, inputPath, inputSource, inputSources, isSent, inputText } = require("./terminal.js");
 
 test("a fragmented control cannot make replay pause on its payload", () => {
   const scan = { prefix: "" };
@@ -194,6 +194,18 @@ test("the path of a command names who gave it and what held the terminal, and ma
   assert.equal(path({ sender: "via sshd", ppid: 9 }), "via sshd > this terminal > process group 9 > the shell inside it?");
   assert.equal(path({ sender: null }), "sender not recorded > this terminal > its shell");
   assert.deepEqual(inputPath({ method: "kernel-argv", ppid: 9 }), []);
+});
+
+test("a command that shows a session leads to that session, and to none where it is not certain", () => {
+  for (const line of ["ttx shell", "exec ttx shell --name ops", "sudo ttx replay x", "A=1 /usr/bin/ttx exec make", "ttx attach ops", "ttx shell --fixed bash -l"]) assert.ok(showsSession(line), line);
+  for (const line of ["ttx send ops ls", "ttx status", "echo ttx shell", "ttx shellfish", "ssh box ttx shell", "ttx shell list", "ttx shell stop ops", "ttx shell --help", "ttx shell -d --name ops", "ttx exec --session bot make", "ttx exec make | tee log", "", null]) assert.equal(showsSession(line), null, line);
+  const shell = { command: "ttx shell", started_ms: 1000, ended_ms: 60000 };
+  const row = (recording, created_ms) => ({ recording, created_ms });
+  const own = row("owned/1000/a", 1200);
+  assert.equal(sessionBegun(shell, [row("h/b/3/1", 1100), own, row("owned/1000/b", 9000), row("owned/1000/c", 900)]), own);
+  assert.equal(sessionBegun(shell, [own, row("owned/1000/b", 1300)]), null);
+  assert.equal(sessionBegun({ ...shell, ended_ms: 1100 }, [own]), null);
+  assert.equal(sessionBegun({ ...shell, command: "ttx attach a" }, [own]), null);
 });
 
 test("a group counts its commands by who gave them", () => {
