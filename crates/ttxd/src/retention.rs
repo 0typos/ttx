@@ -33,6 +33,7 @@ use crate::owned;
 use crate::retention_policy::{Kind, Policy, kind_of, run_owner};
 
 mod compress;
+mod disk;
 mod repack;
 mod retire;
 mod usage;
@@ -136,6 +137,7 @@ pub fn spawn(
     let mut compressor = compress
         .then(|| compress::Compressor::new(&data))
         .transpose()?;
+    measure_disk(data.clone(), Arc::clone(&storage), stop)?;
     std::thread::Builder::new()
         .name("ttxd-retention".into())
         .spawn(move || {
@@ -431,6 +433,29 @@ pub fn spawn(
                 status.filesystem_available_bytes = filesystem.map(|(available, _)| available);
                 status.filesystem_total_bytes = filesystem.map(|(_, total)| total);
                 status.sampled_unix_ns = crate::health::unix_ns();
+            }
+        })?;
+    Ok(())
+}
+
+/// Keep the store's size on disk in `storage` (P112), on a thread of its own: a cold walk of
+/// a large store on a slow disk takes minutes, which no expiry should wait for.
+fn measure_disk(
+    data: PathBuf,
+    storage: Arc<Mutex<StorageStatus>>,
+    stop: &'static AtomicBool,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("ttxd-disk".into())
+        .spawn(move || {
+            let mut disk = disk::Sampler::default();
+            while !stop.load(Ordering::SeqCst) {
+                let sampled = disk.sample(&data);
+                storage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .disk = Some(sampled);
+                std::thread::sleep(EVERY);
             }
         })?;
     Ok(())

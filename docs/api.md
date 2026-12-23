@@ -394,6 +394,7 @@ fields null and sets `notices.error`.
     "pipes_max_age_secs": null,
     "filesystem_available_bytes": null,
     "filesystem_total_bytes": null,
+    "disk": null,
     "capture": null,
     "restart": null,
     "index_progress": null,
@@ -469,6 +470,16 @@ The two timestamps use Unix time. Changes normally reach search between scans.
 A failed recording or indexer exit sets `retrying` until a full scan succeeds.
 Without a progress report this object is null.
 
+`disk` is what the whole store takes: every file and directory under the data
+directory, each in one part, in the blocks the filesystem gives them, before
+any compression of its own. `raw_bytes`, `text_bytes` and `output_bytes` above
+it are what the caps count, which is less: `recordings_bytes` also holds the
+records of what ran, and `output_bytes` there is the packs as files. A part is
+measured at most once a minute, and rests a thousand times as long as measuring it
+took; `oldest` is when the figure measured longest ago was measured. A part that
+could not be read is null, and then so is `total_bytes`. The object is null before
+the first measurement and on older daemons.
+
 `service` covers the dedicated `ttxd.service` cgroup, including its workers,
 at the retention sample time. It is null outside that cgroup or without
 memory accounting. CPU is averaged over the preceding interval, with 1000
@@ -504,6 +515,16 @@ kernel objects. A null `memory_high_bytes` means no known soft limit.
   "pipes_max_age_secs": 90,
   "filesystem_available_bytes": 128849018880,
   "filesystem_total_bytes": 536870912000,
+  "disk": {
+    "total_bytes": 8053063680,
+    "recordings_bytes": 4294967296,
+    "text_bytes": 21474836,
+    "output_bytes": 1048576,
+    "index_bytes": 2147483648,
+    "host_log_bytes": 1588084736,
+    "other_bytes": 4588,
+    "oldest": "2026-11-25T22:19:37.000000000Z"
+  },
   "index_progress": {
     "started_ms": null,
     "completed_ms": 1795645977000,

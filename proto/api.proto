@@ -509,6 +509,26 @@ message StorageStatus {
   ServiceUsage service = 29;
   // Set once the current daemon can drain capture. Absent on older daemons.
   RecorderRestart restart = 30;
+  // Set once the daemon has measured the store. Absent on older daemons.
+  DiskUsage disk = 31;
+}
+
+// What the whole store takes on disk, every file and directory in one part, in the blocks
+// the filesystem gives them (before any compression of its own). A part that could not be
+// read whole is absent. The larger a part, the less often it is measured.
+message DiskUsage {
+  // Raw segments, and the records beside them of what ran.
+  optional uint64 recordings_bytes = 1;
+  // The derived text log.
+  optional uint64 text_bytes = 2;
+  // Packs of what commands wrote.
+  optional uint64 output_bytes = 3;
+  optional uint64 index_bytes = 4;
+  // Which process had which terminal, and when.
+  optional uint64 host_log_bytes = 5;
+  optional uint64 other_bytes = 6;
+  // When the figure measured longest ago was measured.
+  uint64 oldest_unix_ns = 7;
 }
 
 // Command counts are from the single-use handoff, not a count of output destinations.

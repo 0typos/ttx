@@ -271,7 +271,7 @@ impl Report {
             lines.push(("indexer", self.indexer()));
             lines.extend(self.here());
             lines.extend(self.notices());
-            lines.push(("storage", self.storage()));
+            lines.extend(self.storage());
             return render(&lines);
         };
         let mut lines = vec![("ttxd", why)];
@@ -462,10 +462,11 @@ impl Report {
         lines
     }
 
-    fn storage(&self) -> String {
+    /// The raw recordings against their cap, then what the whole store takes on disk.
+    fn storage(&self) -> Vec<(&'static str, String)> {
         let s = match &self.storage {
             Ok(s) => s,
-            Err(e) => return e.clone(),
+            Err(e) => return vec![("storage", e.clone())],
         };
         let mut text = format!(
             "raw {} of {}",
@@ -479,7 +480,15 @@ impl Report {
         if let Some(free) = s.filesystem_available_bytes {
             text += &format!(", {} free on its filesystem", human(free));
         }
-        text
+        let mut lines = vec![("storage", text)];
+        if let Some(disk) = &s.disk {
+            let known = |bytes: Option<u64>| bytes.map_or_else(|| "-".to_owned(), human);
+            let parts = crate::client::disk_parts(disk)
+                .map(|(part, bytes)| format!("{part} {}", known(bytes)));
+            let total = known(crate::client::disk_total(disk));
+            lines.push(("", format!("{total} on disk in all: {}", parts.join(", "))));
+        }
+        lines
     }
 
     /// `ttx.status/1`: a section per line, each with every key and its `error` (null when
@@ -686,6 +695,15 @@ mod tests {
             raw_bytes: Some(3 << 30),
             raw_cap_bytes: 8 << 30,
             filesystem_available_bytes: Some(120 << 30),
+            disk: Some(ttx_api::v1::DiskUsage {
+                recordings_bytes: Some(4 << 30),
+                text_bytes: Some(2 << 30),
+                output_bytes: Some(1 << 30),
+                index_bytes: Some(3 << 30),
+                host_log_bytes: Some(1 << 30),
+                other_bytes: Some(0),
+                ..Default::default()
+            }),
             ..Default::default()
         });
         let text = report.text();
@@ -698,6 +716,7 @@ mod tests {
                 "          inside a ttx shell (TTX_TERMINAL), recorded as 01a174cb-d9a3-7e92-8952-afbfc943d3fa",
                 "notices   none in the past hour",
                 "storage   raw 3.0 GiB of 8.0 GiB, 120.0 GiB free on its filesystem",
+                "          11.0 GiB on disk in all: recordings 4.0 GiB, text 2.0 GiB, output 1.0 GiB, index 3.0 GiB, host log 1.0 GiB, other 0 B",
             ]
         );
     }

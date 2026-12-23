@@ -98,10 +98,11 @@ sudo systemctl enable --now ttxd.service
 version and uptime from a daemon that reports them), the recording level and
 whether typing is allowed, indexer failures and other capture-health notices
 of the past hour, and whether the terminal you run it in is recorded, under
-which recording id. The store's usage is root's: root sees it, and `ttx
-status --storage` asks `sudo` for it. `--json` prints every section for
-scripts ([`ttx.status/1`](api.md#examples)), each with an `error` that is
-`null` when it was read. Notices cover the current daemon run. If the notice
+which recording id. The store's usage, with what the whole of it takes on
+disk, is root's: root sees it, and `ttx status --storage` asks `sudo` for it.
+`--json` prints every section for scripts
+([`ttx.status/1`](api.md#examples)), each with an `error` that is `null` when
+it was read. Notices cover the current daemon run. If the notice
 ring filled and a gap could fall within the last hour, the report marks the
 history incomplete. The JSON field `notices.truncated` is then `true`. It
 is `null` when the query failed. The command exits 1 after the report when
@@ -618,6 +619,12 @@ retention sweep's raw and derived-text totals, and free space on the store
 filesystem. The sweep runs about once a minute. Unavailable measurements
 are shown as `-`; `--json` prints every field for scripts, with them as `null`
 ([`ttx.store.status/1`](api.md#examples)).
+
+Under `ON DISK` is the whole store: recordings with their records, derived
+text, packs of kept output, the index, the host log and the rest. No cap
+covers the index or the host log. The figures are the blocks files are given,
+as `du` counts them, so a filesystem that compresses spends less. Small parts are
+measured each minute, and a part that takes seconds to walk about once an hour.
 
 The store needs three things of its filesystem beyond files and renames:
 working SQLite locking (the index and saved output), read leases (a text

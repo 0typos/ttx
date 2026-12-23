@@ -506,7 +506,44 @@ fn storage_text(s: &ttx_api::v1::StorageStatus) -> String {
         used(s.filesystem_available_bytes),
         used(s.filesystem_total_bytes)
     );
+    if let Some(disk) = &s.disk {
+        text += &format!("\n{:<10} {:>10}\n", "", "ON DISK");
+        for (part, bytes) in disk_parts(disk) {
+            text += &format!("{part:<10} {:>10}\n", used(bytes));
+        }
+        text += &format!("{:<10} {:>10}\n", "total", used(disk_total(disk)));
+    }
     text
+}
+
+/// The parts of the store on disk, as a person is told them.
+pub(crate) fn disk_parts(disk: &ttx_api::v1::DiskUsage) -> [(&'static str, Option<u64>); 6] {
+    [
+        ("recordings", disk.recordings_bytes),
+        ("text", disk.text_bytes),
+        ("output", disk.output_bytes),
+        ("index", disk.index_bytes),
+        ("host log", disk.host_log_bytes),
+        ("other", disk.other_bytes),
+    ]
+}
+
+/// What the whole store takes on disk, unknown while any part of it is.
+pub(crate) fn disk_total(disk: &ttx_api::v1::DiskUsage) -> Option<u64> {
+    disk_parts(disk).into_iter().map(|(_, bytes)| bytes).sum()
+}
+
+fn disk_json(disk: &ttx_api::v1::DiskUsage) -> serde_json::Value {
+    serde_json::json!({
+        "total_bytes": disk_total(disk),
+        "recordings_bytes": disk.recordings_bytes,
+        "text_bytes": disk.text_bytes,
+        "output_bytes": disk.output_bytes,
+        "index_bytes": disk.index_bytes,
+        "host_log_bytes": disk.host_log_bytes,
+        "other_bytes": disk.other_bytes,
+        "oldest": crate::json::time(disk.oldest_unix_ns),
+    })
 }
 
 /// Bytes in binary units, one decimal past a KiB. The unit is chosen after rounding,
@@ -557,6 +594,7 @@ pub(crate) fn storage_fields(s: Option<&ttx_api::v1::StorageStatus>) -> serde_js
         "pipes_max_age_secs": n(|s| s.pipes_max_age_secs),
         "filesystem_available_bytes": o(|s| s.filesystem_available_bytes),
         "filesystem_total_bytes": o(|s| s.filesystem_total_bytes),
+        "disk": s.and_then(|s| s.disk.as_ref()).map(disk_json),
         "capture": s.and_then(|s| s.capture.as_ref()).map(capture_json),
         "restart": s.and_then(|s| s.restart.as_ref()).map(restart_json),
         "index_progress": s.and_then(|s| s.index_progress.as_ref()).map(progress_json),
@@ -2004,6 +2042,15 @@ mod tests {
             pipes_max_age_secs: 90,
             filesystem_available_bytes: Some(120 * G),
             filesystem_total_bytes: Some(500 * G),
+            disk: Some(ttx_api::v1::DiskUsage {
+                recordings_bytes: Some(4 * G),
+                text_bytes: Some(20 << 20),
+                output_bytes: Some(4096),
+                index_bytes: Some(G),
+                host_log_bytes: Some(2 * G),
+                other_bytes: Some(0),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         assert_eq!(
@@ -2016,7 +2063,16 @@ mod tests {
              raw         3.5 GiB    8.0 GiB\n\
              text       11.8 MiB    1.0 GiB\n\
              output        512 B    2.0 GiB  (64.0 KiB kept per destination)\n\
-             filesystem 120.0 GiB free of 500.0 GiB\n"
+             filesystem 120.0 GiB free of 500.0 GiB\n\
+             \n\
+             \x20             ON DISK\n\
+             recordings    4.0 GiB\n\
+             text         20.0 MiB\n\
+             output        4.0 KiB\n\
+             index         1.0 GiB\n\
+             host log      2.0 GiB\n\
+             other             0 B\n\
+             total         7.0 GiB\n"
         );
         assert_eq!(
             storage_text(&ttx_api::v1::StorageStatus::default()),
@@ -2167,6 +2223,10 @@ mod tests {
                 cpu_millicores: Some(180),
                 ..Default::default()
             }),
+            disk: Some(ttx_api::v1::DiskUsage {
+                recordings_bytes: Some(4096),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let full = crate::json::object("ttx.store.status/1", storage_fields(Some(&sampled)));
@@ -2187,6 +2247,9 @@ mod tests {
         );
         assert_eq!(full["index_progress"]["completed_ms"], 1600);
         assert_eq!(full["service"]["cpu_millicores"], 180);
+        assert_eq!(full["disk"]["recordings_bytes"], 4096);
+        // One part is not known, so the whole is not.
+        assert_eq!(full["disk"]["total_bytes"], Value::Null);
         assert_eq!(full["raw_cap_bytes"], u64::MAX);
         assert_eq!(full["raw_bytes"], 3);
         assert_eq!(full["shells_bytes"], Value::Null);
