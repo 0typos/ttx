@@ -325,7 +325,8 @@ section has an `error` key, which is `null` when the section was read.
 reads with `--storage`. `terminal.seen` says whether the daemon sees this
 terminal. `shell_recording` is the id of the owned recording of the
 `ttx shell` this runs in (`TTX_TERMINAL`); `ttx list` gives its store key
-as that terminal's `managed_store`. The terminal's pause fields have the
+as that terminal's `managed_store`. It is `null` in a `ttx private` terminal,
+which has no recording. The terminal's pause fields have the
 same meaning as in `ttx list --json`. Terminals in different containers can
 share a pts number. Status uses `GetCallerTerminal` directly even with
 `--storage`. If the daemon is too old or the lookup times out,

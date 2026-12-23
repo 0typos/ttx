@@ -598,23 +598,31 @@ fn marker_label(marker: &v1::Marker) -> &str {
     }
 }
 
+/// Input as its count, and with its bytes and sender where the recording keeps them:
+/// a line or keys something sent. What a keyboard typed is only ever counted.
+fn input(i: &v1::Input) -> String {
+    let bytes = if i.admitted.is_empty() {
+        format!("{} bytes", i.len)
+    } else {
+        preview(&i.admitted)
+    };
+    let mut text = format!("{} {bytes}, {} enter", writer(i.writer.as_ref()), i.enters);
+    if i.source != 0 {
+        text.push_str(&format!(", {}", source(i.source)));
+    }
+    if !i.principal.is_empty() {
+        text.push_str(&format!(", from {}", client::clean(&i.principal)));
+    }
+    text
+}
+
 fn describe(frame: &v1::Frame) -> String {
     match &frame.body {
         Some(Body::Output(o)) => format!("{} {}", writer(o.writer.as_ref()), preview(&o.data)),
         Some(Body::Input(i)) if i.withheld => {
             format!("{} withheld (no echo)", writer(i.writer.as_ref()))
         }
-        Some(Body::Input(i)) => format!(
-            "{} {} bytes, {} enter{}",
-            writer(i.writer.as_ref()),
-            i.len,
-            i.enters,
-            if i.source == 0 {
-                String::new()
-            } else {
-                format!(", {}", source(i.source))
-            }
-        ),
+        Some(Body::Input(i)) => input(i),
         Some(Body::Gap(g)) => {
             let mut text = format!(
                 "dropped {} since {} ({})",
@@ -838,6 +846,34 @@ fn escape(b: u8) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ttx_frame::v1;
+
+    #[test]
+    fn a_dump_shows_sent_bytes_and_only_counts_a_keyboards() {
+        let sent = v1::Input {
+            len: 7,
+            total: 7,
+            enters: 1,
+            source: v1::Source::Queue.into(),
+            principal: "deploy-bot".into(),
+            admitted: b"uptime\r".to_vec(),
+            ..Default::default()
+        };
+        let shown = super::input(&sent);
+        assert!(
+            shown.ends_with(" 7 bytes uptime\\r, 1 enter, queue, from deploy-bot"),
+            "{shown}"
+        );
+        let typed = v1::Input {
+            source: v1::Source::Keyboard.into(),
+            principal: String::new(),
+            admitted: Vec::new(),
+            ..sent
+        };
+        let shown = super::input(&typed);
+        assert!(shown.ends_with(" 7 bytes, 1 enter, keyboard"), "{shown}");
+    }
+
     #[test]
     fn a_spool_is_covered_by_the_state_walk_only_at_or_one_below_it() {
         let tmp = tempfile::tempdir().expect("tmp");

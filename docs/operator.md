@@ -2152,8 +2152,8 @@ reads does not pass it. Command-filtered output search matches
 command-screen snapshots with command boundaries. It omits ordinary
 scrollback chunks,
 whose timestamps alone cannot reliably identify the command that wrote
-them. Unfiltered search still covers both. Put flags before the query and
-use `--` to search for text that starts with a filter flag.
+them. Unfiltered search still covers both. Flags may come before or
+after the words; use `--` to search for text that starts with a dash.
 
 To reject a wrong boundary in the managed command history, take its command ID
 from `ttx index commands --store`. Run the correction as root against the store

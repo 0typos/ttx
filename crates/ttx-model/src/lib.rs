@@ -26,7 +26,11 @@ mod osc;
 pub use osc::{Mark, Scanner};
 use ttx_id::Id;
 
-/// Bump when derivation changes what it produces from the same evidence.
+/// Bump when derivation changes what it produces from the same evidence: every recording is
+/// then read again.
+// Still 8 though the prompt is read only up to the cursor since 2026-12-23: a closed
+// recording indexed before keeps a command text that lost its first key (`ree -h`) until it
+// is read again, which was not worth reading every store again for.
 pub const RULE_VERSION: u32 = 8;
 
 /// Foreground commands whose far side is across a network hop: a return

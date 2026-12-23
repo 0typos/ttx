@@ -86,6 +86,9 @@ pub trait Render {
     /// blanks trimmed), or `None` on the alternate screen, where a line is
     /// not a command line.
     fn cursor_line(&self) -> Result<Option<String>, Error>;
+    /// [`Self::cursor_line`] up to the cursor only: where input starts, the prompt, without
+    /// what a shell painting its prompt again has left after it.
+    fn line_before_cursor(&self) -> Result<Option<String>, Error>;
     /// Whether the alternate screen is currently active.
     fn on_alternate(&self) -> Result<bool, Error>;
 }

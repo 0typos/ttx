@@ -40,6 +40,8 @@ struct Report {
     terminal: Result<Option<Terminal>, String>,
     /// `TTX_TERMINAL`: the owned recording of the ttx shell this runs in.
     shell: Option<String>,
+    /// `TTX_PRIVATE`: this was started from a `ttx private` terminal, which nothing records.
+    private: bool,
     /// The past hour's notices, oldest first.
     notices: Result<RecentNotices, String>,
     storage: Result<StorageStatus, String>,
@@ -84,19 +86,25 @@ fn gather(storage: bool) -> Report {
             },
         ))
     });
+    let private = std::env::var_os("TTX_PRIVATE").is_some();
     let mut report = Report {
+        private,
         socket: ttx_api::socket_path().display().to_string(),
         down: None,
         level: Err(String::new()),
         tty,
         terminal: Err(String::new()),
         // A shell started before the UUID ids (decision 52) names itself the old way.
-        shell: std::env::var("TTX_TERMINAL").ok().map(|here| {
-            here.parse::<ttx_id::Id>()
-                .ok()
-                .or_else(|| ttx_id::Id::from_legacy(&here))
-                .map_or(here, |id| id.to_string())
-        }),
+        // A private terminal has an id in it too, but no recording.
+        shell: std::env::var("TTX_TERMINAL")
+            .ok()
+            .filter(|_| !private)
+            .map(|here| {
+                here.parse::<ttx_id::Id>()
+                    .ok()
+                    .or_else(|| ttx_id::Id::from_legacy(&here))
+                    .map_or(here, |id| id.to_string())
+            }),
         notices: Err(String::new()),
         storage: Err(String::new()),
         now_unix_ns: crate::now_unix_ns(),
@@ -401,6 +409,13 @@ impl Report {
         if let Some(hint) = pause {
             lines.push(("", hint));
         }
+        if self.private {
+            // Inherited, as `TTX_TERMINAL` below is.
+            lines.push((
+                "",
+                "inside a private terminal (TTX_PRIVATE), which nothing records".to_owned(),
+            ));
+        }
         if let Some(shell) = &self.shell {
             // Inherited by whatever the shell started (a tmux server, say): not proof
             // that this terminal is the shell's.
@@ -602,6 +617,7 @@ mod tests {
                 ..Default::default()
             })),
             shell: None,
+            private: false,
             notices: Ok(RecentNotices {
                 entries: vec![
                     notice(1500, "byte-drop", "3 bytes lost"),
@@ -740,6 +756,7 @@ mod tests {
             tty: Some(7),
             terminal: Err("ttxd is not reachable".into()),
             shell: None,
+            private: false,
             notices: Err("ttxd is not reachable".into()),
             storage: Err("ttxd is not reachable".into()),
             now_unix_ns: NOW,
@@ -755,6 +772,20 @@ mod tests {
         assert_eq!(json["capture"]["error"], "ttxd is not reachable");
         assert_eq!(json["capture"]["level"], Value::Null);
         assert_eq!(json["storage"]["raw_bytes"], Value::Null);
+    }
+
+    #[test]
+    fn a_private_terminal_is_said_to_have_no_recording() {
+        let mut report = healthy();
+        report.private = true;
+        let text = report.text();
+        assert!(
+            text.contains(
+                "\n          inside a private terminal (TTX_PRIVATE), which nothing records\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("TTX_TERMINAL"), "{text}");
     }
 
     #[test]

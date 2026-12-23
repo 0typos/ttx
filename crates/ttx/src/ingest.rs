@@ -130,8 +130,9 @@ pub struct SearchArgs {
     /// Oldest hits first; without it, the newest
     #[arg(long)]
     pub oldest: bool,
-    /// Words every hit holds; `word*` matches a prefix.
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    /// Words every hit holds; `word*` matches a prefix. After `--`, words may start with a
+    /// dash.
+    #[arg(required = true)]
     pub query: Vec<String>,
 }
 
@@ -3458,6 +3459,41 @@ mod tests {
         assert_eq!(passes.commands, once.commands);
         assert_eq!(once.commands.len(), 1);
         assert_eq!(once.commands[0].exit, Some(0));
+    }
+
+    #[test]
+    fn a_prompt_repainted_over_the_first_key_leaves_the_command_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let terminal = Id::now().to_string();
+        let a = dir.path().join(format!("{}.seg", Id::now()));
+        let mut w = ttx_log::Writer::create(&a, Id::now()).expect("segment");
+        // Bash with B last in PS1: it echoes the first key, then draws the prompt again.
+        for (at, data) in [
+            (1, &b"\x1b]133;A\x07$ \x1b]133;B\x07"[..]),
+            (2, b"f"),
+            (3, b"\r\x1b]133;A\x07$ \x1b]133;B\x07\x1b[C"),
+            (4, b"ree -h"),
+        ] {
+            w.append(&output(at, data)).expect("append");
+        }
+        w.append(&ttx_frame::encode(&v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: 5,
+                unix_ns: 5,
+            }),
+            body: Some(Body::Input(v1::Input {
+                len: 1,
+                enters: 1,
+                ..Default::default()
+            })),
+        }))
+        .expect("append");
+        w.append(&output(6, b"\r\n\x1b]133;C\x07total\r\n\x1b]133;D;0\x07"))
+            .expect("append");
+        w.sync().expect("sync");
+        let read = render(&terminal, &[a], &[], &[], &[], false).expect("render");
+        assert_eq!(read.commands.len(), 1);
+        assert_eq!(read.commands[0].text.as_deref(), Some("free -h"));
     }
 
     #[test]

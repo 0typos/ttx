@@ -862,6 +862,7 @@ mod tests {
             &["replay", "-j"],
             &["shell", "-j"],
             &["search", "--pretty", "x"],
+            &["search", "x", "--pretty"],
         ] {
             assert!(!asks(line), "{line:?}");
         }
@@ -1612,6 +1613,25 @@ mod tests {
             let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
         }
+    }
+
+    #[test]
+    fn search_takes_its_options_after_the_words_too() {
+        let cli = parse(&["search", "connection", "--store", "refused", "--exit", "2"]);
+        let Command::Search(a) = &cli.command else {
+            panic!("{cli:?}");
+        };
+        assert!(a.store);
+        assert_eq!(a.filters.exit, Some(2));
+        assert_eq!(a.query, ["connection", "refused"]);
+
+        let cli = parse(&["search", "--store", "--", "--exit", "-x"]);
+        let Command::Search(a) = &cli.command else {
+            panic!("{cli:?}");
+        };
+        assert_eq!(a.query, ["--exit", "-x"]);
+        // A misspelt option is refused, not searched for.
+        assert!(Cli::try_parse_from(["ttx", "search", "word", "--exti", "2"]).is_err());
     }
 
     #[test]

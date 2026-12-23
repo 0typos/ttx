@@ -65,6 +65,21 @@ fn no_terminal_is_started_inside_a_private_one() {
 }
 
 #[test]
+fn status_in_a_private_terminal_names_no_recording() {
+    let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env("TTX_SOCKET", "/nonexistent/ttx-test.sock")
+        .args(["status", "--json"])
+        .env("TTX_PRIVATE", "1")
+        .env("TTX_TERMINAL", "01a174cb-d9a3-7e92-8952-afbfc943d3fa")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run ttx status");
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(shown.contains(r#""shell_recording":null"#), "{shown}");
+}
+
+#[test]
 fn a_shell_command_runs_under_a_proxy_and_passes_its_exit_code_on() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spool = tmp.path().join("spool");

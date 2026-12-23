@@ -338,6 +338,44 @@ impl Ghostty {
         Ok(gref)
     }
 
+    /// The logical line the cursor is on, with only the first `cells` of the cursor's own
+    /// row; `None` on the alternate screen.
+    fn line_through(&self, cells: u16) -> Result<Option<String>, Error> {
+        if self.on_alternate()? {
+            return Ok(None);
+        }
+        // SAFETY: CURSOR_Y writes a uint16_t.
+        let y: u16 = unsafe { self.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_Y)? };
+        let active = ffi::GHOSTTY_POINT_TAG_ACTIVE;
+        let mut top = u32::from(y);
+        while top > 0 && row_wraps(&self.grid_ref(active, 0, top - 1)?) {
+            top -= 1;
+        }
+        let end = match cells.checked_sub(1) {
+            Some(last) => self.grid_ref(active, last, u32::from(y))?,
+            None if top < u32::from(y) => {
+                let above = u32::from(y) - 1;
+                let last = self.grid_ref(active, self.cols - 1, above)?;
+                // The formatter follows this blank to the wide cell on the cursor's row.
+                if wide_did_not_fit(&last) {
+                    self.grid_ref(active, self.cols - 2, above)?
+                } else {
+                    last
+                }
+            }
+            None => return Ok(Some(String::new())),
+        };
+        let selection = ffi::GhosttySelection {
+            size: size_of::<ffi::GhosttySelection>(),
+            start: self.grid_ref(active, 0, top)?,
+            end,
+            rectangle: false,
+        };
+        let mut text = self.format(Some(&selection), true)?;
+        text.truncate(text.trim_end().len());
+        Ok(Some(text))
+    }
+
     /// Plain text of the active screen (scrollback included), or of a
     /// selection in it, trailing blanks trimmed per line when `trim`.
     fn format(
@@ -392,6 +430,20 @@ fn row_wraps(gref: &ffi::GhosttyGridRef) -> bool {
             && ffi::ghostty_row_get(row, ffi::GHOSTTY_ROW_DATA_WRAP, (&raw mut wrap).cast())
                 == ffi::GHOSTTY_SUCCESS
             && wrap
+    }
+}
+
+/// Whether the cell is the blank a wide character left at a row's end when it did not fit.
+fn wide_did_not_fit(gref: &ffi::GhosttyGridRef) -> bool {
+    let mut cell: ffi::GhosttyCell = 0;
+    let mut wide: ffi::GhosttyCellWide = 0;
+    // SAFETY: gref is fresh (no terminal call since it was taken); WIDE writes a
+    // GhosttyCellWide.
+    unsafe {
+        ffi::ghostty_grid_ref_cell(gref, &mut cell) == ffi::GHOSTTY_SUCCESS
+            && ffi::ghostty_cell_get(cell, ffi::GHOSTTY_CELL_DATA_WIDE, (&raw mut wide).cast())
+                == ffi::GHOSTTY_SUCCESS
+            && wide == ffi::GHOSTTY_CELL_WIDE_SPACER_HEAD
     }
 }
 
@@ -481,25 +533,15 @@ impl Render for Ghostty {
     }
 
     fn cursor_line(&self) -> Result<Option<String>, Error> {
-        if self.on_alternate()? {
-            return Ok(None);
-        }
-        // SAFETY: CURSOR_Y writes a uint16_t.
-        let y: u16 = unsafe { self.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_Y)? };
-        let active = ffi::GHOSTTY_POINT_TAG_ACTIVE;
-        let mut top = u32::from(y);
-        while top > 0 && row_wraps(&self.grid_ref(active, 0, top - 1)?) {
-            top -= 1;
-        }
-        let selection = ffi::GhosttySelection {
-            size: size_of::<ffi::GhosttySelection>(),
-            start: self.grid_ref(active, 0, top)?,
-            end: self.grid_ref(active, self.cols - 1, u32::from(y))?,
-            rectangle: false,
-        };
-        let mut text = self.format(Some(&selection), true)?;
-        text.truncate(text.trim_end().len());
-        Ok(Some(text))
+        self.line_through(self.cols)
+    }
+
+    fn line_before_cursor(&self) -> Result<Option<String>, Error> {
+        // SAFETY: CURSOR_X writes a uint16_t.
+        let x: u16 = unsafe { self.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_X)? };
+        // SAFETY: CURSOR_PENDING_WRAP writes a bool.
+        let row_full: bool = unsafe { self.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP)? };
+        self.line_through(if row_full { self.cols } else { x })
     }
 
     fn on_alternate(&self) -> Result<bool, Error> {
@@ -987,6 +1029,31 @@ mod tests {
         );
         g.feed(b"\x1b[?1049h", &mut out).expect("feed");
         assert_eq!(g.cursor_line().expect("line"), None);
+    }
+
+    #[test]
+    fn the_line_before_the_cursor_leaves_out_what_a_repaint_has_yet_to_cover() {
+        for (stream, want) in [
+            ("old\r\n$ ", Some("$")),
+            // The first key's echo, then the prompt again over it.
+            ("$ f\r$ ", Some("$")),
+            ("$ f\r", Some("")),
+            // Wrapped, and a prompt of exactly the width.
+            ("a long prompt> x\x08", Some("a long prompt>")),
+            ("012345678>", Some("012345678>")),
+            ("012345678> x\x08\x08", Some("012345678>")),
+            // A wide cell last.
+            ("$ 界f\x08", Some("$ 界")),
+            // At the start of a wrapped row, and one a wide cell that did not fit began.
+            ("0123456789x\r", Some("0123456789")),
+            ("012345678界\r", Some("012345678")),
+            ("\x1b[?1049h$ ", None),
+        ] {
+            let mut g = Ghostty::new(10, 4).expect("new");
+            g.feed(stream.as_bytes(), &mut Vec::new()).expect("feed");
+            let line = g.line_before_cursor().expect("line");
+            assert_eq!(line.as_deref(), want, "{stream:?}");
+        }
     }
 
     /// Everything a stream shows, when its emulator is replaced at `cut` by one restored

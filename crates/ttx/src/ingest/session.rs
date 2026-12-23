@@ -758,7 +758,7 @@ impl Session {
                             sizes.mark(opening);
                         }
                         deriver.mark_at(coord(from + byte), opening, at, mark);
-                        if input_start && let Some(prompt) = r.cursor_line()? {
+                        if input_start && let Some(prompt) = r.line_before_cursor()? {
                             deriver.prompt(prompt);
                         }
                     }
