@@ -8,24 +8,10 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use ttx_id::Id;
 
+use super::block_store::Changed;
 use super::{Error, Index, SCHEMA_VERSION, sql_u64};
 
 const KEEP: i64 = 4096;
-
-/// All fields whose changes matter to a command history reader.
-macro_rules! state_sql {
-    () => {
-        "
-    SELECT c.id, c.start_segment, c.start_offset, c.start_byte,
-           c.start_ns, c.end_ns, c.text, c.exit, c.cwd, c.method, c.submission, c.principal,
-           c.pid, c.ppid, c.stdio, c.cid, c.output_bytes,
-           b.from_segment, b.from_offset, b.from_byte, b.to_segment, b.to_offset, b.to_byte,
-           b.first_witness, b.last_witness, x.container
-    FROM commands c LEFT JOIN command_output_bounds b ON c.id = b.id
-    LEFT JOIN execution_containers x ON c.id = x.id"
-    };
-}
-const STATE: &str = state_sql!();
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS command_journal (
@@ -43,15 +29,15 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS command_cursor_key (one INTEGER PRIMARY KEY CHECK (one = 1), secret BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS command_journal_boot (one INTEGER PRIMARY KEY CHECK (one = 1), boot TEXT NOT NULL);
     INSERT OR IGNORE INTO command_journal VALUES (1, randomblob(16), 0, 0);
-    CREATE TRIGGER IF NOT EXISTS journal_dirty_insert AFTER INSERT ON executions
+    CREATE TRIGGER IF NOT EXISTS journal_dirty_insert AFTER INSERT ON command_blocks
     BEGIN
         UPDATE command_journal SET dirty = 1 WHERE dirty = 0;
     END;
-    CREATE TRIGGER IF NOT EXISTS journal_dirty_delete AFTER DELETE ON executions
+    CREATE TRIGGER IF NOT EXISTS journal_dirty_delete AFTER DELETE ON command_blocks
     BEGIN
         UPDATE command_journal SET dirty = 1 WHERE dirty = 0;
     END;
-    CREATE TRIGGER IF NOT EXISTS journal_dirty_update AFTER UPDATE ON executions
+    CREATE TRIGGER IF NOT EXISTS journal_dirty_update AFTER UPDATE ON command_blocks
     BEGIN
         UPDATE command_journal SET dirty = 1 WHERE dirty = 0;
     END;
@@ -263,84 +249,25 @@ fn new_epoch_after_boot(tx: &Transaction<'_>, boot: &str) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn prepare_temp(tx: &rusqlite::Connection) -> Result<(), Error> {
-    tx.execute_batch(&format!(
-        "CREATE TEMP TABLE IF NOT EXISTS previous_commands AS {STATE} WHERE 0"
-    ))?;
-    Ok(())
-}
-
-/// Capture the previous state in the writer's memory for a semantic diff.
-pub(super) fn before_replace(
-    tx: &Transaction<'_>,
-    recording: &str,
-    deleted: bool,
-    tail: bool,
-) -> Result<(), Error> {
-    reset_if_dirty(tx)?;
-    if !deleted {
-        let sql = if tail {
-            concat!(
-                "INSERT INTO temp.previous_commands ",
-                state_sql!(),
-                " WHERE c.id IN (SELECT id FROM temp.derived_commands) AND +c.terminal = ?1"
-            )
-        } else {
-            concat!(
-                "INSERT INTO temp.previous_commands ",
-                state_sql!(),
-                " WHERE c.terminal = ?1"
-            )
-        };
-        tx.prepare_cached(sql)?.execute([recording])?;
-    }
-    Ok(())
-}
-
 /// Publish changes only if their corresponding command transaction commits.
 pub(super) fn after_replace(
     tx: &Transaction<'_>,
     recording: &str,
     deleted: bool,
-    tail: bool,
+    changed: &Changed,
 ) -> Result<(), Error> {
-    if deleted {
-        // Invalidate live cursors and erase all references to forgotten history.
+    if deleted || changed.lost {
+        // Invalidate live cursors and erase all references to forgotten history. After
+        // damage, what a reader missed is not known.
         return reset(tx);
     }
-    let sql = if tail {
-        concat!(
-            "WITH changed AS (",
-            state_sql!(),
-            " WHERE c.id IN (SELECT id FROM temp.derived_commands) AND +c.terminal = ?1 ",
-            "EXCEPT SELECT * FROM temp.previous_commands",
-            ") ",
-            "INSERT INTO command_events (terminal, command, removed) ",
-            "SELECT ?1, id, 0 FROM changed ",
-            "UNION ALL ",
-            "SELECT ?1, p.id, 1 FROM temp.previous_commands p ",
-            "WHERE NOT EXISTS (SELECT 1 FROM commands c WHERE c.id = p.id AND c.terminal = ?1) ",
-            "ORDER BY 2"
-        )
-    } else {
-        concat!(
-            "WITH changed AS (",
-            state_sql!(),
-            " WHERE c.terminal = ?1 ",
-            "EXCEPT SELECT * FROM temp.previous_commands",
-            ") ",
-            "INSERT INTO command_events (terminal, command, removed) ",
-            "SELECT ?1, id, 0 FROM changed ",
-            "UNION ALL ",
-            "SELECT ?1, p.id, 1 FROM temp.previous_commands p ",
-            "WHERE NOT EXISTS (SELECT 1 FROM commands c WHERE c.id = p.id AND c.terminal = ?1) ",
-            "ORDER BY 2"
-        )
-    };
-    let inserted = tx.prepare_cached(sql)?.execute([recording])?;
-    tx.prepare_cached("DELETE FROM temp.previous_commands")?
-        .execute([])?;
-    if inserted > 0 {
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO command_events (terminal, command, removed) VALUES (?1, ?2, ?3)",
+    )?;
+    for (id, removed) in &changed.commands {
+        insert.execute(params![recording, id.as_slice(), removed])?;
+    }
+    if !changed.commands.is_empty() {
         let floor: i64 = tx
             .prepare_cached(
                 "SELECT coalesce((SELECT seq FROM command_events ORDER BY seq DESC LIMIT 1 OFFSET ?1), 0)",
@@ -367,7 +294,7 @@ pub(super) fn after_replace(
 }
 
 /// A committed command write without a journal transaction came from an old writer.
-fn reset_if_dirty(tx: &Transaction<'_>) -> Result<(), Error> {
+pub(super) fn reset_if_dirty(tx: &Transaction<'_>) -> Result<(), Error> {
     if tx.query_row("SELECT dirty FROM command_journal", [], |row| row.get(0))? {
         reset(tx)?;
     }
@@ -725,31 +652,6 @@ mod tests {
     }
 
     #[test]
-    fn container_table_is_optional_on_older_schema_ten_readers() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("index.sqlite");
-        let mut index = Index::open(&path).unwrap();
-        replace(&mut index, "a", vec![command(1, 50, "old")]);
-        index
-            .conn
-            .execute_batch(
-                "DROP TRIGGER clear_execution_container;
-             DROP TABLE execution_containers;",
-            )
-            .unwrap();
-        drop(index);
-        let old = Index::open_read(&path).unwrap();
-        let before = old.commands(1).unwrap();
-        assert_eq!(before[0].container, None);
-        let mut index = Index::open(&path).unwrap();
-        assert_eq!(index.commands(1).unwrap(), before);
-        let mut new = command(2, 60, "new");
-        new.container = Some(format!("docker:{}", "f".repeat(64)));
-        replace(&mut index, "b", vec![new.clone()]);
-        assert_eq!(old.commands(1).unwrap()[0].container, new.container);
-    }
-
-    #[test]
     fn each_process_detail_wakes_the_command_watch() {
         let dir = tempfile::tempdir().unwrap();
         let mut index = Index::open(&dir.path().join("watch.sqlite")).unwrap();
@@ -868,10 +770,7 @@ mod tests {
         replace(&mut index, "a", vec![command(1, 10, "mine")]);
         let legacy = Connection::open(&path).expect("legacy connection");
         legacy
-            .execute(
-                "UPDATE executions SET principal = 'changed by legacy writer'",
-                [],
-            )
+            .execute("UPDATE command_blocks SET n = n", [])
             .expect("legacy rewrite");
         assert!(matches!(
             index.command_changes(Some(initial), None, 1),
@@ -1283,7 +1182,7 @@ mod tests {
         let held = |idx: &Index| -> [i64; 4] {
             idx.conn
                 .query_row(
-                    "SELECT (SELECT count(*) FROM commands WHERE terminal = 'a'),
+                    "SELECT (SELECT sum(n) FROM command_blocks),
                             (SELECT count(*) FROM submissions WHERE terminal = 'a'),
                             (SELECT count(*) FROM execution_containers),
                             (SELECT count(*) FROM command_output_bounds)",

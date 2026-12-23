@@ -10,18 +10,43 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use std::time::{Duration, Instant};
 
 use rusqlite::{
-    Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, named_params, params,
+    Connection, OptionalExtension, Transaction, TransactionBehavior, named_params, params,
 };
 use ttx_id::Id;
-use ttx_model::{Command, Coord, OutputBounds, RULE_VERSION, Submission};
+use ttx_model::{Command, Coord, OutputBounds, Submission};
 
+/// The pattern test on a command line `cl`: `temp.patterns` is empty or one matches.
+macro_rules! line_patterns {
+    () => {
+        "
+    AND (NOT EXISTS (SELECT 1 FROM temp.patterns) OR
+         (EXISTS (SELECT 1 FROM temp.patterns
+                   WHERE trim(cl.text, ' ' || char(9)) GLOB pattern)
+          AND NOT (cl.text GLOB '*[;&|`<>]*' OR instr(cl.text, '$(') > 0
+                   OR instr(cl.text, char(10)) > 0)))"
+    };
+}
+
+mod block_store;
+mod blocks;
+mod carry;
+mod command_read;
 mod journal;
 mod text_store;
+
+use block_store::{Extent, LINE, Replacement, Within};
+use blocks::Block;
+#[doc(hidden)]
+pub use carry::down_to_11;
+use command_read::{
+    CommandTest, Commands, Driver, Found, Page, PlaceTest, SIGHTING, Sighting, Source, window,
+};
 pub use journal::{CommandChange, CommandChanges, CommandCursor, ScopedCommandChanges};
 
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +79,12 @@ pub enum Error {
     CommandCursorExpired,
     #[error("index schema {found} is newer than the supported schema {supported}")]
     NewerSchema { found: i64, supported: i64 },
+    #[error(
+        "the index is of schema {found}, which its next writer brings to {needed}; until then it cannot be read"
+    )]
+    OlderSchema { found: i64, needed: i64 },
+    #[error("only an index of schema 12 is taken back to 11, and this is of schema {found}")]
+    NotVersion12 { found: i64 },
     #[error("the live recording's indexed prefix changed")]
     LivePrefixChanged,
     #[error("a command id is already held by another recording")]
@@ -78,8 +109,10 @@ pub enum Error {
 //     is carried over, not rebuilt.
 // 11: a chunk's text is held compressed in text_store and read through the text_chunks
 //     view. Versions 9 and 10 are carried over.
+// 12: a recording's commands are held in blocks (P111), about a thousand to a block, and
+//     read by this crate's own code. Versions 9 to 11 are carried over.
 /// Index format that this writer would install on opening a store.
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// What the write-ahead log is cut back to when the next write starts it again
 /// after a checkpoint. One large indexing pass grows the log to the size of its
@@ -122,7 +155,7 @@ CREATE TABLE IF NOT EXISTS places (
     id INTEGER PRIMARY KEY,
     key TEXT NOT NULL UNIQUE
 );
--- What executions repeat, held once. A number is never used again, so one left
+-- What commands repeat, held once. A number is never used again, so one left
 -- dangling reads as nothing and not as another's text.
 CREATE TABLE IF NOT EXISTS command_lines (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -148,45 +181,11 @@ CREATE TABLE IF NOT EXISTS chunk_refs (
     range_start BLOB,
     range_end BLOB
 );
--- One row an execution, under the id it always had.
-CREATE TABLE IF NOT EXISTS executions (
-    id BLOB PRIMARY KEY,
-    place INTEGER NOT NULL,
-    start_segment BLOB NOT NULL,
-    start_offset INTEGER NOT NULL,
-    start_byte INTEGER NOT NULL,
-    start_ns INTEGER NOT NULL,
-    end_ns INTEGER,
-    line INTEGER,
-    exit INTEGER,
-    dir INTEGER,
-    method TEXT NOT NULL,
-    submission BLOB,
-    rule_version INTEGER NOT NULL,
-    principal TEXT,
-    pid INTEGER,
-    ppid INTEGER,
-    stdio INTEGER,
-    cid INTEGER,
-    output_bytes INTEGER
-) WITHOUT ROWID;
--- Sparse launch evidence. Version 10 readers can still use their commands view.
+-- Sparse launch evidence.
 CREATE TABLE IF NOT EXISTS execution_containers (
     id BLOB PRIMARY KEY,
     container TEXT NOT NULL
 ) WITHOUT ROWID;
--- A command as one row, as the table of that name held it through version 9.
-CREATE VIEW IF NOT EXISTS commands AS
-    SELECT e.id AS id, p.key AS terminal, e.start_segment AS start_segment,
-           e.start_offset AS start_offset, e.start_byte AS start_byte, e.start_ns AS start_ns,
-           e.end_ns AS end_ns, l.text AS text, e.exit AS exit, d.path AS cwd,
-           e.method AS method, e.submission AS submission, e.rule_version AS rule_version,
-           e.principal AS principal, e.pid AS pid, e.ppid AS ppid, s.stdio AS stdio,
-           e.cid AS cid, e.output_bytes AS output_bytes
-    FROM executions e JOIN places p ON p.id = e.place
-    LEFT JOIN command_lines l ON l.id = e.line
-    LEFT JOIN dirs d ON d.id = e.dir
-    LEFT JOIN stdios s ON s.id = e.stdio;
 CREATE TABLE IF NOT EXISTS command_output_bounds (
     id BLOB PRIMARY KEY,
     from_segment BLOB NOT NULL,
@@ -240,119 +239,11 @@ CREATE INDEX IF NOT EXISTS chunk_refs_chunk ON chunk_refs(chunk);
 CREATE INDEX IF NOT EXISTS chunk_refs_place ON chunk_refs(place);
 -- A search walks the references by time, newest or oldest first, without sorting its matches.
 CREATE INDEX IF NOT EXISTS chunk_refs_time ON chunk_refs(last_unix_ns);
-CREATE INDEX IF NOT EXISTS executions_place ON executions(place, start_ns);
--- The newest commands of every recording, in listing order, without sorting them all.
-CREATE INDEX IF NOT EXISTS executions_start ON executions(start_ns, id);
--- The executions of a command line: the text test, and whether a line is still named.
-CREATE INDEX IF NOT EXISTS executions_line ON executions(line, start_ns);
-CREATE TRIGGER IF NOT EXISTS clear_command_bounds_on_delete AFTER DELETE ON executions
-BEGIN
-    DELETE FROM command_output_bounds WHERE id = OLD.id;
-END;
-CREATE TRIGGER IF NOT EXISTS clear_execution_container AFTER DELETE ON executions
-BEGIN
-    DELETE FROM execution_containers WHERE id = OLD.id;
-END;
-CREATE TRIGGER IF NOT EXISTS clear_command_bounds_on_insert AFTER INSERT ON executions
-BEGIN
-    DELETE FROM command_output_bounds WHERE id = NEW.id;
-END;
 ";
 
-/// The writer's own: the command lines a transaction took an execution from, to be
-/// removed with it where no other names them. A line already noted is not inserted
-/// again and ignored: fired from an upsert, a trigger's own conflict rule is not kept.
-const WRITER_TEMP: &str = "
-CREATE TEMP TABLE displaced_chunks (chunk INTEGER PRIMARY KEY);
-CREATE TEMP TABLE derived_commands (id BLOB PRIMARY KEY);
-CREATE TEMP TABLE displaced_lines (id INTEGER PRIMARY KEY);
-CREATE TEMP TRIGGER displaced_line_on_delete AFTER DELETE ON executions
-WHEN OLD.line IS NOT NULL
-BEGIN
-    INSERT INTO displaced_lines SELECT OLD.line
-     WHERE NOT EXISTS (SELECT 1 FROM displaced_lines WHERE id = OLD.line);
-END;
-CREATE TEMP TRIGGER displaced_line_on_update AFTER UPDATE OF line ON executions
-WHEN OLD.line IS NOT NULL AND OLD.line IS NOT NEW.line
-BEGIN
-    INSERT INTO displaced_lines SELECT OLD.line
-     WHERE NOT EXISTS (SELECT 1 FROM displaced_lines WHERE id = OLD.line);
-END;
-";
-
-/// Version 9's two tables set aside under other names, before the schema makes the new.
-const SET_ASIDE_9: &str = "
-ALTER TABLE commands RENAME TO commands_v9;
-ALTER TABLE chunk_refs RENAME TO chunk_refs_v9;
-";
-
-/// Version 9's rows into version 10's tables. Numbers are given in the order the rows
-/// are read; a reference keeps its row number, which orders a recording's text.
-const CARRY_9: &str = "
-INSERT OR IGNORE INTO places(key) SELECT terminal FROM ingested;
-INSERT OR IGNORE INTO places(key) SELECT terminal FROM commands_v9;
-INSERT OR IGNORE INTO places(key) SELECT terminal FROM chunk_refs_v9;
-INSERT OR IGNORE INTO command_lines(text) SELECT text FROM commands_v9 WHERE text IS NOT NULL;
-INSERT OR IGNORE INTO dirs(path) SELECT cwd FROM commands_v9 WHERE cwd IS NOT NULL;
-INSERT OR IGNORE INTO stdios(stdio) SELECT stdio FROM commands_v9 WHERE stdio IS NOT NULL;
-INSERT INTO executions
-    SELECT c.id, (SELECT id FROM places WHERE key = c.terminal), c.start_segment,
-           c.start_offset, c.start_byte, c.start_ns, c.end_ns,
-           (SELECT id FROM command_lines WHERE text = c.text), c.exit,
-           (SELECT id FROM dirs WHERE path = c.cwd), c.method, c.submission, c.rule_version,
-           c.principal, c.pid, c.ppid, (SELECT id FROM stdios WHERE stdio = c.stdio), c.cid,
-           c.output_bytes
-    FROM commands_v9 c ORDER BY c.id;
-INSERT INTO chunk_refs
-    SELECT r.rowid, r.chunk, (SELECT id FROM places WHERE key = r.terminal), r.kind,
-           r.first_unix_ns, r.last_unix_ns, r.from_segment, r.from_offset, r.range_start,
-           r.range_end
-    FROM chunk_refs_v9 r ORDER BY r.rowid;
-";
-
-/// How many rows version 9 held, how many version 10 holds, and how many of version 9's
-/// read back the same in every column through version 10: three equal numbers, or the
-/// carrying over is undone. Of commands.
-const CARRIED_COMMANDS: &str = "
-SELECT (SELECT count(*) FROM commands_v9), (SELECT count(*) FROM executions),
-       (SELECT count(*) FROM commands_v9 o JOIN commands n ON n.id = o.id
-         WHERE o.terminal IS n.terminal AND o.start_segment IS n.start_segment
-           AND o.start_offset IS n.start_offset AND o.start_byte IS n.start_byte
-           AND o.start_ns IS n.start_ns AND o.end_ns IS n.end_ns AND o.text IS n.text
-           AND o.exit IS n.exit AND o.cwd IS n.cwd AND o.method IS n.method
-           AND o.submission IS n.submission AND o.rule_version IS n.rule_version
-           AND o.principal IS n.principal AND o.pid IS n.pid AND o.ppid IS n.ppid
-           AND o.stdio IS n.stdio AND o.cid IS n.cid AND o.output_bytes IS n.output_bytes)";
-/// The same three numbers of references, a reference found again by its row number.
-const CARRIED_REFS: &str = "
-SELECT (SELECT count(*) FROM chunk_refs_v9), (SELECT count(*) FROM chunk_refs),
-       (SELECT count(*) FROM chunk_refs_v9 o JOIN chunk_refs n ON n.id = o.rowid
-          JOIN places p ON p.id = n.place
-         WHERE o.terminal IS p.key AND o.chunk IS n.chunk AND o.kind IS n.kind
-           AND o.first_unix_ns IS n.first_unix_ns AND o.last_unix_ns IS n.last_unix_ns
-           AND o.from_segment IS n.from_segment AND o.from_offset IS n.from_offset
-           AND o.range_start IS n.range_start AND o.range_end IS n.range_end)";
-
-/// Fill version 10's tables from the set-aside version 9 ones, prove every row came
-/// over, and only then drop the old. An error leaves the transaction to be undone.
-fn carry_over_9(tx: &Transaction<'_>) -> Result<(), Error> {
-    tx.execute_batch(CARRY_9)?;
-    for (what, sql) in [("commands", CARRIED_COMMANDS), ("references", CARRIED_REFS)] {
-        let (old, new, same): (i64, i64, i64) =
-            tx.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-        if old != new || old != same {
-            return Err(Error::CarryOver {
-                from: 9,
-                what,
-                old,
-                new,
-                same,
-            });
-        }
-    }
-    tx.execute_batch("DROP TABLE commands_v9; DROP TABLE chunk_refs_v9;")?;
-    Ok(())
-}
+/// The writer's own: the chunks a transaction took a reference from, to be removed with it
+/// where no other names them.
+const WRITER_TEMP: &str = "CREATE TEMP TABLE displaced_chunks (chunk INTEGER PRIMARY KEY)";
 
 /// Where and when a chunk was seen.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -431,6 +322,15 @@ fn owner_places(terms: &[String]) -> String {
         .map(|term| format!("SELECT p.id FROM places p WHERE {term}"))
         .collect::<Vec<_>>()
         .join(" UNION ALL ")
+}
+
+/// Select the blocks with a command line of `temp.lines_hit`. `value` is of no declared
+/// type, so only against an operand of none, which `+` makes, is it sought in the key.
+fn blocks_of_lines() -> String {
+    format!(
+        "SELECT h.block FROM temp.lines_hit l CROSS JOIN block_has h
+            ON h.kind = {LINE} AND h.value = +l.id"
+    )
 }
 
 /// The recordings a search may read, as conditions on a reference `r`.
@@ -548,18 +448,6 @@ pub const PIPED: &str = "piped";
 /// Old archived text may include an unverified file snapshot. Never assign it to a command.
 pub const LEGACY_PIPED: &str = "piped-legacy";
 
-/// Choose the innermost/latest command whose interval contains a screen.
-/// Spell out the upper bound so the place/start index skips later commands
-/// even when the coordinate tie-break below needs both sides of the OR.
-const SCREEN_COMMAND: &str = "
-    SELECT cm.id FROM executions cm
-    WHERE cm.place = r.place AND cm.start_ns <= r.first_unix_ns AND cm.end_ns >= r.last_unix_ns
-      AND (cm.start_ns < r.first_unix_ns
-           OR (cm.start_ns = r.first_unix_ns
-               AND cm.start_segment = coalesce(r.from_segment, r.range_start)
-               AND cm.start_offset = r.from_offset))
-    ORDER BY cm.start_ns DESC, cm.id DESC LIMIT 1";
-
 /// Everything derived from one terminal's evidence.
 #[derive(Debug, Default)]
 pub struct Derived {
@@ -607,67 +495,19 @@ pub struct CommandFilters<'a> {
 }
 
 impl CommandFilters<'_> {
-    /// The command starts `since` and `before` allow, as a condition on `executions`.
+    /// The condition on a block `b` that it may have a command started in the window.
     fn window(&self) -> String {
-        let mut range = format!("start_ns >= {}", self.since.unwrap_or(i64::MIN));
-        if let Some(before) = self.before {
-            range.push_str(&format!(" AND start_ns < {before}"));
-        }
-        range
-    }
-
-    /// The named parameters of `COMMAND_FILTERS`; the patterns go in `temp.patterns`.
-    fn params(&self) -> [(&'static str, &dyn ToSql); 6] {
-        [
-            (":exit", &self.exit),
-            (":directory", &self.directory),
-            (":principal", &self.principal),
-            (":since", &self.since),
-            (":before", &self.before),
-            (":min_duration", &self.min_duration),
-        ]
+        window(
+            self.since.unwrap_or(i64::MIN),
+            self.before
+                .map_or(i64::MAX, |before| before.saturating_sub(1)),
+        )
     }
 }
 
-/// An execution `cmd` joined to its command line `cl` and its directory `cd`, which
-/// `COMMAND_FILTERS` reads.
-const COMMAND_PARTS: &str = "
-    LEFT JOIN command_lines cl ON cl.id = cmd.line
-    LEFT JOIN dirs cd ON cd.id = cmd.dir";
-
-/// The pattern test on a command line `cl`: `temp.patterns` is empty or one matches.
-macro_rules! line_patterns {
-    () => {
-        "
-    AND (NOT EXISTS (SELECT 1 FROM temp.patterns) OR
-         (EXISTS (SELECT 1 FROM temp.patterns
-                   WHERE trim(cl.text, ' ' || char(9)) GLOB pattern)
-          AND NOT (cl.text GLOB '*[;&|`<>]*' OR instr(cl.text, '$(') > 0
-                   OR instr(cl.text, char(10)) > 0)))"
-    };
-}
-
-/// Shared predicates for command rows and hits attributed to a command: an execution
-/// `cmd` with its `COMMAND_PARTS`. A field it lacks (NULL) never passes. Text that
-/// strings commands together or redirects matches no pattern: `ls*` must not take
-/// `ls; rm -rf x`.
-const COMMAND_FILTERS: &str = concat!(
-    "
-    AND (:exit IS NULL OR cmd.exit = :exit)
-    AND (:directory IS NULL OR cd.path = :directory)
-    AND (:principal IS NULL OR cmd.principal = :principal)
-    AND (:since IS NULL OR cmd.start_ns >= :since)
-    AND (:before IS NULL OR cmd.start_ns < :before)
-    AND (:min_duration IS NULL OR
-         (cmd.end_ns >= cmd.start_ns AND cmd.end_ns - cmd.start_ns >= :min_duration))",
-    line_patterns!()
-);
-
-/// Under this many executions naming the matching command lines, the text test reads
-/// them by line; over it, by time. Measured on 11 million rows: by line costs what it
-/// reads and sorts (1.2 million: 1.5 s; 5,000: 3 ms), by time nothing where most match.
-const TEXT_BY_LINE: i64 = 100_000;
-const MATCH_BY_LINE: &str = "AND cmd.line IN (SELECT id FROM temp.lines_hit)";
+/// Under this many blocks that can have a match, a listing opens just those; over it, it
+/// walks all of them by time.
+const BLOCKS_HIT: i64 = 4096;
 
 /// A stored submission, as `ttx index submissions` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -756,18 +596,6 @@ fn drop_refs_from(tx: &Transaction<'_>, place: i64, first: Option<i64>) -> Resul
     Ok(())
 }
 
-/// Remove the command lines this transaction took an execution from that no
-/// execution names any more: a removed command's text does not stay behind.
-fn reclaim_lines(tx: &Transaction<'_>) -> Result<(), Error> {
-    tx.execute(
-        "DELETE FROM command_lines WHERE id IN (SELECT id FROM temp.displaced_lines)
-            AND NOT EXISTS (SELECT 1 FROM executions WHERE line = command_lines.id)",
-        [],
-    )?;
-    tx.execute("DELETE FROM temp.displaced_lines", [])?;
-    Ok(())
-}
-
 /// Remove only the chunks displaced by this transaction that lost their last reference.
 fn reclaim_displaced(tx: &Transaction<'_>) -> Result<(), Error> {
     drop_text(
@@ -830,57 +658,6 @@ type RefRow = (
     Option<Vec<u8>>,
     Option<Vec<u8>>,
 );
-
-/// Write a command only where it is new or a column differs; an unchanged row
-/// costs no page. A row of another recording is never taken over.
-const UPSERT_COMMAND: &str = "
-    INSERT INTO executions(id, place, start_segment, start_offset,
-        start_byte, start_ns, end_ns, line, exit, dir, method, submission,
-        rule_version, principal, pid, ppid, stdio, cid, output_bytes)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-    ON CONFLICT(id) DO UPDATE SET
-        start_segment = excluded.start_segment, start_offset = excluded.start_offset,
-        start_byte = excluded.start_byte, start_ns = excluded.start_ns,
-        end_ns = excluded.end_ns, line = excluded.line, exit = excluded.exit,
-        dir = excluded.dir, method = excluded.method, submission = excluded.submission,
-        rule_version = excluded.rule_version, principal = excluded.principal,
-        pid = excluded.pid, ppid = excluded.ppid, stdio = excluded.stdio,
-        cid = excluded.cid, output_bytes = excluded.output_bytes
-    WHERE place = excluded.place AND (
-        start_segment IS NOT excluded.start_segment OR start_offset IS NOT excluded.start_offset
-        OR start_byte IS NOT excluded.start_byte OR start_ns IS NOT excluded.start_ns
-        OR end_ns IS NOT excluded.end_ns OR line IS NOT excluded.line
-        OR exit IS NOT excluded.exit OR dir IS NOT excluded.dir
-        OR method IS NOT excluded.method OR submission IS NOT excluded.submission
-        OR rule_version IS NOT excluded.rule_version OR principal IS NOT excluded.principal
-        OR pid IS NOT excluded.pid OR ppid IS NOT excluded.ppid
-        OR stdio IS NOT excluded.stdio OR cid IS NOT excluded.cid
-        OR output_bytes IS NOT excluded.output_bytes)";
-
-/// Look up or insert a repeated value once: a refused insert would still move the
-/// table's sequence, which is a written page.
-const FIND_LINE: &str = "SELECT id FROM command_lines WHERE text = ?1";
-const INSERT_LINE: &str = "INSERT INTO command_lines(text) VALUES (?1)";
-/// As `FIND_LINE`/`INSERT_LINE`, of a directory.
-const FIND_DIR: &str = "SELECT id FROM dirs WHERE path = ?1";
-const INSERT_DIR: &str = "INSERT INTO dirs(path) VALUES (?1)";
-/// As `FIND_LINE`/`INSERT_LINE`, of where output pointed.
-const FIND_STDIO: &str = "SELECT id FROM stdios WHERE stdio = ?1";
-const INSERT_STDIO: &str = "INSERT INTO stdios(stdio) VALUES (?1)";
-
-/// The same for a command's output bounds.
-const UPSERT_BOUNDS: &str = "
-    INSERT INTO command_output_bounds VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-    ON CONFLICT(id) DO UPDATE SET
-        from_segment = excluded.from_segment, from_offset = excluded.from_offset,
-        from_byte = excluded.from_byte, to_segment = excluded.to_segment,
-        to_offset = excluded.to_offset, to_byte = excluded.to_byte,
-        first_witness = excluded.first_witness, last_witness = excluded.last_witness
-    WHERE from_segment IS NOT excluded.from_segment OR from_offset IS NOT excluded.from_offset
-        OR from_byte IS NOT excluded.from_byte OR to_segment IS NOT excluded.to_segment
-        OR to_offset IS NOT excluded.to_offset OR to_byte IS NOT excluded.to_byte
-        OR first_witness IS NOT excluded.first_witness
-        OR last_witness IS NOT excluded.last_witness";
 
 /// Exact comparisons keep late corrections safe. Share unchanged blocks so a new
 /// snapshot does not copy every command string in a long-lived shell.
@@ -961,16 +738,16 @@ impl Error {
 
 impl Index {
     /// Look the whole file over for damage (P98): SQLite's quick check, which reads every
-    /// page and holds the index for as long. The first fault found is the error.
+    /// page, and every command block unpacked. It holds the index for as long. The first
+    /// fault found is the error.
     pub fn check(&self) -> Result<(), Error> {
         let found: String = self
             .conn
             .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-        if found == "ok" {
-            Ok(())
-        } else {
-            Err(Error::Damaged(found))
+        if found != "ok" {
+            return Err(Error::Damaged(found));
         }
+        block_store::check(&self.conn)
     }
 
     pub fn open(path: &Path) -> Result<Index, Error> {
@@ -988,32 +765,37 @@ impl Index {
         text_store::register(&conn)?;
         // Statement journals during a carry can be as large as the original database.
         // Ordinary journal comparisons hold command metadata only in memory.
-        let migrating = matches!(version, 9 | 10);
+        let migrating = matches!(version, 9..=11);
         conn.pragma_update(
             None,
             "temp_store",
             if migrating { "FILE" } else { "MEMORY" },
         )?;
+        if migrating {
+            // The tables a carry drops are gigabytes, and zeroing their pages writes as much
+            // again to the log. The scrub it owes rebuilds the file without them.
+            conn.pragma_update(None, "secure_delete", "FAST")?;
+        }
         // The index is derived: a layout older than 9 is dropped and rebuilt by
-        // the next `ttx index build`. Versions 9 and 10 are carried over, since a
+        // the next `ttx index build`. Versions 9 to 11 are carried over, since a
         // rebuild cannot derive again what expired raw showed and never scrolled off, where
         // it expired before screens were kept (P108).
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         check_schema_version(version)?;
-        let carrying = matches!(version, 9 | 10);
+        let carrying = matches!(version, 9..=11);
         if carrying {
-            // Room for the carry, and for the rebuild that hands the plain text's pages back.
+            // Room for the carry, and for the rebuild that hands the old tables' pages back.
             let space = rustix::fs::statvfs(path).map_err(|e| Error::CheckSpace(e.into()))?;
             migration_space(&tx, version, space.f_bavail.saturating_mul(space.f_frsize))?;
         }
         if version == 9 {
-            tx.execute_batch(SET_ASIDE_9)?;
+            tx.execute_batch(carry::SET_ASIDE_9)?;
         }
         // Version 9 holds its text as version 10 does.
-        if carrying {
+        if matches!(version, 9 | 10) {
             text_store::carry(&tx, version)?;
-        } else if version < SCHEMA_VERSION {
+        } else if !carrying && version < SCHEMA_VERSION {
             tx.execute_batch(
                 "DROP TABLE IF EXISTS text_fts; DROP TABLE IF EXISTS chunk_refs;
                  DROP TABLE IF EXISTS text_chunks; DROP TABLE IF EXISTS commands;
@@ -1025,12 +807,16 @@ impl Index {
             )?;
         }
         tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(block_store::TABLES)?;
         if version == 9 {
-            carry_over_9(&tx)?;
+            carry::rows_9(&tx)?;
+        }
+        if matches!(version, 9 | 10) {
+            text_store::check_references(&tx, version)?;
         }
         if carrying {
-            text_store::check_references(&tx, version)?;
-            // The plain text's pages are free (and zeroed) now, and the file keeps them
+            carry::commands(&tx, version)?;
+            // The old tables' pages are free now, and the file keeps them
             // until it is rebuilt: the carry owes a scrub, as a deletion does.
             tx.execute(
                 "UPDATE scrub_state SET owed = owed + 1 WHERE singleton = 1",
@@ -1038,6 +824,7 @@ impl Index {
             )?;
         }
         tx.execute_batch(AFTER_ROWS)?;
+        tx.execute_batch(block_store::INDEXES)?;
         journal::open(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -1048,8 +835,8 @@ impl Index {
         }
         if migrating {
             conn.pragma_update(None, "temp_store", "MEMORY")?;
+            conn.pragma_update(None, "secure_delete", "ON")?;
         }
-        journal::prepare_temp(&conn)?;
         conn.execute_batch(WRITER_TEMP)?;
         let mut index = Index {
             conn,
@@ -1219,44 +1006,18 @@ impl Index {
         // that finishes it removes what the recording no longer holds.
         let replaying = prefix.map_or(partial, |prefix| prefix.replaying);
         let finishing = replaying && !partial && prefix.is_some();
-        let (first_command, first_submission) = if let Some(old) = prefix {
-            let first = old.commands.shared(&d.commands);
-            let mut ids = tx.prepare_cached("INSERT INTO temp.derived_commands VALUES (?1)")?;
-            for c in old.commands.rows().skip(first) {
-                ids.execute([c.id.to_bytes().as_slice()])?;
-            }
-            if replaying {
-                // The earlier rendering's rows that this call reaches are compared and
-                // replaced with the tail's. A tail id that repeats a committed row keeps that
-                // row, so the held check below refuses it as it refuses a live tail's.
-                let repeats = repeated(
-                    d.commands[..first].iter().map(|c| c.id),
-                    d.commands[first..].iter().map(|c| c.id),
-                );
-                let mut reached =
-                    tx.prepare_cached("INSERT OR IGNORE INTO temp.derived_commands VALUES (?1)")?;
-                for c in d.commands[first..]
-                    .iter()
-                    .filter(|c| !repeats.contains(&c.id))
-                {
-                    reached.execute([c.id.to_bytes().as_slice()])?;
-                }
-            }
-            (first, old.submissions.shared(&d.submissions))
-        } else {
-            (0, 0)
-        };
+        let first_command = prefix.map_or(0, |old| old.commands.shared(&d.commands));
+        let first_submission = prefix.map_or(0, |old| old.submissions.shared(&d.submissions));
+
         // The call that finishes a replay compares all the recording's commands, as a whole
         // replacement does, so the journal sees the rows it removes.
-        let tail = prefix.is_some() && !finishing;
-        journal::before_replace(tx, terminal, source == DELETED, tail)?;
+        let whole = prefix.is_none() && !replaying || finishing;
+        journal::reset_if_dirty(tx)?;
         let place = Self::place(tx, terminal)?;
 
         let mut remove =
             tx.prepare_cached("DELETE FROM submissions WHERE id=?1 AND terminal=?2")?;
         if let Some(old) = prefix {
-            tx.execute("DELETE FROM executions WHERE id IN (SELECT id FROM temp.derived_commands) AND +place=?1",[place])?;
-            tx.execute("DELETE FROM temp.derived_commands", [])?;
             for row in old.submissions.rows().skip(first_submission) {
                 remove.execute(params![row.id.to_bytes().as_slice(), terminal])?;
             }
@@ -1287,164 +1048,28 @@ impl Index {
             }
         }
         drop(remove);
-        // A repeated id within the recording fails here, as it did on insert.
-        {
-            let mut add_derived =
-                tx.prepare_cached("INSERT INTO temp.derived_commands VALUES (?1)")?;
-            for c in &d.commands[first_command..] {
-                add_derived.execute([c.id.to_bytes().as_slice()])?;
-            }
-        }
-        let held: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM temp.derived_commands d CROSS JOIN executions e
-                ON e.id=d.id WHERE e.place != ?1 OR ?2)",
-            params![place, prefix.is_some()],
-            |row| row.get(0),
-        )?;
-        if held {
-            return Err(Error::CommandIdHeld);
-        }
-        if finishing {
-            let mut committed =
-                tx.prepare_cached("INSERT INTO temp.derived_commands VALUES (?1)")?;
-            for c in &d.commands[..first_command] {
-                committed.execute([c.id.to_bytes().as_slice()])?;
-            }
-        }
-        if prefix.is_none() && !replaying || finishing {
-            tx.execute(
-                "DELETE FROM executions WHERE place = ?1 AND id NOT IN (SELECT id FROM temp.derived_commands)",
-                [place],
-            )?;
-        }
         if prefix.is_none() && !replaying {
             tx.execute("DELETE FROM submissions WHERE terminal = ?1", [terminal])?;
         }
-        {
-            let mut lines_cache: HashMap<&str, i64> = HashMap::new();
-            let mut dirs_cache: HashMap<&str, i64> = HashMap::new();
-            let mut stdios_cache: HashMap<&str, i64> = HashMap::new();
-            let mut find_line = tx.prepare_cached(FIND_LINE)?;
-            let mut ins_line = tx.prepare_cached(INSERT_LINE)?;
-            let mut find_dir = tx.prepare_cached(FIND_DIR)?;
-            let mut ins_dir = tx.prepare_cached(INSERT_DIR)?;
-            let mut find_stdio = tx.prepare_cached(FIND_STDIO)?;
-            let mut ins_stdio = tx.prepare_cached(INSERT_STDIO)?;
-            let mut upsert_cmd = tx.prepare_cached(UPSERT_COMMAND)?;
-            let mut upsert_container = tx.prepare_cached(
-                "INSERT INTO execution_containers(id, container) VALUES (?1, ?2)
-                 ON CONFLICT(id) DO UPDATE SET container = excluded.container
-                 WHERE container IS NOT excluded.container",
-            )?;
-
-            // Replacing a live tail already deleted its old executions. For
-            // a full replacement only clear labels the journal actually saw.
-            let clear_containers = prefix.is_none() && tx.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM temp.previous_commands WHERE container IS NOT NULL)"
-            )?.query_row([], |row| row.get::<_, bool>(0))?;
-            let mut delete_container =
-                tx.prepare_cached("DELETE FROM execution_containers WHERE id = ?1")?;
-            let mut delete_bounds =
-                tx.prepare_cached("DELETE FROM command_output_bounds WHERE id = ?1")?;
-            let mut upsert_bounds = tx.prepare_cached(UPSERT_BOUNDS)?;
-            fn intern<'a>(
-                cache: &mut HashMap<&'a str, i64>,
-                find: &mut rusqlite::CachedStatement<'_>,
-                ins: &mut rusqlite::CachedStatement<'_>,
-                tx: &Transaction<'_>,
-                value: Option<&'a str>,
-            ) -> Result<Option<i64>, Error> {
-                let Some(v) = value else {
-                    return Ok(None);
-                };
-                if let Some(&id) = cache.get(v) {
-                    return Ok(Some(id));
-                }
-                let id = match find.query_row([v], |r| r.get(0)).optional()? {
-                    Some(id) => id,
-                    None => {
-                        ins.execute([v])?;
-                        tx.last_insert_rowid()
-                    }
-                };
-                cache.insert(v, id);
-                Ok(Some(id))
-            }
-            for c in &d.commands[first_command..] {
-                let line_id = intern(
-                    &mut lines_cache,
-                    &mut find_line,
-                    &mut ins_line,
-                    tx,
-                    c.text.as_deref(),
-                )?;
-                let dir_id = intern(
-                    &mut dirs_cache,
-                    &mut find_dir,
-                    &mut ins_dir,
-                    tx,
-                    c.cwd.as_deref(),
-                )?;
-                let stdio_id = intern(
-                    &mut stdios_cache,
-                    &mut find_stdio,
-                    &mut ins_stdio,
-                    tx,
-                    c.stdio.as_deref(),
-                )?;
-                let id_bytes = c.id.to_bytes();
-                let start_seg = c.start.segment.to_bytes();
-                let sub_bytes = c.submission.map(|s| s.to_bytes());
-                upsert_cmd.execute(params![
-                    id_bytes.as_slice(),
-                    place,
-                    start_seg.as_slice(),
-                    sql_u64(c.start.offset),
-                    c.start.byte,
-                    sql_u64(c.start_ns),
-                    c.end_ns.map(sql_u64),
-                    line_id,
-                    c.exit,
-                    dir_id,
-                    c.method.name(),
-                    sub_bytes.as_ref().map(|b| b.as_slice()),
-                    RULE_VERSION,
-                    c.principal,
-                    c.pid,
-                    c.ppid,
-                    stdio_id,
-                    // A kernel time in nanoseconds: well inside a signed 64-bit integer.
-                    c.cid.map(|cid| cid as i64),
-                    c.output_bytes.map(sql_u64),
-                ])?;
-                if let Some(container) = &c.container {
-                    upsert_container.execute(params![id_bytes.as_slice(), container])?;
-                } else if clear_containers {
-                    delete_container.execute([id_bytes.as_slice()])?;
-                }
-
-                // The insert trigger clears a new command's bounds; a kept row's are compared here.
-                let Some(bounds) = c.output else {
-                    delete_bounds.execute([id_bytes.as_slice()])?;
-                    continue;
-                };
-                let from_seg = bounds.from.segment.to_bytes();
-                let to_seg = bounds.to.segment.to_bytes();
-                let first_w = bounds.first_witness.to_bytes();
-                let last_w = bounds.last_witness.to_bytes();
-                upsert_bounds.execute(params![
-                    id_bytes.as_slice(),
-                    from_seg.as_slice(),
-                    sql_u64(bounds.from.offset),
-                    bounds.from.byte,
-                    to_seg.as_slice(),
-                    sql_u64(bounds.to.offset),
-                    bounds.to.byte,
-                    first_w.as_slice(),
-                    last_w.as_slice(),
-                ])?;
-            }
-        }
+        let changed = block_store::replace(
+            tx,
+            &Replacement {
+                place,
+                terminal,
+                extent: if whole {
+                    Extent::Whole
+                } else if replaying {
+                    Extent::Slice
+                } else {
+                    Extent::Tail
+                },
+                commands: &d.commands,
+                shared: first_command,
+                previous: prefix
+                    .map(|old| old.commands.rows().skip(first_command).collect())
+                    .unwrap_or_default(),
+            },
+        )?;
         {
             let mut ins_sub = tx.prepare_cached(
                 "INSERT INTO submissions(id, terminal, segment, offset, unix_ns, text)
@@ -1476,10 +1101,8 @@ impl Index {
              WHERE source IS NOT excluded.source",
             [terminal, source],
         )?;
-        journal::after_replace(tx, terminal, source == DELETED, tail)?;
-        tx.execute("DELETE FROM temp.derived_commands", [])?;
+        journal::after_replace(tx, terminal, source == DELETED, &changed)?;
         reclaim_displaced(tx)?;
-        reclaim_lines(tx)?;
         Ok((last_ref, data_version, replaying && partial))
     }
 
@@ -1645,56 +1268,68 @@ impl Index {
         Ok(last_ref)
     }
 
+    /// The command `id` of the recording `terminal`: its block and its row there.
+    fn command_in(&self, terminal: &str, id: Id) -> Result<Option<(Block, usize)>, Error> {
+        let place = self
+            .conn
+            .prepare_cached("SELECT id FROM places WHERE key = ?1")?
+            .query_row([terminal], |row| row.get(0))
+            .optional()?;
+        let Some(place) = place else {
+            return Ok(None);
+        };
+        block_store::find(&self.conn, &id.to_bytes(), Within::One(place))
+    }
+
     /// A run's command's kernel id (decision 33), by which what it wrote is found.
     pub fn command_cid(&self, terminal: &str, id: Id) -> Result<Option<u64>, Error> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT cid FROM commands WHERE terminal = ?1 AND id = ?2",
-                params![terminal, id.to_bytes().as_slice()],
-                |r| r.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .flatten()
-            .map(|cid| cid as u64))
+        let _snapshot = self.conn.unchecked_transaction()?;
+        let Some((block, row)) = self.command_in(terminal, id)? else {
+            return Ok(None);
+        };
+        Ok(block.row(row)?.cid.map(|cid| cid as u64))
     }
 
     /// Look up verified endpoints by both recording and command identity.
-    /// Old read-only indexes have no bounds until the writer opens and rebuilds them.
     pub fn command_output_bounds(
         &self,
         terminal: &str,
         id: Id,
     ) -> Result<Option<OutputBounds>, Error> {
-        let has_bounds: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-             WHERE type = 'table' AND name = 'command_output_bounds')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_bounds {
+        let _snapshot = self.conn.unchecked_transaction()?;
+        if self.command_in(terminal, id)?.is_none() {
             return Ok(None);
         }
-        Ok(self.conn.query_row(
-            "SELECT b.from_segment, b.from_offset, b.from_byte, b.to_segment, b.to_offset, b.to_byte,
-                    b.first_witness, b.last_witness
-             FROM command_output_bounds b JOIN commands c ON c.id = b.id
-             WHERE c.terminal = ?1 AND b.id = ?2 AND b.from_offset >= 0 AND b.to_offset >= 0",
-            params![terminal, id.to_bytes().as_slice()],
-            |row| {
-                let from = Coord {
-                    segment: Id::from_bytes(row.get(0)?),
-                    offset: row.get::<_, i64>(1)? as u64,
-                    byte: row.get(2)?,
-                };
-                let to = Coord {
-                    segment: Id::from_bytes(row.get(3)?),
-                    offset: row.get::<_, i64>(4)? as u64,
-                    byte: row.get(5)?,
-                };
-                Ok(OutputBounds::new(from, to, Id::from_bytes(row.get(6)?), Id::from_bytes(row.get(7)?)))
-            },
-        ).optional()?.flatten())
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT from_segment, from_offset, from_byte, to_segment, to_offset, to_byte,
+                        first_witness, last_witness
+                 FROM command_output_bounds
+                 WHERE id = ?1 AND from_offset >= 0 AND to_offset >= 0",
+                [id.to_bytes().as_slice()],
+                |row| {
+                    let from = Coord {
+                        segment: Id::from_bytes(row.get(0)?),
+                        offset: row.get::<_, i64>(1)? as u64,
+                        byte: row.get(2)?,
+                    };
+                    let to = Coord {
+                        segment: Id::from_bytes(row.get(3)?),
+                        offset: row.get::<_, i64>(4)? as u64,
+                        byte: row.get(5)?,
+                    };
+                    let (first, last) = (row.get(6)?, row.get(7)?);
+                    Ok(OutputBounds::new(
+                        from,
+                        to,
+                        Id::from_bytes(first),
+                        Id::from_bytes(last),
+                    ))
+                },
+            )
+            .optional()?
+            .flatten())
     }
 
     /// Mark `terminal` deleted: everything derived from it goes, and
@@ -1860,7 +1495,6 @@ impl Index {
         self.conn.pragma_update(None, "temp_store", "FILE")?;
         let vacuumed = self.conn.execute_batch("VACUUM");
         self.conn.pragma_update(None, "temp_store", "MEMORY")?;
-        journal::prepare_temp(&self.conn)?;
         self.conn.execute_batch(WRITER_TEMP)?;
         Ok(vacuumed?)
     }
@@ -1874,7 +1508,7 @@ impl Index {
         Ok(())
     }
 
-    /// Recover chunks left by older writers without scanning all executions
+    /// Recover chunks left by older writers without scanning all commands
     /// before the indexer can service new recordings.
     pub fn reclaim_legacy_text(&mut self) -> Result<(), Error> {
         let tx = self.conn.transaction()?;
@@ -1895,13 +1529,11 @@ impl Index {
         let tx = self.conn.transaction()?;
         Self::drop_orphan_text(&tx)?;
 
-        // No index finds a directory's or a destination's executions, so these two
+        // Nothing notes which directories or destinations a write gave up, so these two
         // wait for a scrub, which a deletion owes at once.
         tx.execute_batch(
-            "DELETE FROM dirs WHERE id NOT IN
-                (SELECT dir FROM executions WHERE dir IS NOT NULL);
-             DELETE FROM stdios WHERE id NOT IN
-                (SELECT stdio FROM executions WHERE stdio IS NOT NULL);",
+            "DELETE FROM dirs WHERE id NOT IN (SELECT value FROM block_has WHERE kind = 2);
+             DELETE FROM stdios WHERE id NOT IN (SELECT value FROM block_has WHERE kind = 3);",
         )?;
         Ok(tx.commit()?)
     }
@@ -1980,11 +1612,11 @@ impl Index {
         let count = if presence {
             "1"
         } else {
-            "(SELECT count(*) FROM executions e WHERE e.place = p.id)"
+            "(SELECT sum(b.n) FROM command_blocks b WHERE b.place = p.id)"
         };
         let mut stmt = self.conn.prepare(&format!(
             "SELECT p.key, {count} FROM places p
-             WHERE EXISTS (SELECT 1 FROM executions e WHERE e.place = p.id) {filter}"
+             WHERE EXISTS (SELECT 1 FROM command_blocks b WHERE b.place = p.id) {filter}"
         ))?;
         let rows = stmt.query_map([], |r| {
             Ok((r.get(0)?, u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0)))
@@ -2003,19 +1635,24 @@ impl Index {
     ) -> Result<Vec<(String, String, bool, bool)>, Error> {
         self.allow_keys(keys)?;
         self.set_patterns(filters.commands)?;
-        // NOT COALESCE: a predicate that is NULL (a field the command lacks) fails it.
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT i.terminal, i.source,
-               EXISTS (SELECT 1 FROM executions cmd WHERE cmd.place = p.id),
-               NOT EXISTS (SELECT 1 FROM executions cmd {COMMAND_PARTS}
-                 WHERE cmd.place = p.id AND NOT COALESCE((1 {COMMAND_FILTERS}), 0))
+        let _snapshot = self.conn.unchecked_transaction()?;
+        let mut commands = Commands::new(&self.conn);
+        let mut test = CommandTest::new(&self.conn, filters, "")?;
+        let mut taken = self.conn.prepare(
+            "SELECT i.terminal, i.source, p.id
              FROM ingested i LEFT JOIN places p ON p.key = i.terminal
-             WHERE i.terminal IN (SELECT key FROM temp.allowed)"
-        ))?;
-        let rows = stmt.query_map(filters.params().as_slice(), |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+             WHERE i.terminal IN (SELECT key FROM temp.allowed)",
+        )?;
+        let mut taken = taken.query([])?;
+        let mut verdicts = Vec::new();
+        while let Some(row) = taken.next()? {
+            let (any, all) = match row.get::<_, Option<i64>>(2)? {
+                Some(place) => commands.all_pass(place, &mut test)?,
+                None => (false, true),
+            };
+            verdicts.push((row.get(0)?, row.get(1)?, any, all));
+        }
+        Ok(verdicts)
     }
 
     /// Page authorized commands strictly before a position in the descending listing.
@@ -2097,225 +1734,177 @@ impl Index {
     ) -> Result<Vec<CommandRow>, Error> {
         // The observed IDs are only part of an owner's scope. Even an empty
         // list may include runs and managed shells by UID.
-        let mut single = false;
-        let mut owner_terms = None;
-        let membership = match scope {
+        let mut single = None;
+        let mut places = None;
+        let mut membership = match scope {
             HistoryScope::All => String::new(),
             HistoryScope::Keys([]) => return Ok(Vec::new()),
             HistoryScope::Keys(keys) => {
                 self.allow_keys(keys)?;
-                single = keys.len() == 1;
+                single = (keys.len() == 1).then_some(&keys[0]);
+                places = Some(
+                    "SELECT p.id FROM temp.allowed a CROSS JOIN places p ON a.key = p.key"
+                        .to_owned(),
+                );
                 "AND EXISTS (SELECT 1 FROM temp.allowed a WHERE a.key = p.key)".to_owned()
             }
             HistoryScope::Owner(owner) => {
                 self.allow_keys(owner.observed)?;
                 let terms = owner.terms(terminals_only);
-                let condition = format!("AND ({})", terms.join(" OR "));
-                owner_terms = Some(terms);
-                condition
+                places = Some(owner_places(&terms));
+                format!("AND ({})", terms.join(" OR "))
             }
         };
-        let only_allowed = !membership.is_empty();
-
-        // Optional predicates in COMMAND_FILTERS alone cannot seek to a time
-        // bound. Apply it inside the probe too, before counting its candidates.
-        let mut bounds = String::new();
-        if metadata.since.is_some() {
-            bounds.push_str(" AND cmd.start_ns >= :since");
-        }
-        if metadata.before.is_some() {
-            bounds.push_str(" AND cmd.start_ns < :before");
+        if terminals_only {
+            membership.push_str(" AND p.key NOT LIKE 'runs/%'");
         }
 
-        // Stated plainly, so one command is found by its key and not by reading them all.
-        let by_id = if id.is_some() {
-            "AND cmd.id = :id"
-        } else {
-            "AND :id IS NULL"
-        };
-        let without_runs = if terminals_only {
-            "AND p.key NOT LIKE 'runs/%'"
-        } else {
-            ""
-        };
-
-        // One snapshot for the lines collected and the executions read by them.
+        // One snapshot for the blocks, the lines collected and the texts looked up.
         let _snapshot = self.conn.unchecked_transaction()?;
-        if let Some(dir) = metadata.directory {
-            let exists: bool = self
-                .conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM dirs WHERE path = ?1)")?
-                .query_row([dir], |r| r.get(0))?;
-            if !exists {
-                return Ok(Vec::new());
-            }
-        }
         self.set_patterns(metadata.commands)?;
-        let (limit, page_ns, page_id) = (
-            i64::try_from(limit).unwrap_or(i64::MAX),
-            page_before.map(|p| p.0),
-            page_before.map(|p| p.1),
-        );
+        let mut commands = Commands::new(&self.conn);
+        let mut scope = PlaceTest::new(&membership);
+        let mut test = CommandTest::new(&self.conn, metadata, text)?;
+        if test.directory() == Some(None) {
+            return Ok(Vec::new());
+        }
+        let page = Page::new(metadata, page_before, oldest_first, limit);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
 
-        // Keep the tuple comparison visible to the planner so deep pages seek to the cursor.
-        let order = if oldest_first { "ASC" } else { "DESC" };
-        let cursor = if page_before.is_some() && oldest_first {
-            "AND (cmd.start_ns, cmd.id) > (:page_ns, :page_id)"
-        } else if page_before.is_some() {
-            "AND (cmd.start_ns, cmd.id) < (:page_ns, :page_id)"
-        } else {
-            "AND :page_ns IS NULL AND :page_id IS NULL"
-        };
-
-        // Readers can precede the first writer to add the sparse table.
-        // Check in this snapshot so a later page can see that upgrade.
-        let containers = self.conn.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='execution_containers')",
-        )?.query_row([], |row| row.get::<_, bool>(0))?;
-        let container = if containers {
-            "(SELECT container FROM execution_containers WHERE id = cmd.id)"
-        } else {
-            "NULL"
-        };
-
-        // A dense page need only touch the executions beside the cursor. The
-        // outer query still applies every predicate, including recording scope.
-        let read = |from: &str,
-                    by_text: &str,
-                    probe: bool,
-                    filter: &str|
-         -> Result<Vec<CommandRow>, Error> {
-            let sql = format!(
-                "SELECT p.key, cmd.start_ns, cmd.end_ns, cl.text, cmd.exit, cd.path, cmd.method,
-                    cmd.id, cmd.principal, cmd.pid, cmd.ppid, cs.stdio, cmd.cid, cmd.output_bytes, {container}
-             FROM {from} JOIN places p ON p.id = cmd.place
-             {COMMAND_PARTS}
-             LEFT JOIN stdios cs ON cs.id = cmd.stdio
-             WHERE TRUE {by_text}
-               {by_id}
-               {cursor} {bounds}
-               {COMMAND_FILTERS}
-               {filter}
-               {without_runs}
-             ORDER BY cmd.start_ns {order}, cmd.id {order} LIMIT :limit"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut params = metadata.params().to_vec();
-            params.extend_from_slice(named_params! {
-                ":limit": limit, ":id": id, ":page_ns": page_ns, ":page_id": page_id,
-            });
-            if probe {
-                params.push((":text", &text));
-            }
-            let rows = stmt.query_map(params.as_slice(), |r| {
-                Ok(CommandRow {
-                    id: r.get::<_, Vec<u8>>(7)?.try_into().unwrap_or([0; 16]),
-                    terminal: r.get(0)?,
-                    start_ns: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-                    end_ns: r
-                        .get::<_, Option<i64>>(2)?
-                        .map(|n| u64::try_from(n).unwrap_or(0)),
-                    text: r.get(3)?,
-                    exit: r.get(4)?,
-                    cwd: r.get(5)?,
-                    method: r.get(6)?,
-                    principal: r.get(8)?,
-                    pid: r.get(9)?,
-                    ppid: r.get(10)?,
-                    stdio: r.get(11)?,
-                    cid: r.get::<_, Option<i64>>(12)?.map(|cid| cid as u64),
-                    container: r.get(14)?,
-                    output_bytes: r
-                        .get::<_, Option<i64>>(13)?
-                        .and_then(|n| u64::try_from(n).ok()),
-                })
-            })?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        };
+        if let Some(id) = id {
+            let Some(found) = self.command_named(id)? else {
+                return Ok(Vec::new());
+            };
+            let key = (found.block.starts()?[found.row], found.block.id(found.row)?);
+            let listed = page.is_past_cursor(&key)
+                && scope.allows(&self.conn, found.block.place)?
+                && test.passes(&self.conn, &found.block, found.row)?;
+            return if listed {
+                Ok(vec![commands.show(&found)?])
+            } else {
+                Ok(Vec::new())
+            };
+        }
 
         // A single recording has its own time-ordered range. Seek straight
         // into it even if the latest global page belongs to other users.
-        if single && id.is_none() && text.is_empty() && metadata.commands.is_empty() {
-            return read(
-                "executions cmd INDEXED BY executions_place",
-                "",
-                false,
-                "AND cmd.place = (SELECT id FROM places WHERE key = (SELECT key FROM temp.allowed))",
-            );
+        let found = if let Some(key) = single {
+            let place = self
+                .conn
+                .query_row("SELECT id FROM places WHERE key = ?1", [key], |r| r.get(0))
+                .optional()?;
+            let Some(place) = place else {
+                return Ok(Vec::new());
+            };
+            let source = Source::of(Driver::Place(place));
+            commands
+                .page(&source, &page, &mut scope, &mut test, None)?
+                .0
+        } else {
+            self.listed(&mut commands, &page, &mut scope, &mut test, places)?
+        };
+        found.iter().map(|found| commands.show(found)).collect()
+    }
+
+    /// The command of this id, of any recording.
+    fn command_named(&self, id: &[u8]) -> Result<Option<Found>, Error> {
+        let Ok(id) = id.try_into() else {
+            return Ok(None);
+        };
+        let found = block_store::find(&self.conn, id, Within::Any)?;
+        Ok(found.map(|(block, row)| Found {
+            block: Rc::new(block),
+            row,
+        }))
+    }
+
+    /// A page of the commands of many recordings, those `places` selects where it is some,
+    /// read from the fewest blocks that can hold it.
+    fn listed(
+        &self,
+        commands: &mut Commands<'_>,
+        page: &Page<'_>,
+        scope: &mut PlaceTest<'_>,
+        test: &mut CommandTest<'_>,
+        places: Option<String>,
+    ) -> Result<Vec<Found>, Error> {
+        let by_time = Source::of(Driver::Time);
+        if !scope.restricts() && test.takes_all() {
+            return Ok(commands.page(&by_time, page, scope, test, None)?.0);
         }
-        if id.is_none()
-            && (1..=250).contains(&limit)
-            && (only_allowed
-                || terminals_only
-                || !text.is_empty()
-                || *metadata != CommandFilters::default())
-        {
+        let by_text = test.reads_lines();
+        if (1..=250).contains(&page.limit) {
+            // A dense page need only touch the blocks beside the cursor.
             // A literal found in the first stretch often fills a page a bit
             // further on. Only widen that probe when it found matches. A
             // miss goes straight to the distinct command lines.
-            let first = if text.is_empty() { limit * 8 } else { 2048 };
-            for cap in [first, 32_768] {
-                let source = format!(
-                    "(SELECT * FROM executions cmd INDEXED BY executions_start
-                     WHERE TRUE {cursor} {bounds}
-                     ORDER BY cmd.start_ns {order}, cmd.id {order} LIMIT {cap}) cmd"
-                );
-                let rows = read(
-                    &source,
-                    "AND (:text = '' OR instr(lower(cl.text),lower(:text)) > 0)",
-                    true,
-                    &membership,
-                )?;
-                if rows.len() as i64 == limit {
-                    return Ok(rows);
+            let first = if by_text { 2048 } else { page.limit * 8 };
+            for most in [first, 32_768] {
+                let (found, complete) = commands.page(&by_time, page, scope, test, Some(most))?;
+                if complete || found.len() == page.limit {
+                    return Ok(found);
                 }
-                if text.is_empty() || rows.is_empty() {
+                if !by_text || found.is_empty() {
                     break;
                 }
             }
         }
-        let Some(by_text) = self.text_test(text, !metadata.commands.is_empty())? else {
-            return Ok(Vec::new());
-        };
-        let (from, filter) = if only_allowed && id.is_none() && by_text != MATCH_BY_LINE {
-            let places = owner_terms.as_deref().map_or_else(
-                || {
-                    "SELECT p.id FROM temp.allowed a CROSS JOIN places p ON a.key = p.key"
-                        .to_owned()
-                },
-                owner_places,
-            );
-            self.hold_places(&places)?;
-            let small_scope = self.below_limit(
-                "temp.allowed_places ap CROSS JOIN executions cmd INDEXED BY executions_place ON cmd.place = ap.id",
-                self.sorted,
-            )?;
-            if small_scope {
-                (
-                    "executions cmd",
-                    "AND cmd.place IN (SELECT id FROM temp.allowed_places)",
-                )
-            } else {
-                (
-                    "executions cmd INDEXED BY executions_start",
-                    "AND EXISTS (SELECT 1 FROM temp.allowed_places ap WHERE ap.id = cmd.place)",
-                )
+
+        // The blocks that can hold it, by whichever condition leaves the fewest.
+        let mut drivers = Vec::new();
+        let mut conditions = String::new();
+        if by_text {
+            if !self.collect_lines(test.text(), test.has_patterns())? {
+                return Ok(Vec::new());
             }
-        } else {
-            ("executions cmd", membership.as_str())
+            drivers.push(blocks_of_lines());
+        }
+        for (kind, value) in test.postings() {
+            let has = format!("h.kind = {kind} AND h.value = {value}");
+            drivers.push(format!("SELECT h.block FROM block_has h WHERE {has}"));
+            conditions.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM block_has h WHERE {has} AND h.block = b.id)"
+            ));
+        }
+        if let Some(places) = places {
+            self.hold_places(&places)?;
+            drivers.push(
+                "SELECT b.id FROM temp.allowed_places ap CROSS JOIN command_blocks b
+                    INDEXED BY command_blocks_place ON b.place = ap.id"
+                    .to_owned(),
+            );
+        }
+        let mut fewest: Option<(i64, &str)> = None;
+        for driver in &drivers {
+            let blocks: i64 = self.conn.query_row(
+                &format!("SELECT count(*) FROM ({driver} LIMIT ?1)"),
+                [BLOCKS_HIT + 1],
+                |row| row.get(0),
+            )?;
+            if blocks <= BLOCKS_HIT && fewest.is_none_or(|(least, _)| blocks < least) {
+                fewest = Some((blocks, driver));
+            }
+        }
+        let mut source = Source {
+            driver: Driver::Time,
+            conditions: &conditions,
         };
-        read(from, by_text, false, filter)
+        if let Some((_, driver)) = fewest {
+            self.conn.execute_batch(&format!(
+                "CREATE TEMP TABLE IF NOT EXISTS blocks_hit(id INTEGER PRIMARY KEY);
+                 DELETE FROM temp.blocks_hit;
+                 INSERT OR IGNORE INTO temp.blocks_hit {driver};"
+            ))?;
+            source.driver = Driver::Hit;
+        }
+        Ok(commands.page(&source, page, scope, test, None)?.0)
     }
 
-    /// The predicate that holds a listing to the commands whose text contains `text`,
-    /// any case, and matches `temp.patterns` where `patterns` says it holds any: empty
-    /// for neither, and none where no command line passes. The
-    /// matching lines are collected first, being few beside their executions; how many
-    /// executions name them chooses whether those are read by line or by time.
-    fn text_test(&self, text: &str, patterns: bool) -> Result<Option<&'static str>, Error> {
-        if text.is_empty() && !patterns {
-            return Ok(Some(""));
-        }
+    /// Collect in `temp.lines_hit` the command lines that contain `text`, any case, and
+    /// match `temp.patterns` where `patterns` says it holds any. Whether there are any.
+    fn collect_lines(&self, text: &str, patterns: bool) -> Result<bool, Error> {
         self.conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS lines_hit(id INTEGER PRIMARY KEY);
              DELETE FROM temp.lines_hit;",
@@ -2352,21 +1941,7 @@ impl Index {
             }
             hits
         };
-        if lines == 0 {
-            return Ok(None);
-        }
-        let named: i64 = self.conn.query_row(
-            "SELECT count(*) FROM (SELECT 1 FROM executions
-              WHERE line IN (SELECT id FROM temp.lines_hit) LIMIT ?1)",
-            [TEXT_BY_LINE + 1],
-            |row| row.get(0),
-        )?;
-        Ok(Some(if named > TEXT_BY_LINE {
-            // The unary plus keeps the line index out of it: newest first, by time.
-            "AND +cmd.line IN (SELECT id FROM temp.lines_hit)"
-        } else {
-            MATCH_BY_LINE
-        }))
+        Ok(lines > 0)
     }
 
     /// Read the latest command-screen text attributed to this exact command.
@@ -2376,31 +1951,35 @@ impl Index {
         row: &CommandRow,
         max_chars: u32,
     ) -> Result<Option<String>, Error> {
-        let sql = format!(
-            "SELECT substr(c.text, 1, ?3) FROM chunk_refs r
-             JOIN text_chunks c ON c.id = r.chunk
-             WHERE r.place = (SELECT id FROM places WHERE key = ?1)
-               AND r.kind = '{COMMAND_SCREEN}'
-               AND r.last_unix_ns BETWEEN ?4 AND ?5 AND ({SCREEN_COMMAND}) = ?2
-             ORDER BY r.last_unix_ns DESC, r.first_unix_ns DESC LIMIT 1"
-        );
         let Some(end) = row.end_ns else {
             return Ok(None);
         };
-        Ok(self
-            .conn
-            .query_row(
-                &sql,
-                params![
-                    row.terminal,
-                    row.id.as_slice(),
-                    max_chars,
-                    sql_u64(row.start_ns),
-                    sql_u64(end)
-                ],
-                |r| r.get(0),
-            )
-            .optional()?)
+        let _snapshot = self.conn.unchecked_transaction()?;
+        let mut commands = Commands::new(&self.conn);
+        let mut screens = self.conn.prepare(&format!(
+            "SELECT r.chunk, {SIGHTING} FROM chunk_refs r
+             WHERE r.place = (SELECT id FROM places WHERE key = ?1)
+               AND r.kind = '{COMMAND_SCREEN}' AND r.last_unix_ns BETWEEN ?2 AND ?3
+             ORDER BY r.last_unix_ns DESC, r.first_unix_ns DESC"
+        ))?;
+        let mut screens =
+            screens.query(params![row.terminal, sql_u64(row.start_ns), sql_u64(end)])?;
+        while let Some(screen) = screens.next()? {
+            let shown = commands.command_of(&Sighting::read(screen, 1)?)?;
+            if let Some(shown) = shown
+                && shown.block.id(shown.row)? == row.id
+            {
+                return Ok(self
+                    .conn
+                    .query_row(
+                        "SELECT substr(text, 1, ?2) FROM text_chunks WHERE id = ?1",
+                        params![screen.get::<_, i64>(0)?, max_chars],
+                        |r| r.get(0),
+                    )
+                    .optional()?);
+            }
+        }
+        Ok(None)
     }
 
     /// The newest `limit` submissions, newest first.
@@ -2422,32 +2001,39 @@ impl Index {
 
     /// Where a command starts.
     pub fn command_start(&self, id: &[u8; 16]) -> Result<Option<At>, Error> {
-        self.at(
-            "SELECT terminal, start_segment, start_offset, start_byte FROM commands
-             WHERE id = ?1",
-            id,
-        )
+        let _snapshot = self.conn.unchecked_transaction()?;
+        let Some((block, row)) = block_store::find(&self.conn, id, Within::Any)? else {
+            return Ok(None);
+        };
+        let terminal =
+            self.conn
+                .query_row("SELECT key FROM places WHERE id = ?1", [block.place], |r| {
+                    r.get(0)
+                })?;
+        Ok(Some(At {
+            terminal,
+            segment: block.segment(row)?,
+            offset: u64::try_from(block.offset(row)?).unwrap_or(0),
+            byte: u32::try_from(block.byte(row)?).unwrap_or(0),
+        }))
     }
 
     /// Where a submission's return is.
     pub fn submission_at(&self, id: &[u8; 16]) -> Result<Option<At>, Error> {
-        self.at(
-            "SELECT terminal, segment, offset, 0 FROM submissions WHERE id = ?1",
-            id,
-        )
-    }
-
-    fn at(&self, sql: &str, id: &[u8; 16]) -> Result<Option<At>, Error> {
         Ok(self
             .conn
-            .query_row(sql, [id.as_slice()], |r| {
-                Ok(At {
-                    terminal: r.get(0)?,
-                    segment: r.get::<_, Vec<u8>>(1)?.try_into().unwrap_or([0; 16]),
-                    offset: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
-                    byte: r.get(3)?,
-                })
-            })
+            .query_row(
+                "SELECT terminal, segment, offset FROM submissions WHERE id = ?1",
+                [id.as_slice()],
+                |r| {
+                    Ok(At {
+                        terminal: r.get(0)?,
+                        segment: r.get::<_, Vec<u8>>(1)?.try_into().unwrap_or([0; 16]),
+                        offset: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                        byte: 0,
+                    })
+                },
+            )
             .optional()?)
     }
 
@@ -2462,6 +2048,13 @@ impl Index {
         // No temp files: a sandbox has nowhere to write them.
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         text_store::register(&conn)?;
+        let found: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if found < SCHEMA_VERSION {
+            return Err(Error::OlderSchema {
+                found,
+                needed: SCHEMA_VERSION,
+            });
+        }
         Ok(Index {
             conn,
             live_prefixes: HashMap::new(),
@@ -2546,7 +2139,7 @@ impl Index {
         self.fill_temp("allowed", "key", keys)
     }
 
-    /// Set the GLOB patterns `COMMAND_FILTERS` matches command text against; none: any text.
+    /// Set the GLOB patterns `line_patterns` matches command text against; none: any text.
     fn set_patterns(&self, patterns: &[String]) -> Result<(), Error> {
         self.fill_temp("patterns", "pattern", patterns)
     }
@@ -2605,8 +2198,8 @@ impl Index {
 
         // A window bounds command starts. Keep all output of those recordings,
         // even after the window, and still check the exact command predicate.
-        let range = format!("executions WHERE {}", metadata.window());
-        let places = format!("AND r.place IN (SELECT place FROM {range})");
+        let range = format!("command_blocks b WHERE {}", metadata.window());
+        let places = format!("AND r.place IN (SELECT b.place FROM {range})");
         if self.fewer_refs(&range)?
             && self.fewer_refs(&format!("chunk_refs r WHERE TRUE {places}"))?
         {
@@ -2642,36 +2235,11 @@ impl Index {
         // a command started in it passes.
         if metadata.since.is_some() || metadata.before.is_some() {
             kinds.push_str(&format!(
-                " AND EXISTS (SELECT 1 FROM executions INDEXED BY executions_place
-                               WHERE place = r.place AND {})",
+                " AND EXISTS (SELECT 1 FROM command_blocks b INDEXED BY command_blocks_place
+                               WHERE b.place = r.place AND {})",
                 metadata.window()
             ));
         }
-
-        let command_of = format!(
-            "CASE r.kind
-                WHEN '{COMMAND_SCREEN}' THEN ({SCREEN_COMMAND})
-                -- A command's output is seen first when the command starts, so it
-                -- is found by that instant; the walk of the recording is for the
-                -- few written otherwise.
-                WHEN '{PIPED}' THEN coalesce((
-                    SELECT cm.id FROM executions cm
-                     WHERE cm.place = r.place AND cm.start_ns = r.first_unix_ns
-                       AND cm.start_segment = coalesce(r.from_segment, r.range_start)
-                       AND cm.start_offset = r.from_offset), (
-                    SELECT cm.id FROM executions cm
-                     WHERE cm.place = r.place
-                       AND cm.start_segment = coalesce(r.from_segment, r.range_start)
-                       AND cm.start_offset = r.from_offset))
-                WHEN 'committed' THEN (
-                    SELECT cm.id FROM executions cm
-                     WHERE cm.place = r.place AND cm.start_ns <= r.first_unix_ns
-                        AND (cm.end_ns IS NULL OR cm.end_ns >= r.first_unix_ns)
-                     -- At one instant the later in the recording, whenever it was written.
-                     ORDER BY cm.start_ns DESC, cm.start_segment DESC,
-                              cm.start_offset DESC, cm.start_byte DESC LIMIT 1)
-                END"
-        );
 
         // The hits are picked first, in order, and only theirs are given a snippet: a
         // word in a million references is otherwise a million of each. Sort small
@@ -2694,6 +2262,7 @@ impl Index {
         const PROBE_ROWS: i64 = 1000;
         let deadline = page.budget.map(|budget| Instant::now() + budget);
         let _snapshot = self.conn.unchecked_transaction()?;
+        let mut commands = Commands::new(&self.conn);
         self.conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS matches(id INTEGER PRIMARY KEY);
              CREATE TEMP TABLE IF NOT EXISTS hits(
@@ -2702,19 +2271,13 @@ impl Index {
              CREATE TEMP TABLE IF NOT EXISTS picks(n INTEGER PRIMARY KEY, ref, last_unix_ns);
              DELETE FROM temp.matches; DELETE FROM temp.hits; DELETE FROM temp.picks;",
         )?;
-        // An index made by an older ttx and only read has no references by time.
-        let timed = self
-            .conn
-            .prepare("SELECT 1 FROM sqlite_master WHERE name = 'chunk_refs_time'")?
-            .exists([])?;
-
         let mut at = match &page.after {
             Some(sealed) => journal::unseal_position(&self.conn, sealed)?,
             None => start,
         };
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let prefix = query.contains('*');
-        let probe = timed && prefix && (1..=250).contains(&limit);
+        let probe = prefix && (1..=250).contains(&limit);
         let first_stream = page.budget.is_some() && page.after.is_none();
 
         // Find the end of a stretch using only the time index. Both the
@@ -2730,6 +2293,9 @@ impl Index {
         let mut local = false;
         let mut exhausted = false;
         self.set_patterns(metadata.commands)?;
+        let mut test = exact
+            .then(|| CommandTest::new(&self.conn, metadata, ""))
+            .transpose()?;
         if probe {
             let filter = allowed.filter(self)?;
 
@@ -2795,24 +2361,24 @@ impl Index {
 
             // Apply the predicate as we walk. Only matching references
             // enter the page, and never more than the text sample can use.
-            let (joins, predicate) = if exact {
-                args.extend_from_slice(&metadata.params());
-                (
-                    format!("LEFT JOIN executions cmd ON cmd.id = {command_of} {COMMAND_PARTS}"),
-                    COMMAND_FILTERS,
-                )
+            let sampled = if let Some(test) = test.as_mut() {
+                let mut read = self.conn.prepare(&format!(
+                    "SELECT r.id, r.last_unix_ns, r.chunk, {SIGHTING} FROM {source}
+                     WHERE TRUE {selection} {kinds} ORDER BY {ordering}"
+                ))?;
+                let rows = read.query(args.as_slice())?;
+                self.pick_tested(rows, &mut commands, test, None, PROBE_ROWS as usize)?
             } else {
-                (String::new(), "")
+                self.conn.execute(
+                    &format!(
+                        "INSERT INTO temp.picks(ref,last_unix_ns)
+                         SELECT r.id,r.last_unix_ns FROM {source}
+                         WHERE TRUE {selection} {kinds}
+                         ORDER BY {ordering} LIMIT {PROBE_ROWS}"
+                    ),
+                    args.as_slice(),
+                )?
             };
-            let sampled = self.conn.execute(
-                &format!(
-                    "INSERT INTO temp.picks(ref,last_unix_ns)
-                     SELECT r.id,r.last_unix_ns FROM {source} {joins}
-                     WHERE TRUE {selection} {kinds} {predicate}
-                     ORDER BY {ordering} LIMIT {PROBE_ROWS}"
-                ),
-                args.as_slice(),
-            )?;
             let truncated = sampled == PROBE_ROWS as usize;
             if probe_scope.is_some() {
                 self.conn.execute_batch("DELETE FROM temp.hits")?;
@@ -2857,10 +2423,9 @@ impl Index {
             )?)
         } else {
             // Sparse prefixes still use the complete inverted index.
-            // Older indexes also need all matches, since they cannot walk by time.
             // An owner's search holds more of them than it sorts, for its walk.
             let sort_cap = self.sorted.max(1);
-            let cap = if !timed || prefix {
+            let cap = if prefix {
                 -1
             } else if allowed.owner {
                 OWNER_MATCHES
@@ -2879,7 +2444,7 @@ impl Index {
             let wide = cap != -1 && matches >= sort_cap;
             const BY_MATCH: &str = "temp.matches m CROSS JOIN chunk_refs r ON r.chunk = m.id";
             let mut scope = None;
-            let sorted = if !timed || (!wide && self.fewer_refs(BY_MATCH)?) {
+            let sorted = if !wide && self.fewer_refs(BY_MATCH)? {
                 Some(BY_MATCH)
             } else {
                 scope = if probe {
@@ -2894,7 +2459,7 @@ impl Index {
 
             // A bounded match set can check each place by primary key.
             // Avoid materializing every place the user owns for a few hits.
-            let bounded = timed && sorted == Some(BY_MATCH);
+            let bounded = sorted == Some(BY_MATCH);
             let selection = if bounded {
                 allowed.by_row
             } else if let Some(scope) = &scope {
@@ -2911,13 +2476,12 @@ impl Index {
             let leading = bounded && first_stream && !prefix && matches > 0;
             let source = sorted.unwrap_or(BY_TIME);
             // A broad term needs an FTS lookup per reference. With a command
-            // predicate, defer it until the command passes. CASE keeps SQLite
-            // from moving the lookup ahead of the join on executions.
-            const LOOKUP: &str =
-                "EXISTS (SELECT 1 FROM text_fts WHERE rowid = r.chunk AND text_fts MATCH :query)";
+            // predicate, defer it until the command passes.
             let matching = match (broad, exact) {
                 (false, _) => "r.chunk IN (SELECT id FROM temp.matches)",
-                (true, false) => LOOKUP,
+                (true, false) => {
+                    "EXISTS (SELECT 1 FROM text_fts WHERE rowid = r.chunk AND text_fts MATCH :query)"
+                }
                 (true, true) => "TRUE",
             };
             let prepare_fill = |source: &str| {
@@ -2937,25 +2501,22 @@ impl Index {
             let mut edge_of = (leading || sorted.is_none())
                 .then(|| self.conn.prepare(&edge_sql()))
                 .transpose()?;
-            let mut pick = self.conn.prepare(&if exact {
-                let predicate = if broad {
-                    format!("CASE WHEN TRUE {COMMAND_FILTERS} THEN {LOOKUP} END")
-                } else {
-                    format!("TRUE {COMMAND_FILTERS}")
-                };
-                format!(
-                    "INSERT INTO temp.picks(ref, last_unix_ns)
-                 SELECT r.ref, r.last_unix_ns FROM temp.hits r
-                   LEFT JOIN executions cmd ON cmd.id = {command_of}
-                   {COMMAND_PARTS}
-                  WHERE {predicate}
-                  ORDER BY r.n LIMIT :cap"
-                )
-            } else {
+            let mut pick = self.conn.prepare(
                 "INSERT INTO temp.picks(ref, last_unix_ns)
-             SELECT ref, last_unix_ns FROM temp.hits ORDER BY n LIMIT :cap"
-                    .to_owned()
-            })?;
+             SELECT ref, last_unix_ns FROM temp.hits ORDER BY n LIMIT :cap",
+            )?;
+
+            // Under a command predicate each candidate's command is found and tested.
+            let mut tested = match test.as_mut() {
+                Some(test) => {
+                    let read = format!(
+                        "SELECT r.ref, r.last_unix_ns, r.chunk, {SIGHTING}
+                           FROM temp.hits r ORDER BY r.n"
+                    );
+                    Some((self.conn.prepare(&read)?, test))
+                }
+                None => None,
+            };
             // A stretch grows while it finds too little, and stays small enough under a
             // command predicate that the deadline is looked at between its lookups.
             let mut stretch = FIRST_STRETCH;
@@ -2997,16 +2558,15 @@ impl Index {
                 let candidates = fill.execute(bounds.as_slice())?;
                 empty_walk &= candidates == 0;
                 if candidates > 0 {
-                    let mut params = if exact {
-                        metadata.params().to_vec()
-                    } else {
-                        Vec::new()
+                    let taken = match &mut tested {
+                        Some((pick, test)) => {
+                            let wanted = usize::try_from(left).unwrap_or(usize::MAX);
+                            let word = broad.then_some(query);
+                            self.pick_tested(pick.query([])?, &mut commands, test, word, wanted)?
+                        }
+                        None => pick.execute(named_params! { ":cap": left })?,
                     };
-                    if broad && exact {
-                        params.push((":query", &query));
-                    }
-                    params.extend_from_slice(named_params! { ":cap": left });
-                    picked += i64::try_from(pick.execute(params.as_slice())?).unwrap_or(i64::MAX);
+                    picked += i64::try_from(taken).unwrap_or(i64::MAX);
                     clear_hits.execute([])?;
                 }
                 if picked >= limit {
@@ -3054,7 +2614,7 @@ impl Index {
                     (stretch * 4).min(longest)
                 };
             };
-            drop((fill, edge_of, pick, clear_hits));
+            drop((fill, edge_of, clear_hits));
             next
         };
         let next = match next {
@@ -3067,74 +2627,101 @@ impl Index {
             "text_fts"
         };
         let sql = format!(
-            "SELECT p.key, r.kind, r.first_unix_ns, r.last_unix_ns,
-                    snippet({fts}, 0, '[', ']', '…', 16), c.hash,
-                    coalesce(r.from_segment, r.range_start), r.from_offset,
-                    cl.text, cd.path, cmd.method, r.range_end, cmd.id
+            "SELECT p.key, snippet({fts}, 0, '[', ']', '…', 16), c.hash, r.range_end, {SIGHTING}
              FROM temp.picks newest
              CROSS JOIN chunk_refs r ON r.rowid = newest.ref
              CROSS JOIN text_chunks c ON c.id = r.chunk
              CROSS JOIN {fts} ON {fts}.rowid = c.id
              JOIN places p ON p.id = r.place
-             LEFT JOIN executions cmd ON cmd.id = {command_of}
-             {COMMAND_PARTS}
              WHERE {fts} MATCH :query
              ORDER BY newest.n"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(named_params! { ":query": query }, |r| {
-            let hash: Vec<u8> = r.get(5)?;
-            Ok(Hit {
+        let mut rows = stmt.query(named_params! { ":query": query })?;
+        let mut hits = Vec::new();
+        while let Some(r) = rows.next()? {
+            let seen = Sighting::read(r, 4)?;
+            let command = commands
+                .command_of(&seen)?
+                .map(|found| commands.show(&found))
+                .transpose()?;
+            let hash: Vec<u8> = r.get(2)?;
+            let mut hit = Hit {
+                snippet: r.get(1)?,
+                hash: hash.try_into().unwrap_or([0; 32]),
+                replay_end: r
+                    .get::<_, Option<Vec<u8>>>(3)?
+                    .and_then(|bytes| bytes.try_into().ok()),
                 seen: Seen {
                     terminal: r.get(0)?,
-                    kind: r.get(1)?,
-                    first_unix_ns: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
-                    last_unix_ns: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
-                    from: match (r.get::<_, Option<Vec<u8>>>(6)?, r.get::<_, Option<i64>>(7)?) {
-                        (Some(s), Some(o)) => s
-                            .try_into()
-                            .ok()
-                            .map(|s: [u8; 16]| (s, u64::try_from(o).unwrap_or(0))),
-                        _ => None,
-                    },
+                    first_unix_ns: u64::try_from(seen.first).unwrap_or(0),
+                    last_unix_ns: u64::try_from(seen.last).unwrap_or(0),
+                    from: seen
+                        .segment
+                        .zip(seen.offset)
+                        .map(|(s, o)| (s, u64::try_from(o).unwrap_or(0))),
                     to: None,
+                    kind: seen.kind,
                 },
-                snippet: r.get(4)?,
-                hash: hash.try_into().unwrap_or([0; 32]),
-                command: r.get(8)?,
-                command_id: r
-                    .get::<_, Option<Vec<u8>>>(12)?
-                    .and_then(|id| id.try_into().ok()),
-                cwd: r.get(9)?,
-                attribution: r.get(10)?,
-                replay_end: r
-                    .get::<_, Option<Vec<u8>>>(11)?
-                    .and_then(|bytes| bytes.try_into().ok()),
-            })
-        })?;
-        let hits = rows.collect::<Result<_, _>>()?;
+                command: None,
+                command_id: None,
+                cwd: None,
+                attribution: None,
+            };
+            if let Some(command) = command {
+                hit.command = command.text;
+                hit.command_id = Some(command.id);
+                hit.cwd = command.cwd;
+                hit.attribution = Some(command.method);
+            }
+            hits.push(hit);
+        }
         Ok(Hits { hits, next })
+    }
+
+    /// Walk candidate references in order, and put in `temp.picks` those whose command
+    /// passes `test` and, given a `word`, whose text matches it: up to `wanted`. How many.
+    /// A row is a reference's id, its last sighting, its chunk and its [`SIGHTING`].
+    fn pick_tested(
+        &self,
+        mut candidates: rusqlite::Rows<'_>,
+        commands: &mut Commands<'_>,
+        test: &mut CommandTest<'_>,
+        word: Option<&str>,
+        wanted: usize,
+    ) -> Result<usize, Error> {
+        let mut has_word = self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM text_fts WHERE rowid = ?1 AND text_fts MATCH ?2)",
+        )?;
+        let mut pick = self
+            .conn
+            .prepare_cached("INSERT INTO temp.picks(ref, last_unix_ns) VALUES (?1, ?2)")?;
+        let mut picked = 0;
+        while picked < wanted {
+            let Some(row) = candidates.next()? else { break };
+            let Some(found) = commands.command_of(&Sighting::read(row, 3)?)? else {
+                continue;
+            };
+            if !test.passes(&self.conn, &found.block, found.row)? {
+                continue;
+            }
+            if let Some(word) = word
+                && !has_word.query_row(params![row.get::<_, i64>(2)?, word], |r| r.get(0))?
+            {
+                continue;
+            }
+            pick.execute([row.get::<_, i64>(0)?, row.get(1)?])?;
+            picked += 1;
+        }
+        Ok(picked)
     }
 
     /// Use the store's FTS5 tokenizer for this page only. Bound the work by
     /// bytes as well as rows, and copy text only after applying access scope.
     fn page_fts(&self) -> Result<bool, Error> {
-        // A version 11 index holds each chunk's length beside it: no text is read to sum
-        // them. Read during the carry-over, version 10 is summed from its text, which
-        // also reads version 11 through its view should the carry commit between the two.
-        let stored = self
-            .conn
-            .prepare("SELECT 1 FROM sqlite_master WHERE name = 'text_store'")?
-            .exists([])?;
-        let sum = if stored {
-            "SELECT coalesce(sum(len),0) FROM text_store WHERE id IN ("
-        } else {
-            "SELECT coalesce(sum(octet_length(text)),0) FROM text_chunks WHERE id IN ("
-        };
         let bytes: i64 = self.conn.query_row(
-            &format!(
-                "{sum} SELECT r.chunk FROM temp.picks p CROSS JOIN chunk_refs r ON r.id=p.ref)"
-            ),
+            "SELECT coalesce(sum(len),0) FROM text_store WHERE id IN (
+                SELECT r.chunk FROM temp.picks p CROSS JOIN chunk_refs r ON r.id=p.ref)",
             [],
             |r| r.get(0),
         )?;
@@ -3296,12 +2883,6 @@ mod tests {
             idx.search_page("needle", None, 301, &CommandFilters::default(), &forged),
             Err(Error::CommandCursorExpired)
         ));
-
-        // An index an older ttx made has no references by time: its hits are sorted.
-        idx.conn
-            .execute_batch("DROP INDEX chunk_refs_time")
-            .expect("an older index");
-        assert_eq!(idx.paged("needle", None, 301, false), expected[0]);
     }
 
     #[test]
@@ -3499,13 +3080,6 @@ mod tests {
             }
         }
 
-        // An index an older ttx made is read by match, with the same scope.
-        idx.conn
-            .execute_batch("DROP INDEX chunk_refs_time")
-            .expect("an older index");
-        assert_eq!(found(&idx, 10, "needle"), ["owned/10/c", "runs/10/a"]);
-        assert_eq!(found(&idx, 100, "needle"), ["owned/100/d", "runs/100/b"]);
-
         // Outside a search's snapshot the table stays, and holds only the latest.
         idx.hold_places("SELECT 1").unwrap();
         idx.hold_places("SELECT 2").unwrap();
@@ -3535,14 +3109,13 @@ mod tests {
             }
             idx.replace(key, "s", &rows).unwrap();
         }
-        idx.conn
-            .execute_batch(
-                "INSERT INTO executions(id,place,start_segment,start_offset,start_byte,
-                                        start_ns,end_ns,exit,method,rule_version)
-                 SELECT CAST(printf('%016d',id) AS BLOB),place,from_segment,from_offset,0,first_unix_ns,
-                        last_unix_ns,from_offset%3,'kernel-argv',1 FROM chunk_refs",
-            )
-            .unwrap();
+        carry::fill(
+            &idx.conn,
+            "INSERT INTO executions(id,place,start_segment,start_offset,start_byte,
+                                    start_ns,end_ns,exit,method,rule_version)
+             SELECT CAST(printf('%016d',id) AS BLOB),place,from_segment,from_offset,0,first_unix_ns,
+                    last_unix_ns,from_offset%3,'kernel-argv',1 FROM chunk_refs",
+        );
         let filters = CommandFilters {
             exit: Some(0),
             ..Default::default()
@@ -3685,16 +3258,17 @@ mod tests {
         // sample of the text or its size forces a global prefix expansion.
         for (count, near, far, dense) in [(6000, 1500, 4500, false), (3000, 50, 2950, true)] {
             idx.conn.execute_batch(&format!(
-                "DELETE FROM executions;
-                 DELETE FROM chunk_refs;
+                "DELETE FROM chunk_refs;
                  WITH RECURSIVE times(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM times WHERE t<{count})
                  INSERT INTO chunk_refs(chunk,place,kind,first_unix_ns,last_unix_ns,from_segment,from_offset)
                  SELECT id,1,'piped',t,t,zeroblob(16),t FROM times JOIN text_chunks
-                   ON (text='result') = (t IN ({near},{far}));
-                 INSERT INTO executions(id,place,start_segment,start_offset,start_byte,start_ns,exit,method,rule_version)
+                   ON (text='result') = (t IN ({near},{far}));",
+            )).unwrap();
+            carry::fill(&idx.conn, &format!(
+                "INSERT INTO executions(id,place,start_segment,start_offset,start_byte,start_ns,exit,method,rule_version)
                  SELECT CAST(printf('%016d',id) AS BLOB),place,from_segment,from_offset,0,first_unix_ns,
                         {dense} OR from_offset IN ({near},{far}),'kernel-argv',1 FROM chunk_refs;",
-            )).unwrap();
+            ));
             let filters = CommandFilters {
                 exit: Some(1),
                 ..Default::default()
@@ -3742,11 +3316,13 @@ mod tests {
              INSERT INTO text_fts(rowid,text) SELECT id,text FROM text_chunks;
              WITH RECURSIVE times(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM times WHERE t<24577)
              INSERT INTO chunk_refs(chunk,place,kind,first_unix_ns,last_unix_ns,from_segment,from_offset)
-             SELECT 1,1,'piped',t,t,zeroblob(16),t FROM times;
-             INSERT INTO executions(id,place,start_segment,start_offset,start_byte,start_ns,exit,method,rule_version)
+             SELECT 1,1,'piped',t,t,zeroblob(16),t FROM times;",
+        ).unwrap();
+        carry::fill(&idx.conn,
+            "INSERT INTO executions(id,place,start_segment,start_offset,start_byte,start_ns,exit,method,rule_version)
              SELECT CAST(printf('%016d',id) AS BLOB),place,from_segment,from_offset,0,first_unix_ns,
                     (from_offset-1)%6144=0,'kernel-argv',1 FROM chunk_refs;",
-        ).unwrap();
+        );
         let filters = CommandFilters {
             exit: Some(1),
             ..Default::default()
@@ -3788,11 +3364,13 @@ mod tests {
              INSERT INTO chunk_refs(chunk,place,kind,first_unix_ns,last_unix_ns,from_segment,from_offset)
              SELECT 1,1+(value=2),'piped',value,90000,zeroblob(16),value FROM
                (SELECT 1 AS value UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4);
-             INSERT INTO executions(id,place,start_segment,start_offset,start_byte,start_ns,exit,method,rule_version)
-             SELECT CAST(printf('%016d',id) AS BLOB),place,from_segment,from_offset,0,first_unix_ns,
-                    from_offset!=3,'kernel-argv',1 FROM chunk_refs WHERE kind='piped';
              COMMIT;",
         ).unwrap();
+        carry::fill(&idx.conn,
+            "INSERT INTO executions(id,place,start_segment,start_offset,start_byte,start_ns,exit,method,rule_version)
+             SELECT CAST(printf('%016d',id) AS BLOB),place,from_segment,from_offset,0,first_unix_ns,
+                    from_offset!=3,'kernel-argv',1 FROM chunk_refs WHERE kind='piped';",
+        );
         let filters = CommandFilters {
             exit: Some(1),
             ..Default::default()
@@ -3840,17 +3418,20 @@ mod tests {
              INSERT INTO text_fts(rowid,text) SELECT id,text FROM text_chunks;
              INSERT INTO chunk_refs(id,chunk,place,kind,first_unix_ns,last_unix_ns,from_segment,from_offset)
              SELECT n,n,1+(n-1)/1000,'piped',n*15000000000,n*15000000000,zeroblob(16),n FROM nums;
-             INSERT INTO executions(id,place,start_segment,start_offset,start_byte,start_ns,
-                                    end_ns,exit,method,rule_version)
-             SELECT cast(printf('%016d',id) AS blob),place,from_segment,from_offset,0,first_unix_ns,
-                    first_unix_ns+1,id%4096=0,'kernel-argv',1 FROM chunk_refs;
              DROP TABLE nums;
              COMMIT;"
         ).unwrap();
+        carry::fill(
+            &writer.conn,
+            "INSERT INTO executions(id,place,start_segment,start_offset,start_byte,start_ns,
+                                    end_ns,exit,method,rule_version)
+             SELECT cast(printf('%016d',id) AS blob),place,from_segment,from_offset,0,first_unix_ns,
+                    first_unix_ns+1,id%4096=0,'kernel-argv',1 FROM chunk_refs;",
+        );
 
         // The reader should still see failures while a writer is clearing them.
         let tx = writer.conn.transaction().unwrap();
-        tx.execute("UPDATE executions SET exit=0 WHERE exit=1", [])
+        tx.execute_batch("DELETE FROM command_blocks; DELETE FROM block_has;")
             .unwrap();
         let reader = Index::open_read(&path).unwrap();
         for (query, exit, stride) in [
@@ -3898,6 +3479,32 @@ mod tests {
                 eprintln!("  {seen} hits in {pages} pages: {:?}", start.elapsed());
             }
         }
+    }
+
+    /// A comparison whose operands' types do not fit the key reads every line of every block.
+    #[test]
+    fn the_blocks_of_a_command_line_are_sought_by_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Index::open(&dir.path().join("index.sqlite")).unwrap();
+        index
+            .conn
+            .execute_batch("CREATE TEMP TABLE lines_hit(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        let mut plan = index
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", blocks_of_lines()))
+            .unwrap();
+        let steps: Vec<String> = plan
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.contains("(kind=? AND value=?)")),
+            "{steps:?}"
+        );
     }
 
     #[test]
@@ -4023,13 +3630,16 @@ mod tests {
         idx.replace("a", "s", &chunks(&screens)).expect("screens");
         idx.replace("b", "s", &chunks(&[(seen("b", 30), "needle")]))
             .expect("noise");
-        idx.conn
-            .execute_batch(
-                "INSERT INTO executions(id, place, start_segment, start_offset, start_byte,
+        carry::fill(
+            &idx.conn,
+            "INSERT INTO executions(id, place, start_segment, start_offset, start_byte,
                                     start_ns, end_ns, exit, method, rule_version)
              SELECT zeroblob(16), id, zeroblob(16), 0, 0, 10, 20, 3, 'osc133', 1
-               FROM places WHERE key = 'a';
-             WITH RECURSIVE times(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM times WHERE t<4096)
+               FROM places WHERE key = 'a';",
+        );
+        idx.conn
+            .execute_batch(
+                "WITH RECURSIVE times(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM times WHERE t<4096)
              INSERT INTO chunk_refs(chunk, place, kind, first_unix_ns, last_unix_ns)
              SELECT r.chunk, r.place, r.kind, t+30, t+31 FROM chunk_refs r, times
               WHERE r.place = (SELECT id FROM places WHERE key='b');",
@@ -4694,10 +4304,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let idx = Index::open(&dir.path().join("index.sqlite")).unwrap();
         for text in ["Echo %_\\", "echo x", "CAFÉ", "café", "one\0TWO", ""] {
-            idx.conn.execute(INSERT_LINE, [text]).unwrap();
+            idx.conn
+                .execute("INSERT INTO command_lines(text) VALUES (?1)", [text])
+                .unwrap();
         }
         for needle in ["ECHO", "%_", "\\", "café", "É", "two", "\0T", "absent"] {
-            idx.text_test(needle, false).unwrap();
+            idx.collect_lines(needle, false).unwrap();
             let different: i64 = idx
                 .conn
                 .query_row(
@@ -5055,40 +4667,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn adding_missing_output_bounds_preserves_same_version_search_rows() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("index.sqlite");
-        let mut idx = Index::open(&path).expect("index");
-        idx.replace(
-            "a",
-            "expired",
-            &chunks(&[(seen("a", 1), "archived output")]),
-        )
-        .expect("archive");
-        idx.conn
-            .execute_batch(
-                "DROP TRIGGER clear_command_bounds_on_delete;
-             DROP TRIGGER clear_command_bounds_on_insert;
-             DROP TABLE command_output_bounds;",
-            )
-            .expect("remove optional bounds table");
-        drop(idx);
-        let old = Index::open_read(&path).expect("old read-only index");
-        assert!(
-            old.command_output_bounds("a", Id::from_u128(1))
-                .expect("lookup")
-                .is_none()
-        );
-        drop(old);
-        let upgraded = Index::open(&path).expect("upgrade");
-        assert_eq!(
-            upgraded.ingested("a").expect("source").as_deref(),
-            Some("expired")
-        );
-        assert_eq!(upgraded.search("archived", 1).expect("search").len(), 1);
-    }
-
     /// A replay renders a recording again a slice at a time. Each slice repeats the start of
     /// what the index holds: neither those rows nor the ones after them are written again,
     /// and only the last slice trims what no longer holds.
@@ -5375,32 +4953,32 @@ mod tests {
         // may be null; a deleted recording that holds nothing.
         v9.execute_batch(
             "INSERT INTO commands VALUES
-                (x'01', 'runs/1000/a', x'aa', 10, 0, 100, 150, 'git status', 0, '/srv', 'exec',
+                (x'00000000000000000000000000000001', 'runs/1000/a', x'000000000000000000000000000000aa', 10, 0, 100, 150, 'git status', 0, '/srv', 'exec',
                  NULL, 8, 'uid 1000', 7, 1, 'pipe:[1]', 77, 12),
-                (x'02', 'runs/1000/a', x'aa', 20, 1, 200, NULL, 'git status', NULL, '/srv',
+                (x'00000000000000000000000000000002', 'runs/1000/a', x'000000000000000000000000000000aa', 20, 1, 200, NULL, 'git status', NULL, '/srv',
                  'exec', NULL, 8, NULL, 8, 1, 'pipe:[2]', 78, NULL),
-                (x'03', 'terminals/b', x'bb', 30, 2, 300, 350, NULL, 1, NULL, 'osc133',
-                 x'0909', 8, NULL, NULL, NULL, NULL, NULL, NULL),
-                (x'04', 'terminals/b', x'bb', 40, 0, 400, 450, 'git status ', 0, '/srv/',
+                (x'00000000000000000000000000000003', 'terminals/b', x'000000000000000000000000000000bb', 30, 2, 300, 350, NULL, 1, NULL, 'osc133',
+                 x'00000000000000000000000000000909', 8, NULL, NULL, NULL, NULL, NULL, NULL),
+                (x'00000000000000000000000000000004', 'terminals/b', x'000000000000000000000000000000bb', 40, 0, 400, 450, 'git status ', 0, '/srv/',
                  'osc133', NULL, 8, NULL, NULL, NULL, NULL, NULL, 0),
-                (x'05', 'terminals/unlisted', x'cc', 50, 0, 500, NULL, '', NULL, '', 'osc133',
+                (x'00000000000000000000000000000005', 'terminals/unlisted', x'000000000000000000000000000000cc', 50, 0, 500, NULL, '', NULL, '', 'osc133',
                  NULL, 8, NULL, NULL, NULL, '', NULL, NULL);
              INSERT INTO command_output_bounds VALUES
-                (x'03', x'bb', 31, 0, x'bb', 39, 4, x'0b', x'0c');
+                (x'00000000000000000000000000000003', x'000000000000000000000000000000bb', 31, 0, x'000000000000000000000000000000bb', 39, 4, x'0000000000000000000000000000000b', x'0000000000000000000000000000000c');
              INSERT INTO text_chunks VALUES (1, x'1111', 'alpha out'), (2, x'2222', 'beta out');
              INSERT INTO text_fts(rowid, text) VALUES (1, 'alpha out'), (2, 'beta out');
              INSERT INTO chunk_refs(rowid, chunk, terminal, kind, first_unix_ns, last_unix_ns,
                     from_segment, from_offset, range_start, range_end) VALUES
-                (5, 1, 'runs/1000/a', 'piped', 100, 100, x'aa', 10, NULL, NULL),
-                (9, 1, 'runs/1000/a', 'piped', 200, 200, x'aa', 20, NULL, NULL),
+                (5, 1, 'runs/1000/a', 'piped', 100, 100, x'000000000000000000000000000000aa', 10, NULL, NULL),
+                (9, 1, 'runs/1000/a', 'piped', 200, 200, x'000000000000000000000000000000aa', 20, NULL, NULL),
                 (12, 2, 'terminals/b', 'committed', 320, 330, NULL, NULL, NULL, NULL),
-                (13, 2, 'terminals/b', 'screen', 320, 330, NULL, 31, x'bb', x'bc');
-             INSERT INTO submissions VALUES (x'0909', 'terminals/b', x'bb', 29, 299, 'typed');
+                (13, 2, 'terminals/b', 'screen', 320, 330, NULL, 31, x'000000000000000000000000000000bb', x'000000000000000000000000000000bc');
+             INSERT INTO submissions VALUES (x'00000000000000000000000000000909', 'terminals/b', x'000000000000000000000000000000bb', 29, 299, 'typed');
              INSERT INTO ingested VALUES ('runs/1000/a', 's1'), ('terminals/b', 's2');
              INSERT INTO ingested VALUES ('terminals/gone', 'deleted');
              DELETE FROM command_events;
              INSERT INTO command_events(terminal, command, removed) VALUES
-                ('runs/1000/a', x'01', 0), ('terminals/b', x'03', 0);
+                ('runs/1000/a', x'00000000000000000000000000000001', 0), ('terminals/b', x'00000000000000000000000000000003', 0);
              UPDATE command_journal SET floor = 1, dirty = 0;",
         )
         .expect("version 9 rows");
@@ -5419,10 +4997,12 @@ mod tests {
         let carrying = v9
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
-        carrying.execute_batch(SET_ASIDE_9).unwrap();
+        carrying.execute_batch(carry::SET_ASIDE_9).unwrap();
         text_store::carry(&carrying, 9).unwrap();
         carrying.execute_batch(SCHEMA).unwrap();
-        carrying.execute_batch(CARRY_9).unwrap();
+        carrying.execute_batch(block_store::TABLES).unwrap();
+        carry::rows_9(&carrying).unwrap();
+        carry::commands(&carrying, 9).unwrap();
         drop(carrying);
         drop(v9);
         let recovered = Connection::open(&path).unwrap();
@@ -5458,7 +5038,8 @@ mod tests {
         assert_eq!(hits[0].seen.terminal, "runs/1000/a");
         drop(index);
 
-        let back = Connection::open(&path).expect("reopen");
+        let mut back = Connection::open(&path).expect("reopen");
+        down_to_11(&mut back).expect("back to version 11");
         back.execute(
             "INSERT INTO execution_containers SELECT id, ?1 FROM executions LIMIT 1",
             [format!("podman:{}", "a".repeat(64))],

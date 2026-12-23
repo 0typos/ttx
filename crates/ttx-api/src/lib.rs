@@ -48,6 +48,10 @@ pub mod index_notice {
     /// The supervised indexer's exit status when its index is damaged (P98). A fixed
     /// reason, as its stderr may name private files.
     pub const EXIT_INDEX_DAMAGED: i32 = 87;
+
+    /// A history worker's exit status when the index is still of an earlier release's
+    /// format, which the indexer is carrying over (P111).
+    pub const EXIT_INDEX_OLDER: i32 = 88;
 }
 
 /// The private exit protocol between the sandboxed exporter and ttxd.

@@ -23,6 +23,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::transport::server::Connected;
 use tonic::{Request, Response, Status};
+use ttx_api::index_notice;
 use ttx_api::proxy::{COMMIT_RECORDING_ID, RECORDING_ID};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
@@ -777,6 +778,11 @@ fn history_child<T: Message + Default>(
                 .wait()
                 .await
                 .map_err(|e| Status::unavailable(format!("wait for history query: {e}")))?;
+            if status.code() == Some(index_notice::EXIT_INDEX_OLDER) {
+                return Err(Status::unavailable(
+                    "the index is being carried over to this release's format; try again later",
+                ));
+            }
             if !status.success() {
                 return Err(Status::unavailable("the history query failed"));
             }

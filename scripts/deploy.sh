@@ -255,8 +255,9 @@ sleep 5
 systemctl is-active --quiet ttxd
 cmp "$cli" "/proc/$indexer/exe"
 if [[ $mode == --migrate-index ]]; then
-    # The indexer carries the index over as it opens it, in one transaction: searches read
-    # the old schema until it commits. A refused carry ends that indexer and leaves the old
+    # The indexer carries the index over as it opens it, in one transaction. This
+    # release does not read the old schema: until the carry commits, listings and searches
+    # say that it is under way. A refused carry ends that indexer and leaves the old
     # schema, and the previous release is put back.
     for ((i = 0; i < 1800; i++)); do
         [[ $(schema) == "$target" ]] && break

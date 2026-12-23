@@ -30,11 +30,16 @@ impl Packer {
         Ok(Self(zstd))
     }
 
+    /// The zstd frame of `bytes`, whether or not it is smaller.
+    pub(super) fn frame(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        self.0.compress(bytes).map_err(Error::Compress)
+    }
+
     /// What a row holds for `text`: its zstd frame, or the bytes themselves where the
     /// frame would not be smaller. A row is raw exactly when it is as long as its text.
     pub(super) fn pack(&mut self, text: &str) -> Result<Vec<u8>, Error> {
         let bytes = text.as_bytes();
-        let frame = self.0.compress(bytes).map_err(Error::Compress)?;
+        let frame = self.frame(bytes)?;
         Ok(if frame.len() < bytes.len() {
             frame
         } else {
@@ -395,14 +400,20 @@ mod tests {
         assert_eq!(index.search("needle", 10).unwrap().len(), 2);
     }
 
-    /// A search while the carry is under way reads version 10, as committed; one on the
-    /// same connection after reads version 11. A prefix search sums text sizes each way.
+    /// A reader that comes while the carry is under way is told the index is an older one,
+    /// an interrupted carry leaves it that, and the reader that comes after searches it.
     #[test]
-    fn a_search_during_the_carry_reads_either_version() {
+    fn a_reader_during_the_carry_is_told_and_one_after_it_searches() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("i.sqlite");
         version_10(&path, &["needle one", "other", "needle two"]);
-        let reader = Index::open_read(&path).unwrap();
+        let told = |when: &str| {
+            let refused = Index::open_read(&path).err();
+            assert!(
+                matches!(refused, Some(Error::OlderSchema { found: 10, .. })),
+                "{when}: {refused:?}"
+            );
+        };
 
         let mut carrying = Connection::open(&path).unwrap();
         register(&carrying).unwrap();
@@ -411,16 +422,16 @@ mod tests {
             .unwrap();
         carry(&tx, 10).unwrap();
         tx.execute_batch(crate::SCHEMA).unwrap();
-        for query in ["needle", "needl*"] {
-            assert_eq!(reader.search(query, 10).unwrap().len(), 2, "{query} on 10");
-        }
+        told("during the carry");
         drop(tx);
         drop(carrying);
         let left = Connection::open(&path).unwrap();
         assert_version_10(&left, "an interrupted carry");
         drop(left);
+        told("after an interrupted carry");
 
         drop(Index::open(&path).unwrap());
+        let reader = Index::open_read(&path).unwrap();
         let stored = reader
             .conn
             .query_row(
@@ -432,7 +443,7 @@ mod tests {
             .unwrap();
         assert!(stored.is_some(), "the index was not carried over");
         for query in ["needle", "needl*"] {
-            assert_eq!(reader.search(query, 10).unwrap().len(), 2, "{query} on 11");
+            assert_eq!(reader.search(query, 10).unwrap().len(), 2, "{query} after");
         }
     }
 

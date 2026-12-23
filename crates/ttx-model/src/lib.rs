@@ -411,7 +411,7 @@ impl Deriver {
                 self.open = Some(Command {
                     container: None,
                     output_bytes: None,
-                    id: id(b'c', self.terminal, at, unix_ns),
+                    id: command_id(self.terminal, at, unix_ns),
                     start: at,
                     start_ns: unix_ns,
                     end_ns: None,
@@ -476,7 +476,7 @@ impl Deriver {
         self.open = Some(Command {
             container: None,
             output_bytes: None,
-            id: id(b'c', self.terminal, at, unix_ns),
+            id: command_id(self.terminal, at, unix_ns),
             start: at,
             start_ns: unix_ns,
             end_ns: None,
@@ -513,7 +513,7 @@ impl Deriver {
         self.launches.push(Command {
             container,
             output_bytes: None,
-            id: id(b'c', self.terminal, at, unix_ns),
+            id: command_id(self.terminal, at, unix_ns),
             start: at,
             start_ns: unix_ns,
             end_ns: None,
@@ -614,7 +614,7 @@ impl Deriver {
         self.open = Some(Command {
             container: None,
             output_bytes: None,
-            id: id(b'c', self.terminal, at, unix_ns),
+            id: command_id(self.terminal, at, unix_ns),
             start: at,
             start_ns: unix_ns,
             end_ns: None,
@@ -779,7 +779,7 @@ impl Deriver {
                 let new = Command {
                     container: None,
                     output_bytes: None,
-                    id: id(b'c', self.terminal, at, sub.unix_ns),
+                    id: command_id(self.terminal, at, sub.unix_ns),
                     start: at,
                     start_ns: sub.unix_ns,
                     end_ns,
@@ -875,6 +875,12 @@ pub fn shell_words(argv: &[String]) -> String {
         }
     }
     out
+}
+
+/// The id a command of `terminal` started at `at` is given, for a store that keeps the
+/// coordinate and makes the id again from it.
+pub fn command_id(terminal: Id, at: Coord, unix_ns: u64) -> Id {
+    id(b'c', terminal, at, unix_ns)
 }
 
 /// A UUIDv7, time-sortable by the evidence's wall clock, its random bits a

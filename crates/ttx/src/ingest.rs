@@ -18,6 +18,7 @@ use std::time::Duration;
 use anyhow::Context;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use ttx_api::index_notice;
 use ttx_api::v1::{ListStoreCommandsReply, ListStoreCommandsRequest, StoreHit};
 
 use ttx_frame::v1::{self, frame::Body};
@@ -1493,7 +1494,12 @@ pub(crate) fn history_request(
         .read_to_end(&mut input)?;
     anyhow::ensure!(input.len() <= LIMIT, "the request is too large");
     let req = ttx_api::v1::SearchChildRequest::decode(input.as_slice())?;
-    let idx = Index::open_read(Path::new(db)).context("open the index")?;
+    let idx = match Index::open_read(Path::new(db)) {
+        Err(ttx_index::Error::OlderSchema { .. }) => {
+            std::process::exit(index_notice::EXIT_INDEX_OLDER)
+        }
+        opened => opened.context("open the index")?,
+    };
     Ok((idx, req))
 }
 
