@@ -55,6 +55,12 @@ const SLICE: u64 = 1 << 10;
 /// A terminal quiet this long is dropped from memory; if it speaks again
 /// its retained raw is replayed, and the log keeps what it had.
 const IDLE: Duration = Duration::from_secs(600);
+/// How long an open terminal that missed a process fact goes on before it is rendered
+/// again: facts that keep coming too late must not have it rendered at every pass. It is
+/// rendered again at its end in any case.
+const MISSED: Duration = Duration::from_secs(600);
+/// In the stamp of a terminal whose process facts were each put in its place (P110).
+const IN_ORDER: &str = " in order";
 /// A terminal left out as a copy of an owned recording is decided once (the
 /// evidence for it is in its first segment).
 use ttx_log::tombstone::{COPY_OF_OWNED as COPY, PRIVATE_CLOSED, RENDERED};
@@ -198,6 +204,10 @@ fn recordings_own(error: &anyhow::Error) -> bool {
 
 struct Open {
     session: Session,
+
+    /// When it may be rendered again, if a process fact came too late for this rendering.
+    again: Instant,
+
     log: TextLog,
     seen: Instant,
     text_expired: usize,
@@ -1779,8 +1789,15 @@ fn one(
     } else {
         ""
     };
+    // Those derived before late facts were put in their place (P110) are read once more,
+    // while all their raw is there: a replay of the rest of it could know less.
+    let ordered = if facts.is_empty() || !expired.is_empty() {
+        ""
+    } else {
+        IN_ORDER
+    };
     let mut source = format!(
-        "rules {}, facts {} to {}, assertions {}, expired {expired:?}, text expired {text_expired}, output {outputs:?}{without}, {}{closure}{policy}",
+        "rules {}, facts {} to {}{ordered}, assertions {}, expired {expired:?}, text expired {text_expired}, output {outputs:?}{without}, {}{closure}{policy}",
         ttx_model::RULE_VERSION,
         facts.len(),
         facts.last().map_or(0, |(t, _)| *t),
@@ -1801,7 +1818,11 @@ fn one(
             .strip_suffix(PENDING)
             .or_else(|| old.strip_suffix(TORN))
             .unwrap_or(old);
-        old.strip_suffix(TTY_OPEN).unwrap_or(old) == source
+        // The word alone is no change of what there is to read.
+        old.strip_suffix(TTY_OPEN)
+            .unwrap_or(old)
+            .replacen(IN_ORDER, "", 1)
+            == source.replacen(IN_ORDER, "", 1)
     });
     if observed && !ended {
         // A legacy singleton can skip migration unless a prior failed
@@ -1917,6 +1938,7 @@ fn one(
         &segments,
         &expired,
         facts,
+        host.read_ns,
         asserts,
         &source,
         ended,
@@ -1944,6 +1966,7 @@ fn index_one(
     segments: &[PathBuf],
     expired: &[Id],
     facts: &[(u64, ttx_model::Fact)],
+    facts_read_ns: u64,
     asserts: &[ttx_model::Assert],
     source: &str,
     ended: bool,
@@ -1973,6 +1996,7 @@ fn index_one(
                 dir.to_owned(),
                 Open {
                     session,
+                    again: Instant::now() + MISSED,
                     log: TextLog::open(text, key)?,
                     seen: Instant::now(),
                     text_expired,
@@ -1993,7 +2017,13 @@ fn index_one(
                 o.raw_expired = expired.len();
             }
             o.seen = Instant::now();
+            o.session.facts_read(facts_read_ns);
             let stopped = o.session.feed_some(segments, expired, facts, budget)?;
+            if o.session.missed_fact() && expired.is_empty() && (ended || Instant::now() >= o.again)
+            {
+                open.remove(dir);
+                continue;
+            }
             o.session.piped(dir)?;
             if stopped {
                 Some(
@@ -2077,11 +2107,19 @@ fn index_fed(
 ) -> anyhow::Result<Fed> {
     let ended = ended && partial.is_none();
     let mut ended_log;
+    // What missed a fact is to be rendered again from its first segment. Not once some of
+    // its raw has expired: what is known of it by now is more than the rest would tell.
+    let again = segments
+        .first()
+        .and_then(|first| segment_id(first))
+        .filter(|_| expired.is_empty() && open[dir].session.missed_fact())
+        .map(Id::to_bytes);
     let mut pending = open[dir]
         .session
         .unresolved(segments.last().and_then(|s| segment_id(s)))
         .into_iter()
         .chain(partial)
+        .chain(again)
         .min();
     let provisional;
     let source = if pending.is_some() {
@@ -3070,16 +3108,29 @@ mod tests {
         let key = recording_key(data, &dir).unwrap().0;
         let mut host = ingest::Host::default();
         host.boots.insert(key.clone(), "boot".into());
+        let handoff = ttx_model::Fact::Handoff { pgrp: 91 };
+        host.facts.insert(key.clone(), vec![(1, handoff)]);
         index_after_restart(data, &dir, &host, &ProxyPids::new(), &mut idx).unwrap();
         assert!(hits(&idx, "recognizedword") > 0);
 
         // An unrelated shell acquired the writer's old PID in the same boot.
-        host.released.insert(key);
+        host.released.insert(key.clone());
         let owned = ProxyPids::from([("boot".to_owned(), HashSet::from([91]))]);
         index_after_restart(data, &dir, &host, &owned, &mut idx).unwrap();
         let text = text_dir(data, &dir).unwrap();
         assert!(!text.join(COPY).exists());
         assert!(text.join(RENDERED).exists());
+        assert!(hits(&idx, "recognizedword") > 0);
+
+        // Nor is being read once more for the order of its facts (P110).
+        let stamp = idx.ingested(&key).unwrap().unwrap();
+        let before = stamp.replacen(IN_ORDER, "", 1);
+        assert_ne!(before, stamp);
+        idx.replace(&key, &before, &Derived::default()).unwrap();
+        assert_eq!(hits(&idx, "recognizedword"), 0);
+        index_after_restart(data, &dir, &host, &owned, &mut idx).unwrap();
+        assert_eq!(idx.ingested(&key).unwrap(), Some(stamp));
+        assert!(!text.join(COPY).exists());
         assert!(hits(&idx, "recognizedword") > 0);
     }
 
@@ -3845,6 +3896,176 @@ mod tests {
         );
     }
 
+    /// Frames of a terminal and facts of its host, each `(time, body)`, appended as given.
+    fn append(writer: &mut ttx_log::Writer, frames: impl IntoIterator<Item = (u64, Body)>) {
+        for (at, body) in frames {
+            writer
+                .append(&ttx_frame::encode(&v1::Frame {
+                    time: Some(v1::Time {
+                        mono_ns: at,
+                        unix_ns: at,
+                    }),
+                    body: Some(body),
+                }))
+                .expect("append");
+        }
+        writer.sync().expect("sync");
+    }
+
+    /// A command's start, end and exit.
+    type Ran = (u64, Option<u64>, Option<i32>);
+
+    /// The commands of an observed terminal whose host facts come after the frames they
+    /// precede by `behind`, then those of an index made afresh. With `waited`, the terminal
+    /// is rendered again while it is open.
+    fn commands_with_late_facts(behind: u64, waited: bool) -> [Vec<Ran>; 2] {
+        const MS: u64 = 1_000_000;
+        let data = tempfile::tempdir().expect("store");
+        let (dir, mut host, tty) = observed(data.path());
+        let id = Id::from_u128(102);
+        let mut raw = ttx_log::Writer::create(&dir.join(format!("{id}.seg")), id).expect("segment");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        let (mut open, mut reader) = (HashMap::new(), ingest::HostReader::default());
+        let only = HashSet::from([dir.clone()]);
+        let mut visit = |idx: &mut Index, open: &mut HashMap<PathBuf, Open>| {
+            let visit = Visit::Only(&only, None);
+            super::pass(
+                data.path(),
+                &db,
+                idx,
+                open,
+                &mut HashMap::new(),
+                &mut reader,
+                visit,
+            )
+            .expect("pass");
+        };
+
+        let process = |pid| v1::Process {
+            tgid: pid,
+            pgid: pid,
+            sid: 5,
+            ..Default::default()
+        };
+        let exec = |pid| {
+            Body::Exec(v1::Exec {
+                process: Some(process(pid)),
+                ctty: Some(tty),
+                ..Default::default()
+            })
+        };
+        let foreground = |pgrp| {
+            Body::Handoff(v1::Handoff {
+                tty: Some(tty),
+                target_pgrp: pgrp,
+                ..Default::default()
+            })
+        };
+        let shows = |text: &str| {
+            Body::Output(v1::Output {
+                data: text.as_bytes().to_vec(),
+                ..Default::default()
+            })
+        };
+        let enter = Body::Input(v1::Input {
+            enters: 1,
+            ..Default::default()
+        });
+        let start = 100_000 * MS;
+        append(&mut raw, [(start + MS, shows("$ "))]);
+        visit(&mut idx, &mut open);
+        for n in 0..4_u64 {
+            let at = start + (n + 1) * 2 * behind;
+            let pid = 100 + n as u32;
+            append(
+                &mut raw,
+                [
+                    (at, enter.clone()),
+                    (at + 10 * MS, shows("work\r\ndone\r\n$ ")),
+                    (at + behind, shows(" ")),
+                ],
+            );
+            visit(&mut idx, &mut open);
+            if n == 0 {
+                append(&mut host, [(start, exec(5))]);
+            }
+            append(
+                &mut host,
+                [
+                    (at + MS, exec(pid)),
+                    (at + 2 * MS, foreground(pid as i32)),
+                    (
+                        at + 5 * MS,
+                        Body::Exit(v1::Exit {
+                            process: Some(process(pid)),
+                            ctty: Some(tty),
+                            exit_code: 256,
+                        }),
+                    ),
+                    (at + 6 * MS, foreground(5)),
+                ],
+            );
+            visit(&mut idx, &mut open);
+        }
+
+        // One that missed a fact is left to be visited again, whatever comes of it.
+        let key = Id::from_u128(100).to_string();
+        let pending = |idx: &Index| {
+            let stamp = idx.ingested(&key).expect("stamp").expect("ingested");
+            stamp.ends_with(PENDING)
+        };
+        let missed = behind > 10_000 * MS;
+        assert_eq!(open[&dir].session.missed_fact(), missed);
+        assert_eq!(pending(&idx), missed);
+        if waited {
+            open.get_mut(&dir).expect("open terminal").again = Instant::now();
+            visit(&mut idx, &mut open);
+            assert!(!open[&dir].session.missed_fact());
+            assert!(!pending(&idx));
+        }
+        append(
+            &mut host,
+            [(
+                start + 100 * behind,
+                Body::Release(v1::Release { tty: Some(tty) }),
+            )],
+        );
+        visit(&mut idx, &mut open);
+        assert!(open.is_empty(), "it has ended");
+
+        let db = data.path().join("afresh.sqlite");
+        let mut afresh = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut afresh, &mut HashMap::new()).expect("replay");
+        [&idx, &afresh].map(|idx| {
+            let mut commands: Vec<_> = idx
+                .commands_in(std::slice::from_ref(&key), 100)
+                .expect("commands")
+                .into_iter()
+                .map(|c| (c.start_ns, c.end_ns, c.exit))
+                .collect();
+            commands.sort_unstable();
+            commands
+        })
+    }
+
+    #[test]
+    fn facts_behind_the_frames_give_a_live_terminal_the_commands_of_a_replay() {
+        const MS: u64 = 1_000_000;
+        // Merged from memory; so late that the terminal is rendered again, at its end or before.
+        for (behind, waited) in [(100 * MS, false), (30_000 * MS, false), (30_000 * MS, true)] {
+            let [live, replay] = commands_with_late_facts(behind, waited);
+            let each: Vec<_> = (1..=4)
+                .map(|n| {
+                    let at = 100_000 * MS + n * 2 * behind;
+                    (at, Some(at + 6 * MS), Some(1))
+                })
+                .collect();
+            assert_eq!(replay, each, "a replay, {behind} ns behind");
+            assert_eq!(live, each, "live, {behind} ns behind, waited {waited}");
+        }
+    }
+
     #[test]
     fn an_ended_terminal_has_no_watch_until_it_is_bound_again() {
         let data = tempfile::tempdir().expect("store");
@@ -4170,6 +4391,7 @@ mod tests {
             missing.clone(),
             Open {
                 session: Session::keyed(&missing_key, &missing_key).expect("cached session"),
+                again: Instant::now() + MISSED,
                 log: TextLog::open(&text_dir(data.path(), &missing).unwrap(), &missing_key)
                     .expect("text log"),
                 seen: Instant::now(),

@@ -13,6 +13,7 @@ use ttx_log::unsearchable::{self, Unsearchable};
 use ttx_model::{Command, Coord, Deriver, Fact, Mark, Scanner};
 use ttx_render::{Checkpoint, Ghostty, Kind, Render, Text};
 
+use super::derivation::Derivation;
 use super::screens;
 use crate::stops_capture;
 
@@ -27,14 +28,12 @@ pub(crate) struct Session {
     r: Ghostty,
     chunks: Chunks,
     scanner: Scanner,
-    deriver: Deriver,
+    deriver: Derivation,
     texts: Vec<Text>,
     last: u64,
     /// The segment last read ended torn: a gap, if anything follows it (a
     /// live segment's tail is torn as a matter of course).
     torn: bool,
-    /// How many of the terminal's process facts have been fed.
-    facts_fed: usize,
     size: (u16, u16),
     screen_start: Option<ScreenStart>,
     last_segment: Option<Id>,
@@ -290,20 +289,20 @@ impl Session {
         let terminal_id: Id = id
             .parse()
             .with_context(|| format!("terminal directory {id} is not an id"))?;
+        let run = key.starts_with("runs/");
         Ok(Session {
             r: Ghostty::new(80, 24)?,
             chunks: Chunks::new(key),
             scanner: Scanner::default(),
-            deriver: Deriver::new(terminal_id),
+            deriver: Derivation::new(terminal_id, !run),
             texts: Vec::new(),
             last: 0,
             torn: false,
-            facts_fed: 0,
             size: (80, 24),
             screen_start: None,
             last_segment: None,
             at: None,
-            run: key.starts_with("runs/"),
+            run,
             piped: Vec::new(),
             piped_cids: HashSet::new(),
             sizes: Sizes::default(),
@@ -396,7 +395,8 @@ impl Session {
     }
 
     /// Feed every frame of `segments` (sorted) not fed before, with the
-    /// process facts (in time order, the list only growing) up to each.
+    /// process facts (in time order) up to each. The list only grows, but not at its end
+    /// alone: a fact can come after the frames it precedes.
     pub(crate) fn feed(
         &mut self,
         segments: &[PathBuf],
@@ -417,6 +417,7 @@ impl Session {
         facts: &[(u64, Fact)],
         budget: u64,
     ) -> anyhow::Result<bool> {
+        self.deriver.merge(facts);
         let mut fed = 0_u64;
         let (first, mut offset) = match &self.at {
             // The segment last read, or the first after it if it went.
@@ -501,6 +502,17 @@ impl Session {
             }
         }
         Ok(false)
+    }
+
+    /// The process facts given from here on were read at `unix_ns`.
+    pub(crate) fn facts_read(&mut self, unix_ns: u64) {
+        self.deriver.facts_read(unix_ns);
+    }
+
+    /// Whether a process fact came too late to be put in its place: a replay would derive
+    /// other commands.
+    pub(crate) fn missed_fact(&self) -> bool {
+        self.deriver.missed()
     }
 
     /// The segment the last frame fed came from.
@@ -652,13 +664,9 @@ impl Session {
         );
         let at = frame.time.map_or(self.last, |t| t.unix_ns);
         // Process facts up to this frame's time come first.
-        while let Some((t, f)) = facts.get(self.facts_fed).filter(|(t, _)| *t <= at) {
-            if matches!(f, Fact::Gap) {
-                *screen_start = None;
-                scanner.reset();
-            }
-            deriver.fact(*t, f.clone());
-            self.facts_fed += 1;
+        if deriver.frame(at, facts) {
+            *screen_start = None;
+            scanner.reset();
         }
         let coord = |byte: usize| Coord {
             segment,
@@ -751,7 +759,7 @@ impl Session {
                         }
                         deriver.mark_at(coord(from + byte), opening, at, mark);
                         if input_start && let Some(prompt) = r.cursor_line()? {
-                            deriver.prompt(&prompt);
+                            deriver.prompt(prompt);
                         }
                     }
                     r.feed(&part[fed..], texts)?;
@@ -759,7 +767,7 @@ impl Session {
                         Some(lf) => {
                             // The alternate screen has no command line to attribute.
                             let line = r.cursor_line()?;
-                            deriver.submitted_line(line.as_deref().unwrap_or_default());
+                            deriver.submitted_line(line.unwrap_or_default());
                             from = lf;
                         }
                         None => break,
@@ -772,14 +780,14 @@ impl Session {
             // submitted argv, and it ended.
             Some(Body::Exec(e)) if !e.argv.is_empty() => {
                 self.sizes.before.insert((segment, offset), self.sizes.seen);
-                deriver.executed(coord(0), at, &e.argv, &e.cwd);
+                deriver.executed(coord(0), at, e.argv, e.cwd);
             }
             Some(Body::Exit(e)) => {
                 self.sizes.before.insert((segment, offset), self.sizes.seen);
-                deriver.exited_at(Some(coord(0)), at, e.exit_code);
+                deriver.exited_at(coord(0), at, e.exit_code);
                 // In a run, the exit of the command that process was.
                 if let Some(process) = e.process.as_ref().filter(|_| self.run) {
-                    deriver.launch_exited(process.tgid, at, e.exit_code);
+                    deriver.run().launch_exited(process.tgid, at, e.exit_code);
                 }
             }
             // A run: a command started without a terminal, as the kernel saw it started.
@@ -809,7 +817,7 @@ impl Session {
                 // Kept out of search by root's rules: the command from its first frame (an exec
                 // in place is the command it was), and its output.
                 if a.not_searchable {
-                    let start = deriver.launch_start(a.tgid).unwrap_or(coord(0));
+                    let start = deriver.run().launch_start(a.tgid).unwrap_or(coord(0));
                     self.unsearchable
                         .commands
                         .push((a.cid, (start.segment, start.offset)));
@@ -828,7 +836,7 @@ impl Session {
                         bytes: counted.then_some(0),
                     });
                 }
-                deriver.launched(
+                deriver.run().launched(
                     coord(0),
                     at,
                     (a.tgid, a.ppid),
@@ -851,13 +859,13 @@ impl Session {
                     // principal on its own submission and nowhere else.
                     if !i.withheld && !r.on_alternate()? {
                         if queued {
-                            deriver.queued(&i.principal);
+                            deriver.queued(i.principal);
                         }
                         deriver.enter(coord(0), at);
                     }
                 } else if queued && !i.raw {
                     // An agent's argv: the exec frame comes next.
-                    deriver.queued(&i.principal);
+                    deriver.queued(i.principal);
                 }
             }
             // Nothing captured in between: a gap to the marks and the
@@ -938,9 +946,8 @@ impl Session {
             chunks.add(t, self.last);
         }
         Ok(derive(
-            self.deriver.clone(),
+            self.deriver.so_far(facts),
             chunks,
-            &facts[self.facts_fed.min(facts.len())..],
             &self.sizes,
             None,
         ))
@@ -1007,26 +1014,16 @@ impl Session {
             self.chunks.add(&t, self.last);
         }
         Ok(derive(
-            self.deriver,
+            self.deriver.end(facts),
             self.chunks,
-            &facts[self.facts_fed.min(facts.len())..],
             &self.sizes,
             ended_ns,
         ))
     }
 }
 
-/// The records, with the facts not yet fed.
-fn derive(
-    mut deriver: Deriver,
-    chunks: Chunks,
-    facts: &[(u64, Fact)],
-    sizes: &Sizes,
-    ended_ns: Option<u64>,
-) -> Derived {
-    for (t, f) in facts {
-        deriver.fact(*t, f.clone());
-    }
+/// The records.
+fn derive(mut deriver: Deriver, chunks: Chunks, sizes: &Sizes, ended_ns: Option<u64>) -> Derived {
     if let Some(at) = ended_ns {
         deriver.ended(at);
     }
@@ -2050,7 +2047,6 @@ mod tests {
                 .expect("process frame");
         }
 
-        assert_eq!(session.facts_fed, 1);
         let derived = session.finish(&facts).expect("finish");
         assert_eq!(derived.submissions.len(), 1);
         assert_eq!(derived.submissions[0].text, None);

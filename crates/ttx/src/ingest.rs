@@ -29,6 +29,7 @@ use ttx_model::{Assert, Coord, Deriver, Fact};
 use crate::client::clean;
 
 mod bindings;
+mod derivation;
 mod proxy;
 pub(crate) mod screens;
 mod session;
@@ -1714,6 +1715,9 @@ pub(crate) struct Host {
     pub(crate) boots: HashMap<String, String>,
     /// Terminals whose tty object was released: ended.
     pub(crate) released: std::collections::HashSet<String>,
+
+    /// When the host segments were last read, before the first of them.
+    pub(crate) read_ns: u64,
 }
 
 /// The daemon's host segments in replay order.
@@ -1831,6 +1835,9 @@ impl HostReader {
         mut progress: impl FnMut(&mut OwnedProxies),
     ) -> HashSet<String> {
         use std::os::unix::fs::MetadataExt;
+        let read_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         let segments = host_segments(host);
         let file_id = |seg: &Path| fs::metadata(seg).ok().map(|m| (m.dev(), m.ino(), m.len()));
         let size = |seg: &Path| ttx_log::logical_len(seg).unwrap_or(0);
@@ -1932,6 +1939,7 @@ impl HostReader {
                 facts.sort_by_key(|(t, _)| *t);
             }
         }
+        self.host.read_ns = read_ns;
         touched
     }
 }

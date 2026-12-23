@@ -158,6 +158,7 @@ impl Bindings {
             facts: out,
             boots,
             released,
+            read_ns: _,
         } = host;
         let (bound, orphans) = (&mut self.bound, &mut self.orphans);
         let (at, mono) = frame.time.map_or((0, 0), |t| (t.unix_ns, t.mono_ns));
