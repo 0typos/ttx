@@ -1778,9 +1778,9 @@ have one refused with "too many history requests running": try it again.
 Press `j` and `k` to move between commands, `o` and `c` to open and close
 one, and `/` to search. **Search** matches commands and output across sessions and can
 open the session behind any match. **Storage** shows the store's volume
-as one bar (the store by part, as [`ttx store status`](#choose-a-storage-budget)
-has it under `ON DISK`, then other files and free space) and one table that is both what each kind uses and its retention
-limits: shells, terminals (ptys), commands without a terminal (pipes), the
+as one bar (ttx, other files, free space), ttx alone as a second (its parts,
+as [`ttx store status`](#choose-a-storage-budget) has them under `ON DISK`)
+and one table that is both what each kind uses and its retention limits: shells, terminals (ptys), commands without a terminal (pipes), the
 searchable text, and all recordings together. **Change limits** turns the
 limits and ages into fields in place, for a sign-in that may change them, and
 asks for confirmation before lowering any. The page has four tabs, and the browser

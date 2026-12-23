@@ -934,33 +934,40 @@ function renderService(storage, now = Date.now()) {
   ]));
 }
 
-// The store's volume as one bar: the store by part, as `ttx store status` has it, then what else
-// is on the volume and what is free. What ttx holds is given width enough to be seen. A part
-// that is not measured is counted with what else is there, and the name of that says so.
-function renderDisk({ disk, filesystem_available_bytes, filesystem_total_bytes }, now = Date.now()) {
-  const parts = [["recordings", "Recordings"], ["text", "Searchable text"], ["output", "Command output"], ["index", "Search index"], ["host_log", "Host log"], ["other", "Other ttx files"]]
-    .map(([part, name]) => [part, name, disk?.[`${part}_bytes`] ?? null]);
-  const measured = parts.every(([, , bytes]) => bytes !== null);
-  const [free, whole] = [Number(filesystem_available_bytes ?? 0), Number(filesystem_total_bytes ?? 0)];
-  const held = parts.reduce((sum, [, , bytes]) => sum + (bytes ?? 0), 0);
-  if (whole) parts.push(["beside", measured ? "Other files" : "Everything else", Math.max(0, whole - free - held)], ["free", "Free", free]);
+// A bar of parts, each as wide as its share, and its legend. A part that is null is not known.
+function drawBar(id, parts) {
   const told = parts.map(([, name, bytes]) => `${name} ${bytes === null ? "—" : size(bytes)}`);
-  byId("disk").hidden = !whole;
-  byId("disk").setAttribute("aria-label", told.join(", "));
-  byId("disk").replaceChildren(...parts.map(([part, , bytes]) => {
+  byId(id).setAttribute("aria-label", told.join(", "));
+  byId(id).replaceChildren(...parts.map(([part, , bytes]) => {
     const piece = Object.assign(document.createElement("i"), { className: part });
     piece.style.flexGrow = bytes ?? 0;
     piece.hidden = !bytes;
     return piece;
   }));
-  byId("disk-legend").replaceChildren(...parts.map(([part], at) => {
+  byId(`${id}-legend`).replaceChildren(...parts.map(([part], at) => {
     const item = document.createElement("span");
     item.append(Object.assign(document.createElement("i"), { className: part }), told[at]);
     return item;
   }));
-  label("disk-total", measured
-    ? `ttx takes ${size(held)} on disk, in whole blocks and with files no limit covers, so more than the table counts. Large parts are measured about hourly: the oldest figure is ${span(Math.max(0, now - Date.parse(disk.oldest)))} old.`
-    : "What ttx takes on disk is not fully measured yet, or part of it could not be read.");
+}
+
+// Two bars: the store's volume, with ttx as one part of it, and ttx alone by part, as
+// `ttx store status` has it. While a part is not known the total is not either, and what ttx
+// takes is counted with what else is on the volume, whose name then says so.
+function renderDisk({ disk, filesystem_available_bytes, filesystem_total_bytes }, now = Date.now()) {
+  const parts = [["recordings", "Recordings"], ["text", "Searchable text"], ["output", "Command output"], ["index", "Search index"], ["host_log", "Host log"], ["other", "Other ttx files"]]
+    .map(([part, name]) => [part, name, disk?.[`${part}_bytes`] ?? null]);
+  const held = disk?.total_bytes ?? null;
+  const [free, whole] = [Number(filesystem_available_bytes ?? 0), Number(filesystem_total_bytes ?? 0)];
+  byId("volume-box").hidden = !whole;
+  label("volume-total", whole ? size(whole) : "");
+  drawBar("volume", [["held", "ttx", held], ["beside", held === null ? "Everything else" : "Other files", Math.max(0, whole - free - held)], ["free", "Free", free]]);
+  byId("store-box").hidden = !disk;
+  label("store-total", held === null ? "" : size(held));
+  drawBar("store", parts);
+  label("store-note", held === null
+    ? "Part of this is not measured yet, or could not be read."
+    : `Counted in whole blocks and with files no limit covers, so more than the table counts. Large parts are measured about hourly: the oldest figure is ${span(Math.max(0, now - Date.parse(disk.oldest)))} old.`);
 }
 
 function renderStorage(storage) {

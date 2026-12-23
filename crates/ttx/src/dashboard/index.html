@@ -369,9 +369,17 @@
         <button type="button" role="tab" data-pane="health" aria-selected="false">Health <span id="health-count" class="badge" hidden><b></b><span class="visually-hidden"> issues to review</span></span></button>
       </div>
       <div class="pane" data-pane="usage" role="tabpanel">
-      <div id="disk" class="disk" role="img" hidden></div>
-      <p id="disk-legend" class="disk-legend"></p>
-      <p id="disk-total" class="meta"></p>
+      <div id="volume-box" class="disk-box" hidden>
+        <h2>The volume <span id="volume-total" class="meta"></span></h2>
+        <div id="volume" class="disk" role="img"></div>
+        <p id="volume-legend" class="disk-legend"></p>
+      </div>
+      <div id="store-box" class="disk-box" hidden>
+        <h2>What ttx takes on it <span id="store-total" class="meta"></span></h2>
+        <div id="store" class="disk" role="img"></div>
+        <p id="store-legend" class="disk-legend"></p>
+        <p id="store-note" class="meta"></p>
+      </div>
       <form id="retention">
         <h2>What is kept, and for how long</h2>
         <p class="meta">The next cleanup removes the oldest recordings first when a size or age limit is exceeded. Usage can temporarily exceed a limit between cleanups.</p>

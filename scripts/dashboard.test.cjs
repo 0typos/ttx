@@ -814,7 +814,7 @@ test("a key edit needs its own approval and recorded changes stay separate from 
   assert.deepEqual(errors, []);
 });
 
-test("the volume bar has the store by part, and says when a part is unknown", async t => {
+test("the storage bars show the volume and ttx by part, and say when a part is unknown", async t => {
   const { page, errors } = await dashboard(t);
   await page.goto("http://127.0.0.1/#storage");
   await page.locator("#storage-title").waitFor();
@@ -822,32 +822,45 @@ test("the volume bar has the store by part, and says when a part is unknown", as
   const show = disk => page.evaluate(([disk, GiB]) => {
     renderDisk({ disk, filesystem_available_bytes: String(1500 * GiB), filesystem_total_bytes: String(1800 * GiB) },
       Date.parse("2026-12-23T06:45:00Z"));
-    return { bar: [...byId("disk").children].filter(piece => !piece.hidden).map(piece => piece.className),
-      widths: [...byId("disk").children].filter(piece => !piece.hidden).map(piece => piece.getBoundingClientRect().width),
-      legend: [...byId("disk-legend").children].map(item => item.textContent),
-      name: byId("disk").getAttribute("aria-label"), total: byId("disk-total").textContent };
+    const bar = id => {
+      const pieces = [...byId(id).children].filter(piece => !piece.hidden);
+      return { parts: pieces.map(piece => piece.className), widths: pieces.map(piece => piece.getBoundingClientRect().width),
+        legend: [...byId(id + "-legend").children].map(item => item.textContent), name: byId(id).getAttribute("aria-label"),
+        total: byId(id + "-total").textContent, hidden: byId(id + "-box").hidden };
+    };
+    return { volume: bar("volume"), store: bar("store"), note: byId("store-note").textContent };
   }, [disk, GiB]);
-  const disk = { recordings_bytes: 4 * GiB, text_bytes: 4 * GiB, output_bytes: 3 * GiB, index_bytes: 5 * GiB,
-    host_log_bytes: 3 * GiB, other_bytes: 2 * 2 ** 20, oldest: "2026-12-23T06:00:00Z" };
-  const whole = await show(disk);
-  assert.deepEqual(whole.bar, ["recordings", "text", "output", "index", "host_log", "other", "beside", "free"]);
-  assert.ok(whole.widths.every(width => width >= 3), String(whole.widths));
-  assert.deepEqual(whole.legend, ["Recordings 4 GiB", "Searchable text 4 GiB", "Command output 3 GiB", "Search index 5 GiB",
-    "Host log 3 GiB", "Other ttx files 2 MiB", "Other files 281 GiB", "Free 1.5 TiB"]);
-  assert.equal(whole.name, whole.legend.join(", "));
-  assert.match(whole.total, /ttx takes 19 GiB on disk.*oldest figure is 45m 0s old/);
+  const disk = { total_bytes: 19 * GiB + 2 * 2 ** 20, recordings_bytes: 4 * GiB, text_bytes: 4 * GiB, output_bytes: 3 * GiB,
+    index_bytes: 5 * GiB, host_log_bytes: 3 * GiB, other_bytes: 2 * 2 ** 20, oldest: "2026-12-23T06:00:00Z" };
+  const { volume, store, note } = await show(disk);
+  assert.deepEqual(volume.legend, ["ttx 19 GiB", "Other files 281 GiB", "Free 1.5 TiB"]);
+  assert.deepEqual(store.parts, ["recordings", "text", "output", "index", "host_log", "other"]);
+  assert.deepEqual(store.legend, ["Recordings 4 GiB", "Searchable text 4 GiB", "Command output 3 GiB", "Search index 5 GiB",
+    "Host log 3 GiB", "Other ttx files 2 MiB"]);
+  assert.deepEqual([volume.total, store.total], ["1.8 TiB", "19 GiB"]);
+  for (const bar of [volume, store]) {
+    assert.equal(bar.name, bar.legend.join(", "));
+    assert.ok(bar.widths.every(width => width >= 3), String(bar.widths));
+  }
+  // Widths are the shares: the index is five parts to the recordings' four.
+  assert.ok(Math.abs(store.widths[3] / store.widths[0] - 5 / 4) < 0.02, String(store.widths));
+  assert.match(note, /oldest figure is 45m 0s old/);
   if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT + "-wide.png" });
 
-  const partly = await show({ ...disk, text_bytes: null });
-  assert.equal(partly.legend[1], "Searchable text —");
-  assert.equal(partly.legend[6], "Everything else 285 GiB");
-  assert.match(partly.total, /not fully measured/);
+  const partly = await show({ ...disk, total_bytes: null, text_bytes: null });
+  assert.equal(partly.store.legend[1], "Searchable text —");
+  assert.deepEqual(partly.volume.legend.slice(0, 2), ["ttx —", "Everything else 300 GiB"]);
+  assert.equal(partly.store.total, "");
+  assert.match(partly.note, /not measured yet/);
   // An older daemon sends no parts.
-  assert.deepEqual((await show(undefined)).bar, ["beside", "free"]);
+  const older = await show(undefined);
+  assert.deepEqual([older.volume.parts, older.store.hidden], [["beside", "free"], true]);
 
   await show(disk);
   await page.setViewportSize({ width: 390, height: 844 });
-  assert.equal(await page.locator("#disk-legend").evaluate(el => el.scrollWidth > el.clientWidth), false);
+  for (const id of ["#volume-legend", "#store-legend"]) {
+    assert.equal(await page.locator(id).evaluate(el => el.scrollWidth > el.clientWidth), false);
+  }
   if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT + "-narrow.png" });
   assert.deepEqual(errors, []);
 });
