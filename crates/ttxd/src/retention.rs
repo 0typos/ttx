@@ -450,11 +450,15 @@ fn measure_disk(
         .spawn(move || {
             let mut disk = disk::Sampler::default();
             while !stop.load(Ordering::SeqCst) {
-                let sampled = disk.sample(&data);
-                storage
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .disk = Some(sampled);
+                for part in disk::Part::ALL {
+                    // Said as each is known: the next may be a walk of minutes.
+                    if disk.measure(&data, part) {
+                        storage
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .disk = Some(disk.usage());
+                    }
+                }
                 std::thread::sleep(EVERY);
             }
         })?;

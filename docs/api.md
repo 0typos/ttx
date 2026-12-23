@@ -471,14 +471,15 @@ A failed recording or indexer exit sets `retrying` until a full scan succeeds.
 Without a progress report this object is null.
 
 `disk` is what the whole store takes: every file and directory under the data
-directory, each in one part, in the blocks the filesystem gives them, before
-any compression of its own. `raw_bytes`, `text_bytes` and `output_bytes` above
+directory, each in one part, in the blocks the filesystem gives them, as `du`
+counts them (on btrfs, before its compression). `raw_bytes`, `text_bytes` and `output_bytes` above
 it are what the caps count, which is less: `recordings_bytes` also holds the
 records of what ran, and `output_bytes` there is the packs as files. A part is
-measured at most once a minute, and rests a thousand times as long as measuring it
-took; `oldest` is when the figure measured longest ago was measured. A part that
-could not be read is null, and then so is `total_bytes`. The object is null before
-the first measurement and on older daemons.
+measured at most once a minute, and rests a thousand times as long as measuring
+it took, an hour at most; `oldest` is when the figure measured longest ago was
+measured. A part not measured yet since the daemon started, or that could not be
+read, is null, and then so is `total_bytes`; the journal says what could not be
+read. The object is null before the first measurement and on older daemons.
 
 `service` covers the dedicated `ttxd.service` cgroup, including its workers,
 at the retention sample time. It is null outside that cgroup or without

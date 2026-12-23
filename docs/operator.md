@@ -623,8 +623,11 @@ are shown as `-`; `--json` prints every field for scripts, with them as `null`
 Under `ON DISK` is the whole store: recordings with their records, derived
 text, packs of kept output, the index, the host log and the rest. No cap
 covers the index or the host log. The figures are the blocks files are given,
-as `du` counts them, so a filesystem that compresses spends less. Small parts are
-measured each minute, and a part that takes seconds to walk about once an hour.
+as `du` counts them; btrfs with compression on spends less. Small parts are
+measured each minute, and a part that takes seconds to walk about once an hour,
+so what was just deleted can still be counted: the total says how old its oldest
+figure is. A part reads `-` until it is first measured after a start, and while
+something in it cannot be read, which the journal names.
 
 The store needs three things of its filesystem beyond files and renames:
 working SQLite locking (the index and saved output), read leases (a text

@@ -486,7 +486,14 @@ impl Report {
             let parts = crate::client::disk_parts(disk)
                 .map(|(part, bytes)| format!("{part} {}", known(bytes)));
             let total = known(crate::client::disk_total(disk));
-            lines.push(("", format!("{total} on disk in all: {}", parts.join(", "))));
+            let age = crate::client::disk_age(disk, self.now_unix_ns);
+            lines.push((
+                "",
+                format!(
+                    "{total} on disk in all, oldest figure {age} old: {}",
+                    parts.join(", ")
+                ),
+            ));
         }
         lines
     }
@@ -702,7 +709,7 @@ mod tests {
                 index_bytes: Some(3 << 30),
                 host_log_bytes: Some(1 << 30),
                 other_bytes: Some(0),
-                ..Default::default()
+                oldest_unix_ns: NOW - 45 * 60 * SEC,
             }),
             ..Default::default()
         });
@@ -716,7 +723,7 @@ mod tests {
                 "          inside a ttx shell (TTX_TERMINAL), recorded as 01a174cb-d9a3-7e92-8952-afbfc943d3fa",
                 "notices   none in the past hour",
                 "storage   raw 3.0 GiB of 8.0 GiB, 120.0 GiB free on its filesystem",
-                "          11.0 GiB on disk in all: recordings 4.0 GiB, text 2.0 GiB, output 1.0 GiB, index 3.0 GiB, host log 1.0 GiB, other 0 B",
+                "          11.0 GiB on disk in all, oldest figure 45m old: recordings 4.0 GiB, text 2.0 GiB, output 1.0 GiB, index 3.0 GiB, host log 1.0 GiB, other 0 B",
             ]
         );
     }

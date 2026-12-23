@@ -419,7 +419,7 @@ pub fn storage(json: bool) -> anyhow::Result<()> {
     if json {
         crate::json::print("ttx.store.status/1", storage_fields(Some(&storage)))?;
     } else {
-        print!("{}", storage_text(&storage));
+        print!("{}", storage_text(&storage, now_unix_ns()));
     }
     Ok(())
 }
@@ -427,7 +427,7 @@ pub fn storage(json: bool) -> anyhow::Result<()> {
 /// `ttx store status` for a person: what each kind holds against its limits. Unknown is
 /// `-` (the daemon has not sampled yet). A zero cap or age is `no limit`, but a zero
 /// output cap is `off`: no output is kept.
-fn storage_text(s: &ttx_api::v1::StorageStatus) -> String {
+fn storage_text(s: &ttx_api::v1::StorageStatus, now_unix_ns: u64) -> String {
     let or_dash = |v: &str| {
         if v.is_empty() {
             "-".to_owned()
@@ -511,7 +511,12 @@ fn storage_text(s: &ttx_api::v1::StorageStatus) -> String {
         for (part, bytes) in disk_parts(disk) {
             text += &format!("{part:<10} {:>10}\n", used(bytes));
         }
-        text += &format!("{:<10} {:>10}\n", "total", used(disk_total(disk)));
+        text += &format!(
+            "{:<10} {:>10}  (oldest figure {} old)\n",
+            "total",
+            used(disk_total(disk)),
+            disk_age(disk, now_unix_ns)
+        );
     }
     text
 }
@@ -531,6 +536,11 @@ pub(crate) fn disk_parts(disk: &ttx_api::v1::DiskUsage) -> [(&'static str, Optio
 /// What the whole store takes on disk, unknown while any part of it is.
 pub(crate) fn disk_total(disk: &ttx_api::v1::DiskUsage) -> Option<u64> {
     disk_parts(disk).into_iter().map(|(_, bytes)| bytes).sum()
+}
+
+/// How old the figure measured longest ago is.
+pub(crate) fn disk_age(disk: &ttx_api::v1::DiskUsage, now_unix_ns: u64) -> String {
+    age(now_unix_ns.saturating_sub(disk.oldest_unix_ns) / 1_000_000_000)
 }
 
 fn disk_json(disk: &ttx_api::v1::DiskUsage) -> serde_json::Value {
@@ -2049,12 +2059,12 @@ mod tests {
                 index_bytes: Some(G),
                 host_log_bytes: Some(2 * G),
                 other_bytes: Some(0),
-                ..Default::default()
+                oldest_unix_ns: 100_000_000_000,
             }),
             ..Default::default()
         };
         assert_eq!(
-            storage_text(&sampled),
+            storage_text(&sampled, 2_800_000_000_000),
             "data /var/lib/ttx  level pipes  typing on  indexer /usr/bin/ttx\n\
              \x20              USED        CAP  MAX AGE\n\
              shells      1.0 GiB    4.0 GiB  30d\n\
@@ -2072,10 +2082,10 @@ mod tests {
              index         1.0 GiB\n\
              host log      2.0 GiB\n\
              other             0 B\n\
-             total         7.0 GiB\n"
+             total         7.0 GiB  (oldest figure 45m old)\n"
         );
         assert_eq!(
-            storage_text(&ttx_api::v1::StorageStatus::default()),
+            storage_text(&ttx_api::v1::StorageStatus::default(), 0),
             "data -  level -  typing off  indexer -\n\
              \x20              USED        CAP  MAX AGE\n\
              shells            -   no limit  no limit\n\
@@ -2093,7 +2103,7 @@ mod tests {
             text_cap_bytes: (1 << 30) - (1 << 19),
             ..Default::default()
         };
-        let text = storage_text(&extremes);
+        let text = storage_text(&extremes, 0);
         let rows: Vec<&str> = text.lines().skip(5).take(2).collect();
         assert_eq!(
             rows,

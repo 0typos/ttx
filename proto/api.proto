@@ -514,8 +514,8 @@ message StorageStatus {
 }
 
 // What the whole store takes on disk, every file and directory in one part, in the blocks
-// the filesystem gives them (before any compression of its own). A part that could not be
-// read whole is absent. The larger a part, the less often it is measured.
+// the filesystem gives them, as `du` counts them. A part not measured yet, or that could
+// not be read whole, is absent. The larger a part, the less often it is measured.
 message DiskUsage {
   // Raw segments, and the records beside them of what ran.
   optional uint64 recordings_bytes = 1;

@@ -13,10 +13,14 @@ use ttx_api::v1::DiskUsage;
 /// the few files of the index each minute, a million files of recordings about once an hour.
 const REST: u32 = 1000;
 
+/// The longest a part rests: a walk that took minutes, on a cold cache or a slow disk, must
+/// not leave its figure standing for days.
+const LONGEST_REST: Duration = Duration::from_secs(3600);
+
 /// What a part of the store is for. Whatever has no part of its own is `Other`, so a new
 /// kind of file is counted before anyone thinks of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Part {
+pub(super) enum Part {
     Recordings,
     Text,
     Output,
@@ -26,13 +30,14 @@ enum Part {
 }
 
 impl Part {
-    const ALL: [Part; 6] = [
-        Part::Recordings,
-        Part::Text,
-        Part::Output,
+    /// In the order they are measured: those of few files first, so they wait for no walk.
+    pub(super) const ALL: [Part; 6] = [
         Part::Index,
         Part::HostLog,
+        Part::Output,
         Part::Other,
+        Part::Text,
+        Part::Recordings,
     ];
 
     /// The part an entry of the data directory belongs to.
@@ -49,10 +54,10 @@ impl Part {
 }
 
 /// One part's last measurement.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Measured {
-    /// None where it could not be read whole.
-    bytes: Option<u64>,
+    /// What it takes, or why it could not be read whole.
+    bytes: Result<u64, String>,
 
     at: Instant,
 
@@ -63,7 +68,7 @@ struct Measured {
 
 impl Measured {
     fn is_due(&self, now: Instant) -> bool {
-        now.duration_since(self.at) >= self.took * REST
+        now.duration_since(self.at) >= (self.took * REST).min(LONGEST_REST)
     }
 }
 
@@ -74,30 +79,43 @@ pub(super) struct Sampler {
 }
 
 impl Sampler {
-    /// What each part takes, measured now where it is due. It walks the store, so it is
-    /// called with no lock held.
-    pub(super) fn sample(&mut self, data: &Path) -> DiskUsage {
-        for (part, held) in Part::ALL.into_iter().zip(&mut self.parts) {
-            let started = Instant::now();
-            if held.is_none_or(|held| held.is_due(started)) {
-                let bytes = part_bytes(data, part).ok();
-                *held = Some(Measured {
-                    bytes,
-                    at: started,
-                    unix_ns: crate::health::unix_ns(),
-                    took: started.elapsed(),
-                });
+    /// Measure `part` if it is due, and whether it was. A failure is said in the journal once,
+    /// until it changes. It walks the store, so it is called with no lock held.
+    pub(super) fn measure(&mut self, data: &Path, part: Part) -> bool {
+        let held = &mut self.parts[part as usize];
+        let started = Instant::now();
+        let due = held.as_ref().is_none_or(|held| held.is_due(started));
+        if due {
+            let bytes = part_bytes(data, part).map_err(|e| e.to_string());
+            let before = held.as_ref().and_then(|held| held.bytes.as_ref().err());
+            if let Err(e) = &bytes
+                && before != Some(e)
+            {
+                eprintln!("ttxd: what the store takes on disk: {e}");
             }
+            *held = Some(Measured {
+                bytes,
+                at: started,
+                unix_ns: crate::health::unix_ns(),
+                took: started.elapsed(),
+            });
         }
-        let [recordings, text, output, index, host_log, other] =
-            self.parts.map(|held| held.and_then(|held| held.bytes));
+        due
+    }
+
+    /// What each part took when last measured, none where it was not or could not be.
+    pub(super) fn usage(&self) -> DiskUsage {
+        let bytes = |part: Part| {
+            let held = self.parts[part as usize].as_ref()?;
+            held.bytes.as_ref().ok().copied()
+        };
         DiskUsage {
-            recordings_bytes: recordings,
-            text_bytes: text,
-            output_bytes: output,
-            index_bytes: index,
-            host_log_bytes: host_log,
-            other_bytes: other,
+            recordings_bytes: bytes(Part::Recordings),
+            text_bytes: bytes(Part::Text),
+            output_bytes: bytes(Part::Output),
+            index_bytes: bytes(Part::Index),
+            host_log_bytes: bytes(Part::HostLog),
+            other_bytes: bytes(Part::Other),
             oldest_unix_ns: self
                 .parts
                 .iter()
@@ -109,14 +127,19 @@ impl Sampler {
     }
 }
 
+/// `e` with the path it happened at.
+fn at(path: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
 /// What the entries of `data` that are `part` take. The directory itself is `Other`.
 fn part_bytes(data: &Path, part: Part) -> io::Result<u64> {
     let mut bytes = match part {
-        Part::Other => allocated(&fs::symlink_metadata(data)?),
+        Part::Other => allocated(&fs::symlink_metadata(data).map_err(|e| at(data, &e))?),
         _ => 0,
     };
-    for entry in fs::read_dir(data)? {
-        let entry = entry?;
+    for entry in fs::read_dir(data).map_err(|e| at(data, &e))? {
+        let entry = entry.map_err(|e| at(data, &e))?;
         if Part::of(&entry.file_name().to_string_lossy()) == part {
             bytes += tree_bytes(&entry)?;
         }
@@ -130,16 +153,17 @@ fn tree_bytes(entry: &DirEntry) -> io::Result<u64> {
     let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     let metadata = match entry.metadata() {
         Err(e) if gone(&e) => return Ok(0),
-        metadata => metadata?,
+        metadata => metadata.map_err(|e| at(&entry.path(), &e))?,
     };
     let mut bytes = allocated(&metadata);
     if metadata.is_dir() {
-        let entries = match fs::read_dir(entry.path()) {
+        let path = entry.path();
+        let entries = match fs::read_dir(&path) {
             Err(e) if gone(&e) => return Ok(bytes),
-            entries => entries?,
+            entries => entries.map_err(|e| at(&path, &e))?,
         };
         for entry in entries {
-            bytes += tree_bytes(&entry?)?;
+            bytes += tree_bytes(&entry.map_err(|e| at(&path, &e))?)?;
         }
     }
     Ok(bytes)
@@ -153,7 +177,17 @@ fn allocated(metadata: &fs::Metadata) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
+
+    /// One pass over the parts, as the daemon makes it.
+    fn pass(sampler: &mut Sampler, data: &Path) -> DiskUsage {
+        for part in Part::ALL {
+            sampler.measure(data, part);
+        }
+        sampler.usage()
+    }
 
     fn write(path: &Path, bytes: usize) -> u64 {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -203,7 +237,7 @@ mod tests {
             directories(&["host"]),
             directories(&["", "new-kind"]),
         ];
-        let usage = Sampler::default().sample(data);
+        let usage = pass(&mut Sampler::default(), data);
         let told = [
             usage.recordings_bytes,
             usage.text_bytes,
@@ -219,26 +253,66 @@ mod tests {
     }
 
     #[test]
-    fn a_part_rests_a_thousand_times_as_long_as_it_took() {
+    fn a_part_rests_a_thousand_times_as_long_as_it_took_but_an_hour_at_most() {
         let now = Instant::now();
-        let held = |took| Measured {
-            bytes: Some(1),
-            at: now,
-            unix_ns: 1,
-            took,
+        let is_due = |took, after| {
+            let held = Measured {
+                bytes: Ok(1),
+                at: now,
+                unix_ns: 1,
+                took,
+            };
+            held.is_due(now + after)
         };
-        let large = held(Duration::from_secs(3));
-        assert!(!large.is_due(now + Duration::from_secs(2_999)));
-        assert!(large.is_due(now + Duration::from_secs(3_000)));
-        assert!(held(Duration::from_millis(20)).is_due(now + Duration::from_secs(20)));
+        let secs = Duration::from_secs;
+        assert!(is_due(Duration::from_millis(20), secs(20)));
+        assert!(!is_due(secs(3), secs(2_999)));
+        assert!(is_due(secs(3), secs(3_000)));
+        assert!(!is_due(secs(300), secs(3_599)));
+        assert!(is_due(secs(300), secs(3_600)));
     }
 
-    /// What cannot be read is unknown, not nothing.
+    /// A part at rest is not walked: its figure and the time of it stay as they were.
     #[test]
-    fn a_store_that_cannot_be_read_has_no_figures() {
+    fn a_part_at_rest_keeps_its_figure() {
         let dir = tempfile::tempdir().unwrap();
-        let usage = Sampler::default().sample(&dir.path().join("none"));
-        assert_eq!(usage.index_bytes, None);
-        assert_eq!(usage.other_bytes, None);
+        let mut sampler = Sampler::default();
+        sampler.parts[Part::Text as usize] = Some(Measured {
+            bytes: Ok(7),
+            at: Instant::now(),
+            unix_ns: 5,
+            took: Duration::from_secs(300),
+        });
+        write(&dir.path().join("text/1.seg"), 40_000);
+        assert!(!sampler.measure(dir.path(), Part::Text));
+        assert!(sampler.measure(dir.path(), Part::Index));
+        let usage = sampler.usage();
+        assert_eq!(usage.text_bytes, Some(7));
+        assert_eq!(usage.oldest_unix_ns, 5);
+        assert_eq!(usage.index_bytes, Some(0));
+        assert_eq!(usage.recordings_bytes, None);
+    }
+
+    /// What cannot be read is unknown, not nothing, says where, and costs no other part its
+    /// figure.
+    #[test]
+    fn a_part_with_an_unreadable_directory_has_no_figure() {
+        if rustix::process::geteuid().is_root() {
+            return; // root reads it anyway
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        write(&data.join("index/index.sqlite"), 60_000);
+        let shut = data.join("runs/1000/b");
+        fs::create_dir_all(&shut).unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut sampler = Sampler::default();
+        let usage = pass(&mut sampler, data);
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(usage.recordings_bytes, None);
+        assert!(usage.index_bytes.is_some());
+        let held = sampler.parts[Part::Recordings as usize].as_ref().unwrap();
+        let why = held.bytes.as_ref().unwrap_err();
+        assert!(why.contains(shut.to_str().unwrap()), "{why}");
     }
 }
