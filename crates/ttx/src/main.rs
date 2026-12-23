@@ -21,6 +21,7 @@ mod export;
 mod grant;
 mod indexd;
 mod ingest;
+mod inputs;
 mod json;
 mod key;
 mod notices;

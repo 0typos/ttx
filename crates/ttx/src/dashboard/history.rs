@@ -681,6 +681,9 @@ pub(super) struct Replay {
     command: Option<String>,
     #[serde(default)]
     inspect_bytes: bool,
+    /// The command's inputs, each with what it brought, instead of its output.
+    #[serde(default)]
+    inputs: bool,
 }
 
 /// Stream a retained asciicast or an output byte preview through the same access checks.
@@ -694,14 +697,23 @@ pub(super) async fn replay(
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     let secret = access(&headers).to_vec();
-    let inspect_bytes = replay.inspect_bytes;
+    let Replay {
+        inspect_bytes,
+        inputs,
+        ..
+    } = replay;
     let command = match replay.command.as_deref().map(parse_id).transpose() {
         Ok(id) => id,
         Err(error) => return error.into_response(),
     };
+    if inputs && command.is_none() {
+        return (StatusCode::BAD_REQUEST, "inputs are one command's").into_response();
+    }
     // Held while the cast streams, as the daemon holds its child.
     let slot = (slot, turn().await);
-    let opened = tokio::time::timeout(Duration::from_secs(5), async {
+    // Inputs come in one piece, once the command has been read.
+    let wait = Duration::from_secs(if inputs { 20 } else { 5 });
+    let opened = tokio::time::timeout(wait, async {
         let mut daemon = connect_shared()?;
         let response = if let Some(command_id) = command {
             daemon
@@ -710,6 +722,7 @@ pub(super) async fn replay(
                     command_id,
                     token: None,
                     inspect_bytes,
+                    inputs,
                 })
                 .await?
         } else {
@@ -748,6 +761,7 @@ pub(super) async fn replay(
                     }
                     tonic::Code::DataLoss => StatusCode::UNPROCESSABLE_ENTITY,
                     tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+                    tonic::Code::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
                     _ => StatusCode::BAD_GATEWAY,
                 };
                 return (code, status.message().to_owned()).into_response();
@@ -790,7 +804,7 @@ pub(super) async fn replay(
     (
         [(
             header::CONTENT_TYPE,
-            if inspect_bytes {
+            if inspect_bytes || inputs {
                 "application/json"
             } else {
                 "application/x-asciicast"

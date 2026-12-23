@@ -78,6 +78,29 @@ Input frames and environment records are excluded even if `environment` is set.
 A piped command returns stdout followed by stderr, each in offset order,
 with file snapshots marked separately. No line endings are converted.
 
+`ExportCommand` with `inputs = true` requests one `ttx.inputs/1` JSON document:
+the inputs the command was given at its terminal, oldest first, each with what
+was written from then until the next. It also answers for a command that is
+still running or has no exact bounds. `source` is `keyboard`, `queue`, `api`
+or `unknown` (an observed terminal), and null on a first entry that holds what
+was written before any input. `principal` names a sender, and `mixed` says
+another gave part of the same line. `line` is the line the terminal showed and
+`prompt` what stood before it; typed keys themselves are only counted. `sent`
+is the text of a send, given only where the terminal's line is exactly that
+text, or for a control key alone. Otherwise it may be a password, so it is null
+with `sent_shown` false, and `bytes` is null too. `returns` counts the returns
+given; a send of several lines has only the first in `line`. `withheld` says
+the terminal hid what was typed. `overlap` marks an input given before the last
+was answered, and those after it until one is matched to its own line: it has
+no `line`, and which of them brought the output is not known. Each `output` holds up to 16 KiB of `output_bytes`, with `output_cut`
+when it is less and `gap` where part was not recorded. The last 200 inputs are
+kept of `total`, `earlier` counting the ones left out. At most the last 32 MiB
+of the command's recording is read, and nothing before a segment that expired;
+`late` then says that inputs before these are not counted. `unsubmitted` says
+keys were given since without a return. It cannot be combined with
+`inspect_bytes`, and a token is refused. A command of a run had no terminal and
+has none. Older daemons ignore the flag and send the cast, so check `schema`.
+
 For a piped command, the asciicast header can include `ttx_streams` with
 one entry per known destination (`stdout`, `stderr`). Each has a `state`.
 For `ended`, `pending` (no end yet) or `cut` (tracking stopped), `kept` and

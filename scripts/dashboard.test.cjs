@@ -44,6 +44,12 @@ function fixture({ manage = false, empty = false, multiple = false, sizes = null
       return Response.json({ schema: "ttx.sizes/1", log: row.bytes, output, input: 0,
         metadata: row.bytes - output, stored: row.bytes, ...sizes });
     }
+    if (endpoint === "replay" && url.includes("inputs=true")) {
+      window.inputReads = (window.inputReads ?? 0) + 1;
+      if (window.inputsBusy) return new Response("", { status: 429 });
+      if (window.inputsOld) return new Response('{"version":3}\n[0,"o","x"]\n');
+      return Response.json(window.inputs ?? { schema: "ttx.inputs/1", inputs: [], total: 0, earlier: 0, late: false, unsubmitted: false, open: false });
+    }
     if (endpoint === "replay") {
       window.replayReads++;
       if (window.sample) return new Response(window.sample.text, { status: window.sample.status });
@@ -894,5 +900,82 @@ test("compaction previews a single owner and streams pack savings before apply",
   ]);
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await page.locator("#compact-panel").evaluate(el => el.scrollWidth > el.clientWidth), false);
+  assert.deepEqual(errors, []);
+});
+
+test("a relay is subdivided into its inputs, who gave each and what it brought", async t => {
+  const { page, errors } = await dashboard(t, { multiple: true });
+  await page.addInitScript(() => {
+    const input = { at_ms: Date.now(), source: "keyboard", principal: null, mixed: false, overlap: false, bytes: 3, returns: 1, withheld: false, sent: null,
+      sent_shown: null, prompt: "far$", line: "ls", output: "a b\r\n", output_bytes: 5, output_cut: false, gap: false };
+    window.inputs = { schema: "ttx.inputs/1", total: 203, earlier: 200, late: false, unsubmitted: false, open: false, inputs: [
+      { ...input, at_ms: null, source: null, bytes: 0, returns: 0, prompt: null, line: null, output: "Welcome\r\n", output_bytes: 9 },
+      input,
+      { ...input, source: "queue", principal: "uid1000/bot", bytes: 7, sent: "uptime\r", sent_shown: true, line: "uptime", output: " up 3 days\r\n", output_bytes: 12 },
+      { ...input, source: "queue", principal: "uid1000/bot", bytes: null, sent: null, sent_shown: false, prompt: "Password:", line: null, output: "<img src=x onerror=alert(1)>\r\n", output_bytes: 30, gap: true },
+    ] };
+    const original = window.fetch;
+    window.fetch = async (url, options) => {
+      const answer = await original(url, options);
+      if (!/^\/api\/(status|commands|history|terminals)/.test(url)) return answer;
+      const text = (await answer.text()).replaceAll("make test", "ssh far").replaceAll('"id":"c1"', '"id":"c1","sender":"uid1000/bot"');
+      return new Response(text, { status: answer.status });
+    };
+  });
+  await page.goto("http://127.0.0.1/");
+  await page.locator("#recordings .session-row").first().waitFor({ state: "attached" });
+  await selectRecording(page);
+  const relay = page.locator("#terminal-commands .command-entry").filter({ hasText: "ssh far" });
+  await relay.waitFor();
+  assert.match(await relay.locator(".command-sender").innerText(), /from uid1000\/bot/);
+  if (!await relay.locator(".command-fold").evaluate(fold => fold.open)) await relay.locator(".command-head").click();
+  const exchanges = relay.locator(".exchange");
+  await exchanges.nth(3).waitFor();
+  const said = await exchanges.allInnerTexts();
+  assert.match(said[0], /Before any input[\s\S]*Welcome/);
+  assert.match(said[1], /far\$ ls[\s\S]*keyboard[\s\S]*3 B in · 5 B out[\s\S]*a b/);
+  assert.match(said[2], /uptime[\s\S]*from uid1000\/bot[\s\S]*up 3 days/);
+  assert.match(said[3], /Password: Sent, but the terminal did not show the same text[\s\S]*<img[\s\S]*not recorded/);
+  assert.doesNotMatch(said[3], /null|B in/);
+  assert.match(await relay.locator(".inputs-note").innerText(), /last 3 of 203/);
+  assert.equal(await page.evaluate(() => window.inputReads), 1);
+
+  // Any other command keeps the fold shut and reads nothing until it is opened.
+  const plain = page.locator("#terminal-commands .command-entry").filter({ hasText: "make clean" });
+  await plain.locator(".command-head").click();
+  await plain.locator(".command-output").waitFor({ state: "attached" });
+  assert.equal(await plain.locator(".command-inputs").evaluate(fold => fold.open), false);
+  assert.equal(await page.evaluate(() => window.inputReads), 1);
+  await plain.locator(".command-inputs > summary").click();
+  await page.waitForFunction(() => window.inputReads === 2);
+  assert.deepEqual(errors, []);
+
+  // An entry that did not change stays the same element when the document is read again.
+  assert.deepEqual(await relay.locator(".command-inputs").evaluate(fold => {
+    const before = [...fold.querySelectorAll(".exchange")];
+    const next = structuredClone(window.inputs);
+    next.inputs.shift();
+    next.inputs[2].output = "changed";
+    next.inputs.push({ ...next.inputs[0], line: "last" });
+    showInputs(fold, next);
+    const after = [...fold.querySelectorAll(".exchange")];
+    return [after.length, after[0] === before[1], after[1] === before[2], after[2] === before[3]];
+  }), [4, true, true, false]);
+});
+
+test("inputs are asked for again when the server was busy, and an older daemon is said", async t => {
+  const { page, errors } = await dashboard(t, { multiple: true });
+  await page.addInitScript(() => { window.inputsBusy = true; });
+  await page.goto("http://127.0.0.1/");
+  await page.locator("#recordings .session-row").first().waitFor({ state: "attached" });
+  await selectRecording(page);
+  const plain = page.locator("#terminal-commands .command-entry").filter({ hasText: "make clean" });
+  await plain.locator(".command-head").click();
+  await plain.locator(".command-inputs > summary").click();
+  const note = plain.locator(".inputs-note");
+  await note.filter({ hasText: "busy" }).waitFor();
+  await page.evaluate(() => { window.inputsBusy = false; window.inputsOld = true; });
+  await note.filter({ hasText: "Update ttxd" }).waitFor();
+  assert.equal(await page.evaluate(() => window.inputReads), 2);
   assert.deepEqual(errors, []);
 });

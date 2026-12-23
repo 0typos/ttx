@@ -4,7 +4,7 @@
 const linkedCode = new URLSearchParams(location.hash.slice(1)).get("code");
 if (linkedCode !== null) history.replaceState(null, "", location.pathname + location.search);
 const byId = (id) => document.getElementById(id);
-const { plainText, styledText, pictured, clip } = Transcript;
+const { plainText, styledText, pictured, clip, isRelay, inputSource, inputText } = Transcript;
 const units = "BKMGT";
 const api = async (path, init = {}) => {
   const response = await fetch(path, {
@@ -2906,6 +2906,8 @@ function commandEntries(id, commands, keepExpanded = false) {
     when.textContent = [output, item.ended_ms == null ? null : span(item.ended_ms - item.started_ms), clock(item.started_ms) + fraction].filter(Boolean).join(" · ");
     if (item.container_label) when.append(Object.assign(document.createElement("span"),
       { className: "command-container", textContent: item.container_label, title: item.container }));
+    if (item.sender) when.append(Object.assign(document.createElement("span"),
+      { className: "command-sender", textContent: `from ${item.sender}`, title: "Sent to the terminal, not typed at its keyboard" }));
     const moment = neighbours.some(other => within(item, other, 1000000n));
     when.title = commandTime(item) + (moment ? " · started within a millisecond of its neighbour: their order is not certain" : "");
     if (moment) row.dataset.moment = ""; else delete row.dataset.moment;
@@ -3814,6 +3816,7 @@ function removeOutput(fold) {
   panel?.read?.abort();
   panel?.download?.abort();
   panel?.detail?.abort();
+  panel?.inputs?.read?.abort();
   clearInspection(panel);
   outputPanels.delete(fold);
 }
@@ -3825,6 +3828,15 @@ function openCommand(item, fold) {
     panel = { fold, element, item, loaded: false, loading: false };
     outputPanels.set(fold, panel);
     showFacts(panel);
+    const inputs = element.querySelector(".command-inputs");
+    // A run's command had no terminal to be given input at.
+    inputs.hidden = item.method === "kernel-argv";
+    inputs.ontoggle = () => { if (inputs.open) loadInputs(panel); };
+    // A relay is read by its inputs first. Anything else is one result, and its output comes first.
+    if (!inputs.hidden && isRelay(item.command)) {
+      element.querySelector(".command-status").before(inputs);
+      inputs.open = true;
+    }
     for (const view of ["text", "styled", "raw", "hex", "unicode"]) element.querySelector(`.${view}-view`).onclick = () => {
       panel.view = view;
       showOutput(panel);
@@ -3899,6 +3911,7 @@ async function refreshCommand(panel) {
       if (detail.ended) loadFullOutput(panel);
     }
     if (!detail.ended) revealTranscript(panel);
+    loadInputs(panel);
   } catch (error) {
     if (outputPanels.get(panel.fold) !== panel) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
@@ -3914,6 +3927,109 @@ async function refreshCommand(panel) {
     panel.loading = false;
     showFacts(panel);
   }
+}
+
+// A command taken apart into the inputs it was given and what each brought, read from the
+// recording while the fold is open. A running command is read again as it goes on, but from its
+// start each time, so the longer a read takes the longer until the next. Its end is read at once.
+async function loadInputs(panel) {
+  const fold = panel.element.querySelector(".command-inputs");
+  const inputs = panel.inputs ??= { read: null, whole: false, ended: false, next: 0 };
+  const { id, recording, ended } = panel.item;
+  const early = performance.now() < inputs.next && !(ended && !inputs.ended);
+  if (outputPanels.get(panel.fold) !== panel || !fold.open || fold.hidden || inputs.read || inputs.whole || early) return;
+  inputs.ended = Boolean(ended);
+  const note = fold.querySelector(".inputs-note");
+  const began = performance.now();
+  if (!fold.querySelector(".exchange")) note.textContent = "Reading the recording…";
+  const read = inputs.read = new AbortController();
+  try {
+    const params = new URLSearchParams({ command: id, inputs: "true" });
+    const answer = await api(`${replayPath(recording)}?${params}`, { signal: read.signal })
+      // A daemon from before this sends the command's cast, which is lines of JSON.
+      .catch(error => { if (error instanceof SyntaxError) return {}; throw error; });
+    if (read.signal.aborted) return;
+    if (answer.schema === "ttx.inputs/1") {
+      inputs.whole = Boolean(ended && !answer.open);
+      showInputs(fold, answer);
+    } else {
+      inputs.whole = true;
+      note.textContent = "The running ttxd is older than this page and cannot read a command by its inputs. Update ttxd.";
+    }
+  } catch (error) {
+    if (read.signal.aborted) return;
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    note.textContent = error.status === 429 ? "The server is busy. This is read again shortly." : error.message;
+    // Only a busy server or a command still going can answer otherwise later.
+    inputs.whole = Boolean(ended && error.status !== 429);
+  } finally {
+    inputs.read = null;
+    const wait = Math.max(3000, 10 * (performance.now() - began));
+    inputs.next = performance.now() + wait;
+    // Nothing else asks again once the command has ended.
+    if (panel.item.ended && !inputs.whole && !read.signal.aborted) {
+      setTimeout(() => loadInputs(panel), inputs.ended ? wait + 50 : 0);
+    }
+  }
+}
+
+function showInputs(fold, { inputs, total, earlier, late, unsubmitted, open }) {
+  fold.querySelector(".inputs-count").textContent = total ? `· ${late ? "last " : ""}${count(total, "input")}` : "· none";
+  fold.querySelector(".inputs-note").textContent = [
+    total ? "" : "No line was given to this command at its terminal. Where the far side's shell marks its commands, each is listed as a command of its own.",
+    earlier ? `Showing the last ${total - earlier} of ${total} inputs.` : "",
+    late ? "Only the command's latest part was read: the rest is too long to read here, or has expired." : "",
+    unsubmitted ? "More was typed since, without a return." : "",
+    open && total ? "Still running." : "",
+  ].filter(Boolean).join(" ");
+  const list = fold.querySelector(".inputs-list");
+  // Follow the newest input only for a reader already at the end.
+  const atEnd = list.scrollTop > 0 && list.scrollHeight - list.scrollTop - list.clientHeight < 8;
+  // An entry that has not changed stays as it is, with its scroll position and any selection.
+  const shown = total ? inputs : [];
+  const keys = shown.map(input => JSON.stringify([input, late]));
+  for (const row of [...list.children]) if (!keys.includes(row.key)) row.remove();
+  shown.forEach((input, i) => {
+    if (list.children[i]?.key === keys[i]) return;
+    list.insertBefore(Object.assign(inputRow(input, late), { key: keys[i] }), list.children[i] ?? null);
+  });
+  while (list.children.length > shown.length) list.lastChild.remove();
+  if (atEnd) list.scrollTop = list.scrollHeight;
+}
+
+// One input and what it brought.
+function inputRow(input, late) {
+  const make = (tag, className, textContent = "") => Object.assign(document.createElement(tag), { className, textContent });
+  const row = make("li", "exchange");
+  const head = make("div", "exchange-head");
+  const { text, note } = inputText(input, late);
+  const line = make("span", "exchange-line");
+  if (input.prompt) line.append(make("span", "meta", `${input.prompt.trimEnd()} `));
+  if (text) line.append(text);
+  if (note) line.append(make("span", "meta", text ? ` ${note}` : note));
+  head.append(line);
+  if (input.source) {
+    const from = make("span", "exchange-from", inputSource(input));
+    from.toggleAttribute("data-sent", input.source === "queue" || input.source === "api");
+    head.append(from);
+  }
+  const sizes = [input.source && input.bytes != null ? `${size(input.bytes)} in` : "", `${size(input.output_bytes)} out`,
+    input.at_ms == null ? "" : clock(input.at_ms)];
+  head.append(make("span", "exchange-size meta", sizes.filter(Boolean).join(" · ")));
+  row.append(head);
+  if (Transcript.visible(plainText(input.output))) {
+    const output = make("pre", "");
+    output.tabIndex = 0;
+    output.append(styledText(input.output.trimEnd()));
+    row.append(output);
+  }
+  const notes = [
+    input.overlap ? "Given while inputs were still unanswered: which of them brought this output is not known." : "",
+    input.output_cut ? "Output cut here; the command's output has the rest." : "",
+    input.gap ? "Part of this was not recorded." : "",
+  ].filter(Boolean).join(" ");
+  if (notes) row.append(make("p", "exchange-note meta", notes));
+  return row;
 }
 
 // Each open output owns its snapshot. Leaving both byte views releases it.
@@ -4111,6 +4227,7 @@ function showFacts(panel) {
   const facts = [
     ["Command", item.command],
     ["Prompt", panel.prompt ? styledText(panel.prompt) : panel.typed],
+    ["Sent by", item.sender],
     ["Started", timestamp(item.started_ms)],
     ["Ended", item.ended_ms == null ? null : timestamp(item.ended_ms)],
     ["Took", item.ended_ms == null ? null : span(item.ended_ms - item.started_ms)],

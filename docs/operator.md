@@ -955,6 +955,18 @@ A terminal whose session leader is not yet a shell when it first speaks (an
 ssh login that prints a banner, `su`, `sudo`) records none, and so do
 private shells and recordings begun before this was built.
 
+An open command has **Input by input**: each line it was given while it ran,
+whether it was typed or who sent it, and what it brought. It opens by itself
+for a relay (`ssh`, `mosh`, `telnet`, `kubectl exec`, `docker exec`), whose far
+side is otherwise one stretch of output. Where the far side's shell marks its
+commands, each is a command of its own instead, and one that was sent says
+**from** whom on its row. Typed keys are counted, never kept: the line shown is
+the one the terminal showed. Sent text is given only where the terminal showed
+exactly that; anything else, such as a password for the far side, is said to
+have been sent and not given. An input given before the last was answered is
+marked, since the output could belong to either. Of a very long command only the
+latest part is read. An observed terminal does not say who gave an input.
+
 At level `pipes` the daemon records
 the commands that are started without a terminal in a login user's session,
 as a coding agent starts its commands (a process with no controlling

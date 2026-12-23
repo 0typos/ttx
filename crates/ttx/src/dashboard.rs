@@ -1701,7 +1701,7 @@ fn command_json(command: &StoreCommand) -> Value {
     };
     let row = json!({
         "id": id_string(&command.id), "recording": command.recording,
-        "command": command.text, "directory": command.cwd, "exit": command.exit,
+        "command": command.text, "directory": command.cwd, "sender": command.principal, "exit": command.exit,
         "started_ms": command.start_ns / 1_000_000,
         "started_ns": command.start_ns.to_string(),
         "ended_ms": command.end_ns.map(|ns| ns / 1_000_000),

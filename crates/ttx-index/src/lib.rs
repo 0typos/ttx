@@ -19,7 +19,7 @@ use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, named_params, params,
 };
 use ttx_id::Id;
-use ttx_model::{Command, Coord, OutputBounds, Submission};
+use ttx_model::{Command, Coord, Method, OutputBounds, Submission};
 
 /// The pattern test on a command line `cl`: `temp.patterns` is empty or one matches.
 macro_rules! line_patterns {
@@ -508,6 +508,19 @@ impl CommandFilters<'_> {
 /// Under this many blocks that can have a match, a listing opens just those; over it, it
 /// walks all of them by time.
 const BLOCKS_HIT: i64 = 4096;
+
+/// A command's place in its recording ([`Index::command_span`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpan {
+    /// Its start boundary: the shell's marker, the return, or the exec frame.
+    pub start: Coord,
+
+    /// None while it runs, or where its end was never seen.
+    pub end_ns: Option<u64>,
+
+    /// It ran without a terminal.
+    pub piped: bool,
+}
 
 /// A stored submission, as `ttx index submissions` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1288,6 +1301,25 @@ impl Index {
             return Ok(None);
         };
         Ok(block.row(row)?.cid.map(|cid| cid as u64))
+    }
+
+    /// Where a command started and when it ended, by which its part of the recording is found
+    /// where it has no verified endpoints.
+    pub fn command_span(&self, terminal: &str, id: Id) -> Result<Option<CommandSpan>, Error> {
+        let _snapshot = self.conn.unchecked_transaction()?;
+        let Some((block, row)) = self.command_in(terminal, id)? else {
+            return Ok(None);
+        };
+        let row = block.row(row)?;
+        Ok(Some(CommandSpan {
+            start: Coord {
+                segment: Id::from_bytes(row.segment),
+                offset: row.offset as u64,
+                byte: row.byte as u32,
+            },
+            end_ns: row.end.map(|end| end as u64),
+            piped: row.cid.is_some() || &*row.method == Method::KernelArgv.name(),
+        }))
     }
 
     /// Look up verified endpoints by both recording and command identity.

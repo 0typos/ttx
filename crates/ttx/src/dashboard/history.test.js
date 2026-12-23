@@ -110,7 +110,7 @@ test("a tail beginning at an event boundary still has the preceding grapheme con
 test("a live first command without a preview reveals the transcript only once", async () => {
   const fold = { open: true };
   const p = page("refreshCommand commandPath showOutput revealTranscript", {
-    whole: { initial: fold }, showPrompt: false, showFacts() {}, tail: null,
+    whole: { initial: fold }, showPrompt: false, showFacts() {}, loadInputs() {}, tail: null,
     tapeFilters: { active: () => false }, api: async () => ({ ...item, ended: false, output: null }),
   });
   const panel = { item, fold, element: { querySelector: p.byId } };
@@ -392,7 +392,7 @@ test("a loaded player is replaced when retention changes the log size", () => {
 test("an expired live command keeps only its indexed preview across refresh", async () => {
   const detail = { ...item, ended: true, output: "indexed", method: "exec-argv" };
   const p = page("refreshCommand commandPath loadFullOutput replayPath showOutput revealTranscript", {
-    whole: {}, showPrompt: false, showFacts() {}, tail: null, api: async () => detail,
+    whole: {}, showPrompt: false, showFacts() {}, loadInputs() {}, tail: null, api: async () => detail,
     castEvents: async () => { throw Object.assign(new Error("Recording expired."), { status: 410 }); },
   });
   const panel = { item, raw: "stale live tail", view: "raw", fold: { open: true }, element: { querySelector: p.byId } };

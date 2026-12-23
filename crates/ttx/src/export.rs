@@ -18,10 +18,13 @@ use ttx_api::ExportFailure;
 use ttx_api::v1::{ExportCommandRequest, ExportStoreChunk, ExportStoreRequest};
 use ttx_frame::v1::{Time, frame::Body};
 use ttx_id::Id;
+use ttx_index::CommandSpan;
 use ttx_log::tombstone::{PRIVATE_CLOSED, PRIVATE_INTERRUPTED, is_tombstoned};
 use ttx_log::{ReadError, Reader, parse_segment_selection, retained_segments, segment_id};
 use ttx_model::OutputBounds;
 
+use crate::inputs::Inputs;
+use crate::termfilter::Filter;
 use crate::{marker_label, stops_capture};
 
 /// Writes closer together than this share an event.
@@ -135,6 +138,7 @@ fn export_command(recording: &str, id: Id, out: &mut impl Write) -> anyhow::Resu
         recording: recording.to_owned(),
         command_id: id.to_bytes().into(),
         inspect_bytes: false,
+        inputs: false,
         token: crate::client::optional_grant()?,
     };
     crate::client::with_daemon(async move |mut client| {
@@ -163,6 +167,18 @@ pub fn command_child(args: &[String]) -> anyhow::Result<()> {
     };
     let index = crate::ingest::open_for_worker(Path::new(db))?;
     let id = id.parse()?;
+    if std::env::var_os("TTX_EXPORT_INPUTS").is_some() {
+        let span = index
+            .command_span(recording, id)?
+            .ok_or(ExportFailure::Missing)?;
+        // A run's command had no terminal to be given input at.
+        anyhow::ensure!(!span.piped, ExportFailure::NoStreams);
+        let bounds = index.command_output_bounds(recording, id)?;
+        drop(index);
+        let document = command_inputs(Path::new(dir), &span, bounds)?;
+        serde_json::to_writer(io::stdout().lock(), &document)?;
+        return Ok(());
+    }
     let bounds = index.command_output_bounds(recording, id)?;
     // A run's command has no bounds in a terminal's output: what it wrote, where kept, is
     // in its own files.
@@ -579,6 +595,202 @@ fn cast_command(
         );
     }
     Err(ExportFailure::Missing.into())
+}
+
+/// The most of a command's recording read for its inputs, in bytes of the log: its end. Each
+/// is drawn on a terminal again, at 20 to 50 MB/s where writes are small.
+const INPUTS_READ: u64 = 32 << 20;
+
+/// The retained segments a command can be in, oldest first: from the one it started in, or
+/// from the first since the newest that expired, to `last` or the newest there is.
+fn command_segments(
+    dir: &Path,
+    start: Id,
+    last: impl Fn(Id) -> bool,
+) -> anyhow::Result<RangeInclusive<Id>> {
+    let mut segments = Vec::new();
+    let mut expired = None;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(id) = segment_id(&path).filter(|&id| id >= start && last(id)) else {
+            continue;
+        };
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("expired") => expired = expired.max(Some(id)),
+            // One just opened may still have its header in the writer's buffer.
+            Some("seg") if fs::symlink_metadata(&path)?.len() > 0 => segments.push(id),
+            _ => {}
+        }
+    }
+    segments.retain(|&id| Some(id) > expired);
+    match (segments.iter().min(), segments.iter().max()) {
+        (Some(&first), Some(&last)) => Ok(first..=last),
+        _ if expired.is_some() => Err(ExportFailure::Expired.into()),
+        _ => Err(ExportFailure::Missing.into()),
+    }
+}
+
+/// Where in a segment the frames of a command that ended at `ended` stop. Without exact
+/// bounds its end is a time, and often that of the next return, which is not its own.
+/// Times are compared only from `start` on: a clock can be set back.
+fn ended_at(path: &Path, len: u64, start: u64, ended: u64) -> anyhow::Result<u64> {
+    let mut reader = Reader::open_bounded(path, len)?;
+    let mut payload = Vec::new();
+    loop {
+        let here = reader.offset();
+        let Some(read) = reader.next_into(&mut payload) else {
+            return Ok(here);
+        };
+        match read {
+            Ok(()) => {}
+            // The newest segment of a live recording may end within a frame.
+            Err(ReadError::Truncated { .. }) => return Ok(here),
+            Err(error) => return Err(error.into()),
+        }
+        if here < start {
+            continue;
+        }
+        let frame = ttx_frame::decode(&payload)?;
+        let at = frame.time.map_or(0, |time| time.unix_ns);
+        if at > ended || (at == ended && matches!(frame.body, Some(Body::Input(_)))) {
+            return Ok(here);
+        }
+    }
+}
+
+/// One command's inputs and what each brought, from its start to its end, or to where the
+/// recording ends for one still running. Of a long one, the end.
+fn command_inputs(
+    dir: &Path,
+    span: &CommandSpan,
+    bounds: Option<OutputBounds>,
+) -> anyhow::Result<serde_json::Value> {
+    let start = (span.start.segment, span.start.offset);
+    let selection = command_segments(dir, span.start.segment, |id| match (bounds, span.end_ns) {
+        (Some(bounds), _) => id <= bounds.to.segment,
+        (None, Some(ended)) => id.unix_millis() <= ended / 1_000_000,
+        (None, None) => true,
+    })?;
+    let mut files = snapshot(dir, Some(&selection), true)?;
+    let (path, len, _) = files.last_mut().context(ExportFailure::Missing)?;
+    match (bounds, span.end_ns) {
+        (Some(bounds), _) => {
+            anyhow::ensure!(
+                segment_id(path) == Some(bounds.to.segment),
+                ExportFailure::Missing
+            );
+        }
+        (None, Some(ended)) => {
+            let from = (segment_id(path) == Some(start.0)).then_some(start.1);
+            *len = ended_at(path, *len, from.unwrap_or(0), ended)?;
+        }
+        (None, None) => {}
+    }
+    let end = bounds.map(|b| (b.to.segment, b.to.offset));
+
+    // Read back from the end as far as is allowed: whole segments, then part of one.
+    let mut left = INPUTS_READ;
+    let mut from = start;
+    let mut first = 0;
+    for (i, (path, len, _)) in files.iter().enumerate().rev() {
+        let segment = segment_id(path).context("segment without an id")?;
+        let to = end.filter(|end| end.0 == segment).map_or(*len, |end| end.1);
+        if to > left {
+            (first, from) = (i, start.max((segment, to - left)));
+            break;
+        }
+        left -= to;
+    }
+    let late = from > start || *selection.start() > start.0;
+
+    let mut size = (80, 24);
+    let mut inputs: Option<Inputs> = None;
+    // Follows the screen up to a cut, which can come within a full-screen program.
+    let mut skipped = Filter::default();
+    let last_file = files.len() - 1;
+    let mut ended = end.is_none();
+    'files: for (i, (path, len, _)) in files.iter().enumerate().skip(first) {
+        let mut reader = Reader::open_bounded(path, *len)?;
+        let segment = reader.stream();
+        anyhow::ensure!(
+            segment_id(path) == Some(segment),
+            "segment header disagrees with filename"
+        );
+        let mut payload = Vec::new();
+        loop {
+            let here = (segment, reader.offset());
+            if end.is_some_and(|end| here > end) {
+                break 'files;
+            }
+            let Some(read) = reader.next_into(&mut payload) else {
+                break;
+            };
+            match read {
+                Ok(()) => {}
+                // As above, and where the snapshot was cut at the command's end.
+                Err(ReadError::Truncated { .. }) if i == last_file && end.is_none() => break 'files,
+                Err(error) => return Err(error.into()),
+            }
+            let frame = ttx_frame::decode(&payload)?;
+            if let Some(Body::State(state)) = &frame.body
+                && let (Ok(cols @ 1..), Ok(rows @ 1..)) =
+                    (u16::try_from(state.cols), u16::try_from(state.rows))
+            {
+                match &mut inputs {
+                    Some(inputs) => inputs.resize(cols, rows)?,
+                    None => size = (cols, rows),
+                }
+            }
+            if here < from {
+                if late && let Some(Body::Output(output)) = &frame.body {
+                    skipped.push(&output.data, &mut Vec::new());
+                }
+                continue;
+            }
+            let inputs = match &mut inputs {
+                Some(inputs) => inputs,
+                None => {
+                    anyhow::ensure!(late || here == start, "command start is not a frame");
+                    let inputs = inputs.insert(Inputs::new(size, late)?);
+                    let modes = skipped.leave_alternate().replace('l', "h");
+                    inputs.restore(modes.as_bytes())?;
+                    inputs
+                }
+            };
+            ended |= Some(here) == end;
+            match frame.body {
+                Some(Body::Output(output)) => {
+                    let from = match bounds {
+                        Some(b) if here == start => b.from.byte as usize,
+                        None if here == start => span.start.byte as usize + 1,
+                        _ => 0,
+                    };
+                    let to = match bounds {
+                        Some(b) if Some(here) == end => b.to.byte as usize,
+                        _ => output.data.len(),
+                    };
+                    let data = output.data.get(from..to);
+                    inputs.output(data.context("command bound is outside its output frame")?)?;
+                }
+                // The return that started a command is its line's, not input to it.
+                Some(Body::Input(_)) if here == start => {}
+                Some(Body::Input(input)) => {
+                    let at = frame.time.map_or(0, |time| time.unix_ns);
+                    inputs.input(at, input)?;
+                }
+                Some(Body::Gap(_)) => inputs.gap(),
+                Some(Body::Marker(marker)) if stops_capture(&marker) => inputs.gap(),
+                _ => {}
+            }
+        }
+        anyhow::ensure!(
+            reader.offset() == *len,
+            "command segment shortened after snapshot"
+        );
+    }
+    anyhow::ensure!(ended, ExportFailure::Missing);
+    let inputs = inputs.ok_or(ExportFailure::Missing)?;
+    Ok(inputs.finish(span.end_ns.is_none()))
 }
 
 fn cast(

@@ -295,6 +295,7 @@ summary.command-head:hover, .command-fold[open] > .command-head { background: va
 [data-state=fail] .command-name { color: var(--magenta); }
 .command-when { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: end; }
 .command-container { display: block; color: var(--cyan); }
+.command-sender { display: block; color: var(--yellow); }
 .command-meta { min-inline-size: 5.5em; font-family: var(--mono); white-space: nowrap; text-align: end; color: var(--state); }
 .command-body { margin: 0 0 .5rem 1.8rem; padding: .3rem 0 .1rem .9rem; border-inline-start: 2px solid var(--state); }
 .confirm, .over-target { color: var(--yellow); }
@@ -313,6 +314,23 @@ details.command-facts { min-width: 0; margin: 0; padding: 0; border: 0; color: i
 .command-facts dd:not(.variable) { border-inline-start: 1px solid var(--stroke); padding-inline-start: .65rem; }
 .facts dt.variable { color: var(--cyan); }
 .facts dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* A relay taken apart: each input, who gave it, and what it brought. */
+details.command-inputs { margin: .4rem 0 0; padding: 0; border: 0; color: inherit; }
+.command-inputs > summary { cursor: pointer; font-size: .85rem; }
+.inputs-note { margin: .2rem 0 0; font-size: .8rem; }
+.inputs-note:empty { display: none; }
+.inputs-list { max-block-size: 32rem; overflow: auto; margin: .4rem 0 .6rem; padding: 0; list-style: none; background: var(--surface); border: 1px solid var(--stroke); }
+.inputs-list:empty { display: none; }
+.exchange { padding: 0; margin: 0; }
+.exchange + .exchange { border-block-start: 1px solid var(--stroke); }
+.exchange-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 1rem; padding: .3rem .8rem; background: var(--raised); font-family: var(--mono); font-size: .85rem; }
+.exchange-line { flex: 1 1 12rem; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.exchange-line .meta { font-size: inherit; }
+.exchange-from { color: var(--cyan); overflow-wrap: anywhere; }
+.exchange-from[data-sent] { color: var(--yellow); }
+.exchange-size { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.exchange pre { margin: 0; padding: .4rem .8rem; max-block-size: 16rem; overflow: auto; font: .85rem var(--mono); font-variant-ligatures: none; tab-size: 8; }
+.exchange-note { margin: 0; padding: .2rem .8rem .4rem; font-size: .8rem; }
 /* Keep controls outside the transcript so the first line is never obscured. */
 .command-screen { position: relative; margin-block: .4rem .2rem; background: var(--surface); border: 1px solid var(--stroke); }
 .command-output { margin: 0; padding: .6rem .8rem; min-block-size: 2.7rem; white-space: pre; max-height: 26rem; overflow: auto; font-size: .85rem; }

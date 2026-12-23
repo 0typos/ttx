@@ -924,13 +924,39 @@ enum ExportSelection {
     Command(Id),
 }
 
+/// A JSON document asked for instead of a cast.
+#[derive(Clone, Copy)]
+enum Preview {
+    /// The first of the original output bytes.
+    Bytes,
+
+    /// A command's inputs, each with the output it brought.
+    Inputs,
+}
+
+/// What a command export asks for instead of a cast.
+fn command_preview(req: &ExportCommandRequest) -> Result<Option<Preview>, Status> {
+    match (req.inputs, req.inspect_bytes) {
+        (true, true) => Err(Status::invalid_argument(
+            "ask for a command's inputs or its bytes, not both",
+        )),
+        // A read grant shows a terminal's output; what others sent it was never part of that.
+        (true, false) if req.token.is_some() => Err(Status::permission_denied(
+            "a token does not show what a command was sent",
+        )),
+        (true, false) => Ok(Some(Preview::Inputs)),
+        (false, true) => Ok(Some(Preview::Bytes)),
+        (false, false) => Ok(None),
+    }
+}
+
 /// Start the sandboxed exporter for an already-authorized key.
 fn start_export(
     binary: &Path,
     data: &Path,
     key: RecordingKey,
     selection: ExportSelection,
-    inspect_bytes: bool,
+    preview: Option<Preview>,
 ) -> Result<Child, Status> {
     let dir = key.dir(data);
     if !recording_available(data, &dir) {
@@ -953,14 +979,20 @@ fn start_export(
     }
     let mut command = crate::indexer::sandboxed(binary, data, false)
         .map_err(|e| Status::internal(e.to_string()))?;
-    if inspect_bytes {
-        command.env("TTX_EXPORT_BYTES", "1");
+    match preview {
+        Some(Preview::Bytes) => {
+            command.env("TTX_EXPORT_BYTES", "1");
+        }
+        Some(Preview::Inputs) => {
+            command.env("TTX_EXPORT_INPUTS", "1");
+        }
+        None => {}
     }
     match selection {
         ExportSelection::Recording(selection, environment) => {
             command.arg("__export").arg(dir);
             // The sandbox starts from an empty environment.
-            if environment && !inspect_bytes {
+            if environment && preview.is_none() {
                 command.env("TTX_EXPORT_ENVIRONMENT", "1");
             }
             if let Some((range, offset)) = selection {
@@ -1228,7 +1260,7 @@ impl Service {
         key: RecordingKey,
         token: Option<String>,
         selection: ExportSelection,
-        inspect_bytes: bool,
+        preview: Option<Preview>,
     ) -> Result<Response<ReceiverStream<Result<ExportStoreChunk, Status>>>, Status> {
         let (binary, data) = self.history_store()?;
         let slot = UserSlot::history(uid)
@@ -1266,7 +1298,7 @@ impl Service {
                         return Err(Status::permission_denied("the recording is not yours"));
                     }
                 }
-                let child = start_export(&binary, &data, key, selection, inspect_bytes)?;
+                let child = start_export(&binary, &data, key, selection, preview)?;
                 Ok((child, lease))
             };
             let (child, lease) = match authorize() {
@@ -2443,7 +2475,8 @@ impl Ttxd for Service {
         } else {
             ExportSelection::Recording(segment.map(|id| (id, req.offset)), req.environment)
         };
-        self.export_recording(uid, peer, key, req.token, selection, req.inspect_bytes)
+        let preview = req.inspect_bytes.then_some(Preview::Bytes);
+        self.export_recording(uid, peer, key, req.token, selection, preview)
             .await
     }
 
@@ -2459,13 +2492,14 @@ impl Ttxd for Service {
         let key = RecordingKey::parse(&req.recording)
             .ok_or_else(|| Status::invalid_argument("invalid recording key"))?;
         let id = id_arg(&req.command_id, "a command id is 16 bytes")?;
+        let preview = command_preview(&req)?;
         self.export_recording(
             uid,
             peer,
             key,
             req.token,
             ExportSelection::Command(id),
-            req.inspect_bytes,
+            preview,
         )
         .await
     }
@@ -5197,6 +5231,36 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_token_is_refused_what_a_command_was_sent() {
+        let asked = |inputs, inspect_bytes, token: Option<&str>| {
+            command_preview(&ExportCommandRequest {
+                inputs,
+                inspect_bytes,
+                token: token.map(Into::into),
+                ..Default::default()
+            })
+            .map_err(|status| status.code())
+        };
+        assert!(matches!(
+            asked(true, false, None),
+            Ok(Some(Preview::Inputs))
+        ));
+        assert!(matches!(
+            asked(false, true, Some("t")),
+            Ok(Some(Preview::Bytes))
+        ));
+        assert!(matches!(asked(false, false, Some("t")), Ok(None)));
+        assert_eq!(
+            asked(true, false, Some("t")).err(),
+            Some(tonic::Code::PermissionDenied)
+        );
+        assert_eq!(
+            asked(true, true, None).err(),
+            Some(tonic::Code::InvalidArgument)
+        );
+    }
+
     #[tokio::test]
     async fn health_snapshot_closes_after_one_backlog_and_followers_stay_live() {
         let health = Arc::new(crate::health::Health::new("current".into()));

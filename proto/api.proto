@@ -935,6 +935,11 @@ message ExportCommandRequest {
   optional string token = 3;
   // Same output-only preview as ExportStoreRequest, within exact command bounds.
   bool inspect_bytes = 4;
+  // Return ttx.inputs/1 JSON instead: each input the command was given at its terminal, who
+  // or what gave it, and what was written from then until the next. Also for a command still
+  // running or without exact bounds. Sent text is included only where the terminal showed
+  // exactly that. Of a long command, its latest part. Not for a token.
+  bool inputs = 5;
 }
 
 message StoreHit {

@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Writer;
+use ttx_model::{Coord, Method, OutputBounds};
 
 use crate::common;
 
@@ -277,4 +278,288 @@ fn sandboxed_export_distinguishes_absence_expiry_and_missing_command_bounds() {
         exit(&["__export-command", db.to_str().unwrap(), &id, path, &id]),
         83
     );
+}
+
+/// An `ssh` whose far side marks nothing, across a segment boundary: read with exact bounds,
+/// with only an end time, and while it runs.
+#[test]
+fn a_relay_is_read_as_its_inputs_wherever_its_end_is_known_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (Id::from_u128(3), Id::from_u128(4));
+    let output = |data: &str| {
+        Body::Output(v1::Output {
+            data: data.as_bytes().into(),
+            ..Default::default()
+        })
+    };
+    let typed = |len| {
+        Body::Input(v1::Input {
+            len,
+            enters: 1,
+            source: v1::Source::Keyboard.into(),
+            ..Default::default()
+        })
+    };
+    let sent = Body::Input(v1::Input {
+        len: 7,
+        enters: 1,
+        source: v1::Source::Queue.into(),
+        principal: "uid1000/bot".into(),
+        admitted: b"uptime\r".to_vec(),
+        raw: true,
+        ..Default::default()
+    });
+    // A frame a second; gives where each one starts.
+    let write = |segment: Id, from: u64, bodies: Vec<Body>| {
+        let path = dir.path().join(format!("{segment}.seg"));
+        let mut writer = Writer::create(&path, segment).unwrap();
+        let mut offsets = Vec::new();
+        for (at, body) in (from..).zip(bodies) {
+            offsets.push(writer.position());
+            let time = v1::Time {
+                unix_ns: at * 1_000_000_000,
+                ..Default::default()
+            };
+            writer
+                .append(&ttx_frame::encode(&v1::Frame {
+                    time: Some(time),
+                    body: Some(body),
+                }))
+                .unwrap();
+        }
+        writer.sync().unwrap();
+        offsets
+    };
+    let start = "\x1b]133;C\x07";
+    let a = write(
+        first,
+        1,
+        vec![
+            output("near$ ssh far\r\n"),
+            output(&format!("{start}Welcome\r\nfar$ ")),
+            typed(3),
+            output("ls\r\na b\r\nfar$ "),
+        ],
+    );
+    let end = "\r\n up 3 days\r\nfar$ ";
+    let b = write(
+        second,
+        5,
+        vec![
+            sent,
+            output(&format!("uptime{end}\x1b]133;D;0\x07near$ ")),
+            typed(5),
+            output("next\r\nnot the relay's\r\n"),
+        ],
+    );
+    let coord = |segment, offset, byte| Coord {
+        segment,
+        offset,
+        byte,
+    };
+    let command = |id, end_ns, bounds| ttx_model::Command {
+        id: Id::from_u128(id),
+        start: coord(first, a[1], start.len() as u32 - 1),
+        start_ns: 2_000_000_000,
+        end_ns,
+        output: bounds,
+        text: Some("ssh far".into()),
+        exit: None,
+        cwd: None,
+        method: Method::Osc133,
+        submission: None,
+        principal: None,
+        pid: None,
+        ppid: None,
+        stdio: None,
+        cid: None,
+        container: None,
+        output_bytes: None,
+    };
+    let bounds = OutputBounds {
+        from: coord(first, a[1], start.len() as u32),
+        to: coord(second, b[1], ("uptime".len() + end.len()) as u32),
+        first_witness: first,
+        last_witness: second,
+    };
+    let run = ttx_model::Command {
+        cid: Some(9),
+        method: Method::KernelArgv,
+        ..command(13, Some(6_000_000_000), None)
+    };
+    let recording = Id::from_u128(42).to_string();
+    let store = tempfile::tempdir().unwrap();
+    let db = store.path().join("index.sqlite");
+    let mut index = ttx_index::Index::open(&db).unwrap();
+    let derived = ttx_index::Derived {
+        chunks: Vec::new(),
+        submissions: Vec::new(),
+        commands: vec![
+            command(10, Some(6_000_000_000), Some(bounds)),
+            command(11, Some(6_000_000_000), None),
+            command(12, None, None),
+            run,
+        ],
+    };
+    index.replace(&recording, "fixture", &derived).unwrap();
+    drop(index);
+    let read = |id: u128| {
+        Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL")
+            .env("TTX_EXPORT_INPUTS", "1")
+            .args(["__export-command", db.to_str().unwrap(), &recording])
+            .args([dir.path().to_str().unwrap(), &Id::from_u128(id).to_string()])
+            .output()
+            .unwrap()
+    };
+    for (id, name) in [
+        (10, "exact bounds"),
+        (11, "an end time"),
+        (12, "still open"),
+    ] {
+        let out = read(id);
+        let document: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{name}: {e}: {}", String::from_utf8_lossy(&out.stderr)));
+        let inputs = document["inputs"].as_array().unwrap();
+        let said = |i: usize, key: &str| inputs[i][key].as_str().unwrap_or("-").to_owned();
+        assert_eq!(document["open"], id == 12, "{name}");
+        assert_eq!(document["late"], false, "{name}");
+        assert_eq!(document["total"], if id == 12 { 3 } else { 2 }, "{name}");
+        assert_eq!(said(0, "output"), "Welcome\r\n", "{name}");
+        assert_eq!(
+            ["source", "line", "output"].map(|key| said(1, key)),
+            ["keyboard", "ls", "a b\r\n"],
+            "{name}"
+        );
+        assert_eq!(
+            ["source", "principal", "sent"].map(|key| said(2, key)),
+            ["queue", "uid1000/bot", "uptime\r"],
+            "{name}"
+        );
+        assert!(said(2, "output").starts_with(" up 3 days\r\n"), "{name}");
+        let whole = inputs.iter().map(|i| i["output"].as_str().unwrap());
+        let next = whole.collect::<String>().contains("not the relay's");
+        assert_eq!(next, id == 12, "{name}: stops where the command did");
+    }
+    // The segment it started in has expired: what is left is read, and said to be the end.
+    fs::write(dir.path().join(format!("{first}.expired")), "retention").unwrap();
+    for id in [10, 11, 12] {
+        let document: serde_json::Value = serde_json::from_slice(&read(id).stdout).unwrap();
+        assert_eq!(document["late"], true, "{id}");
+        assert_eq!(document["inputs"][0]["principal"], "uid1000/bot", "{id}");
+    }
+    assert_eq!(read(13).status.code(), Some(85), "a run has no terminal");
+}
+
+/// More than is read at once: the end of it is, and that is said. A cut within a full-screen
+/// program does not make inputs of its keys.
+#[test]
+fn a_long_relay_gives_its_latest_inputs() {
+    long_relay("", 1);
+    long_relay("\x1b[?1049h", 0);
+}
+
+fn long_relay(screen: &str, total: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let segment = Id::from_u128(3);
+    let mut writer = Writer::create(&dir.path().join(format!("{segment}.seg")), segment).unwrap();
+    let mut offsets = Vec::new();
+    let mut append = |body| {
+        offsets.push(writer.position());
+        // The clock was set back after the first frame, which is before the command.
+        let at = match offsets.len() {
+            1 => 1_000_000,
+            n => n as u64,
+        };
+        let time = v1::Time {
+            unix_ns: 1_000_000_000 * at,
+            ..Default::default()
+        };
+        writer
+            .append(&ttx_frame::encode(&v1::Frame {
+                time: Some(time),
+                body: Some(body),
+            }))
+            .unwrap();
+    };
+    let output = |data: Vec<u8>| {
+        Body::Output(v1::Output {
+            data,
+            ..Default::default()
+        })
+    };
+    append(output(b"near$ ".to_vec()));
+    append(output(format!("\x1b]133;C\x07{screen}").into_bytes()));
+    let lines = [b"y".repeat(1022).as_slice(), b"\r\n"]
+        .concat()
+        .repeat(1024);
+    for name in ["first", "second"] {
+        append(Body::Input(v1::Input {
+            len: name.len() as u32 + 1,
+            enters: 1,
+            source: v1::Source::Keyboard.into(),
+            ..Default::default()
+        }));
+        append(output(format!("{name}\r\n").into_bytes()));
+        for _ in 0..if name == "first" { 40 } else { 1 } {
+            append(output(lines.clone()));
+        }
+    }
+    writer.sync().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let db = store.path().join("index.sqlite");
+    let recording = Id::from_u128(42).to_string();
+    let command = |id, end_ns| ttx_model::Command {
+        id: Id::from_u128(id),
+        start: Coord {
+            segment,
+            offset: offsets[1],
+            byte: 7,
+        },
+        start_ns: 2_000_000_000,
+        end_ns,
+        output: None,
+        text: Some("ssh far".into()),
+        exit: None,
+        cwd: None,
+        method: Method::Osc133,
+        submission: None,
+        principal: None,
+        pid: None,
+        ppid: None,
+        stdio: None,
+        cid: None,
+        container: None,
+        output_bytes: None,
+    };
+    let derived = ttx_index::Derived {
+        chunks: Vec::new(),
+        submissions: Vec::new(),
+        commands: vec![command(10, None), command(11, Some(500_000_000_000))],
+    };
+    let mut index = ttx_index::Index::open(&db).unwrap();
+    index.replace(&recording, "fixture", &derived).unwrap();
+    drop(index);
+    for id in [10, 11] {
+        let out = ttx(
+            &[
+                "__export-command",
+                db.to_str().unwrap(),
+                &recording,
+                dir.path().to_str().unwrap(),
+                &Id::from_u128(id).to_string(),
+            ],
+            &[("TTX_EXPORT_INPUTS", Path::new("1"))],
+        );
+        let document: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            (&document["late"], &document["total"]),
+            (&true.into(), &total.into()),
+            "{id} {screen:?}"
+        );
+        if total > 0 {
+            assert_eq!(document["inputs"][1]["line"], "second", "{id}");
+        }
+    }
 }

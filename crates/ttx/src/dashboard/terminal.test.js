@@ -1,7 +1,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { plainText, styledText, unicodePage, pictured, hexDump, clip, visible, blankReason, interruptions, pipeSummary } = require("./terminal.js");
+const { plainText, styledText, unicodePage, pictured, hexDump, clip, visible, blankReason, interruptions, pipeSummary, isRelay, inputSource, inputText } = require("./terminal.js");
 
 test("a fragmented control cannot make replay pause on its payload", () => {
   const scan = { prefix: "" };
@@ -173,4 +173,33 @@ test("colon-form foreground and underline styles have independent parameters", (
   assert.equal(part.children[0].style.color, "rgb(7,8,9)");
   assert.equal(part.children[0].style.textDecoration, "underline");
   assert.equal(part.children[1].style.textDecoration, undefined);
+});
+
+test("a relay is told from a command that only talks to a cluster", () => {
+  for (const line of ["ssh box", "TERM=xterm sudo /usr/bin/ssh box uptime", "sudo -n -u bob ssh box", "kubectl exec -it web -- sh", "docker attach web"]) {
+    assert.equal(isRelay(line), true, line);
+  }
+  for (const line of ["kubectl get pods", "ssh-keygen -t ed25519", "sudo -u ssh ls", "grep ssh notes", "", null]) assert.equal(isRelay(line), false, line);
+});
+
+test("an input says what it was and who gave it without inventing either", () => {
+  const typed = { source: "keyboard", principal: null, mixed: false, bytes: 3, returns: 1, withheld: false, overlap: false, sent: null, sent_shown: null, line: "ls" };
+  const queued = { ...typed, source: "queue", principal: "uid1000/bot", sent: "ls\r", sent_shown: true };
+  const unshown = { ...queued, line: null, bytes: null, sent: null, sent_shown: false };
+  assert.equal(inputSource(typed), "keyboard");
+  assert.equal(inputSource(queued), "from uid1000/bot");
+  assert.equal(inputSource({ ...queued, mixed: true }), "from uid1000/bot, and another before it");
+  assert.equal(inputSource({ source: "unknown", principal: null }), "source not recorded");
+  assert.deepEqual(inputText(typed), { text: "ls" });
+  assert.deepEqual(inputText({ ...unshown, line: "cd /tmp", returns: 3 }), { text: "cd /tmp", note: "+2 more lines" });
+  assert.deepEqual(inputText({ ...queued, sent: "\x03", line: null, returns: 0 }), { text: "␃" });
+  assert.deepEqual(inputText({ ...queued, sent: "\r", line: null, bytes: 1 }), { text: "⏎" });
+  assert.deepEqual(inputText({ ...typed, line: null, bytes: 1 }), { text: "⏎" });
+  assert.match(inputText({ ...typed, line: null, bytes: null }).note, /Typed, but .* not show/);
+  assert.match(inputText(unshown).note, /Sent, but/);
+  assert.match(inputText({ ...unshown, returns: 0 }).note, /Sent without a return/);
+  assert.match(inputText({ ...unshown, overlap: true }).note, /before the terminal had answered/);
+  assert.match(inputText({ ...typed, withheld: true, bytes: null }).note, /neither text nor length/);
+  assert.match(inputText({ source: null }).note, /Before any input/);
+  assert.match(inputText({ source: null }, true).note, /Before the first input read/);
 });

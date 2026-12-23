@@ -598,6 +598,42 @@ const Transcript = (() => {
     return { kept, note: notes.join(" · ") };
   }
 
-  return { plainText, styledText, clip, pictured, unicodePage, hexDump, visible, blankReason, noOutput, interruptions, pipeSummary };
+  // Whether a command line hands its terminal to another machine or container, where its output
+  // is a conversation and not one result.
+  function isRelay(command) {
+    const words = (command ?? "").trim().split(/\s+/);
+    while (/^\w+=/.test(words[0]) || words[0] === "sudo" || words[0] === "exec") {
+      if (words.shift() !== "sudo") continue;
+      // These options take the next word: `sudo -u bob ssh box`.
+      while (words[0]?.startsWith("-")) if (/^-[CDghpRTUu]$/.test(words.shift())) words.shift();
+    }
+    const program = (words[0] ?? "").split("/").at(-1);
+    if (["ssh", "mosh", "mosh-client", "telnet", "et"].includes(program)) return true;
+    return ["kubectl", "docker", "podman"].includes(program) && words.some(word => word === "exec" || word === "attach");
+  }
+
+  // Who gave a command one input of the ttx.inputs/1 document.
+  function inputSource({ source, principal, mixed }) {
+    const who = source === "keyboard" ? "keyboard"
+      : principal ? "from " + principal
+      : source === "queue" || source === "api" ? "sent, sender not recorded" : "source not recorded";
+    return mixed ? `${who}, and another before it` : who;
+  }
+
+  // What one input was: its text, a note on what is not shown, or both. Typed keys are only
+  // counted, so a typed line is the one the terminal showed.
+  function inputText({ source, line, sent, sent_shown, returns, bytes, withheld, overlap }, late = false) {
+    if (!source) return { note: late ? "Before the first input read" : "Before any input" };
+    if (withheld) return { note: "Typed while the terminal hid it: neither text nor length recorded" };
+    if (line) return returns > 1 ? { text: line, note: `+${returns - 1} more ${returns === 2 ? "line" : "lines"}` } : { text: line };
+    if (sent != null) return { text: pictured(sent.replace(/[\r\n]+$/, "")) || "⏎".repeat(Math.min(returns, 8)) };
+    if (bytes != null && bytes === returns) return { text: "⏎" };
+    const given = sent_shown == null ? "Typed" : "Sent";
+    if (overlap) return { note: `${given} before the terminal had answered the input before it` };
+    if (!returns) return { note: `${given} without a return` };
+    return { note: `${given}, but the terminal did not show the same text` };
+  }
+
+  return { plainText, styledText, clip, pictured, unicodePage, hexDump, visible, blankReason, noOutput, interruptions, pipeSummary, isRelay, inputSource, inputText };
 })();
 if (typeof module !== "undefined") module.exports = Transcript;
