@@ -29,7 +29,7 @@ const ENDS_A_PASS: usize = 256;
 
 /// Where sealed files are written before they take a segment's place: inside the
 /// store, so on its filesystem, and emptied at start.
-const SCRATCH: &str = "sealing";
+pub(super) const SCRATCH: &str = "sealing";
 
 /// The files already sealed or found not worth it, and the scratch directory.
 pub(super) struct Compressor {

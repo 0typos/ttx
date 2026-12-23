@@ -111,6 +111,9 @@ struct Cli {
     /// Free space the store's filesystem keeps: under it the oldest logged recordings go [default: 1G]
     #[arg(long, value_name = "SIZE", value_parser = size, help_heading = "Storage and retention")]
     min_free: Option<u64>,
+    /// Bytes of the host log: past it the oldest forget processes with no terminal [default: 4G]
+    #[arg(long, value_name = "SIZE", value_parser = size, help_heading = "Storage and retention")]
+    host_log_cap: Option<u64>,
     /// Kept output one user's runs may hold [default: 4G]
     #[arg(long, value_name = "SIZE", value_parser = size, help_heading = "Storage and retention")]
     output_cap: Option<u64>,
@@ -231,6 +234,8 @@ struct RetentionFile {
     #[serde(default, deserialize_with = "size_key")]
     min_free: Option<u64>,
     #[serde(default, deserialize_with = "size_key")]
+    host_log_cap: Option<u64>,
+    #[serde(default, deserialize_with = "size_key")]
     output_cap: Option<u64>,
     #[serde(default, deserialize_with = "size_key")]
     output_max: Option<u64>,
@@ -333,6 +338,9 @@ pub struct Options {
     /// Bytes the store's filesystem keeps free: under it logged raw expires, oldest first,
     /// whatever the caps (P102); zero is no floor.
     pub min_free: u64,
+    /// Bytes of disk the host log may take before its oldest segments lose the starts and
+    /// ends of processes with no terminal (P113); zero is no cap.
+    pub host_log_cap: u64,
     /// Bytes of kept output one user's runs may hold.
     pub output_cap: u64,
     /// Seconds after it ended that kept output is kept; zero is no limit.
@@ -689,6 +697,13 @@ impl Options {
             ),
             runs_cap: pick(s, "retention.runs_cap", 8 << 30, r.runs_cap, cli.runs_cap),
             min_free: pick(s, "retention.min_free", 1 << 30, r.min_free, cli.min_free),
+            host_log_cap: pick(
+                s,
+                "retention.host_log_cap",
+                4 << 30,
+                r.host_log_cap,
+                cli.host_log_cap,
+            ),
             output_cap: pick(
                 s,
                 "retention.output_cap",
@@ -1109,6 +1124,16 @@ pub(crate) const SETTINGS: &[Setting] = &[
         example: None,
     },
     Setting {
+        key: "retention.host_log_cap",
+        takes: SIZE,
+        flag: "--host-log-cap",
+        doc: "Disk the host log may take: every process's start and end, and whose each \
+              recording is. Past it the oldest starts and ends of processes with no terminal \
+              are removed for good, and nothing else, so it can stay over a very small cap. \
+              Zero is no cap.",
+        example: None,
+    },
+    Setting {
         key: "retention.output_cap",
         takes: SIZE,
         flag: "--output-cap",
@@ -1413,6 +1438,11 @@ impl Options {
             "retention.min_free",
             "retention.min_free",
             show_size(self.min_free),
+        );
+        row(
+            "retention.host_log_cap",
+            "retention.host_log_cap",
+            show_size(self.host_log_cap),
         );
         row(
             "retention.output_cap",
@@ -1746,6 +1776,7 @@ mod tests {
             (
                 example.runs_cap,
                 example.min_free,
+                example.host_log_cap,
                 example.output_cap,
                 example.output_max,
                 example.output_max_age
@@ -1753,6 +1784,7 @@ mod tests {
             (
                 defaults.runs_cap,
                 defaults.min_free,
+                defaults.host_log_cap,
                 defaults.output_cap,
                 defaults.output_max,
                 defaults.output_max_age

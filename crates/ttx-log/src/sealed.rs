@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::piped::ENDS;
-use crate::{MAGIC, crc32c};
+use crate::{MAGIC, Reader, Writer, crc32c};
 
 pub(crate) mod ends;
 
@@ -330,6 +330,70 @@ impl Sealing {
         Ok(Some(sealing))
     }
 
+    /// Write the segment at `path` anew with `payloads` for its frames, which are some of
+    /// its own in their order and what the caller adds, sealed if it was. `reader` is what
+    /// the caller read those frames with, and `read` what the file was before: one changed
+    /// since is not replaced. Nothing is read of the segment here, so an error is one of
+    /// writing.
+    ///
+    /// Unlike a sealing this moves offsets: only for a segment nothing holds one into.
+    pub fn rewrite(
+        path: &Path,
+        read: &fs::Metadata,
+        temp_dir: &Path,
+        reader: &Reader,
+        payloads: &[Vec<u8>],
+    ) -> io::Result<Sealing> {
+        let stream = reader.stream();
+        let name = path.file_name().ok_or_else(|| bad("segment has no name"))?;
+        let temp = temp_dir.join(name);
+        let mut out = scratch(&temp, read)?;
+        // From here a failure removes the file with this.
+        let mut sealing = Sealing {
+            temp,
+            target: path.to_owned(),
+            device: read.dev(),
+            inode: read.ino(),
+            len: read.len(),
+            modified: read.modified()?,
+            sealed_len: 0,
+        };
+        let mut writer = Writer::from_file(out.try_clone()?, stream)?;
+        for payload in payloads {
+            writer.append(payload)?;
+        }
+        writer.flush()?;
+        drop(writer);
+
+        if reader.sealed {
+            let mut bytes = Vec::new();
+            out.rewind()?;
+            out.read_to_end(&mut bytes)?;
+            let sealed = pack(&bytes)?;
+            out.set_len(0)?;
+            out.rewind()?;
+            out.write_all(&sealed)?;
+        }
+        sealing.sealed_len = out.metadata()?.len();
+
+        // Read back as any reader would before it may replace anything.
+        let mut back = Reader::open(&sealing.temp).map_err(io::Error::other)?;
+        let mut same = back.stream() == stream;
+        for payload in payloads {
+            same &= back
+                .next()
+                .is_some_and(|back| back.is_ok_and(|back| back == *payload));
+        }
+        if !same || back.next().is_some() {
+            return Err(bad(
+                "rewritten segment does not read back as it was written",
+            ));
+        }
+        keep_identity(&out, read)?;
+        out.sync_all()?;
+        Ok(sealing)
+    }
+
     /// The segment this would replace.
     pub fn target(&self) -> &Path {
         &self.target
@@ -625,8 +689,7 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Reader;
-    use crate::{ReadError, Writer};
+    use crate::ReadError;
     use std::os::unix::fs::PermissionsExt;
     use ttx_id::Id;
 

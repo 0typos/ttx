@@ -621,13 +621,14 @@ are shown as `-`; `--json` prints every field for scripts, with them as `null`
 ([`ttx.store.status/1`](api.md#examples)).
 
 Under `ON DISK` is the whole store: recordings with their records, derived
-text, packs of kept output, the index, the host log and the rest. No cap
-covers the index or the host log. The figures are the blocks files are given,
-as `du` counts them; btrfs with compression on spends less. Small parts are
-measured each minute, and a part that takes seconds to walk about once an hour,
-so what was just deleted can still be counted: the total says how old its oldest
-figure is. A part reads `-` until it is first measured after a start, and while
-something in it cannot be read, which the journal names.
+text, packs of kept output, the index, the host log and the rest. No cap covers
+the index; the host log has [its own](#the-host-logs-cap). The figures are the
+blocks files are given, as `du` counts them; btrfs with compression on spends
+less. Small parts are measured each minute, and a part that takes seconds to
+walk about once an hour, so what was just deleted can still be counted: the
+total says how old its oldest figure is. A part reads `-` until it is first
+measured after a start, and while something in it cannot be read, which the
+journal names.
 
 The store needs three things of its filesystem beyond files and renames:
 working SQLite locking (the index and saved output), read leases (a text
@@ -785,6 +786,36 @@ says so at start. A `retention-free-floor` notice says each pass how short
 the filesystem is and how many segments went. When it says none was left
 to expire, ttx can free no more by itself, and recording stops when the
 disk is full.
+
+#### The host log's cap
+
+The host log (`host/` in the data directory, readable by root only) holds the
+start and end of every process on the machine, and beside them what the rest
+of the store rests on: whose each recording is, which terminal a process was
+on, and where events were lost. `--host-log-cap` (`retention.host_log_cap`,
+default 4G; zero is no cap) bounds what it takes on disk, as `ON DISK` counts
+it. Past the cap its oldest segments are rewritten without the starts and ends
+of processes that had no terminal, until the log is a tenth under the cap. On
+one busy workstation those were 99.4% of the frames, and a segment without
+them took about half a percent of its room.
+
+Nothing else is removed: ownership, what processes did while on a terminal,
+lost-event marks and token marks stay for good, and so do recordings, runs,
+their commands and search, which do not read what goes. What is lost is the
+answer to "did this process run?" for a process with no terminal, once its run
+has expired or been deleted, or where no run was recorded, and how a process
+ended that outlived its terminal. It cannot be got back.
+Each rewritten segment ends with a `processes-thinned` mark that says how many
+went and from when to when, which `sudo ttx debug dump` prints.
+
+The segment being written is never touched, nor one that does not read
+whole, a torn end after a crash included: the journal names each. A
+`retention-host-log` notice says what a pass removed.
+`retention-host-log-protected` says once that the log is over its cap and
+nothing more can go; what stays is small, so that takes a very small cap or
+unreadable segments.
+
+#### Copies that go first
 
 A `ttx shell` is held twice: its own recording and the daemon's observed
 copy of the same terminal. Once the shell has exited and the daemon has its

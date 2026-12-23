@@ -2078,7 +2078,7 @@ const BIND_VERSION: u32 = 1;
 
 /// Whether a replay reads this frame. Of a host log these are few: nearly all of it is
 /// processes starting and ending.
-fn binds(frame: &v1::Frame) -> bool {
+pub(crate) fn binds(frame: &v1::Frame) -> bool {
     matches!(
         frame.body,
         Some(Body::Terminal(_) | Body::Release(_) | Body::Gap(_))

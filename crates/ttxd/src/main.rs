@@ -726,6 +726,8 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             output_max_age: opts.output_max_age,
             runs_cap: opts.runs_cap,
             min_free: opts.min_free,
+            host_log_cap: opts.host_log_cap,
+            boot_id: boot_id.clone(),
             compress: opts.compress,
         },
     )

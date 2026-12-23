@@ -133,7 +133,7 @@ fn at(path: &Path, e: &io::Error) -> io::Error {
 }
 
 /// What the entries of `data` that are `part` take. The directory itself is `Other`.
-fn part_bytes(data: &Path, part: Part) -> io::Result<u64> {
+pub(super) fn part_bytes(data: &Path, part: Part) -> io::Result<u64> {
     let mut bytes = match part {
         Part::Other => allocated(&fs::symlink_metadata(data).map_err(|e| at(data, &e))?),
         _ => 0,
@@ -170,7 +170,7 @@ fn tree_bytes(entry: &DirEntry) -> io::Result<u64> {
 }
 
 /// The blocks a file is given, which is what a filesystem that does not compress spends.
-fn allocated(metadata: &fs::Metadata) -> u64 {
+pub(super) fn allocated(metadata: &fs::Metadata) -> u64 {
     // `st_blocks` counts 512 bytes, whatever the filesystem's own block is.
     metadata.blocks() * 512
 }

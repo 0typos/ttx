@@ -36,6 +36,7 @@ mod compress;
 mod disk;
 mod repack;
 mod retire;
+mod thin;
 mod usage;
 
 const EVERY: Duration = Duration::from_secs(60);
@@ -100,6 +101,12 @@ pub struct AtStart {
     /// Bytes the store's filesystem keeps free (P102); zero is no floor.
     pub min_free: u64,
 
+    /// Bytes of disk the host log may take (P113); zero is no cap.
+    pub host_log_cap: u64,
+
+    /// This boot's id, which names the one directory of the host log still written to.
+    pub boot_id: String,
+
     /// Whether finished segments are sealed as zstd blocks (P86).
     pub compress: bool,
 }
@@ -117,6 +124,8 @@ pub fn spawn(
         output_max_age,
         runs_cap,
         min_free,
+        host_log_cap,
+        boot_id,
         compress,
     } = at_start;
     let filesystem = filesystem_bytes(&data);
@@ -137,6 +146,7 @@ pub fn spawn(
     let mut compressor = compress
         .then(|| compress::Compressor::new(&data))
         .transpose()?;
+    let mut thinner = thin::Thinner::new(&data, &boot_id, host_log_cap);
     measure_disk(data.clone(), Arc::clone(&storage), stop)?;
     std::thread::Builder::new()
         .name("ttxd-retention".into())
@@ -177,6 +187,8 @@ pub fn spawn(
                             filesystem_bytes,
                         )
                     });
+                let thinning = thinner.prepare(&data);
+
                 // A mirror pass and an eviction wait for each other.
                 let _pass = mirror
                     .lock()
@@ -197,6 +209,27 @@ pub fn spawn(
                         );
                     }
                 }
+                let thinned = thinner.commit(thinning);
+                if thinned.segments > 0 {
+                    health.emit("retention-host-log", 1, &thinned.said(host_log_cap));
+                }
+                if let Some(over) = thinner.over {
+                    health.emit(
+                        "retention-host-log-protected",
+                        1,
+                        &format!(
+                            "the host log takes {over} bytes, over its cap of {host_log_cap}: what is left in it is still written to, could not be read or is needed to say whose recordings are whose"
+                        ),
+                    );
+                }
+                if let Some(why) = thinner.failed.take() {
+                    health.emit(
+                        "retention-failed",
+                        1,
+                        &format!("the host log could not be cut back to its cap: {why}"),
+                    );
+                }
+
                 // Before the packing below, which may write to the pack that was rewritten.
                 let placed = place(&data, repacking).err();
                 let now = SystemTime::now()

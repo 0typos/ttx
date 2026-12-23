@@ -102,6 +102,13 @@ runs_cap = "8G"
 # Flag: --min-free.
 min_free = "1G"
 
+# Disk the host log may take: every process's start and end, and whose each recording is.
+# Past it the oldest starts and ends of processes with no terminal are removed for good, and
+# nothing else, so it can stay over a very small cap. Zero is no cap.
+# Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
+# Flag: --host-log-cap.
+host_log_cap = "4G"
+
 # Kept output one user's runs may hold.
 # Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
 # Flag: --output-cap.

@@ -1908,6 +1908,15 @@ impl HostReader {
         let mut frames = 0;
         for (seg, from, len, stamp) in &mut self.read[resume..] {
             let cur_stamp = file_id(seg);
+
+            // Another file since it was compared above: a sealing, or a rewrite (P113) in
+            // which the offset means nothing. Without a stamp the next read starts over.
+            if let (Some((dev, ino, _)), Some((new_dev, new_ino, _))) = (*stamp, cur_stamp)
+                && (dev, ino) != (new_dev, new_ino)
+            {
+                *stamp = None;
+                break;
+            }
             if *stamp != cur_stamp || cur_stamp.is_none() {
                 *len = size(seg);
                 *stamp = cur_stamp;
