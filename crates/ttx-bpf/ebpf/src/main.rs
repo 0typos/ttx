@@ -181,6 +181,10 @@ static OFF_SIG_TTY: u32 = 0;
 static OFF_PID_NUMBERS: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_UPID_NR: u32 = 0;
+/// `task_struct.ioac.syscw`, the write calls the task has finished. Zero where the kernel does
+/// not count them.
+#[unsafe(no_mangle)]
+static OFF_TASK_WRITES: u32 = 0;
 
 /// Index into `signal_struct.pids[]` (enum pid_type).
 const PIDTYPE_PGID: usize = 2;
@@ -431,11 +435,18 @@ impl<V> TaskStorage<V> {
 #[derive(Clone, Copy)]
 struct OutputWrite {
     meta: Meta,
+    /// Which write: see [`OutputWrite::is`].
     tty: u64,
     buf: u64,
-    /// 1 while a write is in flight: a task writes one pty at a time, under the port lock, so
-    /// one found at an entry is from an exit missed (the hook attached later) and is replaced.
-    live: u64,
+    asked: u64,
+    calls: u64,
+    /// 1 from the entry of a write to be captured until an exit takes it. A task writes one pty
+    /// at a time, under the port lock, so one still set at the next write was taken by no exit:
+    /// see [`count_untaken`].
+    live: u32,
+    /// The exits ([`EXIT_FIRST`], [`EXIT_AGAIN`]) that ran for this write. An exit that finds its
+    /// own bit set is in a later one, whose entry was skipped.
+    exits: u32,
     /// The descriptor [`syscall_fd`] last found open on `fd_tty`, through the open file
     /// `fd_file`, once `fd_live`: a later pty write through the same descriptor, while it still
     /// leads to that file, is given it without the rest of the walk.
@@ -447,6 +458,43 @@ struct OutputWrite {
     /// [`reuse_snapshot`].
     snap_ns: u64,
     driver: u64,
+}
+
+impl OutputWrite {
+    /// Note the write now in flight, which no exit has seen.
+    #[inline(always)]
+    fn begin(&mut self, tty: *const u8, buf: *const u8, asked: u64) {
+        self.tty = tty as u64;
+        self.buf = buf as u64;
+        self.asked = asked;
+        self.calls = calls_finished();
+        self.exits = 0;
+    }
+
+    /// Whether the write noted is this one, for an exit: its entry may have been skipped, and
+    /// what is noted is then an earlier write. A terminal hands every write over in the same
+    /// buffer, so the calls the task has finished tell two of the same length apart. Two of them
+    /// within one call (a long write's equal pieces), by calls the kernel does not count (splice,
+    /// io_uring), or by a kernel worker, are not told apart: one of the two is missed uncounted
+    /// if three of the programs are skipped on the way. A write made from a softirq in the middle
+    /// of this one (PPP or SLIP on a pty) notes itself in the same slot, and this one can then
+    /// be recorded twice or counted as lost.
+    #[inline(always)]
+    fn is(&self, tty: *const u8, buf: *const u8, asked: u64) -> bool {
+        self.tty == tty as u64
+            && self.buf == buf as u64
+            && self.asked == asked
+            && self.calls == calls_finished()
+    }
+}
+
+/// The write calls the current task has finished: the same from a write's entry to its exits.
+#[inline(always)]
+fn calls_finished() -> u64 {
+    match off(&OFF_TASK_WRITES) {
+        0 => 0,
+        offset => kread(current_task(), offset, 0),
+    }
 }
 
 /// Each task's output write in flight. Its own storage: a write takes no shared lock and
@@ -1457,35 +1505,48 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
     let tty: *const u8 = ctx.arg(0);
     let buf: *const u8 = ctx.arg(1);
     let total: u64 = ctx.arg(2);
-    // The task's storage, looked up once for the write.
+    // The task's storage, looked up once for the write. Without it the exits have the write as
+    // one whose entry was skipped, and count it if they get none either.
     let slot = OUTPUT_WRITE.current(true);
+    // SAFETY: the task's storage, or null; no other reference to it is live.
+    if let Some(slot) = unsafe { slot.as_mut() } {
+        count_untaken(slot);
+    }
     if total != 0 && reuse_snapshot(tty, buf, total, slot) {
         return 0;
     }
     let side = pty(tty);
     let pid_tgid = bpf_get_current_pid_tgid();
-    let Some(meta) = write_meta(tty, total, side, pid_tgid, slot) else {
-        if let Some(slot) = unsafe { slot.as_mut() } {
-            slot.live = 0;
-        }
+    // The input modes are read here, before these keys wake the reader.
+    let meta = write_meta(tty, total, side, pid_tgid, slot);
+    // SAFETY: the task's storage, or null; no other reference to it is live.
+    let Some(slot) = (unsafe { slot.as_mut() }) else {
         return 0;
     };
-    match meta.subtype {
-        // Snapshot the input modes before these keys wake the reader.
-        PTY_TYPE_MASTER | PTY_TYPE_SLAVE => match unsafe { slot.as_mut() } {
-            Some(slot) => {
-                slot.meta = meta;
-                slot.tty = tty as u64;
-                slot.buf = buf as u64;
-                slot.snap_ns = meta.ts_ns;
-                slot.driver = kptr(tty, &OFF_TTY_DRIVER) as u64;
-                slot.live = 1;
-            }
-            None => stat(STAT_BYTE_DROP),
-        },
-        _ => {}
+    // A write that is not captured is noted too, or an exit would take its entry for skipped.
+    slot.begin(tty, buf, total);
+    if let Some(meta) = meta {
+        slot.meta = meta;
+        slot.snap_ns = meta.ts_ns;
+        slot.driver = kptr(tty, &OFF_TTY_DRIVER) as u64;
+        slot.live = 1;
+    } else {
+        slot.snap_ns = 0;
     }
     0
+}
+
+/// Count a write the last entry left for the exits and neither took: both were skipped. Its
+/// bytes are gone, and the counters are what makes the daemon say so.
+#[inline(always)]
+fn count_untaken(slot: &mut OutputWrite) {
+    if slot.live != 0 {
+        slot.live = 0;
+        if slot.meta.subtype == PTY_TYPE_SLAVE {
+            add_stat(STAT_LOST_OUTPUT_BYTES, u64::from(slot.meta.total));
+        }
+        stat(STAT_BYTE_DROP);
+    }
 }
 
 /// How old a thread's last whole snapshot may be for its next output piece to take it.
@@ -1531,24 +1592,75 @@ fn reuse_snapshot(tty: *const u8, buf: *const u8, total: u64, slot: *mut OutputW
     slot.meta.ts_ns = now;
     slot.meta.fd = fd;
     slot.meta.total = total.min(u64::from(u32::MAX)) as u32;
-    slot.buf = buf as u64;
+    slot.begin(tty, buf, total);
     slot.live = 1;
     true
 }
 
+/// The bits of [`OutputWrite::exits`].
+const EXIT_FIRST: u32 = 1;
+const EXIT_AGAIN: u32 = 2;
+
+/// The kernel skips a program that is already running on the CPU, as when a task preempted
+/// inside it is still there, and says so only in the program's own `recursion_misses`. So two
+/// programs run at a pty write's exit, and either does for the other: the first to run takes the
+/// write, and its bytes are lost only when both are skipped. An exit whose entry was skipped
+/// does the entry's work too.
 #[fexit(function = "pty_write")]
 pub fn on_pty_output(ctx: FExitContext) -> u32 {
+    pty_output(&ctx, EXIT_FIRST)
+}
+
+/// The second program at the exit: see [`on_pty_output`].
+#[fexit(function = "pty_write")]
+pub fn on_pty_output_again(ctx: FExitContext) -> u32 {
+    pty_output(&ctx, EXIT_AGAIN)
+}
+
+#[inline(always)]
+fn pty_output(ctx: &FExitContext, exit: u32) -> u32 {
     let tty: *const u8 = ctx.arg(0);
     let buf: *const u8 = ctx.arg(1);
+    let asked: u64 = ctx.arg(2);
     let accepted: i64 = ctx.arg(3);
-    let Some(slot) = (unsafe { OUTPUT_WRITE.current(false).as_mut() }) else {
+    let storage = OUTPUT_WRITE.current(true);
+    // SAFETY: the task's storage, or null; no other reference to it is live.
+    let Some(slot) = (unsafe { storage.as_mut() }) else {
+        // Each exit counts it, though the other may take it: said too often, not too seldom.
+        if accepted > 0 && level() >= LEVEL_PTYS {
+            stat(STAT_BYTE_DROP);
+        }
         return 0;
     };
-    if slot.live == 0 || slot.tty != tty as u64 || slot.buf != buf as u64 {
-        return 0;
-    }
-    slot.live = 0;
-    let mut meta = slot.meta;
+    let entered = slot.is(tty, buf, asked) && slot.exits & exit == 0;
+    let mut meta = if entered {
+        slot.exits |= exit;
+        if slot.live == 0 {
+            // Taken by the other exit, or not to be captured.
+            return 0;
+        }
+        slot.live = 0;
+        slot.meta
+    } else {
+        count_untaken(slot);
+        slot.begin(tty, buf, asked);
+        slot.exits = exit;
+        slot.snap_ns = 0;
+        if accepted <= 0 || level() < LEVEL_PTYS {
+            return 0;
+        }
+        stat(STAT_PTY_CALLS);
+        let pid_tgid = bpf_get_current_pid_tgid();
+        let Some(mut meta) = write_meta(tty, accepted as u64, pty(tty), pid_tgid, storage) else {
+            return 0;
+        };
+        if meta.subtype == PTY_TYPE_MASTER {
+            // The keys may have woken a reader that has changed the modes since, so whether they
+            // were typed at a password prompt is not known: withheld, as if they were.
+            meta.lflag = (meta.lflag | ttx_bpf_event::ICANON) & !ttx_bpf_event::ECHO;
+        }
+        meta
+    };
     if accepted <= 0 || level() < LEVEL_PTYS {
         return 0;
     }
@@ -1558,7 +1670,7 @@ pub fn on_pty_output(ctx: FExitContext) -> u32 {
         return 0;
     }
     // Short writes can be retried in either direction. Record the accepted prefix.
-    let accepted = (accepted as u64).min(ctx.arg(2));
+    let accepted = (accepted as u64).min(asked);
     meta.total = accepted.min(u64::from(u32::MAX)) as u32;
     capture_write(meta, buf, accepted);
     0
@@ -1573,7 +1685,7 @@ fn write_meta(
     slot: *mut OutputWrite,
 ) -> Option<Meta> {
     let Pty { subtype, slave } = side;
-    if total == 0 || slave.is_null() {
+    if total == 0 || slave.is_null() || !matches!(subtype, PTY_TYPE_MASTER | PTY_TYPE_SLAVE) {
         return None;
     }
 
@@ -2016,6 +2128,11 @@ fn emit_args<const N: usize>(m: &ArgsMeta, src: *const u8, len: u32) -> bool {
 
 #[tracepoint(category = "sched", name = "sched_process_exit")]
 pub fn on_exit(ctx: TracePointContext) -> u32 {
+    // A thread's last write has no later one to count it.
+    // SAFETY: the task's storage, or null; no other reference to it is live.
+    if let Some(slot) = unsafe { OUTPUT_WRITE.current(false).as_mut() } {
+        count_untaken(slot);
+    }
     let pid_tgid = bpf_get_current_pid_tgid();
     let tgid = (pid_tgid >> 32) as u32;
     let leader_exiting = pid_tgid as u32 == tgid;

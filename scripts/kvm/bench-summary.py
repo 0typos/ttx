@@ -8,7 +8,7 @@ import statistics
 import sys
 from collections import defaultdict
 
-PROGS = ["on_ksys_write", "on_ksys_write_r", "on_pty_write", "on_pty_output", "on_exec", "on_exit"]
+PROGS = ["on_ksys_write", "on_ksys_write_r", "on_pty_write", "on_pty_output", "on_pty_output_a", "on_exec", "on_exit"]
 STATS = ["byte_drop", "lost_output_bytes", "meta_drop", "out_drop"]
 
 

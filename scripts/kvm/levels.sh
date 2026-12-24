@@ -28,7 +28,7 @@ busy_hook() {
     grep -qF "level $lower" /tmp/state || fail 'wrong level after failed raise'
     if [[ $lower == shells ]]; then
         grep -qF 'recording hooks detached' /tmp/state || fail 'reported active hooks'
-        [[ ! -e $pins/link-on_pty_write && ! -e $pins/link-on_pty_output ]] || fail 'terminal hooks stayed attached'
+        [[ ! -e $pins/link-on_pty_write && ! -e $pins/link-on_pty_output && ! -e $pins/link-on_do_writev ]] || fail 'terminal hooks stayed attached'
     fi
     for ((i=0; i<100; i++)); do
         [[ -e $pins/link-on_ksys_write_ret ]] || break

@@ -18,6 +18,9 @@ What each event costs today (KVM bench, 32 MiB of 80-byte lines, `scripts/kvm/be
 | Ring space | 592 + 144 bytes | 736 bytes for 81 bytes of text |
 | Disk, per frame | payload + ~55 bytes of framing | ~200 bytes for 81 bytes of text |
 
+Since P121 a second program runs at the exit too: 279 + 185 + 64 ns an event (KVM bench,
+2026-12-24).
+
 The `\r\n` event pays the full cost of an event to carry two bytes.
 
 ## Options

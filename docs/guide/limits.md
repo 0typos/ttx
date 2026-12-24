@@ -5,7 +5,11 @@
 - Linux only, with a root daemon that loads eBPF programs (`CAP_SYS_ADMIN`
   and a kernel with BTF). One host; there is no fleet view.
 - Managed sessions record the proxy stream. A full writer queue can refuse
-  frames and reports a gap. Kernel capture can lose events across terminals.
+  frames and reports a gap. Kernel capture can lose events across terminals,
+  most of all while one prints at full speed. Terminal output lost this way is
+  counted and reported as a gap. What a command without a terminal writes is not
+  counted when the kernel skips the hook that would record it, which happens to
+  a few writes on a busy host.
   A recording size alone cannot establish continuity or visible output.
 - Without shell integration (OSC 133), command boundaries are inferred, and
   a command's output is cut from the session by its echoed line or by time.

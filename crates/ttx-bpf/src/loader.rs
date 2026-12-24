@@ -196,7 +196,7 @@ const FEXITS: [(&str, &str); 3] = [
 const MAPS: [&str; 3] = ["BYTES", "META", "STATS"];
 /// Pins of earlier builds that no program or map here has: removed with the set, or a hook
 /// an upgrade replaced would stay attached. The fd stash ran at the entry of every write.
-const RETIRED: [&str; 3] = ["link-on_ksys_write", "link-on_do_writev", "FDS"];
+const RETIRED: [&str; 3] = ["link-on_ksys_write", OUTPUT_AGAIN_PIN, "FDS"];
 /// Pinned too, but not part of a complete set: a set pinned by a build
 /// from before untracking existed is still drained and replaced properly.
 const UNTRACKED_MAP: &str = "UNTRACKED";
@@ -316,6 +316,11 @@ const SPLICE_HOOKS: [(&str, &str, &str); 4] = [
     ),
 ];
 const OUTPUT_HOOK: (&str, &str) = ("on_pty_output", "pty_write");
+/// The second program at that exit, for the writes the kernel skips the first at.
+const OUTPUT_AGAIN: (&str, &str) = ("on_pty_output_again", "pty_write");
+/// The pin of its link: a name every earlier build removes as [`RETIRED`], so that one put back
+/// takes the hook with the set instead of leaving it attached for good.
+const OUTPUT_AGAIN_PIN: &str = "link-on_do_writev";
 
 /// Every program name, for link pins.
 fn programs() -> impl Iterator<Item = &'static str> {
@@ -327,7 +332,11 @@ fn programs() -> impl Iterator<Item = &'static str> {
 }
 
 fn link_pin(dir: &Path, prog: &str) -> PathBuf {
-    dir.join(format!("link-{prog}"))
+    if prog == OUTPUT_AGAIN.0 {
+        dir.join(OUTPUT_AGAIN_PIN)
+    } else {
+        dir.join(format!("link-{prog}"))
+    }
 }
 
 /// Write the kernel's table of rules to hold `files` alone. Stale entries go first, so the table
@@ -581,6 +590,13 @@ impl Loaded {
         for ((global, _, _), off) in OFFSETS.iter().zip(&offsets) {
             loader.override_global(global, off, true);
         }
+        // Tells a write whose entry the kernel skipped from the one before it. Without it the
+        // programs go by the buffer and the length alone.
+        let writes_at = resolver
+            .member_offset("task_struct", "ioac")
+            .and_then(|at| Ok(at + resolver.member_offset("task_io_accounting", "syscw")?))
+            .unwrap_or(0);
+        loader.override_global("OFF_TASK_WRITES", &writes_at, true);
         let exit_group_dead =
             resolver.member_offset("trace_event_raw_sched_process_exit", "group_dead");
         let signal_live;
@@ -752,13 +768,16 @@ impl Capture {
             attach_tracepoint(&mut ebpf, pins, hook)?;
         }
         let mut links = hooks::Links::new(pins);
+        // Before the entry of the same write: one with no exit yet would be counted as lost.
+        for hook in [OUTPUT_AGAIN, OUTPUT_HOOK] {
+            links.load_exit(&mut ebpf, &kbtf, hook)?;
+        }
         for hook in FENTRIES.into_iter().chain(TASK_HOOKS) {
             links.load_entry(&mut ebpf, &kbtf, hook)?;
         }
         for hook in FEXITS {
             links.load_exit(&mut ebpf, &kbtf, hook)?;
         }
-        links.load_exit(&mut ebpf, &kbtf, OUTPUT_HOOK)?;
         let mut spliced = Vec::new();
         if splice {
             // Best effort: without them spliced bytes are not kept, and nothing else changes.
@@ -930,7 +949,10 @@ impl Capture {
             return Ok(());
         };
         let pairs = std::iter::once(PTY).chain(self.spliced.iter().copied());
-        let mut hooks = pairs.clone().flat_map(|(entry, exit)| [entry, exit]);
+        let mut hooks = pairs
+            .clone()
+            .flat_map(|(entry, exit)| [entry, exit])
+            .chain([OUTPUT_AGAIN.0]);
 
         // Retire each entry before its exit. Restore the earliest detached
         // pairs first so later links can finish retiring in parallel.
@@ -943,8 +965,8 @@ impl Capture {
             for name in STASHES {
                 clear_keys(ebpf, name);
             }
-            pairs
-                .flat_map(|(entry, exit)| [exit, entry])
+            std::iter::once(OUTPUT_AGAIN.0)
+                .chain(pairs.flat_map(|(entry, exit)| [exit, entry]))
                 .try_for_each(|name| self.links.attach(ebpf, name, deadline))
         };
         self.detached = !hooks.any(|name| self.links.attached(name));
@@ -1163,6 +1185,7 @@ impl Capture {
             && pins.join(LIVE_MAP).exists()
             && WRITES.iter().all(|name| write_program(pins, name).exists())
             && link_pin(pins, OUTPUT_HOOK.0).exists()
+            && link_pin(pins, OUTPUT_AGAIN.0).exists()
             && TASK_HOOKS.iter().all(|(p, _)| link_pin(pins, p).exists())
             && SPLICE_HOOKS.iter().all(|(entry, exit, _)| {
                 link_pin(pins, entry).exists() == link_pin(pins, exit).exists()
@@ -1249,7 +1272,7 @@ impl Capture {
         paths.extend(WRITES.map(|p| write_program(pins, p)));
         paths.extend(RETIRED.iter().map(|name| pins.join(name)));
         paths.push(link_pin(pins, OWNER_HOOK.0));
-        paths.push(link_pin(pins, OUTPUT_HOOK.0));
+        paths.extend([OUTPUT_HOOK, OUTPUT_AGAIN].map(|(p, _)| link_pin(pins, p)));
         for (entry, exit, _) in SPLICE_HOOKS {
             paths.extend([link_pin(pins, entry), link_pin(pins, exit)]);
         }
@@ -1636,10 +1659,10 @@ mod tests {
         let known: Vec<&str> = FENTRIES
             .iter()
             .chain(&FEXITS)
-            .chain([&OUTPUT_HOOK])
+            .chain([&OUTPUT_HOOK, &OUTPUT_AGAIN])
             .map(|(p, _)| *p)
             .collect();
-        let recording = [PTY.0, PTY.1, WRITES[0], WRITES[1]];
+        let recording = [PTY.0, PTY.1, OUTPUT_AGAIN.0, WRITES[0], WRITES[1]];
         for name in recording {
             assert!(known.contains(&name), "{name} cannot be attached again");
         }
@@ -1891,7 +1914,9 @@ mod tests {
         // A set from before private processes were marked is complete, and not current.
         fs::write(dir.path().join(OWNERS_MAP), b"").expect("owners");
         fs::write(dir.path().join(ARGS_MAP), b"").expect("args");
-        fs::write(link_pin(dir.path(), OUTPUT_HOOK.0), b"").expect("output hook");
+        for (hook, _) in [OUTPUT_HOOK, OUTPUT_AGAIN] {
+            fs::write(link_pin(dir.path(), hook), b"").expect("output hook");
+        }
         assert!(!Capture::current_pins(dir.path()));
         for (hook, _) in TASK_HOOKS {
             fs::write(link_pin(dir.path(), hook), b"").expect("task hook");
@@ -1941,7 +1966,7 @@ mod tests {
         ]
         .map(|name| dir.path().join(name))
         .into_iter()
-        .chain([link_pin(dir.path(), OUTPUT_HOOK.0)])
+        .chain([OUTPUT_HOOK, OUTPUT_AGAIN].map(|(hook, _)| link_pin(dir.path(), hook)))
         .chain(TASK_HOOKS.map(|(hook, _)| link_pin(dir.path(), hook)))
         {
             fs::remove_file(&path).expect("remove a current pin");

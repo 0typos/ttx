@@ -33,7 +33,7 @@ start "${options[@]}"
 ttx capture level shells
 mkdir "$pins/link-on_pty_write"
 expect_lower 'a blocked terminal link' shells
-[[ ! -e $pins/link-on_pty_output ]] || fail 'terminal link survived rollback'
+[[ ! -e $pins/link-on_pty_output && ! -e $pins/link-on_do_writev ]] || fail 'terminal link survived rollback'
 [[ -d $pins/link-on_pty_write ]] || fail 'rollback removed the obstruction'
 rmdir "$pins/link-on_pty_write"
 ttx capture level pipes

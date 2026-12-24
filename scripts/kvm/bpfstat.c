@@ -208,9 +208,9 @@ int main(int argc, char **argv) {
         uint64_t a = now[i].a - (was ? was->a : 0), b = now[i].b - (was ? was->b : 0),
                  c = now[i].c - (was ? was->c : 0);
         const char *k = now[i].key;
-        if (strncmp(k, "prog:", 5) == 0 && a)
+        if (strncmp(k, "prog:", 5) == 0 && (a || c))
             printf("TTX-BENCH %s %s runs=%lu ns_per_run=%lu total_ms=%.1f misses=%lu\n", label,
-                   k + 5, a, b / a, b / 1e6, c);
+                   k + 5, a, a ? b / a : 0, b / 1e6, c);
         else if (strncmp(k, "stat:", 5) == 0 && a)
             printf("TTX-BENCH %s %s +%lu\n", label, k, a);
         else if (strncmp(k, "live:", 5) == 0)

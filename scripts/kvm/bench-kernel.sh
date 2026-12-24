@@ -20,7 +20,7 @@ printf 'TTX-BENCH load %s\n' "$(cat /tmp/wall)"
 perf report -i /tmp/perf.data --stdio --no-children --sort sym -g none --percent-limit 0.3 \
     2>/dev/null | grep '%' | sed 's/^/TTX-BENCH self /' || true
 # Inside each program: self time of everything whose call chain passes through it.
-for prog in on_pty_write on_pty_output on_ksys_write_r; do
+for prog in on_pty_write on_pty_output on_pty_output_a on_ksys_write_r; do
     perf report -i /tmp/perf.data --stdio --no-children --sort sym -g none -x \
         -p "bpf_prog_[0-9a-f]*_${prog}\$" --percent-limit 0.05 2>/dev/null |
         grep '%' | sed "s/^/TTX-BENCH inside.$prog /" || true

@@ -596,6 +596,11 @@ the default and cost less per write. If only the hook mode changes and the
 same programs can resume active output, the recorder keeps its existing
 mode until an idle restart, even on deployment rollback.
 
+Going back from stable hooks to a release from before 2026-12-24 can leave
+`targets-on_pty_output_again` in the pin directory. Nothing runs through it,
+but it keeps up to 64 MiB of kernel memory until a newer release is installed
+or the host restarts. Remove that one file to free it sooner.
+
 With stable hooks installed, `just deploy --check` reports **switch programs
 on pinned hooks** for a compatible change. `just deploy` has the kernel verify
 the candidate while the old recorder drains the rings. A failed verification
