@@ -50,9 +50,9 @@ with the evidence and remaining limitations at each checkpoint.
 
 | Item | Status | Work to track |
 |---|---|---|
-| Daemon config file | Planned, milestone 3 | Read `/etc/ttx/ttxd.toml` by default, accept `--config PATH`, and move startup flags to clap. Document precedence between built-in defaults, the file, startup flags, and persisted operator settings. |
-| Config discoverability | Requested, milestone 3 | Generate a valid, commented example from the daemon's settings definitions. Show accepted values, defaults, and list replacement semantics. Consider `--print-config` to show effective values and their sources. |
-| Relay configuration | Baseline gap, milestones 2 and 3 | `--relay-commands` changes live reporting. Unmarked command indexing uses a built-in list. Support `relay_commands` in the config file and use the effective list in both paths. Define and document whether an empty list disables relay matching. |
+| Daemon config file | Done | `/etc/ttx/ttxd.toml` is read by default and `--config PATH` names another. Precedence and the settings saved in the store are in [operator](docs/operator.md) and `docs/POSITIONS.md` P79. |
+| Config discoverability | Done | `ttxd --print-config` shows the values in force, `--annotated` with what each key takes, its default and its flag. The shipped example is written from the same table. |
+| Relay configuration | Partly done, milestone 2 | `relay_commands` is in the config file and on the dashboard's Configuration page, and an empty list disables live relay matching. Command indexing still uses its built-in list: use the effective one in both paths. |
 | Relay detection and defaults | Evaluate, milestone 2 | Live detection checks all members of the foreground process group. Indexing checks the group leader. Verify pipelines and wrappers such as `proxychains ssh` before changing the heuristic. Evaluate `tmux` and `screen`, and whether `kubectl` can be limited to interactive `exec` and `attach`. Keep current defaults pending evidence. |
 
 - Document the daemon's Unix-socket API for direct clients in milestone 3.

@@ -58,7 +58,7 @@ helpers=(mix gapcheck handoffs)
 # The bench scenarios' own (bench, bench-*), which need the kernel's headers.
 [[ " ${scenarios[*]} " != *" bench"* ]] || helpers+=(bench bpfstat)
 [[ " ${scenarios[*]} " != *" bench-bulk "* ]] || helpers+=(bulk)
-[[ " ${scenarios[*]} " != *" skips "* ]] || { helpers+=(budget bpfstat); install_program "$(system_tool sort)"; }
+[[ ! " ${scenarios[*]} " =~ " "(bench-budget|skips)" " ]] || { helpers+=(budget bpfstat); install_program "$(system_tool sort)"; }
 for helper in "${helpers[@]}"; do
     cc -O1 -o "$root/bin/$helper" "$here/$helper.c"
 done
@@ -103,15 +103,23 @@ for scenario in "${scenarios[@]}"; do
         cp "$here/services.sh" "$guest/init"
     else
         cat "$here/prelude.sh" "$here/$scenario.sh" >"$root/init"
+        if [[ $scenario == bench-budget ]]; then
+            truncate -s 16G "$work/store"
+            mke2fs -q -t ext4 "$work/store"
+            limits=
+            # A worn SD card or a busy shared disk, as a stand-in.
+            [[ ${TTX_KVM_DISK:-} != slow ]] || limits=,throttling.bps-write=20000000,throttling.iops-write=200
+            disk=(-drive "file=$work/store,format=raw,if=virtio,cache=unsafe$limits")
+        fi
     fi
     chmod +x "$guest/init"
     (cd "$guest" && find . -print0 | cpio --quiet --owner=0:0 --null -o -H newc | gzip -1) >"$work/initramfs.gz"
     # TTX_KVM_CPUS pins the guest to host CPUs (a bench's numbers are steadier).
     : >"$work/$scenario.log"
     for ((boot=1; boot<=boots; boot++)); do
-        timeout "${TTX_KVM_TIMEOUT:-120}" ${TTX_KVM_CPUS:+taskset -c "$TTX_KVM_CPUS"} qemu-system-x86_64 -enable-kvm -cpu host -m 1536 -smp 4 -nodefaults \
+        timeout "${TTX_KVM_TIMEOUT:-120}" ${TTX_KVM_CPUS:+taskset -c "$TTX_KVM_CPUS"} qemu-system-x86_64 -enable-kvm -cpu host -m "${TTX_KVM_MEM:-1536}" -smp "${TTX_KVM_SMP:-4}" -nodefaults \
             -serial stdio -display none -nic none -no-reboot -kernel "$kernel" "${disk[@]}" \
-            -initrd "$work/initramfs.gz" -append "console=ttyS0 quiet panic=-1 ttx_boot=$boot" \
+            -initrd "$work/initramfs.gz" -append "console=ttyS0 quiet panic=-1 ttx_boot=$boot${TTX_KVM_REPS:+ ttx_reps=$TTX_KVM_REPS}" \
             </dev/null >>"$work/$scenario.log" 2>&1 || true
         if ((boot < boots)) && ! grep -aq 'TTX-REBOOT' "$work/$scenario.log"; then break; fi
     done
