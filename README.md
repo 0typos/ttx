@@ -20,7 +20,7 @@
   <a href="#try-it">Try it</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#go-deeper">Guide</a> ·
-  <a href="docs/guide/roadmap.md">Roadmap</a>
+  <a href="#roadmap">Roadmap</a>
 </p>
 
 <p align="center">
@@ -92,12 +92,33 @@ ttx had to infer is marked so. [The parts in detail](docs/architecture.md).
 Reference: [operator manual](docs/operator.md) · [API and `--json`](docs/api.md) ·
 [design decisions](DISCOVERY.md) · [implementation status](IMPLEMENTATION.md)
 
-## Status
+## Roadmap
 
-Beta, for one Linux host: daily capture, search, live viewing and replay work. There are
-no packages yet, and [the roadmap](docs/guide/roadmap.md) lists what 1.0 still needs.
+**Beta, 0.1.0, for one Linux host.** Capture, search, live viewing and replay work today.
+There is no tagged release and there are no packages yet.
+
+```mermaid
+flowchart LR
+    B["✅ Beta<br>0.1.0"] --> M1["🚧 1. Capture<br>budgets"]
+    M1 --> M2["🚧 2. Storage and<br>history bounds"]
+    M2 --> M3["📋 3. Install, upgrade<br>and removal"]
+    M3 --> M4["📋 4. Dashboard with<br>large histories"]
+    M4 --> R(["1.0"])
+```
+
+| | What |
+|---|---|
+| ✅ **Works today** | Kernel capture · managed shells · search and replay · who gave each command, by process · agent tokens and keys · retention caps and compression · recovery from damaged files · dashboard |
+| 🚧 **Now** | 1: measured limits for latency and loss under bursts, slow disks and restarts. 2: disk caps and repair are built; limits for long sessions and many queries at once are not |
+| 📋 **Before 1.0** | 3: tools to install, roll back and remove it. 4: the dashboard stays quick and says what is missing when the history is large |
+| 💭 **Later** | Packages · one client config file · archives · many hosts in one view · encryption at rest |
+
+[Every feature and its state](docs/guide/roadmap.md) ·
+[what each milestone must prove](IMPLEMENTATION.md#roadmap-to-a-dependable-single-host-release)
+
+## Before you record
+
 Kernel capture can lose bytes in a burst, and says where it did.
-
 Command output is kept as written, secrets included. Record only terminals you are
 entitled to record, and tell the people whose sessions a shared host keeps.
 
