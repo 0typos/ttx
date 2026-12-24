@@ -4369,10 +4369,7 @@ fn standing(
 
 /// Whether `exe` is the configured `ttx`.
 fn is_ttx(exe: Option<(u64, u64)>) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    crate::program::ttx()
-        .and_then(|ttx| std::fs::metadata(ttx).ok())
-        .is_some_and(|ttx| exe == Some((ttx.dev(), ttx.ino())))
+    crate::program::ttx().is_some_and(|ttx| crate::program::is_file(exe, ttx))
 }
 
 struct ApiSocket(UnixStream);

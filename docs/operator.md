@@ -1019,7 +1019,10 @@ what it was started with (its arguments), its user, the directory it ran
 in, and its exit, with which process launched it. It also notes where the
 command's standard output and standard error pointed as it started (a file
 and its path, a pipe, a socket, a device, or closed, and whether the two
-were one), which the dashboard shows as **Output went to**.
+were one), which the dashboard shows as **Output went to**. The process
+that holds a plain `ttx shell` session is left out where the daemon can tell
+it, since the session is listed itself. One started with a command
+(`ttx shell make`) is listed too, for the command's arguments.
 
 `ttx exec CMD...` runs one command so that it is recorded, prints its output
 and leaves with its exit code (128 plus the signal that ended it). With

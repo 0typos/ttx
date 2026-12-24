@@ -1,5 +1,6 @@
 //! Which program a process runs, and which one is the daemon's own `ttx`.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -33,4 +34,9 @@ pub fn exe_id(pid: u32) -> Option<(u64, u64)> {
         libc::makedev(st.stx_dev_major, st.stx_dev_minor),
         st.stx_ino,
     ))
+}
+
+/// Whether `exe`, as [`exe_id`] tells it, is the file at `path`.
+pub fn is_file(exe: Option<(u64, u64)>, path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|file| exe == Some((file.dev(), file.ino())))
 }

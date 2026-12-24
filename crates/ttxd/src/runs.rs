@@ -132,6 +132,8 @@ pub(crate) struct Runs {
     users: HashMap<u32, String>,
     /// Launchers not to record.
     pub(crate) mutes: Option<std::sync::Arc<std::sync::Mutex<crate::mute::Mutes>>>,
+    /// Names the daemon's own `ttx`: asked at each use, since the store opens before it is set.
+    ttx: fn() -> Option<&'static Path>,
     /// Runs whose note of unsearchable commands has lines not yet synced.
     noted: std::collections::HashSet<PathBuf>,
 }
@@ -318,6 +320,7 @@ impl Runs {
             origin: None,
             users: HashMap::new(),
             mutes: None,
+            ttx: crate::program::ttx,
             noted: std::collections::HashSet::new(),
         }
     }
@@ -382,6 +385,10 @@ impl Runs {
                 })
         });
         if muted && !self.commands.of.contains_key(&h.tgid) {
+            return Ok(0);
+        }
+        // Only now: a muted launcher's session is marked above, for what is started in it.
+        if fresh && !self.commands.of.contains_key(&h.tgid) && self.hosts_shell(h.tgid, area) {
             return Ok(0);
         }
         let uid = self.owner(h.session_slice, h.uid);
@@ -566,6 +573,20 @@ impl Runs {
         }
         packed?;
         Ok(frames + 1)
+    }
+
+    /// Whether process `tgid`, started with `area`, is what `ttx shell` leaves running to hold a
+    /// session of the user's shell (`ttx __session NAME --`), which its own recording lists. One
+    /// given a command is recorded: nothing else keeps that command's arguments. By the file it
+    /// runs and not its name alone: any other program is recorded, as is one that cannot be told.
+    fn hosts_shell(&self, tgid: u32, area: &[u8]) -> bool {
+        let mut args = area.strip_suffix(b"\0").unwrap_or(area).split(|&b| b == 0);
+        let plain = args.nth(1) == Some(b"__session")
+            && args.nth(1) == Some(b"--")
+            && args.next().is_none();
+        plain
+            && (self.ttx)()
+                .is_some_and(|ttx| crate::program::is_file(crate::program::exe_id(tgid), ttx))
     }
 
     /// A muted exec or a full run admits no new frame. Stricter rules
@@ -1390,6 +1411,86 @@ mod tests {
             );
             assert_eq!(args.argv, ["example"]);
             assert!(!args.cut);
+        }
+    }
+
+    #[test]
+    fn a_process_that_holds_a_plain_session_is_no_run() {
+        let started = |ttx: fn() -> Option<&'static Path>, fresh, area: &[u8]| {
+            let root = tempfile::tempdir().expect("tempdir");
+            let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+            runs.ttx = ttx;
+            let mut h = header(std::process::id(), 5, 77);
+            h.len = area.len() as u32;
+            h.total = h.len;
+            runs.args(time(1), &h, area, fresh, None).expect("args");
+            run_dirs(root.path(), 1000).len()
+        };
+        let this = || Some(Path::new("/proc/self/exe"));
+        let host = b"/usr/bin/ttx\0__session\0ops\0--\0";
+        assert_eq!(started(this, true, host), 0, "the session's host");
+        let unnamed = b"ttx\0__session\0\0--\0";
+        assert_eq!(started(this, true, unnamed), 0, "one with no name");
+        for (why, ttx, fresh, area) in [
+            (
+                "another file by that name",
+                (|| Some(Path::new("/dev/null"))) as fn() -> _,
+                true,
+                host.as_slice(),
+            ),
+            ("no ttx to compare with", || None, true, host),
+            ("too late to ask what it runs", this, false, host),
+            ("another ttx command", this, true, b"ttx\0exec\0__session\0"),
+            (
+                "a session's command, whose arguments nothing else keeps",
+                this,
+                true,
+                b"ttx\0__session\0build\0--\0make\0-j8\0",
+            ),
+            (
+                "an empty argument is one",
+                this,
+                true,
+                b"ttx\0__session\0build\0--\0\0",
+            ),
+            ("no arguments", this, true, b"ttx\0"),
+        ] {
+            assert_eq!(started(ttx, fresh, area), 1, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_muted_launchers_session_is_still_marked() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let start = 1_000_000_000;
+        let ticks = crate::mute::ticks(start);
+        fs::write(
+            root.path().join("muted"),
+            format!("process boot 5 {ticks} fixture\n"),
+        )
+        .expect("mute");
+        let mutes = crate::mute::Mutes::load(root.path(), "boot");
+        mutes.check_loaded().expect("mutes");
+        let mutes = std::sync::Arc::new(std::sync::Mutex::new(mutes));
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        runs.ttx = || Some(Path::new("/proc/self/exe"));
+        runs.mutes = Some(mutes.clone());
+        let me = std::process::id();
+        let host = b"ttx\0__session\0\0--\0";
+        runs.args(time(1), &header(me, 5, start), host, true, None)
+            .expect("args");
+        assert!(mutes.lock().expect("mutes").darken.contains(&me));
+        assert!(run_dirs(root.path(), 1000).is_empty());
+    }
+
+    #[test]
+    fn a_recorded_command_that_becomes_a_sessions_host_keeps_its_frames() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        runs.ttx = || Some(Path::new("/proc/self/exe"));
+        let h = header(std::process::id(), 5, 77);
+        for area in [b"sh\0".as_slice(), b"ttx\0__session\0\0--\0"] {
+            assert!(runs.args(time(1), &h, area, true, None).expect("args") > 0);
         }
     }
 
