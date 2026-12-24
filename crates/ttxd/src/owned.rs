@@ -544,10 +544,15 @@ pub(crate) fn producer_exited(pidfd: &OwnedFd) -> io::Result<bool> {
             return Err(error);
         }
     }
-    if event.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+    exited(event.revents)
+}
+
+/// What a poll of a pidfd that returned `events` says of its process.
+fn exited(events: libc::c_short) -> io::Result<bool> {
+    if events & (libc::POLLERR | libc::POLLNVAL) != 0 {
         return Err(io::Error::other("private producer pidfd is unavailable"));
     }
-    Ok(event.revents & (libc::POLLIN | libc::POLLHUP) != 0)
+    Ok(events & (libc::POLLIN | libc::POLLHUP) != 0)
 }
 
 /// Wait for the process to exit, including an exit followed by delayed reaping.
@@ -1125,9 +1130,14 @@ mod tests {
 
     #[test]
     fn a_descriptor_reporting_an_error_does_not_prove_the_producer_exited() {
-        let (reader, writer) = io::pipe().expect("pipe");
-        drop(reader);
-        assert!(producer_exited(&OwnedFd::from(writer)).is_err());
+        // Not with a real descriptor: a process another test is starting holds a copy of a
+        // pipe's other end for a moment, and the pipe then reports no error.
+        for error in [libc::POLLERR, libc::POLLNVAL] {
+            assert!(exited(error).is_err());
+            assert!(exited(error | libc::POLLIN | libc::POLLHUP).is_err());
+        }
+        assert!(!exited(0).expect("still running"));
+        assert!(exited(libc::POLLIN).expect("ended"));
     }
 
     #[test]
