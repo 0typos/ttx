@@ -3850,7 +3850,7 @@ function openCommand(item, fold) {
     outputPanels.set(fold, panel);
     showFacts(panel);
     const inputs = element.querySelector(".command-inputs");
-    // A run's command had no terminal to be given input at.
+    // A run's command had no terminal to be given input at: `findScripts` shows this where it has any.
     inputs.hidden = item.method === "kernel-argv";
     inputs.ontoggle = () => { if (inputs.open) loadInputs(panel); };
     // A conversation is read by its inputs first. Anything else is one result, and its output comes
@@ -3914,7 +3914,8 @@ async function refreshCommand(panel) {
         status.textContent = "Ran without a terminal: what it writes is shown once it ends.";
         element.querySelector(".command-output").hidden = true;
       } else if (panel.full === undefined) {
-        loadPiped(panel, panel.tail);
+        // One after the other: the server streams two at a time, for every reader.
+        loadPiped(panel, panel.tail).then(() => findScripts(panel));
       }
       return showFacts(panel);
     }
@@ -3948,6 +3949,36 @@ async function refreshCommand(panel) {
   } finally {
     panel.loading = false;
     showFacts(panel);
+  }
+}
+
+// The scripts a run's command gave to ssh, read once when it is opened: with none, as almost always,
+// there is nothing to say. A server too busy to answer is asked again a few times.
+async function findScripts(panel) {
+  const fold = panel.element.querySelector(".command-inputs");
+  if (panel.inputs || outputPanels.get(panel.fold) !== panel) return;
+  const inputs = panel.inputs = { read: new AbortController(), whole: false, ended: false, next: 0 };
+  const { id, recording } = panel.item;
+  const { signal } = inputs.read;
+  try {
+    let answer;
+    for (let attempt = 0; !answer; attempt++) {
+      try {
+        answer = await api(`${replayPath(recording)}?${new URLSearchParams({ command: id, inputs: "true" })}`, { signal });
+      } catch (error) {
+        if (error.status !== 429 || attempt === 5 || signal.aborted) throw error;
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+    }
+    if (signal.aborted || !answer.scripts?.length) return;
+    inputs.whole = true;
+    showInputs(fold, answer);
+    fold.hidden = false;
+  } catch (error) {
+    // Most often none were kept, which is no news. The output says itself that a recording is gone.
+    if (!signal.aborted && error.status === 401) lock("The session expired. Sign in again.");
+  } finally {
+    inputs.read = null;
   }
 }
 
@@ -3995,10 +4026,15 @@ async function loadInputs(panel) {
   }
 }
 
-function showInputs(fold, { inputs, total, earlier, late, unsubmitted, open }) {
-  fold.querySelector(".inputs-count").textContent = total ? `· ${late ? "last " : ""}${count(total, "input")}${earlier ? "" : `: ${inputSources(inputs)}`}` : "· none";
+function showInputs(fold, { inputs, total, earlier, late, unsubmitted, open, scripts = [], scripts_total = 0 }) {
+  fold.querySelector(".inputs-count").textContent = [
+    scripts_total ? `· ${count(scripts_total, "script")}` : "",
+    total ? `· ${late ? "last " : ""}${count(total, "input")}${earlier ? "" : `: ${inputSources(inputs)}`}` : "",
+  ].filter(Boolean).join(" ") || "· none";
   fold.querySelector(".inputs-note").textContent = [
-    total ? "" : "No line was given to this command at its terminal. Where the far side's shell marks its commands, each is listed as a command of its own.",
+    scripts_total ? "The command's output is not divided by a script's lines: a script is sent all at once." : "",
+    scripts_total > scripts.length ? `Showing the first ${scripts.length} of ${scripts_total} scripts.` : "",
+    total || scripts_total ? "" : "No line was given to this command at its terminal. Where the far side's shell marks its commands, each is listed as a command of its own.",
     earlier ? `Showing the last ${total - earlier} of ${total} inputs.` : "",
     late ? "Only the command's latest part was read: the rest is too long to read here, or has expired." : "",
     unsubmitted ? "More was typed since, without a return." : "",
@@ -4008,20 +4044,38 @@ function showInputs(fold, { inputs, total, earlier, late, unsubmitted, open }) {
   // Follow the newest input only for a reader already at the end.
   const atEnd = list.scrollTop > 0 && list.scrollHeight - list.scrollTop - list.clientHeight < 8;
   // An entry that has not changed stays as it is, with its scroll position and any selection.
-  const shown = total ? inputs : [];
+  const shown = [...scripts.map(script => ({ script })), ...(total ? inputs : [])];
   const keys = shown.map(input => JSON.stringify([input, late]));
   for (const row of [...list.children]) if (!keys.includes(row.key)) row.remove();
   shown.forEach((input, i) => {
     if (list.children[i]?.key === keys[i]) return;
-    list.insertBefore(Object.assign(inputRow(input, late), { key: keys[i] }), list.children[i] ?? null);
+    list.insertBefore(Object.assign(input.script ? scriptRow(input.script) : inputRow(input, late), { key: keys[i] }), list.children[i] ?? null);
   });
   while (list.children.length > shown.length) list.lastChild.remove();
   if (atEnd) list.scrollTop = list.scrollHeight;
 }
 
+const make = (tag, className, textContent = "") => Object.assign(document.createElement(tag), { className, textContent });
+
+// A script file given to ssh on standard input, as it was when the command began.
+function scriptRow({ name, text, size: whole, offset, cut, at_ms }) {
+  const row = make("li", "exchange");
+  const head = make("div", "exchange-head");
+  const lines = text.replace(/\n$/, "").split("\n").length;
+  head.append(make("span", "exchange-line", pictured(name)), make("span", "exchange-from", "script file, on standard input"),
+    make("span", "exchange-size meta", [cut ? `first ${count(lines, "line")} of ${size(whole)}` : `${count(lines, "line")} · ${size(whole)}`, clock(at_ms)].join(" · ")));
+  const body = make("pre", "", text.replace(/\n$/, "").split("\t").map(pictured).join("\t"));
+  body.tabIndex = 0;
+  row.append(head, body);
+  const notes = [
+    offset && offset < whole ? `Its first ${size(offset)} had been read when it was recorded, by ssh or by a program before it.` : "",
+  ].filter(Boolean).join(" ");
+  if (notes) row.append(make("p", "exchange-note meta", notes));
+  return row;
+}
+
 // One input and what it brought.
 function inputRow(input, late) {
-  const make = (tag, className, textContent = "") => Object.assign(document.createElement(tag), { className, textContent });
   const row = make("li", "exchange");
   const head = make("div", "exchange-head");
   const { text, note } = inputText(input, late);

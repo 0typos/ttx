@@ -79,6 +79,7 @@ pub fn kind(frame: &v1::Frame) -> &'static str {
         Some(Body::Release(_)) => "release",
         Some(Body::State(_)) => "state",
         Some(Body::Held(_)) => "held",
+        Some(Body::Script(_)) => "script",
         Some(Body::Ctty(_)) => "ctty",
         Some(Body::Assertion(_)) => "assertion",
         Some(Body::Marker(_)) => "marker",

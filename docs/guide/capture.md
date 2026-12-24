@@ -13,6 +13,9 @@ See [the list](../operator.md#commands-only-root-may-run).)
 | `ptys` | every terminal (the default) |
 | `shells` | only `ttx shell` sessions; the kernel's recording hooks are detached |
 
+With `ssh_scripts = true` in `ttxd.toml`, `pipes` and `ptys` also keep the text of
+[a script file given to `ssh`](../operator.md#a-script-file-given-to-ssh).
+
 `ttx private` runs a shell nothing records, `ttx capture pause` stops capture on a
 terminal for a while, and `ttx capture mute <pid>` stops recording what a noisy
 launcher starts. `ttx store delete <id>` removes a recording for good, by its owner

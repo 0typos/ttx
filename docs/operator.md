@@ -662,6 +662,7 @@ value.
 | `--pin-dir DIR` / `--no-pin` | `pin_dir` / `pin = false` | `/sys/fs/bpf/ttx` | Kernel capture continuity across daemon restarts |
 | `--indexer TTX` / `--no-indexer` | `indexer.path` / `indexer.enabled = false` | `ttx` beside `ttxd` when available | Derived history, search, and retained text |
 | `--relay-commands A,B` | `relay_commands = ["a", "b"]` | Built-in remote-client list | Commands considered possible relays to another terminal |
+| `--ssh-scripts` | `ssh_scripts = true` | Off | Keep the text of [a script file given to `ssh`](#a-script-file-given-to-ssh) with the command that sent it |
 | `--interactive-programs A,B` | `interactive_programs = ["a", "b"]` | Built-in list of emulators, multiplexers and sshd | Programs someone sits at: a terminal held in the end by one is listed as interactive. Names as the kernel has them (15 bytes); the list given replaces the built-in one, and what is already recorded is judged by it after a restart |
 
 The dashboard's **Configuration** page lists every setting as the daemon would start with
@@ -969,6 +970,46 @@ have been sent and not given. An input given before the last was answered is
 marked, since the output could belong to either. Of a very long command only the
 latest part is read. An observed terminal does not say who gave an input.
 
+### A script file given to ssh
+
+`ssh staging < deploy.sh` types nothing, so no terminal shows what the far side was told
+to do. With `ssh_scripts = true` in `ttxd.toml` and a restart, the daemon keeps the
+script's text with the command that sent it, on ordinary terminals, in a `ttx shell` or
+`ttx exec`, and at level `pipes` in commands that have no terminal. It is off by default,
+and the dashboard cannot turn it on.
+
+Open the command: **Input by input** gives the script first, with its file name, its size
+and when it was sent. The command's output is not divided by the script's lines, since
+`ssh` sends them all at once.
+
+A script is kept only when all of this holds:
+
+- By the command line, the far side is a shell that reads it: no far command, or one such
+  as `bash -s`. A `RemoteCommand` in `ssh_config` or a command the server forces is not
+  seen, so what was sent to one is kept as if it were a script.
+- Its input is a regular file on a local filesystem (not an overlay, as in a container), open for reading, still linked, and
+  owned by the user who ran `ssh`.
+- Its recording is that user's alone, and capture is on: not paused, private, muted, or under
+  a rule that keeps output out.
+- It is text and holds no private key.
+
+At most the first 64 KiB is kept. What reads as a password or a token is replaced by
+`(hidden)`, to the end of its line. That is a guess: a secret under a plain name is kept as
+written. A script is not searched, a token is never given one, and `ttx debug dump` prints
+only its name and size. It expires with the part of the recording it is in and cannot be
+removed alone: `ttx store delete` removes both. Turning the setting off keeps no more, and leaves what was
+kept.
+
+Not kept, and not said to be missing:
+
+- A script in a pipe (`cat deploy.sh | ssh staging`) or written in the command line
+  (`<<EOF`, `<<<`).
+- One sent under `sudo`, or on a terminal opened before the daemon started.
+- One sent by a command that was already running when the daemon restarted, where the
+  command has no terminal.
+- One sent in a `ttx shell` started with an older `ttx`.
+- Those of other relays (`docker exec -i`, `kubectl exec -i`).
+
 ### What was given to a program
 
 A command typed or sent while a program such as `ssh`, `sudo -s` or a second shell
@@ -1010,8 +1051,8 @@ What it does not tell:
 - A far shell without marks has no commands of its own. Read it by **Input by input**.
 - A `ttx shell` looks as it reads output and input, so a program that neither writes
   nor is typed to is not named, and a very short one can be missed.
-- Input that does not pass the terminal (`ssh host < script`, a pipe) is not an input
-  to anything here.
+- Input that does not pass the terminal (a pipe, `ssh host < script`) is not an input to
+  anything here. A script file can be kept [with its command](#a-script-file-given-to-ssh).
 - One line that runs two programs (`ssh a; ssh b`) holds what was given to either.
 - A `ttx shell` takes commands from marks alone. Where its own shell marks nothing, a far
   side's marked commands are listed, with no command to stand under.
@@ -1084,8 +1125,9 @@ Kept output's
 text is searchable and names the command that wrote it; the dashboard shows
 it in the command's fold, and `ttx store export --store <run> --command <id>`
 gives it as a cast. It is kept as written, secrets included: mute what should not be, or
-use `ttx private`. Standard input, other descriptors, terminals, and what a
-command's children write after it exits are not kept.
+use `ttx private`. Standard input (but for [a script file given to
+`ssh`](#a-script-file-given-to-ssh), where that is on), other descriptors, terminals, and
+what a command's children write after it exits are not kept.
 
 `ttx capture mute <pid>` stops recording what a running launcher starts, for its
 life (yours, on sudo's prompt, or root's); `sudo ttx capture mute

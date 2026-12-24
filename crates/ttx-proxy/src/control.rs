@@ -18,6 +18,8 @@
 //!   holds that terminal (decision 57), and closed unanswered on a no.
 //! - `g 0`: the session's recording id, whether an agent owns it, and the
 //!   groups it was started in, for service keys.
+//! - `t <length>`: a frame with the text of a script file given to an `ssh` on this terminal,
+//!   for the proxy to put in its recording.
 //! - `q <flags>`: `ttx shell stop`, the one request served to others: the
 //!   proxy's owner, or a root that holds CAP_KILL. Either could kill the
 //!   command itself, so asking the proxy to hang it up grants nothing new;
@@ -31,7 +33,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub use ttx_api::proxy::{ATTEST, ATTEST_STRICT, INPUT_FROM, KEYBOARD, PAUSE, RESUME, name};
+pub use ttx_api::proxy::{
+    ATTEST, ATTEST_STRICT, INPUT_FROM, KEEP_SCRIPT, KEYBOARD, PAUSE, RESUME, name,
+};
+use ttx_frame::v1::{self, frame::Body};
 
 pub struct Control {
     listener: UnixListener,
@@ -42,6 +47,8 @@ pub struct Control {
     vouched: Mutex<Vec<UnixStream>>,
     /// `ttx shell stop` requests and their flags, until the proxy takes them.
     hang_ups: Mutex<Vec<(UnixStream, u32)>>,
+    /// Scripts the daemon read, until the proxy records them.
+    scripts: Mutex<Vec<v1::Script>>,
     /// Why typed input is not taken now, or empty when it is.
     no_input: Mutex<&'static str>,
     finished: AtomicBool,
@@ -53,6 +60,9 @@ pub struct Control {
 
 /// Root's subscriptions to a proxy are bounded independently of the daemon.
 const MAX_WATCHERS: usize = 4;
+
+/// Scripts held until the proxy records them, which is after each round of answers.
+const MAX_SCRIPTS: usize = 8;
 
 impl Control {
     pub fn open() -> std::io::Result<Control> {
@@ -71,6 +81,7 @@ impl Control {
             history: Mutex::default(),
             vouched: Mutex::default(),
             hang_ups: Mutex::default(),
+            scripts: Mutex::default(),
             no_input: Mutex::new("this terminal takes no typed input"),
             finished: AtomicBool::default(),
             agent: false,
@@ -187,8 +198,40 @@ impl Control {
                 continue;
             }
             let arg = u32::from_le_bytes([req[1], req[2], req[3], req[4]]);
-            let _ = s.write_all(&answer(req[0], arg));
+            let mut answered = answer(req[0], arg);
+            if req[0] == KEEP_SCRIPT && answered == [1] {
+                answered = vec![u8::from(self.hold_script(&mut s, arg))];
+            }
+            let _ = s.write_all(&answered);
         }
+    }
+
+    /// Read the script the daemon sends behind its request, `len` bytes of frame.
+    fn hold_script(&self, socket: &mut UnixStream, len: u32) -> bool {
+        let mut scripts = lock(&self.scripts);
+        let len = len as usize;
+        if self.recording.is_none()
+            || len > ttx_api::proxy::MAX_SCRIPT
+            || scripts.len() >= MAX_SCRIPTS
+        {
+            return false;
+        }
+        let mut frame = vec![0; len];
+        if socket.read_exact(&mut frame).is_ok()
+            && let Ok(v1::Frame {
+                body: Some(Body::Script(script)),
+                ..
+            }) = ttx_frame::decode(&frame)
+        {
+            scripts.push(script);
+            return true;
+        }
+        false
+    }
+
+    /// The scripts taken since the last call, for the recording unless it is paused by now.
+    pub fn take_scripts(&self) -> Vec<v1::Script> {
+        std::mem::take(&mut *lock(&self.scripts))
     }
 
     /// History and observation end with the terminal. The uploader can still commit.
@@ -492,11 +535,42 @@ mod tests {
             history: Mutex::default(),
             vouched: Mutex::default(),
             hang_ups: Mutex::default(),
+            scripts: Mutex::default(),
             no_input: Mutex::new(""),
             finished: AtomicBool::default(),
             agent: false,
             groups: String::new(),
         }
+    }
+
+    #[test]
+    fn a_script_is_held_only_whole_in_bounds_and_for_a_recording() {
+        let frame = |body| ttx_frame::encode(&v1::Frame { time: None, body });
+        let script = frame(Some(Body::Script(v1::Script {
+            text: "echo far\n".into(),
+            ..v1::Script::default()
+        })));
+        let give = |control: &Control, sent: &[u8], len: usize| {
+            let (mut daemon, mut proxy) = UnixStream::pair().expect("socket pair");
+            daemon.write_all(sent).expect("send");
+            drop(daemon);
+            control.hold_script(&mut proxy, len as u32)
+        };
+        let mut control = watch_control("script");
+        assert!(!give(&control, &script[1..], script.len()), "cut short");
+        assert!(!give(&control, &[], ttx_api::proxy::MAX_SCRIPT + 1));
+        let other = frame(Some(Body::Output(v1::Output::default())));
+        assert!(!give(&control, &other, other.len()), "no other frame");
+        assert!(control.take_scripts().is_empty());
+
+        for _ in 0..MAX_SCRIPTS {
+            assert!(give(&control, &script, script.len()));
+        }
+        assert!(!give(&control, &script, script.len()), "one too many");
+        assert_eq!(control.take_scripts().len(), MAX_SCRIPTS);
+        assert!(give(&control, &script, script.len()), "taken: room again");
+        control.recording = None;
+        assert!(!give(&control, &script, script.len()), "nothing recorded");
     }
 
     #[test]

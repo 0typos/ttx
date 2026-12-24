@@ -16,14 +16,14 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use ttx_api::ExportFailure;
 use ttx_api::v1::{ExportCommandRequest, ExportStoreChunk, ExportStoreRequest};
-use ttx_frame::v1::{Time, frame::Body};
+use ttx_frame::v1::{self, Time, frame::Body};
 use ttx_id::Id;
 use ttx_index::CommandSpan;
 use ttx_log::tombstone::{PRIVATE_CLOSED, PRIVATE_INTERRUPTED, is_tombstoned};
 use ttx_log::{ReadError, Reader, parse_segment_selection, retained_segments, segment_id};
 use ttx_model::OutputBounds;
 
-use crate::inputs::Inputs;
+use crate::inputs::{Inputs, Scripts};
 use crate::termfilter::Filter;
 use crate::{marker_label, stops_capture};
 
@@ -171,11 +171,17 @@ pub fn command_child(args: &[String]) -> anyhow::Result<()> {
         let span = index
             .command_span(recording, id)?
             .ok_or(ExportFailure::Missing)?;
-        // A run's command had no terminal to be given input at.
-        anyhow::ensure!(!span.piped, ExportFailure::NoStreams);
-        let bounds = index.command_output_bounds(recording, id)?;
-        drop(index);
-        let document = command_inputs(Path::new(dir), &span, bounds)?;
+        let document = if span.piped {
+            // A run's command had no terminal to be given input at. A script file it gave to
+            // `ssh` is all there can be.
+            let cid = index.command_cid(recording, id)?;
+            drop(index);
+            run_scripts(Path::new(dir), &span, cid.ok_or(ExportFailure::NoStreams)?)?
+        } else {
+            let bounds = index.command_output_bounds(recording, id)?;
+            drop(index);
+            command_inputs(Path::new(dir), &span, bounds)?
+        };
         serde_json::to_writer(io::stdout().lock(), &document)?;
         return Ok(());
     }
@@ -658,6 +664,53 @@ fn ended_at(path: &Path, len: u64, start: u64, ended: u64) -> anyhow::Result<u64
     }
 }
 
+/// The scripts the run's command `cid` gave to `ssh`: their frames name it. A run is bounded in
+/// size, and only its frames are read, not what its commands wrote.
+fn run_scripts(dir: &Path, span: &CommandSpan, cid: u64) -> anyhow::Result<serde_json::Value> {
+    let selection = command_segments(dir, span.start.segment, |id| {
+        span.end_ns
+            .is_none_or(|ended| id.unix_millis() <= ended / 1_000_000)
+    })?;
+    let files = snapshot(dir, Some(&selection), true)?;
+    let last_file = files.len() - 1;
+    let mut scripts = Scripts::default();
+    for (i, (path, len, _)) in files.iter().enumerate() {
+        scripts_in(path, *len, i == last_file, &mut scripts, |_, script| {
+            script.cid == cid
+        })?;
+    }
+    anyhow::ensure!(!scripts.is_empty(), ExportFailure::NoStreams);
+    Ok(scripts.alone(span.end_ns.is_none()))
+}
+
+/// Add to `scripts` those of one segment that `take` accepts, given where each one's frame is.
+/// The newest segment of an open recording may end within a frame.
+fn scripts_in(
+    path: &Path,
+    len: u64,
+    newest: bool,
+    scripts: &mut Scripts,
+    take: impl Fn(u64, &v1::Script) -> bool,
+) -> anyhow::Result<()> {
+    let mut reader = Reader::open_bounded(path, len)?;
+    let mut payload = Vec::new();
+    loop {
+        let here = reader.offset();
+        match reader.next_into(&mut payload) {
+            None => return Ok(()),
+            Some(Ok(())) => {}
+            Some(Err(ReadError::Truncated { .. })) if newest => return Ok(()),
+            Some(Err(error)) => return Err(error.into()),
+        }
+        let frame = ttx_frame::decode(&payload)?;
+        if let Some(Body::Script(script)) = frame.body
+            && take(here, &script)
+        {
+            scripts.add(frame.time.map_or(0, |time| time.unix_ns), script);
+        }
+    }
+}
+
 /// One command's inputs and what each brought, from its start to its end, or to where the
 /// recording ends for one still running. Of a long one, the end.
 fn command_inputs(
@@ -705,6 +758,13 @@ fn command_inputs(
 
     let mut size = (80, 24);
     let mut inputs: Option<Inputs> = None;
+    let mut scripts = Scripts::default();
+    // A script is given as a command starts, which may be long before what is read of it.
+    if let Some((path, len, _)) = files.first().filter(|_| first > 0)
+        && segment_id(path) == Some(start.0)
+    {
+        scripts_in(path, *len, false, &mut scripts, |at, _| at >= start.1)?;
+    }
     // Follows the screen up to a cut, which can come within a full-screen program.
     let mut skipped = Filter::default();
     let last_file = files.len() - 1;
@@ -742,8 +802,15 @@ fn command_inputs(
                 }
             }
             if here < from {
-                if late && let Some(Body::Output(output)) = &frame.body {
-                    skipped.push(&output.data, &mut Vec::new());
+                match frame.body {
+                    Some(Body::Output(output)) if late => {
+                        skipped.push(&output.data, &mut Vec::new());
+                    }
+                    // Given at the start of what then wrote more than is read.
+                    Some(Body::Script(script)) if here >= start => {
+                        scripts.add(frame.time.map_or(0, |time| time.unix_ns), script);
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -778,6 +845,9 @@ fn command_inputs(
                     let at = frame.time.map_or(0, |time| time.unix_ns);
                     inputs.input(at, input)?;
                 }
+                Some(Body::Script(script)) => {
+                    scripts.add(frame.time.map_or(0, |time| time.unix_ns), script);
+                }
                 Some(Body::Gap(_)) => inputs.gap(),
                 Some(Body::Marker(marker)) if stops_capture(&marker) => inputs.gap(),
                 _ => {}
@@ -790,7 +860,7 @@ fn command_inputs(
     }
     anyhow::ensure!(ended, ExportFailure::Missing);
     let inputs = inputs.ok_or(ExportFailure::Missing)?;
-    Ok(inputs.finish(span.end_ns.is_none()))
+    Ok(inputs.finish(span.end_ns.is_none(), scripts))
 }
 
 fn cast(

@@ -26,6 +26,7 @@ pub fn rfc3339(unix_ns: u64) -> String {
 
 pub mod caps;
 pub mod procfs;
+pub mod script;
 
 pub mod v1 {
     tonic::include_proto!("ttx.api.v1");
@@ -638,6 +639,16 @@ pub mod proxy {
     /// length and queue `Reply` once the recording is closed (`typed`, with
     /// the exit code) or the command outlived the wait (`refused`).
     pub const HANG_UP: u8 = b'q';
+
+    /// The text of a script file given to an `ssh` on this terminal (POSITIONS P120), for the
+    /// recording only the proxy writes. The argument is the length, at most [`MAX_SCRIPT`], of
+    /// the frame that follows, whose body is a `Script`. Answered 1 when it is taken, 0 while
+    /// recording is paused.
+    pub const KEEP_SCRIPT: u8 = b't';
+
+    /// The longest frame [`KEEP_SCRIPT`] takes: 64 KiB of script, longer where secrets shorter
+    /// than `(hidden)` are hidden in it.
+    pub const MAX_SCRIPT: usize = 256 * 1024;
     /// Kill the command's group if it is still running after the wait.
     pub const HANG_UP_FORCE: u32 = 1;
     /// With [`HANG_UP_FORCE`]: kill it at once, without the wait.

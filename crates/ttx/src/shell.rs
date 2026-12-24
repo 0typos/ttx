@@ -914,8 +914,13 @@ impl Relay {
                 }
                 vec![1]
             }
+            control::KEEP_SCRIPT => vec![u8::from(!self.paused)],
             _ => vec![0],
         });
+        // One taken just ahead of a pause in this pass is not kept either.
+        for script in c.take_scripts().into_iter().filter(|_| !self.paused) {
+            self.spool.record(frame(Body::Script(script)));
+        }
         // Input the daemon vouches for joins the queue, under the queue's own rules.
         // A pause served in this pass refuses what was taken just ahead of it.
         let refusal = self.input_refusal();

@@ -52,6 +52,7 @@ message Frame {
     Args args = 18;
     Run run = 19;
     Held held = 20;
+    Script script = 21;
   }
 }
 
@@ -380,6 +381,26 @@ message Held {
   // False where it stopped at a terminal nothing was seen writing to (private, paused, or
   // held since before the daemon), which says nothing of what is beyond.
   bool whole = 2;
+}
+
+// The text of a script file given to `ssh` on its standard input (P120), where the setting
+// `ssh_scripts` is on: read as the command started, from the file it was given. By the
+// command line the far side is a shell that runs it, so it is input that no terminal carried. What reads as a secret is
+// `(hidden)`, as `ttx_api::script` leaves it.
+message Script {
+  // The `ssh` process.
+  uint32 pid = 1;
+  // In a run: the kernel's id of the run's command it was started under. Zero on a terminal.
+  uint64 cid = 2;
+  // The file's name, without its directory.
+  string name = 3;
+  // The file's size, and how much of it had been read when it was recorded, by the `ssh` or by a
+  // program before it.
+  uint64 size = 4;
+  uint64 offset = 5;
+  // The file was longer than what is kept: `text` is its start.
+  bool cut = 6;
+  string text = 7;
 }
 
 // A session leader acquired a controlling terminal. In a `ttx shell`'s own recording: its

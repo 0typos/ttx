@@ -701,6 +701,15 @@ fn describe(frame: &v1::Frame) -> String {
             h.by.join(" < "),
             if h.whole { "" } else { " < ?" }
         ),
+        // Shown whole only with its command, on request.
+        Some(Body::Script(s)) => format!(
+            "pid {} {} {} bytes from {}{}",
+            s.pid,
+            client::clean(&s.name),
+            s.size,
+            s.offset,
+            if s.cut { " (cut)" } else { "" }
+        ),
         Some(Body::Ctty(c)) => format!("{} {}", process(c.process.as_ref()), tty(c.tty.as_ref())),
         Some(Body::Marker(m)) if m.kind == ttx_api::ENVIRONMENT => {
             format!("environment: {} variables", m.reason.lines().count())

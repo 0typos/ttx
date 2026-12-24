@@ -38,6 +38,7 @@ mod retention;
 mod retention_policy;
 mod rules;
 mod runs;
+mod script;
 mod server;
 mod settings;
 mod sockets;
@@ -403,6 +404,10 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let mut store = Store::open(&data_dir, boot_id.clone(), clock)
         .with_context(|| format!("open store at {}", data_dir.display()))?;
     store.record_commands = level == Level::Pipes;
+    if opts.ssh_scripts {
+        let scripts = script::Scripts::start().context("start the thread for ssh scripts")?;
+        store.scripts = Some(scripts);
+    }
     store.runs.piped = Some(piped::Piped::new(opts.output_max));
     // Without a machine id the frames say no origin, rather than half of one.
     let machine = ttx_log::origin::machine(&data_dir)
@@ -1983,8 +1988,12 @@ fn drain(
     store.publish_open();
     deliver_observed(cap, store)?;
     let terminal_work_pending = bytes_pending || !live.held.is_empty();
+    let scripts = store.scripts_noted(&live);
     // Let API readers see the completed terminal model while pipe writes run.
     drop(live);
+    for (started, place) in scripts {
+        stored(store, |s| s.keep_script(&started, place, untracked, totals))?;
+    }
     // Service terminal writes before pipe output. Keep the bounded pipe pass
     // so queued end records can report their exact trailing gaps.
     // The snapshot and argument budget keep output behind its command metadata.
@@ -2696,6 +2705,7 @@ fn apply_meta(
     storage_result(store, result).context("write process frame")?;
     if current {
         live.meta(ev);
+        store.note_script(ev);
     }
     Ok(())
 }

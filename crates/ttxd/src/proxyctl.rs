@@ -103,6 +103,22 @@ pub fn inject(pid: u32, submit: &[u8], wait: Duration) -> Option<Vec<u8>> {
     Some(reply)
 }
 
+/// Hand the proxy an encoded frame with a script given to an `ssh` on its terminal
+/// (`KEEP_SCRIPT`), for the recording only it writes. Whether it took it.
+pub fn keep_script(pid: u32, frame: &[u8]) -> bool {
+    let send = || {
+        let mut socket = open_verified(pid)?;
+        let mut request = vec![ttx_api::proxy::KEEP_SCRIPT];
+        request.extend_from_slice(&u32::try_from(frame.len()).ok()?.to_le_bytes());
+        request.extend_from_slice(frame);
+        socket.write_all(&request).ok()?;
+        let mut answer = [0u8; 1];
+        fill(&socket, pid, &mut answer, answer_deadline())?;
+        Some(answer == [1])
+    };
+    send().unwrap_or(false)
+}
+
 /// Exchange one fixed-size request and reply with the named proxy.
 fn request<const N: usize>(pid: u32, op: u8, arg: u32) -> Option<[u8; N]> {
     let mut s = open_verified(pid)?;

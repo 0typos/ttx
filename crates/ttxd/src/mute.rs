@@ -274,6 +274,19 @@ impl Mutes {
         muted
     }
 
+    /// Whether process `pid` is muted itself: named by a mute, by its number or its program, or
+    /// started by one that is.
+    pub(crate) fn holds(&mut self, pid: u32) -> bool {
+        self.unavailable
+            || self.muted.contains_key(&pid)
+            || self
+                .processes
+                .iter()
+                .any(|p| p.pid == pid && crate::live::start_ticks(pid) == Some(p.start))
+            || (!self.programs.is_empty()
+                && exe(pid).is_none_or(|file| self.programs.iter_mut().any(|p| p.matches(file))))
+    }
+
     fn launcher_muted(&mut self, h: &ArgsHeader) -> bool {
         if self.processes.is_empty() && self.programs.is_empty() {
             return false;

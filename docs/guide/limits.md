@@ -14,6 +14,8 @@
 - What looks like a secret is hidden from command lines and environments by
   a guess. Command output is kept as written: mute or `ttx private` what
   should not be.
+- What a pipe gives a command (`cat deploy.sh | ssh staging`) is not kept. A script file
+  given to `ssh` is, with `ssh_scripts = true`.
 - Raw segments are compressed only with `retention.compress = true`, which older binaries
   cannot read, and are not deduplicated.
 - Typing into an ordinary terminal (`TIOCSTI`) can land in the middle of

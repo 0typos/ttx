@@ -99,8 +99,14 @@ kept of `total`, `earlier` counting the ones left out. At most the last 32 MiB
 of the command's recording is read, and nothing before a segment that expired;
 `late` then says that inputs before these are not counted. `unsubmitted` says
 keys were given since without a return. It cannot be combined with
-`inspect_bytes`, and a token is refused. A command of a run had no terminal and
-has none. Older daemons ignore the flag and send the cast, so check `schema`.
+`inspect_bytes`, and a token is refused. `scripts` holds the first 32 of
+`scripts_total` script files the command gave to `ssh` on standard input, where
+the daemon keeps them (`ssh_scripts`): `name`, `size`, `offset` (how much had
+been read when it was recorded, by `ssh` or by a program before it), `text`
+with secrets as `(hidden)`, and `cut` when that is only the start. With `late`,
+they are those of the segment the command started in and of the part that was
+read. A command of a run had no terminal, so it has scripts or no document at
+all. Older daemons ignore the flag and send the cast, so check `schema`.
 
 For a piped command, the asciicast header can include `ttx_streams` with
 one entry per known destination (`stdout`, `stderr`). Each has a `state`.

@@ -309,6 +309,16 @@ fn a_relay_is_read_as_its_inputs_wherever_its_end_is_known_from() {
         raw: true,
         ..Default::default()
     });
+    let script = |cid, text: &str| {
+        Body::Script(v1::Script {
+            pid: 7,
+            cid,
+            name: "deploy.sh".into(),
+            size: text.len() as u64,
+            text: text.into(),
+            ..Default::default()
+        })
+    };
     // A frame a second; gives where each one starts.
     let write = |segment: Id, from: u64, bodies: Vec<Body>| {
         let path = dir.path().join(format!("{segment}.seg"));
@@ -337,6 +347,7 @@ fn a_relay_is_read_as_its_inputs_wherever_its_end_is_known_from() {
         vec![
             output("near$ ssh far\r\n"),
             output(&format!("{start}Welcome\r\nfar$ ")),
+            script(0, "echo far\n"),
             typed(3),
             output("ls\r\na b\r\nfar$ "),
         ],
@@ -350,6 +361,7 @@ fn a_relay_is_read_as_its_inputs_wherever_its_end_is_known_from() {
             output(&format!("uptime{end}\x1b]133;D;0\x07near$ ")),
             typed(5),
             output("next\r\nnot the relay's\r\n"),
+            script(9, "echo run\n"),
         ],
     );
     let coord = |segment, offset, byte| Coord {
@@ -387,6 +399,11 @@ fn a_relay_is_read_as_its_inputs_wherever_its_end_is_known_from() {
         method: Method::KernelArgv,
         ..command(13, Some(6_000_000_000), None)
     };
+    let silent = ttx_model::Command {
+        cid: Some(8),
+        method: Method::KernelArgv,
+        ..command(14, Some(6_000_000_000), None)
+    };
     let recording = Id::from_u128(42).to_string();
     let store = tempfile::tempdir().unwrap();
     let db = store.path().join("index.sqlite");
@@ -399,6 +416,7 @@ fn a_relay_is_read_as_its_inputs_wherever_its_end_is_known_from() {
             command(11, Some(6_000_000_000), None),
             command(12, None, None),
             run,
+            silent,
         ],
     };
     index.replace(&recording, "fixture", &derived).unwrap();
@@ -437,11 +455,20 @@ fn a_relay_is_read_as_its_inputs_wherever_its_end_is_known_from() {
             ["queue", "uid1000/bot", "uptime\r"],
             "{name}"
         );
+        let scripts = document["scripts"].as_array().unwrap();
+        assert_eq!(scripts[0]["text"], "echo far\n", "{name}");
+        assert_eq!(scripts.len(), if id == 12 { 2 } else { 1 }, "{name}");
         assert!(said(2, "output").starts_with(" up 3 days\r\n"), "{name}");
         let whole = inputs.iter().map(|i| i["output"].as_str().unwrap());
         let next = whole.collect::<String>().contains("not the relay's");
         assert_eq!(next, id == 12, "{name}: stops where the command did");
     }
+    // A run's command has no terminal: the scripts it gave to ssh are all of its input.
+    let document: serde_json::Value = serde_json::from_slice(&read(13).stdout).unwrap();
+    assert_eq!(document["inputs"], serde_json::json!([]));
+    assert_eq!(document["scripts_total"], 1, "only those that name it");
+    assert_eq!(document["scripts"][0]["text"], "echo run\n");
+    assert_eq!(read(14).status.code(), Some(85), "it gave none");
     // The segment it started in has expired: what is left is read, and said to be the end.
     fs::write(dir.path().join(format!("{first}.expired")), "retention").unwrap();
     for id in [10, 11, 12] {
@@ -449,23 +476,29 @@ fn a_relay_is_read_as_its_inputs_wherever_its_end_is_known_from() {
         assert_eq!(document["late"], true, "{id}");
         assert_eq!(document["inputs"][0]["principal"], "uid1000/bot", "{id}");
     }
-    assert_eq!(read(13).status.code(), Some(85), "a run has no terminal");
 }
 
 /// More than is read at once: the end of it is, and that is said. A cut within a full-screen
 /// program does not make inputs of its keys.
 #[test]
 fn a_long_relay_gives_its_latest_inputs() {
-    long_relay("", 1);
-    long_relay("\x1b[?1049h", 0);
+    long_relay("", 1, false);
+    long_relay("\x1b[?1049h", 0, false);
+    // It started in a segment of its own, none of which is read for inputs.
+    long_relay("", 1, true);
 }
 
-fn long_relay(screen: &str, total: u64) {
+fn long_relay(screen: &str, total: u64, split: bool) {
     let dir = tempfile::tempdir().unwrap();
     let segment = Id::from_u128(3);
-    let mut writer = Writer::create(&dir.path().join(format!("{segment}.seg")), segment).unwrap();
+    let create = |id: Id| Writer::create(&dir.path().join(format!("{id}.seg")), id).unwrap();
+    let mut writer = create(segment);
     let mut offsets = Vec::new();
     let mut append = |body| {
+        if split && offsets.len() == 3 {
+            writer.sync().unwrap();
+            writer = create(Id::from_u128(4));
+        }
         offsets.push(writer.position());
         // The clock was set back after the first frame, which is before the command.
         let at = match offsets.len() {
@@ -491,6 +524,11 @@ fn long_relay(screen: &str, total: u64) {
     };
     append(output(b"near$ ".to_vec()));
     append(output(format!("\x1b]133;C\x07{screen}").into_bytes()));
+    append(Body::Script(v1::Script {
+        name: "deploy.sh".into(),
+        text: "echo far\n".into(),
+        ..Default::default()
+    }));
     let lines = [b"y".repeat(1022).as_slice(), b"\r\n"]
         .concat()
         .repeat(1024);
@@ -558,6 +596,8 @@ fn long_relay(screen: &str, total: u64) {
             (&true.into(), &total.into()),
             "{id} {screen:?}"
         );
+        assert_eq!(document["scripts"][0]["text"], "echo far\n", "{id} {split}");
+        assert_eq!(document["scripts_total"], 1, "{id} {split}");
         if total > 0 {
             assert_eq!(document["inputs"][1]["line"], "second", "{id}");
         }

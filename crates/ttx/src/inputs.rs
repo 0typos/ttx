@@ -23,6 +23,9 @@ const OUTPUT: usize = 16 << 10;
 /// The most of one input's sent bytes, of its line and of its prompt kept.
 const LINE: usize = 4 << 10;
 
+/// The most scripts of one command given, the first: a loop can send one to each of many hosts.
+const SCRIPTS: usize = 32;
+
 /// Who gave an input: `keyboard`, `queue`, `api`, or `unknown` where the terminal was only
 /// observed; and the sender's name.
 #[derive(Clone, PartialEq, Eq)]
@@ -224,6 +227,54 @@ impl Exchange {
             "gap": self.gap,
         })
     }
+}
+
+/// The script files a command gave to `ssh` on standard input (P120), which no terminal carried:
+/// what they brought is the command's output, and cannot be divided by their lines.
+#[derive(Default)]
+pub(crate) struct Scripts {
+    kept: Vec<Value>,
+
+    /// How many there were, those not given too.
+    total: u64,
+}
+
+impl Scripts {
+    pub(crate) fn add(&mut self, at: u64, script: v1::Script) {
+        self.total += 1;
+        if self.kept.len() < SCRIPTS {
+            self.kept.push(json!({
+                "at_ms": at / 1_000_000, "pid": script.pid, "name": script.name,
+                "size": script.size, "offset": script.offset, "cut": script.cut,
+                "text": script.text,
+            }));
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    /// The document of a run's command, which had no terminal to be given other input at.
+    pub(crate) fn alone(self, open: bool) -> Value {
+        document(Vec::new(), (0, 0), false, false, open, self)
+    }
+}
+
+/// The document of a command's inputs. `total` and `earlier` count them.
+fn document(
+    inputs: Vec<Value>,
+    (total, earlier): (u64, u64),
+    late: bool,
+    unsubmitted: bool,
+    open: bool,
+    scripts: Scripts,
+) -> Value {
+    json!({
+        "schema": "ttx.inputs/1", "inputs": inputs, "total": total, "earlier": earlier,
+        "late": late, "unsubmitted": unsubmitted, "open": open,
+        "scripts": scripts.kept, "scripts_total": scripts.total,
+    })
 }
 
 /// The beginning of a line, which on a wide terminal can be as long as its whole screen.
@@ -430,7 +481,7 @@ impl Inputs {
 
     /// The document: what was written before any input first, if anything was, then the
     /// inputs, oldest first.
-    pub(crate) fn finish(self, open: bool) -> Value {
+    pub(crate) fn finish(self, open: bool, scripts: Scripts) -> Value {
         let nothing = |e: &Exchange| e.keys.writer.is_none() && e.output.is_empty() && !e.gap;
         let inputs: Vec<Value> = self
             .kept
@@ -439,11 +490,16 @@ impl Inputs {
             .map(Exchange::json)
             .collect();
         let shown = self.kept.iter().filter(|e| e.keys.writer.is_some());
-        json!({
-            "schema": "ttx.inputs/1", "inputs": inputs, "total": self.total,
-            "earlier": self.total - shown.count() as u64, "late": self.late,
-            "unsubmitted": open && self.keys.len > 0, "open": open,
-        })
+        let earlier = self.total - shown.count() as u64;
+        let unsubmitted = open && self.keys.len > 0;
+        document(
+            inputs,
+            (self.total, earlier),
+            self.late,
+            unsubmitted,
+            open,
+            scripts,
+        )
     }
 
     fn latest(&mut self) -> &mut Exchange {
@@ -501,7 +557,7 @@ mod tests {
                 Gap => inputs.gap(),
             }
         }
-        inputs.finish(true)
+        inputs.finish(true, Scripts::default())
     }
 
     /// (source, line, output) of each.
@@ -883,7 +939,7 @@ mod tests {
             .input(1, sent(format!("{long}\r").as_bytes()))
             .unwrap();
         inputs.output(format!("{long}\r\n").as_bytes()).unwrap();
-        let document = inputs.finish(false);
+        let document = inputs.finish(false, Scripts::default());
         let input = &document["inputs"][0];
         assert!(
             input["line"]
@@ -962,7 +1018,7 @@ mod tests {
                 .output(&[b"x\r\n", vec![b'y'; OUTPUT].as_slice(), b"\r\n"].concat())
                 .unwrap();
         }
-        let document = inputs.finish(true);
+        let document = inputs.finish(true, Scripts::default());
         assert_eq!(document["inputs"].as_array().unwrap().len(), KEPT);
         assert_eq!(document["earlier"], 5);
         let first = &document["inputs"][0];

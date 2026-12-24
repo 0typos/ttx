@@ -204,8 +204,12 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
                     }
                     true
                 }
+                control::KEEP_SCRIPT => !paused,
                 _ => false,
             });
+            for script in control.take_scripts().into_iter().filter(|_| !paused) {
+                spool.record(crate::shell::frame(Body::Script(script)));
+            }
             let hang_ups = control.take_hang_ups();
             if let Some((first, _)) = hang_ups.first() {
                 // Ended as a hangup ends it: --force and --now change nothing here.

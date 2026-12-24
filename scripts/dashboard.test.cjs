@@ -963,6 +963,51 @@ test("a relay is subdivided into its inputs, who gave each and what it brought",
   }), [4, true, true, false]);
 });
 
+test("a script given to ssh is shown with its command, on a terminal and in a run", async t => {
+  const { page, errors } = await dashboard(t, { multiple: true });
+  await page.addInitScript(() => {
+    window.inputs = { schema: "ttx.inputs/1", total: 0, earlier: 0, late: false, unsubmitted: false, open: false, inputs: [], scripts_total: 2, scripts: [
+      { at_ms: Date.now(), pid: 7, name: "deploy.sh", size: 60, offset: 60, cut: false, text: "if true; then\n\techo '<img src=x onerror=alert(1)>'\nfi\n" },
+      { at_ms: Date.now(), pid: 8, name: "long.sh", size: 70000, offset: 9, cut: true, text: "echo a\u202eb\n" },
+    ] };
+  });
+  await page.goto("http://127.0.0.1/");
+  await page.locator("#recordings .session-row").first().waitFor({ state: "attached" });
+  await selectRecording(page);
+  const entry = page.locator("#terminal-commands .command-entry").filter({ hasText: "make clean" });
+  await entry.locator(".command-head").click();
+  await entry.locator(".command-inputs > summary").click();
+  const scripts = entry.locator(".exchange");
+  await scripts.nth(1).waitFor();
+  const said = await scripts.allInnerTexts();
+  assert.match(said[0], /deploy\.sh[\s\S]*script file[\s\S]*3 lines · 60 B/);
+  assert.match(said[0], /\techo '<img/);
+  assert.doesNotMatch(said[0], /had been read/, "ssh reads a small script at once");
+  assert.match(said[1], /first 1 line of 68\.4 KiB ·[\s\S]*a⟨U\+202E⟩b[\s\S]*Its first 9 B had been read/);
+  assert.match(await entry.locator(".inputs-count").innerText(), /2 scripts/);
+  assert.match(await entry.locator(".inputs-note").innerText(), /not divided/);
+
+  // A run's command says nothing of input unless a script is found.
+  const run = (answer, busy = false) => page.evaluate(async ({ answer, busy }) => {
+    const element = byId("output-template").content.firstElementChild.cloneNode(true);
+    const panel = { element, fold: element, item: { id: "c9", recording: "runs/1/x", method: "kernel-argv" } };
+    outputPanels.set(element, panel);
+    const kept = window.inputs;
+    window.inputs = answer ?? kept;
+    window.inputsBusy = busy;
+    setTimeout(() => { window.inputsBusy = false; }, 200);
+    await findScripts(panel);
+    window.inputs = kept;
+    outputPanels.delete(element);
+    const fold = element.querySelector(".command-inputs");
+    return [fold.hidden, fold.querySelectorAll(".exchange").length];
+  }, { answer, busy });
+  assert.deepEqual(await run(), [false, 2]);
+  assert.deepEqual(await run(undefined, true), [false, 2], "a busy server is asked again");
+  assert.deepEqual(await run({ schema: "ttx.inputs/1", inputs: [], total: 0 }), [true, 0]);
+  assert.deepEqual(errors, []);
+});
+
 test("inputs are asked for again when the server was busy, and an older daemon is said", async t => {
   const { page, errors } = await dashboard(t, { multiple: true });
   await page.addInitScript(() => { window.inputsBusy = true; });

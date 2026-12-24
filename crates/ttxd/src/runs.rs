@@ -19,7 +19,7 @@
 
 mod handoff;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -58,6 +58,9 @@ const RUNS_PER_UID: usize = 64;
 // Keep at most 1.6 MiB of filtered argument text across all live runs.
 const PREVIEW_COMMANDS: usize = 4096;
 const PREVIEW_BYTES: usize = 400;
+
+/// Parents asked for the recorded command a process was started under.
+const MAX_ANCESTORS: usize = 64;
 
 fn preview(argv: &[String]) -> Option<std::sync::Arc<str>> {
     let mut line = ttx_model::shell_words(argv);
@@ -152,6 +155,8 @@ struct Commands {
     /// Where each one's first argument frame is, with its kernel id and its run's directory: a
     /// rule found at a later exec in place keeps the command out of search from its start.
     starts: HashMap<u32, Start>,
+    /// Those whose output a rule keeps out: neither is a script one of them sends kept.
+    no_output: HashSet<u32>,
 }
 
 impl Commands {
@@ -184,6 +189,7 @@ impl Commands {
             if let Some((_, old)) = previous {
                 self.leave(old);
                 self.starts.remove(&tgid);
+                self.no_output.remove(&tgid);
             }
             *self.live.entry(run).or_default() += 1;
             let preview = if image != Image::Unknown && self.of.len() <= PREVIEW_COMMANDS {
@@ -223,6 +229,7 @@ impl Commands {
         let removed = self.of.remove(&tgid)?;
         self.leave(removed.1);
         self.starts.remove(&tgid);
+        self.no_output.remove(&tgid);
         self.shared().members.remove(&tgid);
         Some(removed)
     }
@@ -239,6 +246,7 @@ impl Commands {
         self.of.clear();
         self.live.clear();
         self.starts.clear();
+        self.no_output.clear();
         self.shared().members.clear();
     }
 
@@ -250,6 +258,7 @@ impl Commands {
         self.of.retain(|_, (_, of)| *of != id);
         let of = &self.of;
         self.starts.retain(|tgid, _| of.contains_key(tgid));
+        self.no_output.retain(|tgid| of.contains_key(tgid));
         self.shared()
             .members
             .retain(|tgid, _| of.contains_key(tgid));
@@ -534,6 +543,9 @@ impl Runs {
             (h.cid, at, dir.clone()),
             &args.argv,
         );
+        if no_output {
+            self.commands.no_output.insert(h.tgid);
+        }
         // Output first: a note that cannot be written leaves nothing kept that a rule drops.
         let mut packed = Ok(());
         if let Some(piped) = &mut self.piped {
@@ -601,6 +613,9 @@ impl Runs {
             return Ok(());
         };
         let mut packed = Ok(());
+        if h.rules & RULE_NO_OUTPUT != 0 {
+            self.commands.no_output.insert(h.tgid);
+        }
         if h.rules & RULE_NO_OUTPUT != 0
             && let Some(piped) = &mut self.piped
         {
@@ -701,6 +716,66 @@ impl Runs {
         );
         self.open.insert(key, run);
         Ok(())
+    }
+
+    /// The running command of `uid`'s that process `tgid` is, or was started under, where its
+    /// run may have a script that process sends: its number and kernel id.
+    pub(crate) fn script_command(&self, uid: u32, tgid: u32) -> Option<(u32, u64)> {
+        let mut mutes = self
+            .mutes
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pid = tgid;
+        for _ in 0..MAX_ANCESTORS {
+            if pid <= 1 || mutes.holds(pid) {
+                return None;
+            }
+            if let Some(&(key, id)) = self.commands.of.get(&pid) {
+                let run = self
+                    .draining
+                    .get(&id)
+                    .map(|(_, run)| run)
+                    .or_else(|| self.open.get(&key).filter(|run| run.id == id))?;
+                let open = !run.full() && !tombstone::is_tombstoned(&run.dir);
+                let kept = !self.interrupted && !self.commands.no_output.contains(&pid);
+                return (key.0 == uid && open && kept)
+                    .then(|| self.first_command(pid))
+                    .flatten()
+                    .map(|cid| (pid, cid));
+            }
+            let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+            pid = crate::live::parse_stat(pid, &stat)?.ppid;
+        }
+        None
+    }
+
+    /// Record `script` in the run of `command`, as [`Runs::script_command`] just named it.
+    pub(crate) fn script(
+        &mut self,
+        time: v1::Time,
+        command: u32,
+        script: v1::Script,
+    ) -> io::Result<u64> {
+        let Some(&(key, id)) = self.commands.of.get(&command) else {
+            return Ok(0);
+        };
+        let Some(run) = self
+            .draining
+            .get_mut(&id)
+            .map(|(_, run)| run)
+            .or_else(|| self.open.get_mut(&key).filter(|run| run.id == id))
+        else {
+            return Ok(0);
+        };
+        append(
+            run,
+            &v1::Frame {
+                time: Some(time),
+                body: Some(Body::Script(script)),
+            },
+        )?;
+        Ok(1)
     }
 
     /// A process has exited: a recorded command's exit goes beside its arguments, and a

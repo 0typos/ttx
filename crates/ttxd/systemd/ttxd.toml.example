@@ -42,6 +42,14 @@ level = "ptys"
 # Flag: --allow-input.
 allow_input = false
 
+# Keep the text of a script file given to ssh for a shell on the far side (`ssh host <
+# deploy.sh`), with the command that sent it: at most 64 KiB, less what reads as a password.
+# A script in a pipe is not kept, and a kept one goes only with its recording. Needs level
+# pipes or ptys.
+# Takes true or false.
+# Flag: --ssh-scripts.
+ssh_scripts = false
+
 # Commands taken as relays to another terminal.
 # Takes a list of command names.
 # Flag: --relay-commands.

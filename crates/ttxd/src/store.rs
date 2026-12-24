@@ -28,6 +28,7 @@ mod bindings;
 mod exclusions;
 mod holds;
 mod launch;
+mod scripts;
 
 pub(crate) use launch::Queued;
 
@@ -278,6 +279,8 @@ pub struct Store {
     /// Whether those are recorded at all (`--record-commands`): off, what the kernel still
     /// sends, from programs loaded with another setting, is dropped here.
     pub record_commands: bool,
+    /// The scripts given to `ssh` to look at, where they are kept (`ssh_scripts`).
+    pub(crate) scripts: Option<crate::script::Scripts>,
     /// Where this store records (the machine and host), for the frames that name a
     /// terminal; none in a store opened without one.
     pub(crate) origin: Option<v1::Origin>,
@@ -502,6 +505,7 @@ impl Store {
         Ok(Store {
             runs,
             record_commands: false,
+            scripts: None,
             origin: None,
             args_lost: None,
             out_lost: 0,
@@ -2358,6 +2362,7 @@ mod tests {
     mod bindings;
     mod exclusions;
     mod launch;
+    mod scripts;
 
     use super::*;
     use ttx_bpf_event::{EVENT_VERSION, KIND_EXEC};

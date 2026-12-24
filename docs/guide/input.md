@@ -35,6 +35,12 @@ from the marks it writes, since nothing on that machine is seen from here.
 **Input by input** divides it: each line it was given, who gave it, and its output.
 Typed keys are counted and never kept; the line shown is the one the terminal showed.
 
+## A script given to ssh
+
+`ssh staging < deploy.sh` types nothing. With `ssh_scripts = true` in `ttxd.toml`, the
+script's text is kept with the command and shown under **Input by input**. It is off by
+default. [What is kept and what is not](../operator.md#a-script-file-given-to-ssh).
+
 ## Who gave it
 
 | Shown as | Means |

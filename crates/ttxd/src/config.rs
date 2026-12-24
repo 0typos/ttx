@@ -74,6 +74,9 @@ struct Cli {
     /// Let administrators type into observed terminals, at first
     #[arg(long, help_heading = "Capture")]
     allow_input: bool,
+    /// Keep the text of a script file given to ssh on its standard input
+    #[arg(long, help_heading = "Capture")]
+    ssh_scripts: bool,
     /// Commands taken as relays to another terminal [default: built-in list]
     #[arg(long, value_name = "A,B", help_heading = "Capture")]
     relay_commands: Option<String>,
@@ -190,6 +193,7 @@ struct File {
     #[serde(default, deserialize_with = "level_key")]
     level: Option<Level>,
     allow_input: Option<bool>,
+    ssh_scripts: Option<bool>,
     relay_commands: Option<Vec<String>>,
     interactive_programs: Option<Vec<String>>,
     #[serde(default)]
@@ -329,6 +333,8 @@ pub struct Options {
     pub retention: Policy,
     /// Whether administrators may have the daemon type into observed terminals, at first.
     pub allow_input: bool,
+    /// Whether the text of a script file given to `ssh` is kept (P120).
+    pub ssh_scripts: bool,
     /// What is recorded, at first.
     pub level: Level,
     /// Bytes kept of each destination's output: half its start, half its end.
@@ -673,6 +679,13 @@ impl Options {
                 false,
                 file.allow_input,
                 cli.allow_input.then_some(true),
+            ),
+            ssh_scripts: pick(
+                s,
+                "ssh_scripts",
+                false,
+                file.ssh_scripts,
+                cli.ssh_scripts.then_some(true),
             ),
             relay_commands: pick(
                 s,
@@ -1054,6 +1067,16 @@ pub(crate) const SETTINGS: &[Setting] = &[
         example: None,
     },
     Setting {
+        key: "ssh_scripts",
+        takes: "true or false",
+        flag: "--ssh-scripts",
+        doc: "Keep the text of a script file given to ssh for a shell on the far side \
+              (`ssh host < deploy.sh`), with the command that sent it: at most 64 KiB, less \
+              what reads as a password. A script in a pipe is not kept, and a kept one goes \
+              only with its recording. Needs level pipes or ptys.",
+        example: None,
+    },
+    Setting {
         key: "relay_commands",
         takes: "a list of command names",
         flag: "--relay-commands",
@@ -1413,6 +1436,7 @@ impl Options {
         row("live_upgrades", "live_upgrades", self.live_upgrades.into());
         row("level", "level", level.name().into());
         row("allow_input", "allow_input", input.into());
+        row("ssh_scripts", "ssh_scripts", self.ssh_scripts.into());
         row(
             "relay_commands",
             "relay_commands",
@@ -1770,6 +1794,7 @@ mod tests {
                 defaults.allow_input
             )
         );
+        assert_eq!(example.ssh_scripts, defaults.ssh_scripts);
         assert_eq!(example.relay_commands, defaults.relay_commands);
         assert_eq!(example.interactive_programs, defaults.interactive_programs);
         assert_eq!(
@@ -1848,7 +1873,7 @@ mod tests {
             let value = match (setting.key, value) {
                 (_, v) if !v.is_empty() => v,
                 ("level", _) => "\"pipes\"",
-                ("allow_input" | "live_upgrades", _) => "true",
+                ("allow_input" | "live_upgrades" | "ssh_scripts", _) => "true",
                 ("relay_commands", _) => "[\"tmux\"]",
                 ("interactive_programs", _) => "[\"kitty\"]",
                 ("attestation.terminals", _) => "[\"kitty\"]",

@@ -317,6 +317,8 @@ impl Runs {
                     (first, (Id::from_u128(segment), offset), dir.to_owned()),
                     &[],
                 );
+                // Which rules held it is not handed over.
+                self.commands.no_output.insert(tgid);
                 count += 1;
             }
         }

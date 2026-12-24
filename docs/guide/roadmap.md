@@ -21,6 +21,7 @@ between the beta and that.
 | gRPC API and `--json` contract | ✅ Done | [docs/api.md](../api.md) |
 | Dashboard: sign-in, sessions, search, replay, storage, access | ✅ Done | Loopback, or behind a TLS proxy |
 | Input: who gave each command, grouped by the process it was given to, or input by input | ✅ Done | [Input and processes](input.md) |
+| Input: the text of a script file given to `ssh` | ✅ Done | Off by default. [Input and processes](input.md#a-script-given-to-ssh) |
 | Compression of finished recordings, command output and the search index's text | ✅ Done | The first two with `retention.compress`, off by default |
 | Recovery: damaged segments, packs or index are set aside or rebuilt, and said | ✅ Done | |
 | One client config file, keys that only work when typed by hand | 📋 Planned | Decisions 55 and 56 |
