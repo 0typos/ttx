@@ -69,7 +69,7 @@ pub enum LoadError {
 
 /// Read-only globals in the eBPF object and the kernel struct member whose
 /// byte offset each one carries: `(global, struct, member)`.
-pub const OFFSETS: [(&str, &str, &str); 29] = [
+pub const OFFSETS: [(&str, &str, &str); 30] = [
     ("OFF_TTY_INDEX", "tty_struct", "index"),
     ("OFF_TTY_DRIVER", "tty_struct", "driver"),
     ("OFF_DRV_SUBTYPE", "tty_driver", "subtype"),
@@ -83,6 +83,7 @@ pub const OFFSETS: [(&str, &str, &str); 29] = [
     ("OFF_TASK_PID", "task_struct", "pid"),
     ("OFF_TASK_START_BOOTTIME", "task_struct", "start_boottime"),
     ("OFF_TASK_GROUP_LEADER", "task_struct", "group_leader"),
+    ("OFF_TASK_FLAGS", "task_struct", "flags"),
     ("OFF_TASK_MM", "task_struct", "mm"),
     ("OFF_MM_ARG_START", "mm_struct", "arg_start"),
     ("OFF_MM_ARG_END", "mm_struct", "arg_end"),
@@ -119,10 +120,11 @@ const STDIO_OFFSETS: [(&str, &str, &str); 12] = [
 
 /// What a splice leaves in a pipe: optional as a set, with the sizes and kernel addresses
 /// [`splice_globals`] adds.
-const SPLICE_OFFSETS: [(&str, &str, &str); 8] = [
+const SPLICE_OFFSETS: [(&str, &str, &str); 9] = [
     ("OFF_FILE_PRIVATE", "file", "private_data"),
     ("OFF_TASK_SPLICE_PIPE", "task_struct", "splice_pipe"),
     ("OFF_PIPE_HEAD", "pipe_inode_info", "head"),
+    ("OFF_PIPE_TAIL", "pipe_inode_info", "tail"),
     ("OFF_PIPE_RING", "pipe_inode_info", "ring_size"),
     ("OFF_PIPE_BUFS", "pipe_inode_info", "bufs"),
     ("OFF_PBUF_PAGE", "pipe_buffer", "page"),
@@ -194,9 +196,6 @@ const FEXITS: [(&str, &str); 3] = [
     ("on_jobctrl", "tty_jobctrl_ioctl"),
 ];
 const MAPS: [&str; 3] = ["BYTES", "META", "STATS"];
-/// Pins of earlier builds that no program or map here has: removed with the set, or a hook
-/// an upgrade replaced would stay attached. The fd stash ran at the entry of every write.
-const RETIRED: [&str; 3] = ["link-on_ksys_write", OUTPUT_AGAIN_PIN, "FDS"];
 /// Pinned too, but not part of a complete set: a set pinned by a build
 /// from before untracking existed is still drained and replaced properly.
 const UNTRACKED_MAP: &str = "UNTRACKED";
@@ -288,10 +287,19 @@ const PRIVACY_STOP_MAP: &str = "PRIVACY_STOP";
 const OUT_MAP: &str = "OUT";
 /// Mark a private tree's new children, and unmark a process when it is reaped. Added after
 /// the core set, like the hooks below.
-const TASK_HOOKS: [(&str, &str); 2] = [
+const TASK_HOOKS: [(&str, &str); 3] = [
     ("on_new_task", "wake_up_new_task"),
     ("on_task_reaped", "release_task"),
+    NEW_TASK_AGAIN,
 ];
+/// The second program at a process's making, for those the kernel skips the first at.
+const NEW_TASK_AGAIN: (&str, &str) = ("on_new_task_again", "wake_up_new_task");
+/// The pin of its link: see [`OUTPUT_AGAIN_PIN`].
+const NEW_TASK_AGAIN_PIN: &str = "link-on_ksys_write";
+/// Mark a process at its exec a second time, for those the kernel skips `on_exec` at.
+const EXEC_MARKS: (&str, &str) = ("on_exec_marks", "begin_new_exec");
+/// The pin of its link: see [`OUTPUT_AGAIN_PIN`].
+const EXEC_MARKS_PIN: &str = "FDS";
 const OWNER_HOOK: (&str, &str) = ("on_pty_owner", "devpts_pty_new");
 /// What recorded commands splice, `sendfile` or `copy_file_range` to their output: attached
 /// when output is recorded and the kernel has them, else those bytes are not kept.
@@ -318,8 +326,10 @@ const SPLICE_HOOKS: [(&str, &str, &str); 4] = [
 const OUTPUT_HOOK: (&str, &str) = ("on_pty_output", "pty_write");
 /// The second program at that exit, for the writes the kernel skips the first at.
 const OUTPUT_AGAIN: (&str, &str) = ("on_pty_output_again", "pty_write");
-/// The pin of its link: a name every earlier build removes as [`RETIRED`], so that one put back
-/// takes the hook with the set instead of leaving it attached for good.
+/// The pin of its link. Builds from before 2026-11-27 had something of their own under this name,
+/// [`NEW_TASK_AGAIN_PIN`] and [`EXEC_MARKS_PIN`], and every later one removes all three with the
+/// set: so one put back takes the hook with it instead of leaving it attached for good. No such
+/// name is left: the next hook added needs another way out.
 const OUTPUT_AGAIN_PIN: &str = "link-on_do_writev";
 
 /// Every program name, for link pins.
@@ -332,10 +342,11 @@ fn programs() -> impl Iterator<Item = &'static str> {
 }
 
 fn link_pin(dir: &Path, prog: &str) -> PathBuf {
-    if prog == OUTPUT_AGAIN.0 {
-        dir.join(OUTPUT_AGAIN_PIN)
-    } else {
-        dir.join(format!("link-{prog}"))
+    match prog {
+        _ if prog == OUTPUT_AGAIN.0 => dir.join(OUTPUT_AGAIN_PIN),
+        _ if prog == NEW_TASK_AGAIN.0 => dir.join(NEW_TASK_AGAIN_PIN),
+        _ if prog == EXEC_MARKS.0 => dir.join(EXEC_MARKS_PIN),
+        _ => dir.join(format!("link-{prog}")),
     }
 }
 
@@ -625,16 +636,14 @@ impl Loaded {
                     resolver.member_offset("pt_regs", arg0).ok()?,
                     resolver.member_offset("file", "private_data").ok()?,
                     resolver.member_offset("tty_file_private", "tty").ok()?,
-                    resolver.member_offset("task_struct", "flags").ok()?,
                     calls,
                 ))
             });
-        if let Some((nr, arg0, private, tty, flags, [write, writev, pwritev2])) = &frame {
+        if let Some((nr, arg0, private, tty, [write, writev, pwritev2])) = &frame {
             loader.override_global("OFF_REGS_NR", nr, true);
             loader.override_global("OFF_REGS_ARG0", arg0, true);
             loader.override_global("OFF_FILE_PRIVATE", private, true);
             loader.override_global("OFF_TFP_TTY", tty, true);
-            loader.override_global("OFF_TASK_FLAGS", flags, true);
             loader.override_global("NR_WRITE", write, true);
             loader.override_global("NR_WRITEV", writev, true);
             loader.override_global("NR_PWRITEV2", pwritev2, true);
@@ -769,7 +778,7 @@ impl Capture {
         }
         let mut links = hooks::Links::new(pins);
         // Before the entry of the same write: one with no exit yet would be counted as lost.
-        for hook in [OUTPUT_AGAIN, OUTPUT_HOOK] {
+        for hook in [OUTPUT_AGAIN, OUTPUT_HOOK, EXEC_MARKS] {
             links.load_exit(&mut ebpf, &kbtf, hook)?;
         }
         for hook in FENTRIES.into_iter().chain(TASK_HOOKS) {
@@ -1186,6 +1195,7 @@ impl Capture {
             && WRITES.iter().all(|name| write_program(pins, name).exists())
             && link_pin(pins, OUTPUT_HOOK.0).exists()
             && link_pin(pins, OUTPUT_AGAIN.0).exists()
+            && link_pin(pins, EXEC_MARKS.0).exists()
             && TASK_HOOKS.iter().all(|(p, _)| link_pin(pins, p).exists())
             && SPLICE_HOOKS.iter().all(|(entry, exit, _)| {
                 link_pin(pins, entry).exists() == link_pin(pins, exit).exists()
@@ -1222,13 +1232,9 @@ impl Capture {
 
         // Exec also marks held programs and their descendants. Keep the
         // old rules effective until the new exec hook is attached.
-        for name in [
-            "on_exec",
-            "on_ctty",
-            "on_release",
-            TASK_HOOKS[0].0,
-            TASK_HOOKS[1].0,
-        ] {
+        let marking = TASK_HOOKS.map(|(name, _)| name);
+        let first = ["on_exec", EXEC_MARKS.0, "on_ctty", "on_release"];
+        for name in first.into_iter().chain(marking) {
             let path = link_pin(pins, name);
             if path.exists() {
                 // Removing the last userspace reference empties a program array.
@@ -1270,9 +1276,8 @@ impl Capture {
         paths.extend(TASK_HOOKS.iter().map(|(p, _)| link_pin(pins, p)));
         paths.extend(programs().map(|p| link_pin(pins, p)));
         paths.extend(WRITES.map(|p| write_program(pins, p)));
-        paths.extend(RETIRED.iter().map(|name| pins.join(name)));
         paths.push(link_pin(pins, OWNER_HOOK.0));
-        paths.extend([OUTPUT_HOOK, OUTPUT_AGAIN].map(|(p, _)| link_pin(pins, p)));
+        paths.extend([OUTPUT_HOOK, OUTPUT_AGAIN, EXEC_MARKS].map(|(p, _)| link_pin(pins, p)));
         for (entry, exit, _) in SPLICE_HOOKS {
             paths.extend([link_pin(pins, entry), link_pin(pins, exit)]);
         }
@@ -1866,7 +1871,8 @@ mod tests {
             fs::write(hook, b"").expect("task hook");
         }
         // An earlier build's write-entry stash goes with its set.
-        let retired: Vec<_> = RETIRED.iter().map(|name| dir.path().join(name)).collect();
+        let retired =
+            [OUTPUT_AGAIN, NEW_TASK_AGAIN, EXEC_MARKS].map(|(hook, _)| link_pin(dir.path(), hook));
         for pin in &retired {
             fs::write(pin, b"").expect("retired pin");
         }
@@ -1883,6 +1889,18 @@ mod tests {
         assert!(retired.iter().all(|pin| !pin.exists()));
         Capture::unload(dir.path()).expect("unload");
         assert!(privacy.iter().all(|name| !dir.path().join(name).exists()));
+    }
+
+    #[test]
+    fn a_build_put_back_finds_every_hook_added_since_under_a_name_it_removes() {
+        // What the releases before each hook remove: their list, not this build's.
+        let removed = ["link-on_ksys_write", "link-on_do_writev", "FDS"];
+        let mut pins = [OUTPUT_AGAIN, NEW_TASK_AGAIN, EXEC_MARKS]
+            .map(|(hook, _)| link_pin(Path::new(""), hook));
+        pins.sort();
+        let mut removed = removed.map(PathBuf::from);
+        removed.sort();
+        assert_eq!(pins, removed);
     }
 
     #[test]
@@ -1914,7 +1932,7 @@ mod tests {
         // A set from before private processes were marked is complete, and not current.
         fs::write(dir.path().join(OWNERS_MAP), b"").expect("owners");
         fs::write(dir.path().join(ARGS_MAP), b"").expect("args");
-        for (hook, _) in [OUTPUT_HOOK, OUTPUT_AGAIN] {
+        for (hook, _) in [OUTPUT_HOOK, OUTPUT_AGAIN, EXEC_MARKS] {
             fs::write(link_pin(dir.path(), hook), b"").expect("output hook");
         }
         assert!(!Capture::current_pins(dir.path()));
@@ -1966,7 +1984,7 @@ mod tests {
         ]
         .map(|name| dir.path().join(name))
         .into_iter()
-        .chain([OUTPUT_HOOK, OUTPUT_AGAIN].map(|(hook, _)| link_pin(dir.path(), hook)))
+        .chain([OUTPUT_HOOK, OUTPUT_AGAIN, EXEC_MARKS].map(|(hook, _)| link_pin(dir.path(), hook)))
         .chain(TASK_HOOKS.map(|(hook, _)| link_pin(dir.path(), hook)))
         {
             fs::remove_file(&path).expect("remove a current pin");

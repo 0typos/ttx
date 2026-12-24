@@ -8,7 +8,7 @@ repo=$(cd "$here/../.." && pwd)
 bin=${TTX_KVM_BIN:-$repo/target/release}
 kernel=${TTX_KVM_KERNEL:-/boot/vmlinuz-$(uname -r)}
 scenarios=("$@")
-[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage exclusions mix skips rules levels hooks lowering)
+[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage exclusions mix muted skips kin held spliced rules levels hooks lowering)
 for needed in "$bin/ttxd" "$bin/ttx" "$kernel"; do
     [[ -r "$needed" ]] || { echo "missing $needed" >&2; exit 2; }
 done
@@ -59,6 +59,7 @@ helpers=(mix gapcheck handoffs)
 [[ " ${scenarios[*]} " != *" bench"* ]] || helpers+=(bench bpfstat)
 [[ " ${scenarios[*]} " != *" bench-bulk "* ]] || helpers+=(bulk)
 [[ ! " ${scenarios[*]} " =~ " "(bench-budget|skips)" " ]] || { helpers+=(budget bpfstat); install_program "$(system_tool sort)"; }
+[[ ! " ${scenarios[*]} " =~ " "(kin|held|spliced)" " ]] || { helpers+=(kin bpfstat); install_program "$(system_tool sort)"; }
 for helper in "${helpers[@]}"; do
     cc -O1 -o "$root/bin/$helper" "$here/$helper.c"
 done

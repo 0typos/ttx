@@ -105,7 +105,7 @@ else
         perf report -i /tmp/perf.data --stdio -n --no-children --sort sym -g none \
             --comm ttxd --percent-limit 1 2>/dev/null | grep '%' | sed "s/^/TTX-BENCH $1.ttxd /" || true
         if [[ $1 == *live* ]]; then
-            for prog in on_exec on_exit on_new_task on_task_reaped; do
+            for prog in on_exec on_exit on_new_task on_new_task_again on_task_reaped; do
                 perf report -i /tmp/perf.data --stdio -n --no-children --sort sym -g none -x \
                     -p "bpf_prog_[0-9a-f]*_${prog}\$" --percent-limit 0.01 2>/dev/null |
                     grep '%' | sed "s/^/TTX-BENCH $1.inside.$prog /" || true

@@ -37,7 +37,7 @@ fn hooks() -> impl Iterator<Item = (&'static str, &'static str, bool)> {
                 .into_iter()
                 .chain(TASK_HOOKS)
                 .chain(FEXITS)
-                .chain([OUTPUT_HOOK, OUTPUT_AGAIN])
+                .chain([OUTPUT_HOOK, OUTPUT_AGAIN, EXEC_MARKS])
                 .map(|(name, function)| (name, function, false)),
         )
         .chain([(OWNER_HOOK.0, OWNER_HOOK.1, true)])
@@ -89,7 +89,8 @@ fn targets_id(dir: &Path, index: u32) -> Result<u64, LoadError> {
     let mut ids = Vec::new();
     // Every build must read this proof on another's pins, or it refuses to start on them: a hook
     // added since the first is left out, and the fingerprint tells the two sets apart.
-    for (name, _, optional) in hooks().filter(|(name, ..)| *name != OUTPUT_AGAIN.0) {
+    let added = [OUTPUT_AGAIN.0, NEW_TASK_AGAIN.0, EXEC_MARKS.0];
+    for (name, _, optional) in hooks().filter(|(name, ..)| !added.contains(name)) {
         if optional && !installed(dir, name)? {
             continue;
         }

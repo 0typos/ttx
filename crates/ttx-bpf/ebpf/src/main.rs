@@ -240,6 +240,8 @@ static OFF_TASK_SPLICE_PIPE: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_PIPE_HEAD: u32 = 0;
 #[unsafe(no_mangle)]
+static OFF_PIPE_TAIL: u32 = 0;
+#[unsafe(no_mangle)]
 static OFF_PIPE_RING: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_PIPE_BUFS: u32 = 0;
@@ -572,11 +574,13 @@ static CMD_OF: HashMap<u32, OutCmd> = HashMap::with_max_entries(65536, BPF_F_NO_
 #[map]
 static SPLICE_TO: HashMap<u64, u64> = HashMap::with_max_entries(4096, 0);
 
-/// pid_tgid -> [depth, pipe head] of the `do_splice_read` in flight: one can run inside
-/// another on the same pipe (overlayfs, FUSE passthrough), and only the outermost is taken,
-/// as the buffers added since its start.
+/// pid_tgid -> the pipe head at the start of the `do_splice_read` in flight, whose bytes
+/// are the buffers added since. One can run inside another on the same pipe (overlayfs, FUSE passthrough):
+/// both begin at the same head, and the first to end takes the bytes and the entry. No depth
+/// is kept: the kernel can skip a hook here, and a count that missed one end would hold back
+/// every later splice of the thread.
 #[map]
-static SPLICE_AT: HashMap<u64, [u32; 2]> = HashMap::with_max_entries(4096, 0);
+static SPLICE_AT: HashMap<u64, u64> = HashMap::with_max_entries(4096, 0);
 
 /// Buffers of one splice looked at.
 const SPLICE_BUFS: u32 = 16;
@@ -619,6 +623,10 @@ fn private_tty(tty_ptr: u64) -> bool {
 
 fn private_task(tgid: u32) -> bool {
     unsafe { PRIVATE_TASKS.get(&tgid) }.is_some()
+}
+
+fn dark_task(tgid: u32) -> bool {
+    unsafe { DARK_TASKS.get(&tgid) }.is_some()
 }
 
 fn stat(index: u32) {
@@ -826,7 +834,7 @@ fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64, cap: u64) -> Opti
     if kread(file as usize as *const u8, off(&OFF_FILE_INODE), 0u64) != cmd.inodes[slot] {
         return None;
     }
-    if private_task(tgid) || unsafe { DARK_TASKS.get(&tgid) }.is_some() {
+    if private_task(tgid) || dark_task(tgid) {
         return None;
     }
     // Held to a rule that keeps its output out: whatever command it writes as, by writer.
@@ -1106,7 +1114,8 @@ fn destination(file: u64) -> (u64, u64) {
 // a followed pipe, and the task's own pipe on the way to the file a `sendfile` or
 // `copy_file_range` writes ([`SPLICE_TO`]). Writes never see these bytes.
 // `do_splice_read` serves `splice(2)`; `vfs_splice_read`, the same in all but name, serves
-// `sendfile` and the task's own pipe. One may call the other: the depth takes the outermost.
+// `sendfile` and the task's own pipe. One may call the other: the inner one, which ends first
+// with every byte in the pipe, is taken ([`SPLICE_AT`]).
 #[fentry(function = "do_splice_read")]
 pub fn on_splice_read_entry(ctx: FEntryContext) -> u32 {
     splice_read_entry(ctx.arg(2))
@@ -1136,24 +1145,17 @@ fn splice_read_entry(pipe: *const u8) -> u32 {
     if unsafe { CMD_OF.get(&((pid_tgid >> 32) as u32)) }.is_none() {
         return 0;
     }
-    let at = match unsafe { SPLICE_AT.get(&pid_tgid) } {
-        Some(at) => [at[0] + 1, at[1]],
-        None => [1, kread(pipe, off(&OFF_PIPE_HEAD), 0u32)],
-    };
-    let _ = SPLICE_AT.insert(&pid_tgid, &at, 0);
+    let head = kread(pipe, off(&OFF_PIPE_HEAD), 0u32);
+    let _ = SPLICE_AT.insert(&pid_tgid, &u64::from(head), 0);
     0
 }
 
 #[inline(always)]
 fn splice_read_exit(pipe: *const u8, ret: i64) -> u32 {
     let pid_tgid = bpf_get_current_pid_tgid();
-    let Some(at) = unsafe { SPLICE_AT.get(&pid_tgid) }.copied() else {
+    let Some(from) = unsafe { SPLICE_AT.get(&pid_tgid) }.copied() else {
         return 0;
     };
-    if at[0] > 1 {
-        let _ = SPLICE_AT.insert(&pid_tgid, &[at[0] - 1, at[1]], 0);
-        return 0;
-    }
     let _ = SPLICE_AT.remove(&pid_tgid);
     if ret <= 0 {
         return 0;
@@ -1165,16 +1167,16 @@ fn splice_read_exit(pipe: *const u8, ret: i64) -> u32 {
     let into = |file: u64| {
         file != 0 && kread(file as usize as *const u8, off(&OFF_FILE_PRIVATE), 0u64) == pipe as u64
     };
-    let file = match unsafe { SPLICE_TO.get(&pid_tgid) } {
-        // Only the task's own pipe is bound for that file: an entry left behind says
-        // nothing of a plain splice into another.
-        Some(file) => {
-            let task = current_task();
-            if kread(task, off(&OFF_TASK_SPLICE_PIPE), 0u64) != pipe as u64 {
-                return 0;
-            }
-            *file
-        }
+    // Only the task's own pipe is bound for that file: an entry left behind says nothing of
+    // a plain splice into another.
+    let own = kread(current_task(), off(&OFF_TASK_SPLICE_PIPE), 0u64) == pipe as u64;
+    let bound = if own {
+        unsafe { SPLICE_TO.get(&pid_tgid) }.copied()
+    } else {
+        None
+    };
+    let file = match bound {
+        Some(file) => file,
         None if into(cmd.files[0]) => cmd.files[0],
         None if into(cmd.files[1]) => cmd.files[1],
         None => return 0,
@@ -1183,29 +1185,42 @@ fn splice_read_exit(pipe: *const u8, ret: i64) -> u32 {
     // not as the file takes them; a short write there and a retry puts them in twice. Charge
     // at do_splice_direct's exit if that shows up.
     if let Some(out) = followed_file(tgid, &cmd, file, ret as u64, SCATTERED_CAP) {
-        send_spliced(&out, pipe, at[1]);
+        send_spliced(&out, pipe, from as u32, ret as u64);
     }
     0
 }
 
 /// Send what the buffers `pipe` gained since its head was `from` hold, up to `out.n` bytes:
-/// [`SPLICE_BUFS`] buffers at most, each a page or less, read through the direct map.
+/// [`SPLICE_BUFS`] buffers at most, each a page or less, read through the direct map. Where
+/// this splice's start and the end of one before it were both skipped, `from` is that one's: its
+/// buffers may have left the pipe, and their pages be anyone's by now, or be followed by another
+/// writer's. So nothing is read (counted) unless they are all in the pipe and hold the `spliced`
+/// bytes and no more.
 #[inline(always)]
-fn send_spliced(out: &Out, pipe: *const u8, from: u32) {
+fn send_spliced(out: &Out, pipe: *const u8, from: u32, spliced: u64) {
     const PAGE_SIZE: u64 = 4096;
     let base = unsafe { read_volatile(&PAGE_OFFSET_BASE_AT) } as usize as *const u8;
     let vmemmap_at = unsafe { read_volatile(&VMEMMAP_BASE_AT) } as usize as *const u8;
     let direct: u64 = kread(base, 0, 0u64);
     let vmemmap: u64 = kread(vmemmap_at, 0, 0u64);
     let page_struct_size = unsafe { read_volatile(&PAGE_STRUCT_SIZE) };
-    if direct == 0 || vmemmap == 0 || page_struct_size == 0 {
-        add_stat(STAT_OUT_LOST_BYTES, out.n);
-        return;
-    }
     let head: u32 = kread(pipe, off(&OFF_PIPE_HEAD), 0u32);
+    let tail: u32 = kread(pipe, off(&OFF_PIPE_TAIL), 0u32);
     let mask = kread(pipe, off(&OFF_PIPE_RING), 0u32).wrapping_sub(1);
     let bufs: *const u8 = kptr(pipe, &OFF_PIPE_BUFS);
     let pbuf_size = unsafe { read_volatile(&PBUF_SIZE) } as usize;
+    let gained = head.wrapping_sub(from);
+    let mut held = 0u64;
+    for i in 0..SPLICE_BUFS.min(gained) {
+        let b = bufs.wrapping_add((from.wrapping_add(i) & mask) as usize * pbuf_size);
+        held += u64::from(kread(b, off(&OFF_PBUF_LEN), 0u32));
+    }
+    let whole = gained <= SPLICE_BUFS;
+    let ours = gained <= head.wrapping_sub(tail) && (held == spliced || (!whole && held < spliced));
+    if direct == 0 || vmemmap == 0 || page_struct_size == 0 || !ours {
+        add_stat(STAT_OUT_LOST_BYTES, out.n);
+        return;
+    }
     let end = out.offset + out.n;
     let (mut at, mut sent, mut i) = (out.offset, 0u64, from);
     for _ in 0..SPLICE_BUFS {
@@ -1894,6 +1909,22 @@ pub fn on_exec(_ctx: TracePointContext) -> u32 {
     0
 }
 
+// int begin_new_exec(struct linux_binprm *bprm)
+//
+// The new program is in place, and has not run: what [`on_exec`] marks, marked here too. The
+// kernel runs no tracepoint program on a CPU where a preempted task is changing a BPF map, and a
+// program held to a rule would have written as the command that started it. An exec that fails
+// from here on ends its process.
+#[fexit(function = "begin_new_exec")]
+pub fn on_exec_marks(ctx: FExitContext) -> u32 {
+    let ret: i32 = ctx.arg(1);
+    if ret == 0 {
+        mark_at_exec();
+        rules_at_exec();
+    }
+    0
+}
+
 /// The rules the process that just exec'd is held to, whatever the level: those of the file it
 /// now runs (`mm->exe_file`, which a process cannot set the way it sets its name), and those it
 /// was given at its making. A process a run rule holds by its own file no longer writes as the
@@ -1941,12 +1972,68 @@ fn rules_at_exec() -> u32 {
     rules
 }
 
+/// Give the current process the marks it lacks and was to be given at its making, where the
+/// kernel skipped both programs ([`on_new_task`]). Asked before it is a command and before it
+/// makes a process of its own, while its parent is most likely still there. A parent that has run
+/// no program of its own may have missed them too, so its own parent is asked as well.
+///
+/// A running command (`running`) takes the private mark alone: a mute or a rule its parent came
+/// under since is for what is started after it.
+#[inline(always)]
+fn take_missed_marks(tgid: u32, running: bool) {
+    let mut task = current_task();
+    for _ in 0..MAKERS {
+        let parent: *const u8 = kptr(task, &OFF_TASK_REAL_PARENT);
+        let maker: u32 = kread(parent, off(&OFF_TASK_TGID), 0u32);
+        let missed_private = private_task(maker) && !private_task(tgid);
+        if missed_private && PRIVATE_TASKS.insert(&tgid, &1, 0).is_err() {
+            privacy_mark_failed();
+        }
+        let missed_dark = !running && dark_task(maker) && !dark_task(tgid);
+        if missed_dark && DARK_TASKS.insert(&tgid, &1, 0).is_err() {
+            privacy_mark_failed();
+        }
+        if !running
+            && let Some(given) = rules_given(maker)
+            && unsafe { RULE_TASKS.get(&tgid) }.is_none()
+            && RULE_TASKS.insert(&tgid, &given, 0).is_err()
+        {
+            privacy_mark_failed();
+        }
+        task = kptr(parent, &OFF_TASK_GROUP_LEADER);
+        if !runs_its_makers_program(task) {
+            break;
+        }
+    }
+}
+
+/// Processes [`take_missed_marks`] asks, from the nearest: each beyond the first was made by one
+/// that never ran a program, and lacks the marks only if both programs were skipped there too.
+const MAKERS: u32 = 8;
+
+/// Whether the process led by `leader` has run no program since it was made.
+#[inline(always)]
+fn runs_its_makers_program(leader: *const u8) -> bool {
+    const PF_FORKNOEXEC: u32 = 0x40;
+    kread(leader, off(&OFF_TASK_FLAGS), 0u32) & PF_FORKNOEXEC != 0
+}
+
+/// The rules a process `tgid` makes is held to by `tgid`'s own, if any.
+#[inline(always)]
+fn rules_given(tgid: u32) -> Option<u32> {
+    let rules = unsafe { RULE_TASKS.get(&tgid) }.copied()?;
+    (rules & RULE_DESCENDANTS != 0).then_some(rules & (RULE_RUN | RULE_DESCENDANTS))
+}
+
 /// What an exec marks whatever the level: a private tree's first process private, as the
 /// exec event does (it execs in place, private by its terminal alone until now), and one on a
 /// dark terminal dark, as reading its arguments does.
 #[inline(always)]
 fn mark_at_exec() {
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    // An exec in place is the command it was.
+    let running = unsafe { CMD_OF.get(&tgid) }.is_some_and(|cmd| cmd.owner == tgid);
+    take_missed_marks(tgid, running);
     let tty = task_tty(current_task());
     let mark = unsafe { UNTRACKED.get(&tty) }.copied();
     if mark == Some(PRIVATE) && PRIVATE_TASKS.insert(&tgid, &1, 0).is_err() {
@@ -1984,7 +2071,7 @@ fn arguments(ts_ns: u64, info: &TaskInfo, rules: u32) {
         }
         return;
     }
-    if unsafe { DARK_TASKS.get(&tgid) }.is_some() {
+    if dark_task(tgid) {
         return;
     }
     // Only a command something other than a person at a terminal started: it has no terminal
@@ -2250,14 +2337,32 @@ pub fn on_task_reaped(ctx: FEntryContext) -> u32 {
 //
 // The current task has made `p`, about to run for the first time. A child of a private
 // terminal's tree is private before it can exec or leave the terminal.
+//
+// The kernel skips a program already running on the CPU ([`on_pty_output`]), and a child that went
+// unmarked would be recorded. So two programs run here, each doing all of it: the child has not
+// run yet, and marking it twice is marking it once.
 #[fentry(function = "wake_up_new_task")]
 pub fn on_new_task(ctx: FEntryContext) -> u32 {
+    new_task(&ctx)
+}
+
+/// The second program at a process's making: see [`on_new_task`].
+#[fentry(function = "wake_up_new_task")]
+pub fn on_new_task_again(ctx: FEntryContext) -> u32 {
+    new_task(&ctx)
+}
+
+#[inline(always)]
+fn new_task(ctx: &FEntryContext) -> u32 {
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
     let child: *const u8 = ctx.arg(0);
     let made: u32 = kread(child, off(&OFF_TASK_TGID), 0u32);
     if made == 0 {
         return 0;
     }
+    // One that has run a program took what it lacked as that began.
+    let leader: *const u8 = kptr(current_task(), &OFF_TASK_GROUP_LEADER);
+    take_missed_marks(tgid, !runs_its_makers_program(leader));
     let tty = task_tty(current_task());
     let mark = unsafe { UNTRACKED.get(&tty) }.copied();
     if private_task(tgid) || mark == Some(PRIVATE) {
@@ -2271,7 +2376,7 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
     }
     // Dark is decided here, at the making, before the child can leave the terminal or lose
     // its parent.
-    if unsafe { DARK_TASKS.get(&tgid) }.is_some() || (tty != 0 && mark.is_some()) {
+    if dark_task(tgid) || (tty != 0 && mark.is_some()) {
         if DARK_TASKS.insert(&made, &1, 0).is_err() {
             privacy_mark_failed();
         }
@@ -2280,14 +2385,13 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
     }
     // A run rule that covers what its program starts is given to each process it makes.
     if made != tgid {
-        match unsafe { RULE_TASKS.get(&tgid) }.copied() {
-            Some(rules) if rules & RULE_DESCENDANTS != 0 => {
-                let given = rules & (RULE_RUN | RULE_DESCENDANTS);
+        match rules_given(tgid) {
+            Some(given) => {
                 if RULE_TASKS.insert(&made, &given, 0).is_err() {
                     privacy_mark_failed();
                 }
             }
-            _ => {
+            None => {
                 let _ = RULE_TASKS.remove(&made);
             }
         }

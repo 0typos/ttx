@@ -9,7 +9,8 @@
   most of all while one prints at full speed. Terminal output lost this way is
   counted and reported as a gap. What a command without a terminal writes is not
   counted when the kernel skips the hook that would record it, which happens to
-  a few writes on a busy host.
+  a few writes on a busy host. A command whose start is skipped that way is
+  missing, or shown as part of the one that started it.
   A recording size alone cannot establish continuity or visible output.
 - Without shell integration (OSC 133), command boundaries are inferred, and
   a command's output is cut from the session by its echoed line or by time.
