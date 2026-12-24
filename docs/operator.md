@@ -1007,6 +1007,8 @@ Not kept, and not said to be missing:
 - One sent under `sudo`, or on a terminal opened before the daemon started.
 - One sent by a command that was already running when the daemon restarted, where the
   command has no terminal.
+- One whose `ssh` ended at once, as when the connection is refused: it can be gone before
+  the daemon reads its input.
 - One sent in a `ttx shell` started with an older `ttx`.
 - Those of other relays (`docker exec -i`, `kubectl exec -i`).
 
