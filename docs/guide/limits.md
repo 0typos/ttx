@@ -17,7 +17,7 @@
   a command's output is cut from the session by its echoed line or by time.
 - Output that commands `splice`, `sendfile` or `copy_file_range` is kept on
   x86-64 only, and only where the daemon may see the kernel's addresses when it
-  loads the hooks. `ttx status` says when it is not kept.
+  loads the hooks, as `ttxd.service` lets it. `ttx status` says when it is not kept.
 - What looks like a secret is hidden from command lines and environments by
   a guess. Command output is kept as written: mute or `ttx private` what
   should not be.

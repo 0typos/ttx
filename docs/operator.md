@@ -1126,7 +1126,10 @@ it up. Bytes a command `splice`s, `sendfile`s or `copy_file_range`s there
 (GNU `cat` 9.x does) are kept too, on x86-64, where the daemon could read the
 kernel's addresses in `/proc/kallsyms` when it loaded the hooks: with the
 kernel's default `perf_event_paranoid` of 2 that takes `CAP_SYSLOG`, which
-`ttxd.service` does not grant. Kept output expires by two checks, each on its own: what ended longer ago than
+`ttxd.service` grants. The kernel log is hidden from the daemon's own view, but code that took the
+daemon over could still open it through another process's root.
+Hooks loaded under a unit without it stay as they are until they are loaded anew, as at
+the next boot. Kept output expires by two checks, each on its own: what ended longer ago than
 `--output-max-age` (default 7d), whatever room is left, and each user's oldest past
 `--output-cap` (default 4G, about a week of a busy host's output with room to spare).
 Either takes it, and the command says it expired. A run's packed output goes together,

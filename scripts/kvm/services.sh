@@ -9,6 +9,8 @@ if [[ $$ == 1 ]]; then
     mount -t devtmpfs devtmpfs /dev
     mount -t bpf bpf /sys/fs/bpf
     ip link set lo up
+    # What distributions ship: only CAP_SYSLOG then shows the kernel's addresses.
+    echo 2 >/proc/sys/kernel/perf_event_paranoid
     if [[ ${ttx_boot:?} == 2 ]]; then tar -xf /dev/vda -C /; fi
     # Exercise the optional soft limit in the guest, leaving host policy alone.
     printf '[Service]\nMemoryHigh=768M\n' >/etc/systemd/system/ttxd.service.d/memory.conf
@@ -48,8 +50,11 @@ await_guest() {
 reporting() {
     ttx store status --json | jq -e '.index_progress.completed_ms > 0 and .service.memory_bytes > 0 and .service.memory_high_bytes == 805306368' >/dev/null
 }
+splices() { ttx status --json | jq -e '.capture.splices' >/dev/null; }
 await_guest ready
 await_guest reporting
+# The unit lets the daemon see what it needs to keep what commands splice.
+await_guest splices
 if [[ $2 == 1 ]]; then
     await_guest test -f /var/lib/ttx/recorder-alive
     # Kill both services. The dashboard must collect the crash notice even

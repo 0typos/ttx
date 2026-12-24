@@ -27,7 +27,10 @@ ProtectSystem=strict
 ProtectHome=read-only
 PrivateDevices=yes
 ProtectKernelModules=yes
-ProtectKernelLogs=yes
+# ProtectKernelLogs would drop CAP_SYSLOG (below). The kernel log stays out of this unit's
+# view: /proc/kmsg is hidden here, PrivateDevices has no /dev/kmsg, and @system-service
+# leaves out syslog(2). CAP_SYS_PTRACE still reaches it through another process's root.
+InaccessiblePaths=-/proc/kmsg
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
@@ -52,7 +55,8 @@ RestrictNamespaces=mnt net ipc
 SystemCallFilter=@system-service @mount bpf perf_event_open unshare pidfd_getfd
 # Capture loads BPF and reads other users' process and spool metadata.
 # The indexer needs SYS_ADMIN for its mounts and SETPCAP to drop capabilities.
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_SETPCAP
+# SYSLOG shows the kernel's addresses, without which what commands splice is not kept.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_SETPCAP CAP_SYSLOG
 
 [Install]
 WantedBy=multi-user.target
