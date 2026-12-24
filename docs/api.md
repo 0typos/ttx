@@ -385,7 +385,7 @@ fields null and sets `notices.error`.
     "started": "2026-11-25T19:21:11.000000000Z",
     "error": null
   },
-  "capture": { "level": "ptys", "input": false, "detached": false, "error": null },
+  "capture": { "level": "ptys", "input": false, "detached": false, "skipped_hooks": 0, "splices": true, "error": null },
   "terminal": {
     "tty": "pts4",
     "shell_recording": null,

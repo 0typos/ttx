@@ -7,15 +7,17 @@
 - Managed sessions record the proxy stream. A full writer queue can refuse
   frames and reports a gap. Kernel capture can lose events across terminals,
   most of all while one prints at full speed. Terminal output lost this way is
-  counted and reported as a gap. What a command without a terminal writes is not
-  counted when the kernel skips the hook that would record it, which happens to
+  counted and reported as a gap. What a command without a terminal writes is lost
+  without a gap when the kernel skips the hook that would record it, which happens to
   a few writes on a busy host. A command whose start is skipped that way is
-  missing, or shown as part of the one that started it.
+  missing, or shown as part of the one that started it. `ttx status` says how often
+  the kernel skipped such a hook, for the host as a whole.
   A recording size alone cannot establish continuity or visible output.
 - Without shell integration (OSC 133), command boundaries are inferred, and
   a command's output is cut from the session by its echoed line or by time.
 - Output that commands `splice`, `sendfile` or `copy_file_range` is kept on
-  x86-64 only.
+  x86-64 only, and only where the daemon may see the kernel's addresses when it
+  loads the hooks. `ttx status` says when it is not kept.
 - What looks like a secret is hidden from command lines and environments by
   a guess. Command output is kept as written: mute or `ttx private` what
   should not be.

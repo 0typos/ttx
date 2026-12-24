@@ -199,6 +199,8 @@ pub struct Tracking {
     pub applied_before: tokio::sync::watch::Sender<u64>,
     /// Read-only creation evidence for terminal listings.
     pub owners: Option<ttx_bpf::loader::PtyOwners>,
+    /// What the attached hooks leave out.
+    pub coverage: Option<ttx_bpf::loader::Coverage>,
     pub requests: Rung<std::sync::mpsc::SyncSender<TrackRequest>>,
     /// Keys for the capture loop to type into observed terminals, where the daemon allows it.
     pub typing: Option<Rung<std::sync::mpsc::SyncSender<TypeRequest>>>,
@@ -3119,6 +3121,7 @@ impl Ttxd for Service {
         let req = request.into_inner();
         let tracking = self.tracking()?;
         let settings = Arc::clone(&tracking.settings);
+        let coverage = tracking.coverage.as_ref();
         let read = || -> Result<ttx_api::v1::LevelReply, Status> {
             let s = settings
                 .lock()
@@ -3130,6 +3133,8 @@ impl Ttxd for Service {
                 notes: Vec::new(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 started_unix_ns: tracking.health.started_unix_ns,
+                skipped_hooks: coverage.and_then(|c| c.skipped().ok()),
+                splices: coverage.map(ttx_bpf::loader::Coverage::splices),
             })
         };
         if req.level.is_none() && req.input.is_none() {
@@ -3194,6 +3199,8 @@ impl Ttxd for Service {
             notes,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             started_unix_ns,
+            skipped_hooks: None,
+            splices: None,
         }))
         })
         .await

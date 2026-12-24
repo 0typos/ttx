@@ -34,6 +34,14 @@ done
 skipped=$(misses)
 grep splice /tmp/spliced.diff || true
 settle 1
+# `ttx status` counts them, and so does a daemon that takes the attached hooks over.
+says() { ttx status --json >/tmp/status; jq -e "$1" /tmp/status >/dev/null || { cat /tmp/status; fail "status: not $1"; }; }
+says ".capture | .splices and .skipped_hooks >= $skipped"
+counted=$(jq .capture.skipped_hooks /tmp/status)
+echo "TTX-BENCH spliced status=$counted"
+stop
+start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+says ".capture | .splices and .skipped_hooks >= $counted"
 stop
 whole=$({ grep -raohE 'WHOLE-[0-9]{9}' "$data/runs" --include='*.out' || true; } | sort -u | wc -l)
 ((whole == 1000)) || fail "$whole of 1000 lines of one splice kept"
@@ -41,4 +49,13 @@ kept=$({ grep -raohE 'SPLICED-[0-9]-[0-9]{6}' "$data/runs" --include='*.out' || 
 missing=$((lines * rounds - kept))
 echo "TTX-BENCH spliced lines=$((lines * rounds)) missing=$missing skipped=$skipped"
 ((missing <= skipped && missing < lines * rounds / 2)) || fail "$missing lines not recorded, with $skipped hooks skipped"
+
+# A daemon that may not see the kernel's addresses keeps none of it, and says so.
+echo 2 >/proc/sys/kernel/perf_event_paranoid
+printf '#!/bin/bash\nexec setpriv --bounding-set -syslog --inh-caps -all ttxd "$@"\n' >/tmp/blind
+chmod +x /tmp/blind
+guest_ttxd=/tmp/blind start --data-dir "$data" --pin-dir /sys/fs/bpf/blind --no-indexer --level pipes
+says '.capture | .splices == false and .skipped_hooks != null'
+ttx status | grep -q 'splice or sendfile is not kept' || fail "status does not say that splices are not kept"
+stop
 echo TTX-CONTROL-OK

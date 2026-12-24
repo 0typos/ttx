@@ -102,7 +102,11 @@ which recording id. The store's usage, with what the whole of it takes on
 disk, is root's: root sees it, and `ttx status --storage` asks `sudo` for it.
 `--json` prints every section for scripts
 ([`ttx.status/1`](api.md#examples)), each with an `error` that is `null` when
-it was read. Notices cover the current daemon run. If the notice
+it was read. At level `pipes` it also says when what commands `splice` is not
+kept, and how often the kernel skipped a hook whose loss nothing else counts.
+That number is for the host since the hooks were loaded, across daemon
+restarts, and is the most that can be missing: most skipped writes were ones
+nothing would have recorded. Notices cover the current daemon run. If the notice
 ring filled and a gap could fall within the last hour, the report marks the
 history incomplete. The JSON field `notices.truncated` is then `true`. It
 is `null` when the query failed. The command exits 1 after the report when
@@ -1119,7 +1123,10 @@ a daemon from before packs. A file on a
 local filesystem is read back at the command's end when the kernel did not
 see every write to it, if the command was still running when the daemon took
 it up. Bytes a command `splice`s, `sendfile`s or `copy_file_range`s there
-(GNU `cat` 9.x does) are kept too, on x86-64. Kept output expires by two checks, each on its own: what ended longer ago than
+(GNU `cat` 9.x does) are kept too, on x86-64, where the daemon could read the
+kernel's addresses in `/proc/kallsyms` when it loaded the hooks: with the
+kernel's default `perf_event_paranoid` of 2 that takes `CAP_SYSLOG`, which
+`ttxd.service` does not grant. Kept output expires by two checks, each on its own: what ended longer ago than
 `--output-max-age` (default 7d), whatever room is left, and each user's oldest past
 `--output-cap` (default 4G, about a week of a busy host's output with room to spare).
 Either takes it, and the command says it expired. A run's packed output goes together,

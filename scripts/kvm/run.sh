@@ -37,7 +37,7 @@ done
 ln -s bash "$root/bin/sh"
 install_program "$bin/ttxd"
 install_program "$bin/ttx"
-if [[ " ${scenarios[*]} " =~ " "(restart|modes|upgrade|control|devpts|privacy|containers|rules)" " ]]; then
+if [[ " ${scenarios[*]} " =~ " "(restart|modes|upgrade|control|devpts|privacy|containers|rules|spliced)" " ]]; then
     install_program "$(system_tool jq)"
 fi
 if [[ " ${scenarios[*]} " == *" devpts "* ]]; then

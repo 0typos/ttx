@@ -4,7 +4,7 @@
 //! kernel needs only the program FD to create the tracing link.
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::Instant;
@@ -112,8 +112,7 @@ fn c_path(path: &Path) -> Result<CString, SyscallError> {
     })
 }
 
-/// Inspect the same FD we may later attach. The tracing target is in
-/// the kernel program info but is not exposed by Aya's ProgramInfo.
+/// Inspect the same FD we may later attach.
 fn open(program: &Path) -> Result<(OwnedFd, bpf_prog_info), ProgramError> {
     let source = c_path(program)?;
 
@@ -125,7 +124,13 @@ fn open(program: &Path) -> Result<(OwnedFd, bpf_prog_info), ProgramError> {
     // SAFETY: source stays live for OBJ_GET, which returns a new FD.
     let prog =
         unsafe { OwnedFd::from_raw_fd(call(bpf_cmd::BPF_OBJ_GET, &mut get, "bpf_obj_get")?) };
+    let info = program_info(prog.as_fd())?;
+    Ok((prog, info))
+}
 
+/// The kernel's own record of a program: Aya's ProgramInfo exposes neither the tracing target
+/// nor the runs the kernel skipped.
+pub(in crate::loader) fn program_info(prog: BorrowedFd<'_>) -> Result<bpf_prog_info, ProgramError> {
     // SAFETY: all optional output buffers and their lengths start empty.
     let (mut query, mut info) = unsafe {
         (
@@ -146,7 +151,7 @@ fn open(program: &Path) -> Result<(OwnedFd, bpf_prog_info), ProgramError> {
             "bpf_obj_get_info_by_fd",
         )?;
     }
-    Ok((prog, info))
+    Ok(info)
 }
 
 pub(super) fn reconnect(prog: OwnedFd, link: &Path, deadline: Instant) -> Result<(), ProgramError> {

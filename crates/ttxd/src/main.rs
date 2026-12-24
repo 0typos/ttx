@@ -651,6 +651,10 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     if owners.is_none() {
         health.emit("pty-owner", 1, "the kernel PTY owner hook is unavailable");
     }
+    let coverage = cap
+        .coverage()
+        .inspect_err(|e| eprintln!("ttxd: what the hooks leave out is not known: {e}"))
+        .ok();
     let pending_spools = Arc::new(owned::PendingSpools::default());
     let applied_before = lock(&live)?.applied_before.clone();
     let socket = ttx_api::socket_path();
@@ -661,6 +665,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             storage: Arc::clone(&storage),
             applied_before,
             owners,
+            coverage,
             requests: Rung::new(request_tx, &bell),
             typing,
             observe: Rung::new(observe_tx, &bell),

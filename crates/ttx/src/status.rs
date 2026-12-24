@@ -297,7 +297,7 @@ impl Report {
         } else {
             ""
         };
-        vec![
+        let mut lines = vec![
             (
                 "capture",
                 format!("level {}: {}{detached}", l.level, level_meaning(&l.level)),
@@ -309,7 +309,27 @@ impl Report {
                     if l.input { "on" } else { "off" }
                 ),
             ),
-        ]
+        ];
+        // Below `pipes` neither is recorded at all, which the level says.
+        if l.level == "pipes" {
+            if l.splices == Some(false) {
+                lines.push((
+                    "",
+                    "what commands splice or sendfile is not kept: ttxd's log says why, where it loaded the hooks"
+                        .to_owned(),
+                ));
+            }
+            if let Some(skipped @ 1..) = l.skipped_hooks {
+                lines.push((
+                    "",
+                    format!(
+                        "the kernel skipped a hook {skipped} time{} since the hooks were loaded: at most so many command starts, ends, splices or writes without a terminal are missing",
+                        if skipped == 1 { "" } else { "s" }
+                    ),
+                ));
+            }
+        }
+        lines
     }
 
     fn daemon(&self) -> String {
@@ -539,6 +559,8 @@ impl Report {
                     "level": level.map(|l| l.level.clone()),
                     "input": level.map(|l| l.input),
                     "detached": level.map(|l| l.detached),
+                    "skipped_hooks": level.and_then(|l| l.skipped_hooks),
+                    "splices": level.and_then(|l| l.splices),
                     "error": error(self.level.as_ref().map(|_| ())),
                 },
                 "terminal": {
@@ -692,6 +714,27 @@ mod tests {
     }
 
     #[test]
+    fn what_the_hooks_leave_out_is_said_where_it_would_be_recorded() {
+        let mut report = healthy();
+        let level = report.level.as_mut().unwrap();
+        level.skipped_hooks = Some(1);
+        level.splices = Some(false);
+        assert!(!report.text().contains("skipped") && !report.text().contains("splice"));
+
+        report.level.as_mut().unwrap().level = "pipes".into();
+        assert!(report.text().contains("skipped a hook 1 time since"));
+        assert!(report.text().contains("splice or sendfile is not kept"));
+        assert_eq!(report.json()["capture"]["skipped_hooks"], 1);
+
+        // An older daemon says neither.
+        let level = report.level.as_mut().unwrap();
+        level.skipped_hooks = None;
+        level.splices = None;
+        assert!(!report.text().contains("skipped") && !report.text().contains("splice"));
+        assert!(report.json()["capture"]["splices"].is_null());
+    }
+
+    #[test]
     fn status_explains_a_pause_even_before_the_first_recorded_byte() {
         let mut report = healthy();
         let t = report.terminal.as_mut().unwrap().as_mut().unwrap();
@@ -818,7 +861,14 @@ mod tests {
         );
         assert_eq!(
             json["capture"],
-            json!({ "level": "ptys", "input": false, "detached": false, "error": null })
+            json!({
+                "level": "ptys",
+                "input": false,
+                "detached": false,
+                "skipped_hooks": null,
+                "splices": null,
+                "error": null,
+            })
         );
         assert_eq!(
             json["terminal"],

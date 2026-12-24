@@ -1219,6 +1219,12 @@ message LevelReply {
   // anyone may read the level. Empty and zero from a daemon before them.
   string version = 5;
   uint64 started_unix_ns = 6;
+  // How often the kernel skipped a hook, since the hooks were loaded, where nothing else counts
+  // what that lost: at most so many writes of commands without a terminal, command starts or
+  // ends, or splices are missing. Absent where it could not be read.
+  optional uint64 skipped_hooks = 7;
+  // Whether what commands splice, sendfile or copy_file_range is recorded.
+  optional bool splices = 8;
 }
 
 message MuteReply {

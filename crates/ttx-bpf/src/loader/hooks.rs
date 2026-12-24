@@ -11,6 +11,8 @@ use aya::programs::{FEntry, FExit, Program, ProgramError};
 
 mod pinned;
 
+pub(super) use pinned::program_info;
+
 use super::{AyaBtf, LoadError, WRITES, link_pin, pin_link, program, write_program};
 
 pub(super) struct Links {
@@ -56,6 +58,11 @@ impl Links {
             f.pin(&path).map_err(|e| LoadError::Pin(path, e))?;
         }
         self.attach(ebpf, name, Instant::now())
+    }
+
+    /// Where the links are pinned, if they are.
+    pub(super) fn pins(&self) -> Option<&Path> {
+        self.pins.as_deref()
     }
 
     pub(super) fn attached(&self, name: &str) -> bool {

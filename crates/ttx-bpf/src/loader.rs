@@ -28,8 +28,11 @@ use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
 
 use crate::btf::{Btf, BtfError};
 
+mod coverage;
 mod hooks;
 pub mod live;
+
+pub use coverage::Coverage;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -1305,6 +1308,15 @@ impl Capture {
     /// Hand the creation UID map to the terminal listing service.
     pub fn take_owners(&mut self) -> Option<PtyOwners> {
         self.owners.take()
+    }
+
+    /// What the attached hooks leave out, for whoever reports it.
+    pub fn coverage(&self) -> Result<Coverage, LoadError> {
+        match (&self._ebpf, self.links.pins()) {
+            (Some(ebpf), _) => Coverage::loaded(ebpf, &self.spliced),
+            (None, Some(dir)) => Coverage::pinned(dir),
+            (None, None) => Err(LoadError::Live("no capture programs are attached")),
+        }
     }
 
     pub fn put_untracked(&mut self, set: Untracked) {
