@@ -4268,13 +4268,14 @@ function showFacts(panel) {
   const bytes = item.output_bytes == null ? "Output size unknown" : `${size(item.output_bytes)} written`;
   const countSource = { "destination-ends": "followed streams", "terminal-bounds": "terminal output bounds" };
   const evidence = element.querySelector(".output-evidence");
-  const method = item.method === "kernel-argv" ? "Process capture" : item.method === "osc133" ? "Shell markers" : item.method;
+  const method = item.method === "kernel-argv" ? "Process capture" : item.method === "osc133" ? "Shell markers"
+    : item.method === "exec-argv" ? "Started by ttx" : item.method;
   evidence.textContent = [bytes, method, !item.sender ? "" : isSent(item.sender) ? `From ${item.sender}` : item.sender === "keyboard" ? "Keyboard" : item.sender, item.end_reason === "unknown" ? "Exit unknown" : ""].filter(Boolean).join(" · ");
   const facts = [
     ["Command", item.command],
     ["Prompt", panel.prompt ? styledText(panel.prompt) : panel.typed],
     ["Sent by", item.sender?.startsWith("via ") ? `${item.sender}: this terminal cannot tell typed from sent`
-      : item.sender || (item.method === "kernel-argv" ? null : "Not known from the index")],
+      : item.sender || (["kernel-argv", "exec-argv"].includes(item.method) ? null : "Not known from the index")],
     ["Started", timestamp(item.started_ms)],
     ["Ended", item.ended_ms == null ? null : timestamp(item.ended_ms)],
     ["Took", item.ended_ms == null ? null : span(item.ended_ms - item.started_ms)],

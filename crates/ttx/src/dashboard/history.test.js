@@ -424,3 +424,18 @@ test("a confirmed zero stays distinct from unavailable stdout and stderr", async
   await p.loadPiped(panel);
   assert.match(p.byId(".command-status").textContent, /wrote nothing.*stdout/i);
 });
+
+test("a command ttx started itself says so, and does not ask who sent it", () => {
+  const shown = method => {
+    const added = [];
+    const p = page("showFacts", {
+      document: { createElement: () => ({ append(value) { this.textContent = value; } }) },
+      showPath() {}, replays: new Map(), isSent: () => false, size: String, timestamp: String, span: String, exitOf: () => "Exit 0",
+    });
+    p.byId(".facts").replaceChildren = (...nodes) => added.push(...nodes.map(node => node.textContent));
+    p.showFacts({ item: { ...item, method, output_bytes: 10 }, element: { querySelector: p.byId } });
+    return [p.byId(".output-evidence").textContent, added.includes("Sent by")];
+  };
+  assert.deepEqual(shown("exec-argv"), ["10 written · Started by ttx", false]);
+  assert.deepEqual(shown("osc133"), ["10 written · Shell markers", true]);
+});
