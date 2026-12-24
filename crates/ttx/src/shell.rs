@@ -302,6 +302,13 @@ fn run_as(
         reaped: false,
     };
     relay.record_leader(pid, String::from_utf8_lossy(&relay.shell_comm).into_owned());
+    // After the leader, which tells the indexer that this is the session's own command. A
+    // plain shell was given none, and a private terminal's spool keeps nothing.
+    if !private && !command.is_empty() {
+        relay
+            .spool
+            .record(started_with_command(pid, index, command));
+    }
     let status = match raw {
         Ok(_raw) => relay.run(pid, &wake),
         Err(e) => Err(e),
@@ -1934,6 +1941,37 @@ fn argv(command: &[String]) -> anyhow::Result<Vec<CString>> {
         .iter()
         .map(|w| CString::new(w.as_bytes()).context("argument contains a NUL"))
         .collect()
+}
+
+/// The most that is kept of a session's arguments.
+const ARGUMENTS_KEPT: usize = 64 << 10;
+
+/// What a session was given to run and where, for its own recording: secrets hidden as in a
+/// run's arguments ([`ttx_api::arguments`]).
+fn started_with_command(pid: u32, index: i32, command: &[String]) -> v1::Frame {
+    let mut area: Vec<u8> = command
+        .iter()
+        .flat_map(|word| word.bytes().chain([0]))
+        .collect();
+    let cut = area.len() > ARGUMENTS_KEPT;
+    area.truncate(ARGUMENTS_KEPT);
+    let cwd = std::env::current_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    frame(Body::Exec(v1::Exec {
+        process: Some(v1::Process {
+            pid,
+            tgid: pid,
+            pgid: pid,
+            sid: pid,
+            comm: String::from_utf8_lossy(&comm_of(command[0].as_bytes())).into_owned(),
+            ..v1::Process::default()
+        }),
+        ctty: Some(v1::TtyRef { tty_ptr: 0, index }),
+        argv: ttx_api::arguments(&area, cut),
+        cwd,
+        ..v1::Exec::default()
+    }))
 }
 
 /// This environment plus `TTX_TERMINAL`, the owned terminal's id.

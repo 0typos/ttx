@@ -582,7 +582,8 @@ fn prompts(shown: &std::sync::Mutex<Vec<u8>>, n: usize) {
 }
 
 /// `ttx shell` says which program holds its terminal, so what is typed to a shell inside the
-/// shell belongs to that shell's own process, which ends with its own exit code.
+/// shell belongs to that shell's own process, which ends with its own exit code. What
+/// the session was started with is listed as well, and holds none of them.
 #[test]
 fn commands_given_to_a_shell_in_a_ttx_shell_are_held_by_its_process() {
     use std::io::{Read, Write};
@@ -647,7 +648,19 @@ fn commands_given_to_a_shell_in_a_ttx_shell_are_held_by_its_process() {
             .find(|r| r.text.as_deref() == Some(text))
             .unwrap_or_else(|| panic!("no {text}: {rows:?}"))
     };
-    let nested = row("bash --norc --noprofile -i");
+    let given = rows
+        .iter()
+        .find(|r| r.method == "exec-argv")
+        .unwrap_or_else(|| panic!("not what it was started with: {rows:?}"));
+    assert_eq!(given.text.as_deref(), Some("bash --norc --noprofile -i"));
+    assert!(given.pid.is_some() && given.ppid.is_none(), "{rows:?}");
+    assert!(given.end_ns.is_some() && given.exit.is_some(), "{rows:?}");
+    let here = std::env::current_dir().expect("directory");
+    assert_eq!(given.cwd.as_deref(), here.to_str());
+    let nested = rows
+        .iter()
+        .find(|r| r.text == given.text && r.id != given.id)
+        .unwrap_or_else(|| panic!("no nested shell: {rows:?}"));
     assert_eq!((nested.exit, nested.ppid), (Some(3), None), "{rows:?}");
     assert!(nested.pid.is_some(), "{rows:?}");
     for text in ["echo inside", "exit 3"] {
@@ -667,5 +680,5 @@ fn commands_given_to_a_shell_in_a_ttx_shell_are_held_by_its_process() {
     for text in ["echo first", "exit 4", "echo second", "exit 5"] {
         assert_eq!(row(text).ppid, both.pid, "{rows:?}");
     }
-    assert_eq!(rows.len(), 10, "{rows:?}");
+    assert_eq!(rows.len(), 11, "{rows:?}");
 }

@@ -388,7 +388,7 @@ impl Runs {
             return Ok(0);
         }
         // Only now: a muted launcher's session is marked above, for what is started in it.
-        if fresh && !self.commands.of.contains_key(&h.tgid) && self.hosts_shell(h.tgid, area) {
+        if fresh && !self.commands.of.contains_key(&h.tgid) && self.hosts_session(h.tgid, area) {
             return Ok(0);
         }
         let uid = self.owner(h.session_slice, h.uid);
@@ -576,17 +576,21 @@ impl Runs {
     }
 
     /// Whether process `tgid`, started with `area`, is what `ttx shell` leaves running to hold a
-    /// session of the user's shell (`ttx __session NAME --`), which its own recording lists. One
-    /// given a command is recorded: nothing else keeps that command's arguments. By the file it
-    /// runs and not its name alone: any other program is recorded, as is one that cannot be told.
-    fn hosts_shell(&self, tgid: u32, area: &[u8]) -> bool {
-        let mut args = area.strip_suffix(b"\0").unwrap_or(area).split(|&b| b == 0);
-        let plain = args.nth(1) == Some(b"__session")
+    /// session (`ttx __session NAME -- CMD...`). The session's own recording lists it, and says
+    /// what command it was given. By the file it runs and not its name alone: any other program
+    /// is recorded, as is one that cannot be told, or an older `ttx`, which kept no arguments.
+    /// So is one whose recording goes to a directory of its own (`TTX_SPOOL`) and not here.
+    fn hosts_session(&self, tgid: u32, area: &[u8]) -> bool {
+        let mut args = area.split(|&b| b == 0);
+        args.nth(1) == Some(b"__session")
             && args.nth(1) == Some(b"--")
-            && args.next().is_none();
-        plain
             && (self.ttx)()
                 .is_some_and(|ttx| crate::program::is_file(crate::program::exe_id(tgid), ttx))
+            && fs::read(format!("/proc/{tgid}/environ")).is_ok_and(|environ| {
+                !environ
+                    .split(|&b| b == 0)
+                    .any(|entry| entry.starts_with(b"TTX_SPOOL="))
+            })
     }
 
     /// A muted exec or a full run admits no new frame. Stricter rules
@@ -1415,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-    fn a_process_that_holds_a_plain_session_is_no_run() {
+    fn a_process_that_holds_a_session_is_no_run() {
         let started = |ttx: fn() -> Option<&'static Path>, fresh, area: &[u8]| {
             let root = tempfile::tempdir().expect("tempdir");
             let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
@@ -1431,6 +1435,8 @@ mod tests {
         assert_eq!(started(this, true, host), 0, "the session's host");
         let unnamed = b"ttx\0__session\0\0--\0";
         assert_eq!(started(this, true, unnamed), 0, "one with no name");
+        let given = b"ttx\0__session\0build\0--\0make\0-j8\0";
+        assert_eq!(started(this, true, given), 0, "one given a command");
         for (why, ttx, fresh, area) in [
             (
                 "another file by that name",
@@ -1442,20 +1448,38 @@ mod tests {
             ("too late to ask what it runs", this, false, host),
             ("another ttx command", this, true, b"ttx\0exec\0__session\0"),
             (
-                "a session's command, whose arguments nothing else keeps",
-                this,
+                "an older ttx, whose recording lacks the arguments",
+                || Some(Path::new("/dev/null")),
                 true,
                 b"ttx\0__session\0build\0--\0make\0-j8\0",
-            ),
-            (
-                "an empty argument is one",
-                this,
-                true,
-                b"ttx\0__session\0build\0--\0\0",
             ),
             ("no arguments", this, true, b"ttx\0"),
         ] {
             assert_eq!(started(ttx, fresh, area), 1, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_session_recorded_elsewhere_keeps_its_run() {
+        for (spool, expected) in [(None, 0), (Some("/elsewhere"), 1)] {
+            let mut program = std::process::Command::new("/usr/bin/sleep");
+            program.arg("60").env_remove("TTX_SPOOL");
+            if let Some(spool) = spool {
+                program.env("TTX_SPOOL", spool);
+            }
+            let mut host = program.spawn().expect("sleep");
+            let root = tempfile::tempdir().expect("tempdir");
+            let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+            runs.ttx = || Some(Path::new("/usr/bin/sleep"));
+            let area = b"ttx\0__session\0build\0--\0make\0";
+            let mut h = header(host.id(), 5, 77);
+            h.len = area.len() as u32;
+            h.total = h.len;
+            runs.args(time(1), &h, area, true, None).expect("args");
+            let kept = run_dirs(root.path(), 1000).len();
+            host.kill().expect("kill");
+            host.wait().expect("wait");
+            assert_eq!(kept, expected, "TTX_SPOOL {spool:?}");
         }
     }
 

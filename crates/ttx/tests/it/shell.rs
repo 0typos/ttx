@@ -55,6 +55,8 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
                 printf 'got %s\n' "$x"
                 exit 3
             "#,
+            "fixture",
+            "--token=synthetic-secret",
         ])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -127,6 +129,19 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
             .lines()
             .any(|line| line.starts_with("TTX_TOKEN=") || line.starts_with("TTX_GRANT="))
     );
+    let given: Vec<&v1::Exec> = frames
+        .iter()
+        .filter_map(|frame| match &frame.body {
+            Some(Body::Exec(given)) => Some(given),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(given.len(), 1, "what it was given to run, once");
+    assert_eq!(given[0].argv[..2], ["sh", "-c"]);
+    assert!(given[0].argv[2].contains("printf 'got %s"), "{given:?}");
+    assert_eq!(given[0].argv[3..], ["fixture", "--token=(hidden)"]);
+    let here = std::env::current_dir().expect("directory");
+    assert_eq!(given[0].cwd, here.to_string_lossy());
     let id = ttx_id::Id::from_bytes(t.id.as_slice().try_into().unwrap());
     let terminal_line = format!("terminal={id}");
     assert!(shown.lines().any(|line| line == terminal_line));

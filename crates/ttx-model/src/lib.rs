@@ -326,6 +326,11 @@ pub struct Deriver {
 
     /// The principal of the last queue submission not yet executed.
     queued_by: Option<String>,
+
+    /// The command a `ttx shell` was started with (an index into `commands`), and the segment
+    /// it began in while its output is known whole. It is no level's: none of the marks of the
+    /// commands given in the session says that it ended.
+    session: Option<(usize, Option<Id>)>,
 }
 
 impl Deriver {
@@ -347,6 +352,7 @@ impl Deriver {
             stated: false,
             asserts: Vec::new(),
             queued_by: None,
+            session: None,
         }
     }
 
@@ -573,6 +579,10 @@ impl Deriver {
             // and so does all that was given to any of them.
             let runs = self.levels[top - 1].open;
             command.ppid = Some(runs.map_or(group, |i| *self.commands[i].pid.get_or_insert(group)));
+        } else if let Some((i, _)) = self.session {
+            // Given to an `ssh` the session was started with. Any other program there is the
+            // session's own shell, and a command given to that has no holder.
+            command.ppid = self.commands[i].pid.filter(|pid| self.relays(*pid));
         }
         let level = &mut self.levels[top];
         level.no_job();
@@ -679,8 +689,11 @@ impl Deriver {
     }
 
     /// The recorder started `argv` in `cwd` (an agent-owned terminal's
-    /// direct execution): a command, exact from its start.
+    /// direct execution, or what a `ttx shell` was given to run): a command, exact from its
+    /// start.
     pub fn executed(&mut self, at: Coord, unix_ns: u64, argv: &[String], cwd: &str) {
+        // Only a `ttx shell` states who holds its terminal, and it does so before this.
+        let session = self.shell.filter(|_| self.stated && self.session.is_none());
         let command = Command {
             container: None,
             output_bytes: None,
@@ -695,12 +708,18 @@ impl Deriver {
             method: Method::ExecArgv,
             submission: None,
             principal: self.queued_by.take(),
-            pid: None,
+            pid: session,
             ppid: None,
             stdio: None,
             cid: None,
         };
-        self.begin(command, None, Some(at.segment));
+        if session.is_some() {
+            self.session = Some((self.commands.len(), Some(at.segment)));
+            self.claims.push(None);
+            self.commands.push(command);
+        } else {
+            self.begin(command, None, Some(at.segment));
+        }
     }
 
     /// A run's argument frame: a launcher started `argv` in `cwd` as process `tgid`. A
@@ -769,7 +788,16 @@ impl Deriver {
     /// Close a direct execution at its exit frame, when that coordinate is known.
     pub fn exited_at(&mut self, at: Option<Coord>, unix_ns: u64, status: i32) {
         self.drop_above(0, unix_ns);
-        if self.levels[0]
+        if let Some((i, witness)) = self.session.take() {
+            // What was given to it ends with it.
+            self.close(unix_ns, None);
+            let command = &mut self.commands[i];
+            command.end_ns = Some(unix_ns.max(command.start_ns));
+            command.exit = Some(exit_code(status));
+            command.output = at.zip(witness).and_then(|(at, witness)| {
+                OutputBounds::new(command.start, at, witness, at.segment)
+            });
+        } else if self.levels[0]
             .open
             .is_some_and(|i| self.commands[i].method == Method::ExecArgv)
         {
@@ -877,6 +905,10 @@ impl Deriver {
         self.close(unix_ns, None);
         self.queued_by = None;
         self.awaiting = None;
+        // The session's own command runs on, and its exit is stated; its output has a hole.
+        if let Some((_, witness)) = &mut self.session {
+            *witness = None;
+        }
         let shell = &mut self.levels[0];
         shell.blank.clear();
         shell.unclaimed.clear();
@@ -890,6 +922,10 @@ impl Deriver {
     pub fn ended(&mut self, unix_ns: u64) {
         self.drop_above(0, unix_ns);
         self.close(unix_ns, None);
+        if let Some((i, _)) = self.session.take() {
+            let command = &mut self.commands[i];
+            command.end_ns = Some(unix_ns.max(command.start_ns));
+        }
         for i in std::mem::take(&mut self.running).into_values() {
             if let Some(c) = self.launches.get_mut(i) {
                 c.end_ns = Some(unix_ns.max(c.start_ns));
@@ -990,15 +1026,20 @@ impl Deriver {
                 // The command the return fell inside ends there; the new one
                 // takes the rest of it, or runs to the next command. Of commands
                 // one inside the other it fell in the innermost, which started last.
+                // Not what a session was started with, which goes on around both.
+                let session = |c: &Command| c.method == Method::ExecArgv && c.pid.is_some();
                 let inside = self.commands.iter().rposition(|c| {
-                    c.start_ns <= sub.unix_ns && c.end_ns.is_none_or(|e| sub.unix_ns < e)
+                    !session(c)
+                        && c.start_ns <= sub.unix_ns
+                        && c.end_ns.is_none_or(|e| sub.unix_ns < e)
                 });
                 let next_start = self
                     .commands
                     .iter()
                     .map(|c| c.start_ns)
                     .filter(|&t| t > sub.unix_ns)
-                    .min();
+                    .min()
+                    .or_else(|| self.commands.iter().find(|c| session(c))?.end_ns);
                 let (end_ns, exit, cwd, pid, ppid) = match inside {
                     Some(i) => {
                         let c = &mut self.commands[i];
@@ -1211,6 +1252,121 @@ mod tests {
         assert_eq!(commands.len(), 2);
         assert_eq!(commands[0].container, Some(first));
         assert_eq!(commands[1].container, None);
+    }
+
+    /// `ttx shell CMD`: its shell stated, then what it was given to run.
+    fn started_session(argv: &[&str]) -> Deriver {
+        let mut d = Deriver::new(Id::from_u128(1));
+        let fact = Fact::Exec {
+            pid: 50,
+            ppid: 0,
+            pgid: 50,
+            sid: 50,
+            comm: argv[0].into(),
+        };
+        d.stated(5, fact);
+        let argv: Vec<String> = argv.iter().map(|&word| word.to_owned()).collect();
+        d.executed(at(1), 10, &argv, "/src");
+        d
+    }
+
+    #[test]
+    fn what_a_session_was_started_with_ends_with_the_session() {
+        let mut d = started_session(&["bash", "-l"]);
+        d.mark(at(2), 20, Mark::PromptStart);
+        d.enter(at(3), 30, Some("bot".into()));
+        d.mark(
+            at(4),
+            40,
+            Mark::Executed {
+                cmdline: Some("ls".into()),
+            },
+        );
+        d.mark(at(5), 50, Mark::Finished { exit: Some(0) });
+        d.mark(at(6), 60, Mark::PromptStart);
+        d.mark(
+            at(7),
+            70,
+            Mark::Executed {
+                cmdline: Some("exit 3".into()),
+            },
+        );
+        d.exited_at(Some(at(8)), 80, 3 << 8);
+        d.ended(90);
+        let (_, commands) = d.finish();
+        let rows: Vec<_> = commands
+            .iter()
+            .map(|c| (c.text.as_deref(), c.pid, c.ppid, c.end_ns, c.exit))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("bash -l"), Some(50), None, Some(80), Some(3)),
+                (Some("ls"), None, None, Some(50), Some(0)),
+                (Some("exit 3"), None, None, Some(80), None),
+            ]
+        );
+        assert_eq!(commands[0].cwd.as_deref(), Some("/src"));
+        assert_eq!(commands[0].principal, None, "no one sent it");
+        assert_eq!(commands[1].principal.as_deref(), Some("bot"));
+        assert!(commands[0].output.is_some(), "all it wrote");
+    }
+
+    #[test]
+    fn commands_given_to_a_relay_a_session_was_started_with_are_held_by_it() {
+        let mut d = started_session(&["ssh", "box"]);
+        d.mark(
+            at(4),
+            40,
+            Mark::Executed {
+                cmdline: Some("ls".into()),
+            },
+        );
+        d.mark(at(5), 50, Mark::Finished { exit: Some(0) });
+        d.exited_at(Some(at(8)), 80, 0);
+        let (_, commands) = d.finish();
+        assert_eq!((commands[0].pid, commands[0].ppid), (Some(50), None));
+        assert_eq!(commands[1].ppid, Some(50));
+    }
+
+    #[test]
+    fn a_split_leaves_what_a_session_was_started_with_whole() {
+        for (next, end) in [(None, 80), (Some(60), 60)] {
+            let mut d = started_session(&["sh"]);
+            d.enter(at(3), 30, None);
+            if let Some(next) = next {
+                d.mark(at(5), 45, Mark::PromptStart);
+                d.mark(at(6), next, Mark::Executed { cmdline: None });
+            }
+            d.assert(Assert::Split(at(3)));
+            d.exited_at(Some(at(8)), 80, 3 << 8);
+            let (_, commands) = d.finish();
+            let row = |c: &Command| (c.end_ns, c.exit, c.pid, c.method);
+            assert_eq!(
+                row(&commands[0]),
+                (Some(80), Some(3), Some(50), Method::ExecArgv)
+            );
+            assert_eq!(row(&commands[1]), (Some(end), None, None, Method::Asserted));
+        }
+    }
+
+    #[test]
+    fn a_gap_ends_no_session_but_its_output_is_not_whole() {
+        let mut d = started_session(&["make", "-j8"]);
+        d.gap(20);
+        d.exited_at(Some(at(8)), 80, 0);
+        let (_, commands) = d.finish();
+        assert_eq!(commands.len(), 1);
+        assert_eq!((commands[0].end_ns, commands[0].exit), (Some(80), Some(0)));
+        assert!(commands[0].output.is_none());
+    }
+
+    #[test]
+    fn a_session_whose_end_was_not_recorded_is_closed_with_no_exit() {
+        let mut d = started_session(&["make"]);
+        d.ended(90);
+        let (_, commands) = d.finish();
+        assert_eq!((commands[0].end_ns, commands[0].exit), (Some(90), None));
     }
 
     #[test]

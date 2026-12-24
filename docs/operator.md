@@ -986,6 +986,15 @@ changes hands, the process group that has it, the time, and the name of the prog
 that leads the group: no arguments and no bytes. Nothing of it is written while the
 session is paused or private. For other terminals the daemon has it from the kernel.
 
+A session given a command (`ttx shell make -j8`) also records that command's arguments and
+the directory it started in, once, whatever the capture level. They read as a run's do: what
+looks like a secret is kept as `(hidden)`, and of very many or long ones the first 256,
+4,096 characters of each and 64 KiB in all. It is listed as a command of the session, with
+its exit unless the session's first segment expired before it ended. Where it is a relay
+(`ttx shell ssh staging`), it holds the commands given in it. A private session records
+neither. A mute does not reach it: that is for what is
+started without a terminal.
+
 The terminal a `ttx shell` was opened in lists that one command, not the commands given in
 it. Those are in the session's own recording, with who gave each, and the open command
 leads there. The same goes for `ttx attach` and `ttx replay`, and for `ttx exec` at a
@@ -1020,9 +1029,8 @@ in, and its exit, with which process launched it. It also notes where the
 command's standard output and standard error pointed as it started (a file
 and its path, a pipe, a socket, a device, or closed, and whether the two
 were one), which the dashboard shows as **Output went to**. The process
-that holds a plain `ttx shell` session is left out where the daemon can tell
-it, since the session is listed itself. One started with a command
-(`ttx shell make`) is listed too, for the command's arguments.
+that holds a `ttx shell` session is left out where the daemon can tell it,
+since the session is listed itself, with the command it was given.
 
 `ttx exec CMD...` runs one command so that it is recorded, prints its output
 and leaves with its exit code (128 plus the signal that ended it). With
