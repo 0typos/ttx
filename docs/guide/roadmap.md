@@ -25,7 +25,7 @@ between the beta and that.
 | Compression of finished recordings, command output and the search index's text | ✅ Done | The first two with `retention.compress`, off by default |
 | Recovery: damaged segments, packs or index are set aside or rebuilt, and said | ✅ Done | |
 | One client config file, keys that only work when typed by hand | 📋 Planned | Decisions 55 and 56 |
-| 1. Capture and spool budgets | 🚧 In progress | Measured with `bench-budget` ([POSITIONS](../POSITIONS.md) P122). Limits to hold are not set yet |
+| 1. Capture and spool budgets | 🚧 In progress | Measured with `bench-budget` ([POSITIONS](../POSITIONS.md) P122). Limits for loss, latency, search and restart are set and checked; after a burst on a slow disk new text is searchable too late. What is shed first under load, and each source's share of it, are not built |
 | 2. Storage, indexing and history bounds | 🚧 In progress | Disk caps and repair are built. Long sessions, concurrent queries, a cap for the index and visible index lag are not |
 | 3. Install, upgrade, rollback and uninstall tooling | 📋 Planned | `just deploy` covers one host today |
 | 4. Dashboard with large histories | 📋 Planned | Pagination, slow or unavailable components |

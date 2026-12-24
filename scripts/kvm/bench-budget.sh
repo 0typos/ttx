@@ -8,7 +8,8 @@
 #   find    burst, and searches one after another (on only)
 #   restart burst, and the daemon stopped and started again (on only)
 # An `off` terminal is a plain one. Under capture there are two: one ttxd observes, and one that
-# `ttx shell` runs. scripts/kvm/bench-budget-summary.py makes the table.
+# `ttx shell` runs. scripts/kvm/bench-budget-summary.py makes the table, and holds a run on 2 CPUs
+# and 2048 MiB to the limits it lists.
 set -euo pipefail
 : "${data:?guest store}" "${session:?guest cgroup}"
 reps=${ttx_reps:-3} samples=1200 gap=5000
@@ -101,9 +102,18 @@ cell() {
     # The takeover starts a new daemon, so its CPU time counts from there.
     bpfstat diff /tmp/snap "$daemon" "budget $key" 0 | grep -E 'stat:(byte|meta|args|out|lost)|daemon cpu|on_pty_.* misses=[1-9]' || true
     say "$key what=memory $(grep -E '^Rss(Anon|File|Shmem):' "/proc/$daemon/status" | tr -s '\t ' ' ' | tr '\n' ' ')"
-    say "$key what=recorded observed=$(recorded "terminals/*" "$a") managed=$(recorded "owned/*/*" "$b") of=$samples"
+    local observed managed soon waited=0
+    observed=$(recorded "terminals/*" "$a") managed=$(recorded "owned/*/*" "$b")
+    soon="soon_observed=$observed soon_managed=$managed"
     # The next load starts with the index caught up; this is how long that took.
     say "$key what=catchup us=$(lag "catchup$rep$kind")"
+    # A stalled disk holds answers back for half a minute and more. Those are late, not lost.
+    while ((waited < 90 && (observed < samples || managed < samples))); do
+        sleep 5
+        waited=$((waited + 5))
+        observed=$(recorded "terminals/*" "$a") managed=$(recorded "owned/*/*" "$b")
+    done
+    say "$key what=recorded observed=$observed managed=$managed of=$samples $soon waited_s=$waited"
 }
 
 # A history to search and to replay: 32 MiB on one terminal, whose first line is known.

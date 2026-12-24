@@ -126,7 +126,15 @@ for scenario in "${scenarios[@]}"; do
     grep -a '^TTX-BENCH' "$work/$scenario.log" || true
     [[ -z ${TTX_KVM_KEEP:-} ]] || cp "$work/$scenario.log" "$TTX_KVM_KEEP/"
     if grep -aq 'TTX-CONTROL-OK' "$work/$scenario.log" && grep -aq 'TTX-GUEST-EXIT=0' "$work/$scenario.log"; then
-        echo "PASS $scenario"
+        limits_hold=1
+        if [[ $scenario == bench-budget ]]; then
+            if [[ ${TTX_KVM_SMP:-4} == 2 && ${TTX_KVM_MEM:-1536} == 2048 ]]; then
+                python3 "$here/bench-budget-summary.py" "$work/$scenario.log" "${TTX_KVM_DISK:-fast}" || limits_hold=0
+            else
+                echo "limits not checked: they are for TTX_KVM_SMP=2 TTX_KVM_MEM=2048"
+            fi
+        fi
+        if ((limits_hold)); then echo "PASS $scenario"; else echo "FAIL $scenario"; failed=1; fi
     else
         echo "FAIL $scenario"
         grep -a 'TTX-CONTROL-FAIL\|TTX-GUEST-EXIT\|panicked' "$work/$scenario.log" | tail -5 || true
