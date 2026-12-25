@@ -65,6 +65,8 @@ struct Candidate {
 struct Pass {
     /// What the caps took, with whether its text was logged first.
     gone: Vec<(PathBuf, bool, Kind)>,
+    /// How many segments a user's cap for runs took before their text was logged.
+    runs_unread: usize,
     /// How many went for their age.
     aged: usize,
     /// How many went for the floor of free space (P102).
@@ -561,8 +563,8 @@ fn floor_notice(min_free: u64, short: u64, floored: usize, unmet: bool) -> Strin
     )
 }
 
-/// Tell what a pass could not do, or did unlogged, naming the kind.
-fn notify(health: &crate::health::Health, policy: &Policy, pass: &Pass) {
+/// How many segments a pass took before their text was logged, and by which limits.
+fn unindexed_notice(pass: &Pass) -> Option<(u64, String)> {
     let unrendered: Vec<String> = Kind::ALL
         .into_iter()
         .filter_map(|kind| {
@@ -574,21 +576,37 @@ fn notify(health: &crate::health::Health, policy: &Policy, pass: &Pass) {
             (n > 0).then(|| format!("{n} {}", kind.name()))
         })
         .collect();
-    if !unrendered.is_empty() {
-        let n = pass
-            .gone
-            .iter()
-            .filter(|(_, rendered, _)| !rendered)
-            .count();
-        health.emit(
-            "retention-unindexed",
-            n as u64,
-            &format!(
-                "{n} raw segments ({}) went past the hard limit before their text was indexed \
-                 (is the indexer running?)",
-                unrendered.join(", ")
-            ),
-        );
+    let hard = pass
+        .gone
+        .iter()
+        .filter(|(_, rendered, _)| !rendered)
+        .count();
+    let mut limits = Vec::new();
+    if hard > 0 {
+        limits.push(format!(
+            "{hard} raw segments ({}) past the hard limit",
+            unrendered.join(", ")
+        ));
+    }
+    if pass.runs_unread > 0 {
+        limits.push(format!(
+            "{} raw segments of runs past a user's cap for runs (retention.runs_cap)",
+            pass.runs_unread
+        ));
+    }
+    (!limits.is_empty()).then(|| {
+        let went = limits.join(" and ");
+        (
+            (hard + pass.runs_unread) as u64,
+            format!("{went} went before their text was indexed (is the indexer running?)"),
+        )
+    })
+}
+
+/// Tell what a pass could not do, or did unlogged, naming the kind.
+fn notify(health: &crate::health::Health, policy: &Policy, pass: &Pass) {
+    if let Some((n, why)) = unindexed_notice(pass) {
+        health.emit("retention-unindexed", n, &why);
     }
     if pass.aged > 0 {
         health.emit(
@@ -2043,8 +2061,9 @@ fn evict(
                 if pass.tried(&c.seg, done) {
                     *bytes = bytes.saturating_sub(c.bytes + RUN_FLOOR);
                     pass.release(&c);
-                    // Not among what is returned: that list is of what the raw cap took, and
-                    // is what the unindexed notice counts. The marker says why this one went.
+                    // Not among what is returned: that list is of what the raw cap took. The
+                    // marker says why this one went.
+                    pass.runs_unread += usize::from(!c.rendered);
                 } else {
                     kept.push(c);
                 }
@@ -3249,6 +3268,40 @@ mod tests {
         for kept in [&newer, &open_run, &other] {
             assert!(kept.join(seg(1)).is_file(), "{}", kept.display());
         }
+    }
+
+    #[test]
+    fn a_run_its_users_cap_took_before_it_was_indexed_is_told() {
+        let said = |indexed: bool| {
+            let data = tempfile::tempdir().expect("tempdir");
+            for id in [1, 2] {
+                let run = Path::new("runs/1000").join(Id::from_u128(id).to_string());
+                let dir = data.path().join(&run);
+                fs::create_dir_all(&dir).expect("run");
+                fs::write(dir.join(seg(1)), [0; 100]).expect("segment");
+                fs::write(dir.join(crate::runs::CLOSED), b"").expect("closed");
+                if indexed {
+                    logged(data.path(), &dir, 1);
+                }
+            }
+            let policy = Policy {
+                raw_cap: u64::MAX,
+                runs_cap: RUN_FLOOR + 100,
+                ..Policy::default()
+            };
+            let open = Mutex::default();
+            let mut packed = Packed::default();
+            let pass = evict(data.path(), &policy, 7, &open, None, None, &mut packed);
+            assert_eq!(pass.raw(), 100, "one of the two went");
+            unindexed_notice(&pass)
+        };
+        assert_eq!(said(true), None);
+        let (count, why) = said(false).expect("a notice");
+        assert_eq!(count, 1);
+        assert!(
+            why.starts_with("1 raw segments of runs past a user's cap"),
+            "{why}"
+        );
     }
 
     #[test]

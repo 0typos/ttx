@@ -754,8 +754,10 @@ a share of the raw cap: the daemon refuses one larger than the raw cap, at
 start and from the dashboard. A kind over its cap gives up its own oldest
 segments whose text is indexed, and only its own; unindexed text waits.
 Over the raw cap the order is by kind, not age: pipes go first, then ptys,
-then shells, oldest first within each. Only the raw cap has the hard
-limit, 125%, past which segments go before their text is indexed. Ages take `s`,
+then shells, oldest first within each. Of these, only the raw cap has the hard
+limit, 125%, past which segments go before their text is indexed. A user's cap for runs
+(`retention.runs_cap`) does not wait for the indexer either. Whichever of the two took a
+segment too soon, the `retention-unindexed` notice counts it. Ages take `s`,
 `m`, `h` or `d` (`30d`, `12h`, `90m`) and apply to each segment by its
 last write, so a terminal left open for weeks sheds its old segments while
 it runs. An age never takes text the indexer has not logged, the newest

@@ -477,7 +477,7 @@ const noticeKinds = {
     means: "Cleanup kept text for recordings that are still active or lack proof of closure.",
     act: "Compare searchable text usage with its limit. If the excess persists, check which sessions are still open." },
   "retention-unindexed": { title: "Recordings expired before indexing", target: "usage",
-    means: "The hard storage limit forced cleanup before the indexer could read these segments. Their contents are missing from search.",
+    means: "The hard storage limit, or a user's cap for run records, forced cleanup before the indexer could read these segments. Their contents are missing from search.",
     act: "Check that the history indexer is enabled below. Review recording limits if indexing regularly falls behind." },
   "retention-over-limit": { title: "Cleanup could not meet the recording limit", target: "usage",
     means: "The remaining recordings were active or still waiting for indexing.",
