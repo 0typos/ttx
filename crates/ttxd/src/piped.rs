@@ -14,6 +14,8 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::aside::Shortly;
+use crate::outputs::Held;
 use crate::retention_policy::FOLLOW_LIMIT;
 use crate::server::run_activity::RunKey;
 use ttx_frame::v1;
@@ -27,21 +29,14 @@ const TAIL_HELD: u64 = 64 << 20;
 const FOLLOWED: usize = 4096;
 /// How long a destination waits after its command's exit for the kernel's end of it.
 const END_WAIT: Duration = Duration::from_secs(10);
-/// Filesystems whose files are read back: local ones, which answer without waiting on a
-/// server or a user's process (ext4, btrfs, xfs, tmpfs, overlay, f2fs, zfs).
-const LOCAL: [u32; 7] = [
-    0xEF53,
-    0x9123_683E,
-    0x5846_5342,
-    0x0102_1994,
-    0x794C_7630,
-    0xF2F5_2010,
-    0x2FC1_2FC1,
-];
+/// How long capture waits for files to be read back at once, and again in each second.
+const READ_WAIT: Duration = Duration::from_millis(if cfg!(test) { 60_000 } else { 100 });
 
 pub(crate) struct Piped {
     /// Bytes kept per destination: half from its start, half from its end.
     max: u64,
+    /// Files are read back aside: they are the user's, who can make that wait.
+    reads: Shortly<Grown, Option<Vec<Part>>>,
     cmds: HashMap<u64, Cmd>,
     tgids: HashMap<u32, u64>,
     tail_held: u64,
@@ -74,7 +69,7 @@ struct Cmd {
 #[derive(Default)]
 struct Dest {
     /// A local regular file the command wrote to, held by name, and where its writes began.
-    held: Option<(File, u64)>,
+    held: Option<(Held, u64)>,
     out: Option<File>,
     // On takeover leave the saved tail intact until its replacement is ready.
     saved_head: Option<u64>,
@@ -189,39 +184,11 @@ impl Dest {
     }
 }
 
-/// A destination's file to hold, for reading back at the end: what `link` (a process's
-/// descriptor under `/proc`) leads to, if it is the regular file `ino` on a local
-/// filesystem. Held by name only, so opening it waits on nothing.
-pub(crate) fn hold(link: &str, stdio: &v1::Stdio) -> Option<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    if stdio.kind() != v1::stdio::Kind::File || !LOCAL.contains(&stdio.fs_magic) {
-        return None;
-    }
-    let held = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH)
-        .open(link)
-        .ok()?;
-    // SAFETY: statx fills plain data, for a descriptor that is open and an empty path.
-    let same = unsafe {
-        let mut stat: libc::statx = std::mem::zeroed();
-        libc::statx(
-            held.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
-            libc::STATX_TYPE | libc::STATX_INO,
-            &mut stat,
-        ) == 0
-            && u32::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFREG
-            && stat.stx_ino == stdio.ino
-    };
-    same.then_some(held)
-}
-
 impl Piped {
     pub(crate) fn new(max: u64) -> Piped {
         Piped {
             max: max.max(2),
+            reads: Shortly::new("a file a command wrote to", read_back, READ_WAIT),
             cmds: HashMap::new(),
             tgids: HashMap::new(),
             tail_held: 0,
@@ -240,7 +207,7 @@ impl Piped {
         (tgid, run): (u32, RunKey),
         dir: PathBuf,
         stdio: &[v1::Stdio],
-        mut held: [Option<File>; 2],
+        mut held: [Option<Held>; 2],
     ) {
         use v1::stdio::Kind as K;
         if self.cmds.contains_key(&cid) {
@@ -553,7 +520,16 @@ impl Piped {
             .held
             .take()
             .filter(|_| seen.is_some() && (dest.gaps || confirmed > dest.next))
-            .and_then(|(held, start)| read_back(&held, uid, start, half, confirmed));
+            .and_then(|(held, start)| {
+                self.reads.ask(Grown {
+                    held,
+                    uid,
+                    start,
+                    half,
+                    confirmed,
+                })
+            })
+            .flatten();
         let mut failed = false;
         if let Some(parts) = filled {
             let head = if let Some(file) = &dest.out {
@@ -998,11 +974,33 @@ fn replace(
 /// Bytes at an offset.
 type Part = (u64, Vec<u8>);
 
-/// The bytes a command added to the file `held`, from `start` on: how many, and the first
-/// and last `half` of them by offset (one part where they all fit).
-fn read_back(held: &File, uid: u32, start: u64, half: u64, confirmed: u64) -> Option<Vec<Part>> {
+/// A file that a command of `uid` wrote to, held by name.
+struct Grown {
+    held: Held,
+    uid: u32,
+
+    /// Where the command's writes began.
+    start: u64,
+
+    /// As much as is kept from their start, and from their end.
+    half: u64,
+
+    /// How many bytes the kernel counted.
+    confirmed: u64,
+}
+
+/// The bytes a command added to a file: the first and last `half` of them by offset (one part
+/// where they all fit).
+fn read_back(grown: &Grown) -> Option<Vec<Part>> {
     use std::os::unix::fs::MetadataExt;
-    let mut file = File::open(format!("/proc/self/fd/{}", held.as_raw_fd())).ok()?;
+    let Grown {
+        ref held,
+        uid,
+        start,
+        half,
+        confirmed,
+    } = *grown;
+    let mut file = held.open()?;
     let meta = file.metadata().ok()?;
     // Opened by root, so only a file of the run's own user: another's, which that user may
     // write to but not read, keeps what the kernel saw written and no more.
@@ -1060,6 +1058,11 @@ mod tests {
             Found::Piped(p) => p,
             other => panic!("not kept: {other:?}"),
         }
+    }
+
+    /// `file` as it is held of a process of this one's mounts.
+    fn by_name(file: File) -> Held {
+        Held::new(file, File::open("/proc/self/mountinfo").ok())
     }
 
     #[test]
@@ -1245,7 +1248,7 @@ mod tests {
             (50, own()),
             run.path().into(),
             &[stdio(1, v1::stdio::Kind::File)],
-            [Some(held), None],
+            [Some(by_name(held)), None],
         );
         piped.data(1, 5, 0, 0, b"abcd");
         piped.data(2, 5, 0, 2, b"cdef");
@@ -1266,7 +1269,7 @@ mod tests {
                 (50, own()),
                 run.path().into(),
                 std::slice::from_ref(&file),
-                [Some(held), None],
+                [Some(by_name(held)), None],
             );
             fs::write(out.path(), b"abcdefgh").expect("write");
             piped.data(1, cid, 0, 0, b"abcd");
@@ -1294,7 +1297,7 @@ mod tests {
                 (50, own()),
                 run.path().into(),
                 &[stdio(1, v1::stdio::Kind::File)],
-                [Some(File::open(out.path()).unwrap()), None],
+                [Some(by_name(File::open(out.path()).unwrap())), None],
             );
             let path = piped::path(run.path(), 5, 0);
             if head {
@@ -1321,7 +1324,7 @@ mod tests {
             (50, own()),
             run.path().into(),
             &[stdio(1, v1::stdio::Kind::File)],
-            [Some(held), None],
+            [Some(by_name(held)), None],
         );
         piped.data(1, 5, 0, 0, b"abc");
         let path = piped::path(run.path(), 5, 0);
@@ -1344,7 +1347,7 @@ mod tests {
             (50, own()),
             run.path().into(),
             &[stdio(1, v1::stdio::Kind::File)],
-            [Some(held), None],
+            [Some(by_name(held)), None],
         );
         piped.data(1, 5, 0, 0, b"abcd");
         fs::create_dir(run.path().join(READBACK)).expect("prevent staging");
@@ -1373,7 +1376,7 @@ mod tests {
             (50, own()),
             run.path().into(),
             std::slice::from_ref(&file),
-            [Some(held), None],
+            [Some(by_name(held)), None],
         );
         // The kernel saw one write of four bytes; the file grew by ten.
         piped.data(1, 5, 0, 0, b"0123");
@@ -1389,7 +1392,7 @@ mod tests {
             (80, own()),
             run.path().into(),
             std::slice::from_ref(&file),
-            [Some(File::open(out.path()).unwrap()), None],
+            [Some(by_name(File::open(out.path()).unwrap())), None],
         );
         piped.data(1, 8, 0, 0, b"abcdef");
         piped.end(2, 8, 0, 10);
@@ -1403,7 +1406,7 @@ mod tests {
             (60, own()),
             run.path().into(),
             std::slice::from_ref(&file),
-            [Some(File::open(out.path()).unwrap()), None],
+            [Some(by_name(File::open(out.path()).unwrap())), None],
         );
         piped.data(1, 6, 0, 0, b"AB");
         piped.data(2, 6, 0, 9, b"Z");
@@ -1427,7 +1430,7 @@ mod tests {
             ),
             run.path().into(),
             std::slice::from_ref(&file),
-            [Some(held), None],
+            [Some(by_name(held)), None],
         );
         piped.data(1, 7, 0, 0, b"0123");
         piped.end(2, 7, 0, 4);
@@ -1733,5 +1736,44 @@ mod tests {
         piped.data(1, 6, 0, 0, b"kept");
         piped.end(2, 6, 0, 4);
         assert_eq!(kept(&run, 6, 0).kept(), 4);
+    }
+
+    #[test]
+    fn a_file_under_a_lease_is_left_alone_rather_than_waited_for() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let named = tempfile::NamedTempFile::new().expect("file");
+        fs::write(named.path(), "written").expect("write");
+        let grown = || Grown {
+            held: by_name(
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_PATH)
+                    .open(named.path())
+                    .expect("hold by name"),
+            ),
+            uid: named.path().metadata().expect("stat").uid(),
+            start: 0,
+            half: 64,
+            confirmed: 7,
+        };
+        assert_eq!(read_back(&grown()), Some(vec![(0, b"written".to_vec())]));
+
+        // The holder is told by a signal that is ignored unless asked for.
+        const F_SETSIG: i32 = 10;
+        let holder = named.as_file().as_raw_fd();
+        // SAFETY: integer arguments, for a descriptor that is open.
+        let set = |to, value: i32| unsafe { libc::fcntl(holder, to, value) } == 0;
+        assert!(set(F_SETSIG, libc::SIGURG));
+
+        // Refused while a process that another test is starting still has a copy of what was
+        // open here.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !set(libc::F_SETLEASE, libc::F_WRLCK) {
+            let e = io::Error::last_os_error();
+            let busy = e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline;
+            assert!(busy, "{e}");
+            std::thread::yield_now();
+        }
+        assert_eq!(read_back(&grown()), None);
     }
 }

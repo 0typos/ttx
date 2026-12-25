@@ -1150,7 +1150,13 @@ everything else reads: a store written by this version is not read whole by
 a daemon from before packs. A file on a
 local filesystem is read back at the command's end when the kernel did not
 see every write to it, if the command was still running when the daemon took
-it up. Bytes a command `splice`s, `sendfile`s or `copy_file_range`s there
+it up. An overlay, as a container's own files are on, is not local: its layers can be a
+user's own filesystem, which answers when that user likes. The files are looked at when the command starts, and read at its end, on threads of their own.
+Capture waits for slow ones at most 100 ms and 200 ms in any second. What takes longer, or is
+under another process's lease, keeps its gap, and a file not looked at in time has no path. It also
+waits for a CPU to be free for them, on a busy host, at most 800 ms in any second for looks of
+every kind together, and then does without them in the same way: with two busy threads for each CPU, 200 such commands a second lost nothing and 1000 lost
+about half of their paths. The journal says so once for each kind (`took too long to look at`). Bytes a command `splice`s, `sendfile`s or `copy_file_range`s there
 (GNU `cat` 9.x does) are kept too, on x86-64, where the daemon could read the
 kernel's addresses in `/proc/kallsyms` when it loaded the hooks: with the
 kernel's default `perf_event_paranoid` of 2 that takes `CAP_SYSLOG`, which

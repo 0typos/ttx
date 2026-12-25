@@ -11,14 +11,14 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::Duration;
 
 use ttx_frame::v1::{self, frame::Body};
 
-use crate::aside::Aside;
+use crate::aside::Shortly;
 use crate::grants::Proxy;
 use crate::{live, proxyctl};
 
@@ -37,7 +37,7 @@ const MAX_AGE_NS: u64 = 1_000_000_000;
 /// Commands waiting for a look in one pass, and scripts waiting for one proxy to take them.
 const MAX_WAITING: usize = 16;
 
-/// How long capture waits for one script to be read.
+/// How long capture waits for scripts to be read at once, and again in each second.
 const MAX_READ: Duration = Duration::from_millis(50);
 
 /// Filesystems on this host's own disks and memory. A read from any other can wait on another
@@ -77,7 +77,7 @@ pub(crate) enum Place {
 pub(crate) struct Scripts {
     started: Vec<Started>,
     to_proxies: SyncSender<(Proxy, Vec<u8>)>,
-    reader: Aside<Started, Option<v1::Script>>,
+    reader: Shortly<Started, Option<v1::Script>>,
     said_full: bool,
 }
 
@@ -92,7 +92,7 @@ impl Scripts {
         Ok(Scripts {
             started: Vec::new(),
             to_proxies,
-            reader: Aside::start("ttxd-script-read", read)?,
+            reader: Shortly::new("a script given to ssh", read, MAX_READ),
             said_full: false,
         })
     }
@@ -114,11 +114,7 @@ impl Scripts {
     /// The script `started` was given, unless reading it takes too long. Until that read ends,
     /// no other is begun.
     pub(crate) fn read(&mut self, started: &Started) -> Option<v1::Script> {
-        let answer = self.reader.ask(*started, MAX_READ);
-        if answer.is_none() {
-            self.full();
-        }
-        answer.flatten()
+        self.reader.ask(*started).flatten()
     }
 
     /// Hand `script` to the proxy that writes its terminal's recording.
@@ -135,9 +131,7 @@ impl Scripts {
     /// Say once that some are not kept.
     fn full(&mut self) {
         if !std::mem::replace(&mut self.said_full, true) {
-            eprintln!(
-                "ttxd: too many scripts given to ssh at once, or one is slow to read: some are not kept"
-            );
+            eprintln!("ttxd: too many scripts given to ssh at once: some are not kept");
         }
     }
 }
@@ -234,12 +228,13 @@ fn owned(fd: libc::c_long) -> Option<OwnedFd> {
 
 /// A file read whole, or `None` where it holds `max` bytes or more.
 fn bounded(path: &str, max: u64) -> Option<Vec<u8>> {
+    read_bounded(&File::open(path).ok()?, max)
+}
+
+/// The rest of an open file, or `None` where that is `max` bytes or more.
+fn read_bounded(file: &File, max: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(max)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.take(max).read_to_end(&mut bytes).ok()?;
     ((bytes.len() as u64) < max).then_some(bytes)
 }
 
@@ -291,6 +286,15 @@ fn on_local_disk(mounts: &str, id: u64) -> bool {
         })
         .filter_map(|line| line.split_once(" - ")?.1.split(' ').next())
         .any(|kind| LOCAL.contains(&kind))
+}
+
+/// Whether this process's descriptor `fd` is on a local filesystem, by the `mounts` (an open
+/// `mountinfo`) of the process it came from. `None` where it cannot be told.
+pub(crate) fn is_local(fd: RawFd, mounts: &File) -> Option<bool> {
+    let mounts = read_bounded(mounts, MAX_MOUNTS)?;
+    let of = fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+    let mount = Descriptor::parse(&of)?.mount;
+    Some(on_local_disk(&String::from_utf8_lossy(&mounts), mount))
 }
 
 /// The text to keep of a script's first bytes: all of them, or the whole lines where it is

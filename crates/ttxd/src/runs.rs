@@ -26,14 +26,15 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, StatxFlags, open, statx};
 use ttx_bpf_event::{ArgsHeader, RULE_NO_OUTPUT, RULE_NOT_SEARCHABLE, STDIO_APPEND, StdioFact};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::tombstone::RUN_LAUNCHER as LAUNCHER;
 use ttx_log::{Rotating, tombstone};
 
+use crate::aside::Shortly;
 use crate::live::Image;
+use crate::outputs::{self, Named, Started};
 use crate::server::run_activity::{Activity, Member, RunKey, Shared};
 use crate::store::Queued;
 
@@ -129,6 +130,10 @@ pub(crate) struct Runs {
     slices: HashMap<u64, u32>,
     /// What the commands write, where that is kept.
     pub(crate) piped: Option<crate::piped::Piped>,
+
+    /// Looks at the files commands write to as they start.
+    files: Shortly<Started, [Option<Named>; 2]>,
+
     /// Where the store records (the machine and host), for each run's first frame.
     pub(crate) origin: Option<v1::Origin>,
     /// Login names asked for already: the name service is not asked at every run.
@@ -326,6 +331,7 @@ impl Runs {
             slices_root: PathBuf::from("/sys/fs/cgroup/user.slice"),
             slices: HashMap::new(),
             piped: None,
+            files: Shortly::new("the output file of a command", outputs::look, outputs::WAIT),
             origin: None,
             users: HashMap::new(),
             mutes: None,
@@ -483,18 +489,17 @@ impl Runs {
             .flatten()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let stdio = stdio(h, fresh);
         // Root's rules, as the kernel held the process at its exec: by the file it runs.
         let no_output = h.rules & RULE_NO_OUTPUT != 0;
         let not_searchable = h.rules & RULE_NOT_SEARCHABLE != 0;
         let follow_output = self.piped.is_some() && !no_output;
-        // The files it writes to, to read back at its end, held while it is there to ask.
-        let held = [0, 1].map(|i| {
-            stdio
-                .get(i)
-                .filter(|_| fresh && follow_output)
-                .and_then(|one| crate::piped::hold(&format!("/proc/{}/fd/{}", h.tgid, one.fd), one))
-        });
+        // The files it writes to, by path and to read back at its end, while it is there to ask.
+        let found = Started::of(h.tgid, &h.stdio, follow_output)
+            .filter(|_| fresh)
+            .and_then(|started| self.files.ask(started))
+            .unwrap_or_default();
+        let stdio = stdio(h, &found);
+        let held = found.map(|found| found.and_then(|found| found.held));
         let run = prior
             .and_then(|(_, id)| self.draining.get_mut(&id).map(|(_, run)| run))
             .or_else(|| self.open.get_mut(&key))
@@ -985,42 +990,17 @@ fn recent_run(age: Duration) -> bool {
     age < RUN_AGE
 }
 
-/// The path of the regular file with inode number `ino` that `link` (a descriptor's entry
-/// under `/proc`) leads to. The file is held by name only, once, and asked nothing that
-/// its filesystem must answer: this runs where every terminal is drained, and the
-/// filesystem is of the recorded user's choosing.
-fn named(link: &str, ino: u64) -> Option<String> {
-    let held = open(link, OFlags::PATH.union(OFlags::CLOEXEC), Mode::empty()).ok()?;
-    let fields = StatxFlags::TYPE.union(StatxFlags::INO);
-    let flags = AtFlags::EMPTY_PATH.union(AtFlags::STATX_DONT_SYNC);
-    let stat = statx(&held, c"", flags, fields).ok()?;
-    if !StatxFlags::from_bits_retain(stat.stx_mask).contains(fields) {
-        return None;
-    }
-    if FileType::from_raw_mode(stat.stx_mode.into()) != FileType::RegularFile || stat.stx_ino != ino
-    {
-        return None;
-    }
-    let path = fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())).ok()?;
-    Some(
-        path.to_string_lossy()
-            .chars()
-            .filter(|c| !ttx_api::hidden(*c))
-            .collect(),
-    )
-}
-
 /// Where a command's standard output and error pointed, from the kernel's facts: none
-/// where the kernel sent none. A file's path is asked of the process while it is `fresh`,
-/// and kept only if what that path leads to is still the file the kernel named.
-fn stdio(h: &ArgsHeader, fresh: bool) -> Vec<v1::Stdio> {
+/// where the kernel sent none, with the paths of the files that were `found`.
+fn stdio(h: &ArgsHeader, found: &[Option<Named>; 2]) -> Vec<v1::Stdio> {
     use v1::stdio::Kind;
     if h.stdio.iter().all(|fact| *fact == StdioFact::default()) {
         return Vec::new();
     }
     (1u32..)
         .zip(h.stdio)
-        .map(|(fd, fact)| {
+        .zip(found)
+        .map(|((fd, fact), found)| {
             let kind = match u32::from(fact.mode) & libc::S_IFMT {
                 _ if fact.file == 0 => Kind::Closed,
                 libc::S_IFREG => Kind::File,
@@ -1029,16 +1009,13 @@ fn stdio(h: &ArgsHeader, fresh: bool) -> Vec<v1::Stdio> {
                 libc::S_IFCHR => Kind::Char,
                 _ => Kind::Other,
             };
-            let path = (fresh && kind == Kind::File)
-                .then(|| named(&format!("/proc/{}/fd/{fd}", h.tgid), fact.ino))
-                .flatten()
-                .unwrap_or_default();
+            let path = found.as_ref().map(|found| found.path.clone());
             v1::Stdio {
                 fd,
                 kind: kind.into(),
                 ino: fact.ino,
                 fs_magic: fact.magic,
-                path,
+                path: path.unwrap_or_default(),
                 append: fact.flags & STDIO_APPEND != 0,
                 start: fact.start,
                 same_as_fd1: fd == 2 && fact.file != 0 && fact.file == h.stdio[0].file,
@@ -2432,18 +2409,21 @@ mod tests {
             mode: mode as u16,
             flags: STDIO_APPEND,
         };
+        let looked = |h: &ArgsHeader| {
+            Started::of(h.tgid, &h.stdio, false).map_or([None, None], |s| outputs::look(&s))
+        };
         let mut h = header(std::process::id(), 5, 77);
         h.stdio = [fact(libc::S_IFIFO, 3), fact(libc::S_IFIFO, 3)];
-        let told = stdio(&h, false);
+        let told = stdio(&h, &[None, None]);
         assert_eq!(told.len(), 2);
         assert_eq!((told[0].fd, told[0].kind()), (1, v1::stdio::Kind::Pipe));
         assert!(!told[0].same_as_fd1);
         assert!(told[1].same_as_fd1 && told[0].append && told[0].start == 7);
         // A closed descriptor is said to be closed; no fact at all says nothing.
         h.stdio = [StdioFact::default(); 2];
-        assert!(stdio(&h, false).is_empty());
+        assert!(stdio(&h, &[None, None]).is_empty());
         h.stdio[1] = fact(libc::S_IFSOCK, 4);
-        let told = stdio(&h, false);
+        let told = stdio(&h, &[None, None]);
         assert_eq!(
             (told[0].kind(), told[1].kind()),
             (v1::stdio::Kind::Closed, v1::stdio::Kind::Socket)
@@ -2451,46 +2431,28 @@ mod tests {
         // A path is kept only for the file the kernel named: this process's descriptor 1 is
         // not `out`, so asking by that inode keeps none.
         h.stdio = [fact(libc::S_IFREG, meta.ino()), StdioFact::default()];
-        let told = stdio(&h, true);
+        let told = stdio(&h, &looked(&h));
         assert_eq!(told[0].kind(), v1::stdio::Kind::File);
         assert!(told[0].path.is_empty());
         h.stdio[0].mode = libc::S_IFCHR as u16;
         h.stdio[0].flags = STDIO_APPEND << 1;
-        let told = stdio(&h, true);
+        let told = stdio(&h, &looked(&h));
         assert_eq!(told[0].kind(), v1::stdio::Kind::Char);
         assert!(!told[0].append);
         assert!(told[0].path.is_empty());
         h.stdio[0].file = 0;
-        assert!(!stdio(&h, false)[1].same_as_fd1);
+        assert!(!stdio(&h, &[None, None])[1].same_as_fd1);
 
-        // A running command's regular stdout can supply the named path.
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("5")
-            .stdout(out.as_file().try_clone().expect("output descriptor"))
-            .spawn()
-            .expect("command holding the file");
-        h.tgid = child.id();
+        // A file that was found gives its path.
         h.stdio[0] = fact(libc::S_IFREG, meta.ino());
-        let stale = stdio(&h, false);
-        let fresh = stdio(&h, true);
-        child.kill().expect("stop fixture");
-        child.wait().expect("reap fixture");
-        assert!(stale[0].path.is_empty());
-        assert_eq!(fresh[0].path, out.path().to_string_lossy());
-        // Asked through the descriptor that is the file, its path is kept; by another
-        // number, as when the descriptor was since pointed elsewhere, it is not.
-        let link = format!("/proc/self/fd/{}", out.as_file().as_raw_fd());
-        assert_eq!(named(&link, meta.ino()).as_deref(), out.path().to_str());
-        assert_eq!(named(&link, meta.ino() + 1), None);
-        let directory = tempfile::tempdir().expect("directory");
-        let inode = directory
-            .path()
-            .metadata()
-            .expect("directory metadata")
-            .ino();
+        let found = Named {
+            path: "/tmp/out".into(),
+            held: None,
+        };
+        let told = stdio(&h, &[Some(found), None]);
         assert_eq!(
-            named(directory.path().to_str().expect("directory path"), inode),
-            None
+            (told[0].path.as_str(), told[1].path.as_str()),
+            ("/tmp/out", "")
         );
     }
 

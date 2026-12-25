@@ -27,6 +27,7 @@ mod live;
 mod marks;
 mod mute;
 mod observed;
+mod outputs;
 mod owned;
 mod pauses;
 mod piped;
@@ -407,9 +408,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         .with_context(|| format!("open store at {}", data_dir.display()))?;
     store.record_commands = level == Level::Pipes;
     store.state_relays(&opts.relay_commands);
-    let relay_inputs = relay_input::RelayInputs::start(relay_input::WAIT)
-        .context("start the thread for relays")?;
-    store.relay_inputs = Some(relay_inputs);
+    store.relay_inputs = Some(relay_input::RelayInputs::new(relay_input::WAIT));
     if opts.ssh_scripts {
         let scripts = script::Scripts::start().context("start the thread for ssh scripts")?;
         store.scripts = Some(scripts);
@@ -5233,8 +5232,7 @@ mod tests {
         ];
         for (case, seen, change) in cases {
             let mut f = Fixture::new();
-            f.store.relay_inputs =
-                Some(relay_input::RelayInputs::start(Duration::from_secs(60)).expect("thread"));
+            f.store.relay_inputs = Some(relay_input::RelayInputs::new(Duration::from_secs(60)));
             let mut ev = MetaEvent {
                 ts_ns: live::clock_ns(libc::CLOCK_MONOTONIC),
                 pgid: 9,

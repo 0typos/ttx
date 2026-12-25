@@ -3,17 +3,15 @@
 //! input is, and never what goes through it.
 
 use std::fs;
-use std::io;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::aside::Aside;
+use crate::aside::Shortly;
 use crate::{live, script};
 
-/// How long capture waits for these looks, all of them together, until a second passes with no
-/// wait: never more than this in any one second. One takes microseconds, unless the process
-/// makes it slow.
-pub(crate) const WAIT: Duration = Duration::from_millis(20);
+/// How long capture waits for slow looks at once, and again in each second: no more than 20 ms
+/// in any one.
+pub(crate) const WAIT: Duration = Duration::from_millis(10);
 
 /// A relay the kernel saw start on a terminal.
 #[derive(Clone, Copy, Debug)]
@@ -28,59 +26,17 @@ pub(crate) struct Relay {
 }
 
 /// Looks at relays as they start.
-pub(crate) struct RelayInputs {
-    aside: Aside<Relay, bool>,
-
-    /// The most that is waited before a second passes with no wait.
-    wait: Duration,
-    waited: Waited,
-}
+pub(crate) struct RelayInputs(Shortly<Relay, bool>);
 
 impl RelayInputs {
-    pub(crate) fn start(wait: Duration) -> io::Result<RelayInputs> {
-        Ok(RelayInputs {
-            aside: Aside::start("ttxd-relay-in", reads_terminal)?,
-            wait,
-            waited: Waited::default(),
-        })
+    pub(crate) fn new(wait: Duration) -> RelayInputs {
+        RelayInputs(Shortly::new("the input of a relay", reads_terminal, wait))
     }
 
     /// Whether the relay's standard input was seen to be its terminal. One that could not be
     /// looked at in time was not.
     pub(crate) fn is_terminal(&mut self, relay: Relay) -> bool {
-        let asked = Instant::now();
-        let left = self.wait.saturating_sub(self.waited.by(asked));
-        if left.is_zero() {
-            return false;
-        }
-        let answer = self.aside.ask(relay, left);
-        let now = Instant::now();
-        self.waited.add(now, now - asked);
-        answer.unwrap_or(false)
-    }
-}
-
-/// What was waited since a second last passed with no wait.
-#[derive(Default)]
-struct Waited {
-    /// When the last wait ended.
-    last: Option<Instant>,
-    spent: Duration,
-}
-
-impl Waited {
-    /// What still counts at `now`.
-    fn by(&self, now: Instant) -> Duration {
-        let counts = self
-            .last
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1));
-        if counts { self.spent } else { Duration::ZERO }
-    }
-
-    /// A wait of `spent` ended at `now`.
-    fn add(&mut self, now: Instant, spent: Duration) {
-        self.spent = self.by(now) + spent;
-        self.last = Some(now);
+        self.0.ask(relay).unwrap_or(false)
     }
 }
 
@@ -119,22 +75,5 @@ mod tests {
         ] {
             assert_eq!(names_terminal(Path::new(link), 3), is, "{link}");
         }
-    }
-
-    #[test]
-    fn slow_looks_share_one_wait_in_any_second() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let mut waited = Waited::default();
-        assert_eq!(waited.by(start), Duration::ZERO);
-        waited.add(start, WAIT / 2);
-        waited.add(at(970), WAIT / 2);
-
-        // Not anew a second after the first, which would be twice the wait within 30 ms.
-        assert_eq!(waited.by(at(1000)), WAIT);
-        assert_eq!(waited.by(at(1969)), WAIT);
-        assert_eq!(waited.by(at(1970)), Duration::ZERO);
-        waited.add(at(1970), WAIT / 2);
-        assert_eq!(waited.by(at(1971)), WAIT / 2);
     }
 }

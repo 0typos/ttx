@@ -4868,7 +4868,13 @@ mod tests {
                     kind: v1::stdio::Kind::File.into(),
                     ..Default::default()
                 }],
-                [Some(out.as_file().try_clone().unwrap()), None],
+                [
+                    Some(crate::outputs::Held::new(
+                        out.as_file().try_clone().unwrap(),
+                        fs::File::open("/proc/self/mountinfo").ok(),
+                    )),
+                    None,
+                ],
             );
         };
         let drain = |store: &mut Store, cid, lost| {
