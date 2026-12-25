@@ -60,8 +60,21 @@ const RUNS_PER_UID: usize = 64;
 const PREVIEW_COMMANDS: usize = 4096;
 const PREVIEW_BYTES: usize = 400;
 
+/// How long capture waits for slow looks at what holds a `ttx shell` session: [`Shortly`].
+const SESSION_WAIT: Duration = Duration::from_millis(10);
+
 /// Parents asked for the recorded command a process was started under.
 const MAX_ANCESTORS: usize = 64;
+
+/// Whether the `ttx` process `tgid` records its session in this daemon's store and not in a
+/// directory of its own.
+fn records_here(tgid: &u32) -> bool {
+    crate::program::environ(*tgid).is_some_and(|environ| {
+        !environ
+            .split(|&b| b == 0)
+            .any(|entry| entry.starts_with(b"TTX_SPOOL="))
+    })
+}
 
 fn preview(argv: &[String]) -> Option<std::sync::Arc<str>> {
     let mut line = ttx_model::shell_words(argv);
@@ -133,6 +146,9 @@ pub(crate) struct Runs {
 
     /// Looks at the files commands write to as they start.
     files: Shortly<Started, [Option<Named>; 2]>,
+
+    /// Asks of a process that holds a `ttx shell` session whether it records it here.
+    sessions: Shortly<u32, bool>,
 
     /// Where the store records (the machine and host), for each run's first frame.
     pub(crate) origin: Option<v1::Origin>,
@@ -332,6 +348,7 @@ impl Runs {
             slices: HashMap::new(),
             piped: None,
             files: Shortly::new("the output file of a command", outputs::look, outputs::WAIT),
+            sessions: Shortly::new("the holder of a session", records_here, SESSION_WAIT),
             origin: None,
             users: HashMap::new(),
             mutes: None,
@@ -597,17 +614,13 @@ impl Runs {
     /// what command it was given. By the file it runs and not its name alone: any other program
     /// is recorded, as is one that cannot be told, or an older `ttx`, which kept no arguments.
     /// So is one whose recording goes to a directory of its own (`TTX_SPOOL`) and not here.
-    fn hosts_session(&self, tgid: u32, area: &[u8]) -> bool {
+    fn hosts_session(&mut self, tgid: u32, area: &[u8]) -> bool {
         let mut args = area.split(|&b| b == 0);
         args.nth(1) == Some(b"__session")
             && args.nth(1) == Some(b"--")
             && (self.ttx)()
                 .is_some_and(|ttx| crate::program::is_file(crate::program::exe_id(tgid), ttx))
-            && fs::read(format!("/proc/{tgid}/environ")).is_ok_and(|environ| {
-                !environ
-                    .split(|&b| b == 0)
-                    .any(|entry| entry.starts_with(b"TTX_SPOOL="))
-            })
+            && self.sessions.ask(tgid) == Some(true)
     }
 
     /// A muted exec or a full run admits no new frame. Stricter rules

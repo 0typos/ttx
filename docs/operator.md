@@ -957,6 +957,9 @@ A recording opens with the environment its shell was started with: the
 daemon reads it for an ordinary terminal's session leader as the terminal
 first speaks, and a `ttx shell` records what it gave its command. It is
 the starting environment only; what the shell exports later is not seen.
+A shell whose environment cannot be read in time, for some ten seconds, is
+recorded without it. The journal says so the first time a look is late, once
+for each run of the daemon.
 Variables whose names look like secrets (`TOKEN`, `SECRET`, `PASS`, `KEY`,
 `AUTH`, `GRANT`, and the like), URLs that carry a password, and long random
 values are kept by name with the value hidden; that is a guess, so treat

@@ -320,10 +320,7 @@ fn live_sessions(owner: Option<u32>, binary: &Path) -> Vec<(Proxy, u32, Session)
 
         // Skip unrelated processes before reading status and start time.
         // Recheck the configured proxy on both sides of the session query.
-        let Ok(exe_meta) = std::fs::metadata(format!("/proc/{pid}/exe")) else {
-            continue;
-        };
-        if (exe_meta.dev(), exe_meta.ino()) != bin_id {
+        if crate::program::exe_id(pid) != Some(bin_id) {
             continue;
         }
         let (Some(uid), Some(start)) = (crate::live::uid_of(pid), crate::live::start_ticks(pid))

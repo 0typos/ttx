@@ -61,6 +61,7 @@ use crate::delete::Deleter;
 use crate::grants::Proxy;
 use crate::live::Live;
 use crate::mute::{Launched, Mutes};
+use crate::program;
 use crate::sockets::Sockets;
 
 #[path = "server/access.rs"]
@@ -3968,7 +3969,7 @@ fn open_slave(pids: &[u32], index: i32) -> Option<OwnedFd> {
 /// installed `ttx`.
 pub(crate) fn not_for_a_shell(index: i32, binary: &Path) -> Option<String> {
     crate::live::not_for_a_shell(Path::new("/proc"), index, &|pid| {
-        same_file(Path::new(&format!("/proc/{pid}/exe")), binary)
+        program::is_file(program::exe_id(pid), binary)
     })
 }
 
@@ -5095,8 +5096,7 @@ fn require_read_proxy(proxy: crate::grants::Proxy, uid: u32) -> Result<(), Statu
 
 /// Only the daemon's configured executable may name a grant's recording.
 fn require_configured_proxy(proxy: crate::grants::Proxy, binary: &Path) -> Result<(), Status> {
-    let exe = format!("/proc/{}/exe", proxy.pid);
-    if !same_file(Path::new(&exe), binary) {
+    if !program::is_file(program::exe_id(proxy.pid), binary) {
         return Err(Status::failed_precondition(
             "the token's proxy must run the daemon's configured ttx binary",
         ));
@@ -5193,13 +5193,6 @@ fn person(peer: &PeerPin, what: &str) -> Result<(), Status> {
         tonic::metadata::MetadataValue::from_static("sudo"),
     );
     Err(refusal)
-}
-
-/// Whether both paths refer to the same device and inode.
-pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let identity = |path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
-    matches!((identity(a), identity(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 /// The reply naming a lock and the proxy it is on.

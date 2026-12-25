@@ -37,7 +37,7 @@ use crate::live;
 /// proxy's own root, so `..` and absolute symlinks cannot climb out of a
 /// container into the host.
 fn spool_of(pid: u32) -> Option<File> {
-    let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let environ = crate::program::environ(pid)?;
     let var = |name: &str| {
         environ.split(|&b| b == 0).find_map(|kv| {
             let kv = std::str::from_utf8(kv).ok()?;

@@ -8,7 +8,7 @@ repo=$(cd "$here/../.." && pwd)
 bin=${TTX_KVM_BIN:-$repo/target/release}
 kernel=${TTX_KVM_KERNEL:-/boot/vmlinuz-$(uname -r)}
 scenarios=("$@")
-[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage exclusions mix muted skips kin held spliced rules levels hooks lowering relays slowfile)
+[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage exclusions mix muted skips kin held spliced rules levels hooks lowering relays slowfile stuck)
 for needed in "$bin/ttxd" "$bin/ttx" "$kernel"; do
     [[ -r "$needed" ]] || { echo "missing $needed" >&2; exit 2; }
 done
@@ -62,8 +62,18 @@ helpers=(mix gapcheck handoffs)
 [[ " ${scenarios[*]} " != *" bench"* ]] || helpers+=(bench bpfstat)
 [[ " ${scenarios[*]} " != *" bench-bulk "* ]] || helpers+=(bulk)
 [[ ! " ${scenarios[*]} " =~ " "(bench-budget|skips)" " ]] || { helpers+=(budget bpfstat); install_program "$(system_tool sort)"; }
-[[ ! " ${scenarios[*]} " =~ " "(kin|held|spliced|slowfile)" " ]] || { helpers+=(kin bpfstat); install_program "$(system_tool sort)"; }
+[[ ! " ${scenarios[*]} " =~ " "(kin|held|spliced|slowfile|stuck)" " ]] || { helpers+=(kin bpfstat); install_program "$(system_tool sort)"; }
 [[ " ${scenarios[*]} " != *" slowfile "* ]] || helpers+=(lease)
+if [[ " ${scenarios[*]} " == *" stuck "* ]]; then
+    helpers+=(stuck)
+    # Fedora's kernels have FUSE as a module; one that has it built in needs no file.
+    module=$(modinfo -k "$(basename "$kernel" | sed 's/^vmlinuz-//')" -F filename fuse)
+    case $module in
+        *.xz) xz -dc "$module" >"$root/fuse.ko" ;;
+        *.zst) zstd -qdc "$module" >"$root/fuse.ko" ;;
+        *.ko) cp "$module" "$root/fuse.ko" ;;
+    esac
+fi
 for helper in "${helpers[@]}"; do
     cc -O1 -o "$root/bin/$helper" "$here/$helper.c"
 done

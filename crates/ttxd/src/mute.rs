@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use ttx_bpf_event::ArgsHeader;
 
+use crate::program::exe_id;
 use crate::server::run_activity::RunKey;
 
 /// What is kept of the mutes in the data directory.
@@ -79,13 +80,6 @@ pub(crate) fn ticks(start_ns: u64) -> u64 {
     start_ns / (1_000_000_000 / hz)
 }
 
-/// The file a process runs, by device and inode.
-fn exe(pid: u32) -> Option<(u64, u64)> {
-    fs::metadata(format!("/proc/{pid}/exe"))
-        .ok()
-        .map(|meta| (meta.dev(), meta.ino()))
-}
-
 /// Every process now running one of `files`.
 fn running(files: &[(u64, u64)]) -> Vec<u32> {
     if files.is_empty() {
@@ -96,7 +90,7 @@ fn running(files: &[(u64, u64)]) -> Vec<u32> {
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| exe(*pid).is_some_and(|file| files.contains(&file)))
+        .filter(|pid| exe_id(*pid).is_some_and(|file| files.contains(&file)))
         .collect()
 }
 
@@ -284,7 +278,7 @@ impl Mutes {
                 .iter()
                 .any(|p| p.pid == pid && crate::live::start_ticks(pid) == Some(p.start))
             || (!self.programs.is_empty()
-                && exe(pid).is_none_or(|file| self.programs.iter_mut().any(|p| p.matches(file))))
+                && exe_id(pid).is_none_or(|file| self.programs.iter_mut().any(|p| p.matches(file))))
     }
 
     fn launcher_muted(&mut self, h: &ArgsHeader) -> bool {
@@ -301,7 +295,7 @@ impl Mutes {
             .iter()
             .any(|p| p.pid == h.ppid && p.start == ticks(h.parent_start_ns))
             || (!self.programs.is_empty()
-                && exe(h.ppid)
+                && exe_id(h.ppid)
                     .is_some_and(|file| self.programs.iter_mut().any(|p| p.matches(file))));
 
         // An exec preserves PID and start time. A negative program decision

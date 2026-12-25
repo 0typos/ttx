@@ -355,7 +355,9 @@ fn device_and_inode(
     let wanted = StatxFlags::INO | StatxFlags::MNT_ID | StatxFlags::TYPE;
     let st = match fd {
         Some(fd) => statx(fd, "", AtFlags::EMPTY_PATH, wanted),
-        None => statx(CWD, path, AtFlags::empty(), wanted),
+        // What the kernel knows already: the program of a process can be on a filesystem that
+        // does not answer.
+        None => statx(CWD, path, AtFlags::STATX_DONT_SYNC, wanted),
     }
     .map_err(|e| e.to_string())?;
     if st.stx_mask & StatxFlags::MNT_ID.bits() == 0 {

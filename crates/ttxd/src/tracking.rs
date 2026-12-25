@@ -7,7 +7,8 @@ use std::path::Path;
 use crate::grants::Proxy;
 use crate::live::{self, Live};
 use crate::pauses::Pauses;
-use crate::server::{self, TrackRequest};
+use crate::program;
+use crate::server::TrackRequest;
 use crate::sockets::Sockets;
 
 const ROUTE_CHANGED: &str = "terminal identity changed during tracking authorization";
@@ -287,7 +288,7 @@ impl TrackingPlan {
             let configured = |pid: u32| {
                 req.binary
                     .as_deref()
-                    .is_some_and(|b| server::same_file(Path::new(&format!("/proc/{pid}/exe")), b))
+                    .is_some_and(|b| program::is_file(program::exe_id(pid), b))
             };
             let relayed = self
                 .targets

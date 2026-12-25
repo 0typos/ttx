@@ -34,7 +34,7 @@ pub(crate) use launch::Queued;
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -45,6 +45,7 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Rotating;
 
+use crate::aside::Shortly;
 use crate::receipts::{self, Receipts};
 use crate::relay_input::{Relay, RelayInputs};
 
@@ -276,6 +277,8 @@ struct Terminal {
 /// speaking, and a terminal with no shell at its head never has one: a few looks, spaced.
 const ENVIRONMENT_LOOKS: u8 = 20;
 const ENVIRONMENT_EVERY: Duration = Duration::from_millis(500);
+/// How long capture waits for slow looks at environments: [`Shortly`].
+const ENVIRONMENT_WAIT: Duration = Duration::from_millis(10);
 
 /// The last recorded binding of a tty object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +332,8 @@ pub struct Store {
     pub(crate) scripts: Option<crate::script::Scripts>,
     /// What tells whether a relay reads its terminal; none in a store no daemon captures to.
     pub(crate) relay_inputs: Option<RelayInputs>,
+    /// Reads the environment of a terminal's leader, by its directory in `/proc`.
+    pub(crate) environments: Shortly<File, Option<String>>,
     /// Where this store records (the machine and host), for the frames that name a
     /// terminal; none in a store opened without one.
     pub(crate) origin: Option<v1::Origin>,
@@ -555,6 +560,11 @@ impl Store {
             record_commands: false,
             scripts: None,
             relay_inputs: None,
+            environments: Shortly::new(
+                "the environment of a terminal's shell",
+                crate::environment_of,
+                ENVIRONMENT_WAIT,
+            ),
             origin: None,
             args_lost: None,
             out_lost: 0,

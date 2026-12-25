@@ -2520,8 +2520,9 @@ fn store_discard(
 /// None unless `pid` is running a shell now and still is once it has been
 /// read: a session leader that has yet to become the shell (sshd's child,
 /// `su`, sudo's monitor) still has the environment of whoever started it,
-/// which belongs to another user's session. None for a private shell.
-fn environment_of(dir: File) -> Option<String> {
+/// which belongs to another user's session. None for a private shell. The process can make
+/// this take as long as it likes, so capture asks through [`Store::environments`].
+fn environment_of(dir: &File) -> Option<String> {
     let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     use std::io::Read;
     const MAX_ENVIRONMENT_BYTES: u64 = 1 << 17;
@@ -2589,15 +2590,15 @@ fn write_byte(
 
     // Only a confirmed leader on this exact terminal can supply context.
     // Share its pinned proc directory, including for programs without a shell.
-    let leader = || {
+    let leader = |store: &mut Store| {
         let Some((dir, container)) =
             live.leader_context(h.tty_ptr, h.tty_index, Path::new("/proc"))
         else {
             return (None, None);
         };
-        (environment_of(dir), container)
+        (store.environments.ask(dir).flatten(), container)
     };
-    let (environment, container) = opening.then(leader).unwrap_or_default();
+    let (environment, container) = if opening { leader(store) } else { (None, None) };
     stored(store, |s| {
         s.bytes_from(
             h,
@@ -2616,7 +2617,7 @@ fn write_byte(
     // A login banner may precede the session leader. Schedule a retry
     // on the opening write without reading the same directory twice.
     if id.is_some() && !store.in_outage() && store.wants_environment(h.tty_ptr) {
-        let (environment, container) = (!opening).then(leader).unwrap_or_default();
+        let (environment, container) = if opening { (None, None) } else { leader(store) };
         stored(store, |s| {
             s.leader_context(h, environment.as_deref(), container.as_deref(), totals)
         })
@@ -4143,7 +4144,7 @@ mod tests {
             BufReader::new(child.stdout.take().expect("shell output"))
                 .read_line(&mut ready)
                 .expect("shell readiness");
-            let environment = environment_of(File::open(format!("/proc/{}", child.id())).unwrap());
+            let environment = environment_of(&File::open(format!("/proc/{}", child.id())).unwrap());
             drop(child.stdin.take());
             assert!(child.wait().expect("reap shell").success());
             assert_eq!(ready, "ready\n");
