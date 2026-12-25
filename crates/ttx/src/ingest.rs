@@ -39,7 +39,7 @@ pub(crate) mod stamp;
 pub(crate) use proxy::Proxy;
 use proxy::owned_proxies;
 pub(crate) use proxy::{
-    OwnedProxies, ProxyPids, WriterScan, first_written_by, first_written_by_another,
+    OwnedProxies, ProxyPids, Segments, WriterScan, first_written_by, first_written_by_another,
     first_written_by_any,
 };
 pub(crate) use session::{Session, stdio_words};

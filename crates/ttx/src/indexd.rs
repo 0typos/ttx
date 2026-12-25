@@ -874,8 +874,6 @@ const PENDING: &str = ", pending";
 /// Ends the stamp of a closed terminal read to its end, where the last record is cut short:
 /// nothing more will come of it. Not [`PENDING`], which a slice also leaves (P109).
 const TORN: &str = ", torn";
-/// In the stamp of a private recording read after it was closed: no more of it will come.
-const CLOSED: &str = ", private recording closed";
 
 /// Every recording directory in the store: observed terminals, then each uid's owned ones.
 fn recordings(data: &Path) -> (Vec<PathBuf>, bool) {
@@ -1666,21 +1664,56 @@ fn mistaken_copy(
     Ok(another.is_some_and(|pid| !may_be_deleted_shell(data, boot, pid)))
 }
 
-/// Whether a `ttx shell`'s recording can stand for the daemon's copy, which may be in search
-/// already: closed complete with nothing lost or expired, and all of it in the index.
-fn stands_for_copy(data: &Path, proxy: &ingest::Proxy, idx: &Index) -> anyhow::Result<bool> {
-    let complete = fs::read(proxy.dir.join(PRIVATE_CLOSED)).is_ok_and(|mark| mark.is_empty());
-    let Some((_, key)) = recording_key(data, &proxy.dir).filter(|_| complete) else {
+/// Whether a `ttx shell`'s recording can stand for the daemon's copy in `dir`, which may be in
+/// search already: it holds everything the copy shows, and the index has all of it as it is
+/// now. A shell that was killed can have shown more than it recorded.
+fn stands_for_copy(
+    data: &Path,
+    dir: &Path,
+    proxy: &ingest::Proxy,
+    idx: &Index,
+) -> anyhow::Result<bool> {
+    let Some((_, key)) = recording_key(data, &proxy.dir) else {
         return Ok(false);
     };
-    let source = idx.ingested(&key)?.map(ingest::stamp::expand);
-    let all_read = source.is_some_and(|source| {
-        source.contains(", expired [], text expired 0, ")
-            && source.contains(CLOSED)
-            && !source.ends_with(PENDING)
-            && !source.ends_with(TORN)
-    });
-    Ok(all_read && proxy.lost_nothing())
+    let Some(source) = idx.ingested(&key)?.map(ingest::stamp::expand) else {
+        return Ok(false);
+    };
+    let Some((copy, recording)) = segments_and_lengths(dir).zip(segments_and_lengths(&proxy.dir))
+    else {
+        return Ok(false);
+    };
+    let read: HashSet<&str> = source.split([',', ' ']).collect();
+    let all_read = source.contains(", expired [], text expired 0, ")
+        && !source.ends_with(PENDING)
+        && !source.ends_with(TORN)
+        && recording
+            .iter()
+            .all(|(path, len)| read.contains(stamped(path, *len).as_str()));
+
+    // What is gone of the copy cannot be compared.
+    let copy_kept = !copy.is_empty() && ingest::expired_raw(dir)?.is_empty();
+    Ok(all_read && copy_kept && proxy.holds_all_of(&copy, &recording))
+}
+
+/// A recording's segments in order, each with its length. None where one cannot be told.
+fn segments_and_lengths(dir: &Path) -> Option<ingest::Segments> {
+    let mut segments = Vec::new();
+    for entry in fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        if path.extension().is_some_and(|ext| ext == "seg") {
+            let len = ttx_log::logical_len(&path).ok()?;
+            segments.push((path, len));
+        }
+    }
+    segments.sort();
+    Some(segments)
+}
+
+/// How a source stamp says that a segment was read, and how much of it there was.
+fn stamped(segment: &Path, len: u64) -> String {
+    let name = segment.file_name().unwrap_or_default().to_string_lossy();
+    format!("{name}:{len}")
 }
 
 /// Leave this copy of a `ttx shell`'s recording out of the index, and out of every later pass.
@@ -1824,7 +1857,7 @@ fn one(
     // the daemon's record, which names a process and so settles it for one long indexed too.
     if observed {
         for proxy in host.recorded_as(&id, owned) {
-            if stands_for_copy(data, proxy, idx)? {
+            if stands_for_copy(data, dir, proxy, idx)? {
                 let decided = idx.ingested(&key)?.as_deref() == Some(COPY);
                 return leave_out_copy(dir, &text, &key, decided, idx, open);
             }
@@ -1854,7 +1887,11 @@ fn one(
         &[][..]
     };
     let asserts = assertions.in_force.get(&key).map_or(&[][..], Vec::as_slice);
-    let closure = if closed { CLOSED } else { "" };
+    let closure = if closed {
+        ", private recording closed"
+    } else {
+        ""
+    };
     // What a run's commands wrote, in files beside its segments: their changes are changes too.
     let mut outputs: Vec<String> = entries
         .iter()
@@ -1924,11 +1961,7 @@ fn one(
         assertions.made.get(&key).map_or("0", String::as_str),
         segments
             .iter()
-            .map(|p| format!(
-                "{}:{}",
-                p.file_name().unwrap_or_default().to_string_lossy(),
-                ttx_log::logical_len(p).unwrap_or(0)
-            ))
+            .map(|p| stamped(p, ttx_log::logical_len(p).unwrap_or(0)))
             .collect::<Vec<_>>()
             .join(",")
     );
@@ -3405,10 +3438,27 @@ mod tests {
             assert_eq!(marker.exists(), hits(idx, "untypedword") == 0);
             marker.exists()
         };
-        let closed = recording.join(PRIVATE_CLOSED);
-        fs::write(&closed, b"").unwrap();
-        let read = format!("rules 8, expired [], text expired 0, output []{CLOSED}");
-        idx.replace(&own_key, &read, &Derived::default()).unwrap();
+        let own = Id::from_u128(6);
+        let segment = recording.join(format!("{own}.seg"));
+        let text = output(1, b"untypedword\r\n");
+        let (one, two) = (output(1, b"untyped"), output(2, b"word\r\r\n$ "));
+
+        // The recording as these frames, less its last `cut` bytes, and all of that indexed.
+        let holds = |frames: &[&[u8]], cut: usize, idx: &mut Index| {
+            let _ = fs::remove_file(&segment);
+            let mut w = ttx_log::Writer::create(&segment, own).unwrap();
+            for frame in frames {
+                w.append(frame).unwrap();
+            }
+            w.sync().unwrap();
+            let bytes = fs::read(&segment).unwrap();
+            fs::write(&segment, &bytes[..bytes.len() - cut]).unwrap();
+            let len = ttx_log::logical_len(&segment).unwrap();
+            let read = format!("rules 8, expired [], text expired 0, output [], {own}.seg:{len}");
+            idx.replace(&own_key, &read, &Derived::default()).unwrap();
+            read
+        };
+        holds(&[&text], 0, &mut idx);
 
         let other = ingest::TerminalOwner {
             uid: Some(1001),
@@ -3439,19 +3489,31 @@ mod tests {
         host.owners.insert(key.clone(), held(91, 0));
         assert!(!hidden(&host, &shell("boot", 0), &mut idx));
 
-        // Named, but that recording was cut short, or is not in the index, or not all of it.
+        // Named, but that recording holds less than was shown, or something else.
         host.owners.insert(key.clone(), held(91, 7));
         let named = shell("boot", 7);
-        fs::write(&closed, ttx_log::tombstone::PRIVATE_INTERRUPTED).unwrap();
-        assert!(!hidden(&host, &named, &mut idx));
-        fs::remove_file(&closed).unwrap();
-        assert!(!hidden(&host, &named, &mut idx));
-        fs::write(&closed, b"").unwrap();
+        let other_text = output(1, b"otherwords\r\n");
+        for (at, (frames, cut)) in [
+            (&[][..], 0),
+            (&[&one[..]], 0),
+            (&[&one, &two], 1),
+            (&[&other_text, &text], 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            holds(frames, cut, &mut idx);
+            assert!(!hidden(&host, &named, &mut idx), "{at}");
+        }
+
+        // Or is not in the index, or not all of it.
+        let read = holds(&[&text], 0, &mut idx);
         for source in [
             ttx_index::DELETED.to_owned(),
             format!("{read}{PENDING}"),
             format!("{read}{TORN}"),
-            read.replace(CLOSED, ""),
+            read.replace(".seg:", ".seg:1"),
+            read.replace("expired []", "expired [5]"),
             read.replace("text expired 0", "text expired 1"),
         ] {
             idx.replace(&own_key, &source, &Derived::default()).unwrap();
@@ -3459,27 +3521,50 @@ mod tests {
         }
         idx.replace(&own_key, &read, &Derived::default()).unwrap();
 
-        // Or lost frames on the way. What a closed recording holds is asked once, so each
-        // of these is another run's look at it.
-        let own = Id::from_u128(6);
-        let segment = recording.join(format!("{own}.seg"));
-        let mut w = ttx_log::Writer::create(&segment, own).unwrap();
-        w.append(&output(1, b"untypedword\r\n")).unwrap();
-        w.sync().unwrap();
-        let sound = fs::read(&segment).unwrap();
-        w.append(&ttx_frame::encode(&v1::Frame {
-            body: Some(Body::Gap(v1::Gap::default())),
+        // Or the copy has lost some of its raw, or was typed in: then it can hold more.
+        let expired = dir.join(format!("{}.expired", Id::from_u128(9)));
+        fs::write(&expired, b"").unwrap();
+        assert!(!hidden(&host, &named, &mut idx));
+        fs::remove_file(&expired).unwrap();
+        let shown = fs::read(dir.join(format!("{id}.seg"))).unwrap();
+        raw.append(&ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Input(v1::Input::default())),
             ..Default::default()
         }))
         .unwrap();
-        w.sync().unwrap();
-        assert!(!hidden(&host, &shell("boot", 7), &mut idx));
-        fs::write(&segment, &sound[..sound.len() - 1]).unwrap();
-        assert!(!hidden(&host, &shell("boot", 7), &mut idx));
-        fs::write(&segment, &sound).unwrap();
+        raw.sync().unwrap();
+        assert!(!hidden(&host, &named, &mut idx));
+        let first = dir.join(format!("{id}.seg"));
+        fs::remove_file(&first).unwrap();
+        index_after_restart(data, &dir, &host, &named, &mut idx).unwrap();
+        assert!(!marker.exists());
+        fs::write(&first, shown).unwrap();
 
-        // Named, though it was indexed long before.
-        assert!(hidden(&host, &shell("boot", 7), &mut idx));
+        // Or it goes on in a second segment, which that recording has nothing of yet.
+        let second = Id::from_u128(2);
+        let mut raw = ttx_log::Writer::create(&dir.join(format!("{second}.seg")), second).unwrap();
+        raw.append(&output(2, b"$ \r\n")).unwrap();
+        raw.sync().unwrap();
+        holds(&[&one, &two], 0, &mut idx);
+        assert!(!hidden(&host, &named, &mut idx));
+
+        // Named, though it was indexed long before, and by a recording that held less when
+        // it was first looked at, cuts its output elsewhere and goes on past it.
+        let read = holds(&[&one, &two], 0, &mut idx);
+        let next = Id::from_u128(7);
+        let more = recording.join(format!("{next}.seg"));
+        let mut w = ttx_log::Writer::create(&more, next).unwrap();
+        w.append(&output(3, b"\r\n$ ")).unwrap();
+        w.sync().unwrap();
+        assert!(!hidden(&host, &named, &mut idx));
+        let len = ttx_log::logical_len(&more).unwrap();
+        idx.replace(
+            &own_key,
+            &format!("{read},{next}.seg:{len}"),
+            &Derived::default(),
+        )
+        .unwrap();
+        assert!(hidden(&host, &named, &mut idx));
         assert!(hidden(&host, &ProxyPids::new(), &mut idx));
     }
 

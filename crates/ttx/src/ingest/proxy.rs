@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
@@ -13,7 +13,7 @@ pub(crate) type ProxyPids = HashMap<String, HashMap<u32, Vec<Proxy>>>;
 
 /// One `ttx shell` proxy, as its recording's first frame says. A PID is reused within a boot,
 /// so it alone does not say which process wrote to a terminal.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Proxy {
     /// Its start in clock ticks since boot, or 0 where that is not known.
     pub(crate) start: u64,
@@ -25,8 +25,16 @@ pub(crate) struct Proxy {
     /// Its recording.
     pub(crate) dir: PathBuf,
 
-    /// Whether that recording holds every frame, once it was asked.
-    whole: Arc<OnceLock<bool>>,
+    /// The last terminal compared with that recording, and whether it holds all of it.
+    compared: Arc<Mutex<Option<(Compared, bool)>>>,
+}
+
+/// The same process and recording, whatever was asked of it.
+#[cfg(test)]
+impl PartialEq for Proxy {
+    fn eq(&self, other: &Self) -> bool {
+        (self.start, self.since, &self.dir) == (other.start, other.since, &other.dir)
+    }
 }
 
 impl Proxy {
@@ -35,35 +43,100 @@ impl Proxy {
             start,
             since,
             dir,
-            whole: Arc::default(),
+            compared: Arc::default(),
         }
     }
 
-    /// Whether its recording, which must be closed, can be read to its end and tells of no
-    /// frame it lost. All of it is read, once.
-    pub(crate) fn lost_nothing(&self) -> bool {
-        *self
-            .whole
-            .get_or_init(|| lost_nothing(&self.dir).unwrap_or(false))
-    }
-}
-
-fn lost_nothing(recording: &Path) -> Option<bool> {
-    let mut payload = Vec::new();
-    for entry in fs::read_dir(recording).ok()? {
-        let path = entry.ok()?.path();
-        if path.extension().is_none_or(|ext| ext != "seg") {
-            continue;
-        }
-        let mut reader = Reader::open(&path).ok()?;
-        while let Some(read) = reader.next_into(&mut payload) {
-            read.ok()?;
-            if matches!(ttx_frame::decode(&payload).ok()?.body, Some(Body::Gap(_))) {
-                return Some(false);
+    /// Whether its recording, in these segments, holds everything this terminal shows, which
+    /// nobody typed in. Both are read for it, once for each length they have.
+    pub(crate) fn holds_all_of(&self, terminal: &Segments, recording: &Segments) -> bool {
+        let Ok(mut compared) = self.compared.lock() else {
+            return false;
+        };
+        let asked = (terminal.clone(), recording.clone());
+        match &*compared {
+            Some((before, held)) if *before == asked => *held,
+            _ => {
+                let held = shows_no_more(terminal, recording).unwrap_or(false);
+                *compared = Some((asked, held));
+                held
             }
         }
     }
-    Some(true)
+}
+
+/// A recording's segments in order, each with its length.
+pub(crate) type Segments = Vec<(PathBuf, u64)>;
+
+/// A terminal and a recording, as they were when compared.
+type Compared = (Segments, Segments);
+
+/// Whether a terminal without input shows only what the recording begins with. None where
+/// either cannot be read that far.
+fn shows_no_more(terminal: &Segments, recording: &Segments) -> Option<bool> {
+    let mut recorded = Shown::new(recording);
+    let mut ahead = Vec::new();
+    let mut shown = Shown::new(terminal);
+    while let Some(output) = shown.next()? {
+        while ahead.len() < output.len() {
+            let Some(more) = recorded.next()? else {
+                return Some(false);
+            };
+            ahead.extend(more);
+        }
+        if !ahead.starts_with(&output) {
+            return Some(false);
+        }
+        ahead.drain(..output.len());
+    }
+    Some(!shown.typed_in)
+}
+
+/// The output in some segments, frame by frame, and no further than their lengths. Without carriage returns: the terminal adds
+/// them on the way to `ttx`, and the daemon sees the bytes before.
+struct Shown<'a> {
+    segments: std::slice::Iter<'a, (PathBuf, u64)>,
+    reader: Option<Reader>,
+    payload: Vec<u8>,
+    typed_in: bool,
+}
+
+impl<'a> Shown<'a> {
+    fn new(segments: &'a Segments) -> Self {
+        Self {
+            segments: segments.iter(),
+            reader: None,
+            payload: Vec::new(),
+            typed_in: false,
+        }
+    }
+
+    /// The next frame's output: none inside at the end, and none at all where it cannot be
+    /// read.
+    fn next(&mut self) -> Option<Option<Vec<u8>>> {
+        loop {
+            let Some(reader) = &mut self.reader else {
+                let Some((path, len)) = self.segments.next() else {
+                    return Some(None);
+                };
+                self.reader = Some(Reader::open_bounded(path, *len).ok()?);
+                continue;
+            };
+            let Some(read) = reader.next_into(&mut self.payload) else {
+                self.reader = None;
+                continue;
+            };
+            read.ok()?;
+            match ttx_frame::decode(&self.payload).ok()?.body {
+                Some(Body::Output(mut output)) => {
+                    output.data.retain(|byte| *byte != b'\r');
+                    return Some(Some(output.data));
+                }
+                Some(Body::Input(_)) => self.typed_in = true,
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Who first wrote a terminal's master, and when (monotonic, 0 where not known).
