@@ -2219,6 +2219,8 @@ fn index_fed(
     let (mut submissions, mut commands) = log.frozen(expired);
     // By start, as the text log keys them: a frozen record may carry a pre-v7 id.
     let frozen_commands: HashSet<_> = commands.iter().map(|command| command.start).collect();
+    commands.retain(|command| shown(command.start.segment, command.start.offset));
+    let ended_since = given_their_ends(&mut commands, &derived.commands);
     derived.submissions.retain(|sub| {
         expired.binary_search(&sub.at.segment).is_err() && shown(sub.at.segment, sub.at.offset)
     });
@@ -2228,7 +2230,6 @@ fn index_fed(
             && !frozen_commands.contains(&command.start)
             && shown(command.start.segment, command.start.offset)
     });
-    commands.retain(|command| shown(command.start.segment, command.start.offset));
     // How much a run's command wrote outlives its files, as what it wrote does below.
     if key.starts_with("runs/") {
         for command in derived
@@ -2240,6 +2241,7 @@ fn index_fed(
         }
     }
     log.records(&derived.submissions, &derived.commands)?;
+    log.records(&[], &ended_since)?;
     log.sync()?;
     // Before the watermark can let a segment expire, what it left on the screen is kept.
     for (segment, screen) in &screens {
@@ -2420,6 +2422,36 @@ fn index_fed(
         ingest::screens::prune(text, None)?;
     }
     Ok(Fed::Indexed)
+}
+
+/// Give the `frozen` commands logged as running the ends `derived` saw since, and say which
+/// got one: a command can outlive the segment it began in. Only an end that was seen: a gap
+/// in the evidence also ends what ran, and can leave it the exit of its first process. A
+/// terminal's command has output bounds only where its end was read, and one of a run its
+/// exit only from its own process.
+fn given_their_ends(
+    frozen: &mut [ttx_model::Command],
+    derived: &[ttx_model::Command],
+) -> Vec<ttx_model::Command> {
+    let ends: HashMap<_, _> = derived
+        .iter()
+        .filter(|c| c.end_ns.is_some())
+        .filter(|c| {
+            c.output.is_some() || (c.method == ttx_model::Method::KernelArgv && c.exit.is_some())
+        })
+        .map(|c| (c.start, c))
+        .collect();
+    let mut given = Vec::new();
+    for command in frozen.iter_mut().filter(|c| c.end_ns.is_none()) {
+        if let Some(end) = ends.get(&command.start) {
+            command.end_ns = end.end_ns;
+            command.exit = end.exit;
+            command.output = end.output;
+            command.output_bytes = end.output_bytes;
+            given.push(command.clone());
+        }
+    }
+    given
 }
 
 fn rendered_through(dir: &Path, text: &Path, segments: &[PathBuf]) -> bool {
@@ -5907,6 +5939,99 @@ mod tests {
                 .expect("rebuilt search"),
             before
         );
+    }
+
+    #[test]
+    fn a_command_whose_start_expired_while_it_ran_is_given_its_end() {
+        let marks = |bytes: &[u8]| {
+            Body::Output(v1::Output {
+                data: bytes.to_vec(),
+                ..Default::default()
+            })
+        };
+        let data = tempfile::tempdir().expect("store");
+        let id = Id::from_u128(1).to_string();
+        let dir = data.path().join("owned/1000").join(&id);
+        fs::create_dir_all(&dir).expect("recording");
+        let segment = |id: u64, bodies: Vec<Body>| {
+            let segment = Id::from_u128(u128::from(id));
+            let path = dir.join(format!("{segment}.seg"));
+            let mut log = ttx_log::Writer::create(&path, segment).expect("segment");
+            append(&mut log, (id..).zip(bodies));
+            path
+        };
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        let begun = marks(b"\x1b]133;C;cmdline_url=make%20slow\x07");
+        let first = segment(100, vec![begun]);
+        segment(200, vec![marks(b"working\r\n")]);
+        pass(data.path(), &db, &mut idx, &mut open).expect("while it runs");
+
+        fs::write(first.with_extension("expired"), "retention").expect("expiry marker");
+        fs::remove_file(first).expect("eviction");
+        pass(data.path(), &db, &mut idx, &mut open).expect("its start gone");
+
+        let next = marks(b"\x1b]133;C;cmdline_url=make%20next\x07");
+        segment(300, vec![marks(b"\x1b]133;D;7\x07"), next]);
+        pass(data.path(), &db, &mut idx, &mut open).expect("once it ended");
+        let ran = |idx: &Index| {
+            let key = format!("owned/1000/{id}");
+            let mut commands: Vec<_> = idx
+                .commands_in(&[key], 10)
+                .expect("commands")
+                .into_iter()
+                .map(|c| (c.start_ns, c.end_ns, c.exit))
+                .collect();
+            commands.sort_unstable();
+            commands
+        };
+        let expected = [(100, Some(300), Some(7)), (301, None, None)];
+        assert_eq!(ran(&idx), expected);
+
+        // Its end is in the text log, for an index made anew.
+        let db = data.path().join("afresh.sqlite");
+        let mut afresh = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut afresh, &mut HashMap::new()).expect("rebuild");
+        assert_eq!(ran(&afresh), expected, "rebuilt");
+    }
+
+    #[test]
+    fn a_command_ended_by_a_gap_is_not_given_that_end() {
+        use ttx_model::{Coord, Deriver, Fact, Mark};
+        let at = |offset| Coord {
+            segment: Id::from_u128(1),
+            offset,
+            byte: 0,
+        };
+        // A loop whose first process is done, and which runs on.
+        let looping = |gap: bool| {
+            let mut deriver = Deriver::new(Id::from_u128(1));
+            let begins = Mark::Executed { cmdline: None };
+            deriver.mark_at(at(1), Some(at(1)), 100, begins);
+            let mut running = deriver.clone().finish().1;
+            let process = Fact::Exec {
+                pid: 7,
+                ppid: 5,
+                pgid: 7,
+                sid: 5,
+                comm: "true".into(),
+                reads_terminal: false,
+            };
+            deriver.fact(200, process);
+            deriver.fact(300, Fact::Exit { pid: 7, status: 0 });
+            if gap {
+                deriver.gap(400);
+            }
+            let ends = Mark::Finished { exit: Some(3) };
+            deriver.mark_at(at(5), Some(at(5)), 500, ends);
+            let derived = deriver.finish().1;
+            assert!(derived[0].end_ns.is_some() && derived[0].exit.is_some());
+            given_their_ends(&mut running, &derived);
+            (running[0].end_ns, running[0].exit)
+        };
+        assert_eq!(looping(false), (Some(500), Some(3)));
+        assert_eq!(looping(true), (None, None));
     }
 
     #[test]

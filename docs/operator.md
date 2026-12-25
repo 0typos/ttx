@@ -1238,8 +1238,8 @@ kept output has expired too, nothing of the run can be read again, and a followi
 removes it whole: its directories, its rows in its hour's output pack (and the pack with
 its last row) and its rows in the index. What stays is one 64-byte line in
 `runs/<uid>/expired`, the ledger of expired runs, so `ttx store delete <run id>` answers
-that the run expired, and when, where it would otherwise say there is no such recording;
-an export of it says only that there is none. The run is in no listing. A run with
+that the run expired, and when, where it would otherwise say there is no such recording,
+and so does an export of it. The run is in no listing. A run with
 anything unexpired keeps its directory and its expiry records as before. A
 terminal's derived text outlives its raw, up to the text cap. While a terminal is open,
 what it showed at the end of each finished segment is kept beside that text

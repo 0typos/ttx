@@ -447,7 +447,9 @@ impl Session {
                 .iter()
                 .any(|id| (Id::from_bytes(start.from.0)..=last).contains(id))
         {
-            self.evidence_gap();
+            // Nothing was lost to this session, which read them: the command runs on. Only
+            // its screen could no longer be replayed.
+            self.screen_start = None;
         }
         let mut payload = Vec::new();
         for seg in &segments[first..] {

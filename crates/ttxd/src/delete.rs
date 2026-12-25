@@ -34,6 +34,17 @@ pub struct Deleter {
     pub mirror: Arc<Mutex<()>>,
 }
 
+/// What is said of run `id` of `uid` where its ledger says retention took it whole; none
+/// where it has no line there. For whoever may read that user's runs.
+pub(crate) fn expired_run(data: &Path, uid: u32, id: &str) -> Option<String> {
+    let parent = data.join("runs").join(uid.to_string());
+    let at = ttx_log::expired::find(&parent, id).ok().flatten()?;
+    Some(format!(
+        "recording {id} expired on {}: nothing of it is kept",
+        &ttx_api::rfc3339(at)[..10]
+    ))
+}
+
 impl Deleter {
     pub fn new(data: PathBuf) -> Deleter {
         Deleter {
@@ -460,17 +471,10 @@ impl Deleter {
     /// ledger of one of `users`, those whose runs the caller may delete, says retention
     /// took it whole (P94); else that there is none.
     fn missing(&self, users: &[u32], id: &str) -> String {
-        let expired = users.iter().find_map(|uid| {
-            let parent = self.data.join("runs").join(uid.to_string());
-            ttx_log::expired::find(&parent, id).ok().flatten()
-        });
-        match expired {
-            Some(at) => format!(
-                "recording {id} expired on {}: nothing of it is kept",
-                &ttx_api::rfc3339(at)[..10]
-            ),
-            None => format!("no recording {id} of yours in the store"),
-        }
+        users
+            .iter()
+            .find_map(|uid| expired_run(&self.data, *uid, id))
+            .unwrap_or_else(|| format!("no recording {id} of yours in the store"))
     }
 
     /// Whether a deleted recording's directory stays, holding its tombstone: a managed

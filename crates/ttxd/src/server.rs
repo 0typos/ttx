@@ -963,7 +963,13 @@ fn start_export(
 ) -> Result<Child, Status> {
     let dir = key.dir(data);
     if !recording_available(data, &dir) {
-        return Err(Status::not_found("recording is unavailable"));
+        let expired = match key {
+            RecordingKey::Run(uid, id) => crate::delete::expired_run(data, uid, &id.to_string()),
+            RecordingKey::Observed(_) | RecordingKey::Owned(..) => None,
+        };
+        return Err(Status::not_found(
+            expired.unwrap_or_else(|| "recording is unavailable".to_owned()),
+        ));
     }
     if let ExportSelection::Recording(Some((range, offset)), _) = &selection {
         let files = retained_segments(&dir, range)
@@ -5915,6 +5921,27 @@ mod tests {
             tonic::Code::DataLoss
         );
         assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn an_export_of_a_run_that_expired_whole_says_when_it_did() {
+        let data = tempfile::tempdir().expect("store");
+        let runs = data.path().join("runs/1000");
+        std::fs::create_dir_all(&runs).expect("runs");
+        let id = Id::from_u128(7);
+        // 2026-12-20 00:00:00 UTC.
+        let at = 1_797_724_800 * 1_000_000_000;
+        ttx_log::expired::append(&runs, &[&id.to_string()], at).expect("ledger");
+        let said = |key| {
+            let whole = ExportSelection::Recording(None, false);
+            let refused = start_export(Path::new("/none"), data.path(), key, whole, None);
+            refused.expect_err("nothing to export").message().to_owned()
+        };
+        let expired = format!("recording {id} expired on 2026-12-20: nothing of it is kept");
+        assert_eq!(said(RecordingKey::Run(1000, id)), expired);
+        let unknown = "recording is unavailable";
+        assert_eq!(said(RecordingKey::Run(1001, id)), unknown);
+        assert_eq!(said(RecordingKey::Owned(1000, id)), unknown);
     }
 
     #[test]
