@@ -41,6 +41,28 @@ asciinema play recording.cast
 agg recording.cast recording.gif
 ```
 
+### Tests on a machine that runs ttxd
+
+The tests open terminals, and a daemon recording the machine records those
+too: some 90 for each full run. Give cargo a runner on such a machine, in the
+checkout's untracked `.cargo/config.toml`:
+
+```toml
+[target.x86_64-unknown-linux-gnu]
+runner = "scripts/kvm/test-runner.sh"
+```
+
+The test binaries of `ttx` and `ttxd` then run in a disposable KVM guest on
+the host's kernel, as you, with the host's files read-only and what they write
+kept in memory. It takes `qemu-system-x86_64`, `cpio`, a `/dev/kvm` you may
+write, a `/boot/vmlinuz` you may read for the running kernel, and its 9p and
+overlay modules; no root. Where one is missing, the tests run on the host and
+say so. A worktree elsewhere needs the same lines. `TTX_TEST_HOST=1 cargo test`
+runs them on the host: to debug one, to measure this machine, or where a test
+is to write to the checkout or is given another `TTX_` variable than
+`TTX_TEST_*`, which the guest does not see. `TTX_KVM_SMP` (16) and `TTX_KVM_MEM`
+(8192, in MiB) size the guest.
+
 ## Install and run
 
 Run `just root-smoke` for a scratch daemon, managed and observed store replay,

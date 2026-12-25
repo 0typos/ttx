@@ -76,8 +76,8 @@ check-spikes:
 
 # Tests kept out of `check` for their cost, not for privilege: run when what they pin changes.
 check-slow:
-    cargo test -p ttxd --bin ttxd -- --ignored a_users_file_count
-    cargo test --release -p ttxd --bin ttxd -- --ignored --nocapture quiet_retention_cost
+    TTX_TEST_HOST=1 cargo test -p ttxd --bin ttxd -- --ignored a_users_file_count
+    TTX_TEST_HOST=1 cargo test --release -p ttxd --bin ttxd -- --ignored --nocapture quiet_retention_cost
     cargo test --release -p ttx-index -- --ignored --nocapture six_months concurrent_history_streams
 
 # Offline only. Pass the absolute directory of one owner's copied hourly packs.
@@ -296,7 +296,7 @@ storage-smoke:
 
 # Rewrite the shipped ttxd.toml.example from the daemon's table of settings.
 config-example:
-    TTX_WRITE_EXAMPLE=1 cargo test -p ttxd --bin ttxd -- config::tests::the_example_file_is_written_from_the_settings
+    TTX_TEST_HOST=1 TTX_WRITE_EXAMPLE=1 cargo test -p ttxd --bin ttxd -- config::tests::the_example_file_is_written_from_the_settings
 
 # Run the real page against intercepted fixture responses with local Chrome and playwright-core.
 check-dashboard-browser:

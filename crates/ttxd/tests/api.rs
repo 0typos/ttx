@@ -1,6 +1,7 @@
 //! The API server answers a real client over a Unix socket and the client
 //! process exits promptly afterwards.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -28,9 +29,17 @@ fn a_client_lists_terminals_and_exits() {
         std::thread::sleep(Duration::from_millis(20));
     }
     // A daemon that captures nothing answers its own uid only.
-    let mode =
-        std::os::unix::fs::PermissionsExt::mode(&sock.metadata().expect("socket").permissions());
-    assert_eq!(mode & 0o777, 0o600);
+    // The socket is its owner's alone from the bind on, and gets its last mode just after.
+    let mode = || sock.metadata().expect("socket").permissions().mode() & 0o777;
+    assert_eq!(mode() & 0o077, 0, "others could reach the socket");
+    while mode() != 0o600 {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the socket kept mode {:o}",
+            mode()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let ttx = std::env::var_os("TTX_TEST_CLI").map_or_else(
         || Path::new(env!("CARGO_BIN_EXE_ttxd-apitest")).with_file_name("ttx"),

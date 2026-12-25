@@ -880,7 +880,11 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_000_000_000_000;
-    const P: Proxy = Proxy { pid: 42, start: 7 };
+    /// A proxy that has ended: past the largest PID a kernel gives (`PID_MAX_LIMIT`).
+    const P: Proxy = Proxy {
+        pid: (4 << 20) + 1,
+        start: 7,
+    };
 
     fn issue(g: &mut Grants, name: &str, bits: &str) -> Result<(Grant, String), String> {
         g.issue(
@@ -911,7 +915,7 @@ mod tests {
             Err("the token is for another terminal".into())
         );
         // The same pid, reused by a later process.
-        let reused = Proxy { pid: 42, start: 8 };
+        let reused = Proxy { start: 8, ..P };
         assert_eq!(
             ok(&g, reused, 1000, 'x', NOW),
             Err("the token is for another terminal".into())

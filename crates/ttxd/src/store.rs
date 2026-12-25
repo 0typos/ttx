@@ -278,7 +278,8 @@ struct Terminal {
 const ENVIRONMENT_LOOKS: u8 = 20;
 const ENVIRONMENT_EVERY: Duration = Duration::from_millis(500);
 /// How long capture waits for slow looks at environments: [`Shortly`].
-const ENVIRONMENT_WAIT: Duration = Duration::from_millis(10);
+/// The tests here are of what the look answers, which a busy machine can be later with.
+const ENVIRONMENT_WAIT: Duration = Duration::from_millis(if cfg!(test) { 5000 } else { 10 });
 
 /// The last recorded binding of a tty object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

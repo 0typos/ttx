@@ -61,7 +61,8 @@ const PREVIEW_COMMANDS: usize = 4096;
 const PREVIEW_BYTES: usize = 400;
 
 /// How long capture waits for slow looks at what holds a `ttx shell` session: [`Shortly`].
-const SESSION_WAIT: Duration = Duration::from_millis(10);
+/// The tests here are of what the look answers, which a busy machine can be later with.
+const SESSION_WAIT: Duration = Duration::from_millis(if cfg!(test) { 5000 } else { 10 });
 
 /// Parents asked for the recorded command a process was started under.
 const MAX_ANCESTORS: usize = 64;
