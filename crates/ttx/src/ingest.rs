@@ -1548,6 +1548,15 @@ pub(crate) fn history_request(
     Ok((open_for_worker(Path::new(db))?, req))
 }
 
+/// End a worker of ttxd's that read the index: with the status that tells ttxd so where the
+/// index is damaged, which only a rebuild mends (P132).
+pub(crate) fn worked(done: anyhow::Result<()>) -> anyhow::Result<()> {
+    if done.as_ref().is_err_and(crate::indexd::index_damaged) {
+        std::process::exit(index_notice::EXIT_INDEX_DAMAGED)
+    }
+    done
+}
+
 /// Open the index for a worker of ttxd's, which exits with the status that tells ttxd so
 /// when the index is still being carried over from an earlier release's format.
 pub(crate) fn open_for_worker(db: &Path) -> anyhow::Result<Index> {

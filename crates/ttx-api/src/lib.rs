@@ -46,8 +46,8 @@ pub mod index_notice {
     /// Set for an indexer that is to check its index before anything else (P98).
     pub const CHECK_ENV: &str = "TTX_INDEX_CHECK";
 
-    /// The supervised indexer's exit status when its index is damaged (P98). A fixed
-    /// reason, as its stderr may name private files.
+    /// The supervised indexer's exit status when its index is damaged (P98), and a history
+    /// worker's (P132). A fixed reason, as its stderr may name private files.
     pub const EXIT_INDEX_DAMAGED: i32 = 87;
 
     /// A history worker's exit status when the index is still of an earlier release's

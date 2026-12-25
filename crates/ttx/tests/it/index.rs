@@ -82,6 +82,73 @@ fn index_reports_unchanged_and_failed_recordings_separately() {
     }
 }
 
+/// The status a worker of ttxd's ends with, asked over all of `db`.
+fn worker_status(operation: &str, db: &std::path::Path) -> Option<i32> {
+    use std::io::Write;
+    use std::process::Stdio;
+    use ttx_frame::Message;
+
+    let request = ttx_api::v1::SearchChildRequest {
+        all: true,
+        query: "needle".into(),
+        cursor_scope: "test".into(),
+        limit: 10,
+        ..Default::default()
+    };
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .arg(operation)
+        .arg(db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("worker");
+    worker
+        .stdin
+        .take()
+        .expect("input")
+        .write_all(&request.encode_to_vec())
+        .expect("request");
+    worker.wait().expect("wait").code()
+}
+
+#[test]
+fn a_worker_that_reads_a_damaged_index_says_so_by_its_status() {
+    use std::fs;
+    use ttx_api::index_notice::EXIT_INDEX_DAMAGED;
+
+    let fixture = tempfile::tempdir().expect("fixture");
+    let source = fixture.path().join("recordings");
+    fs::create_dir_all(source.join(Id::from_u128(1).to_string())).expect("recording");
+    let db = fixture.path().join("index.sqlite");
+    ttx(&[
+        "index",
+        "build",
+        "--db",
+        db.to_str().expect("utf-8"),
+        source.to_str().expect("utf-8"),
+    ]);
+    let sound = fs::read(&db).expect("index");
+    let mut torn = sound.clone();
+    // The header stays, so that it opens as an index of this release would.
+    torn[4096..].fill(0xff);
+    let cases = [
+        ("sound", sound, Some(0)),
+        ("pages torn", torn, Some(EXIT_INDEX_DAMAGED)),
+        ("no database", vec![b'x'; 8192], Some(EXIT_INDEX_DAMAGED)),
+    ];
+    for (case, bytes, expected) in cases {
+        fs::write(&db, bytes).expect("index");
+        for operation in ["__search", "__commands", "__watch-commands"] {
+            assert_eq!(
+                worker_status(operation, &db),
+                expected,
+                "{case}: {operation}"
+            );
+        }
+    }
+}
+
 #[test]
 fn standalone_index_scrubs_on_an_empty_scan_or_after_a_later_root_error() {
     use std::fs;

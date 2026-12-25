@@ -517,7 +517,7 @@ seconds for 10 GB on the test host, with indexing paused meanwhile). When it
 finds damage, there or while indexing, it stops, and the recorder reports
 **The search index is damaged** (`index-corrupt`). The service journal has
 the detail. Recording goes on; search answers from what it can still read,
-or fails. The indexer is started again every five minutes, checks first, and
+or says that the index is damaged and what mends it. The indexer is started again every five minutes, checks first, and
 stops again. Nothing is removed for you.
 
 The index is derived, so it can be built again. A rebuild reads the raw

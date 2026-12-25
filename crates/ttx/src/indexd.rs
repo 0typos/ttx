@@ -261,7 +261,7 @@ fn after_named(
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Whether a failure says the index itself is damaged (P98).
-fn index_damaged(error: &anyhow::Error) -> bool {
+pub(crate) fn index_damaged(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<ttx_index::Error>()

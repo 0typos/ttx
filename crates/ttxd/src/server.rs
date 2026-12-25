@@ -781,8 +781,8 @@ fn history_child<T: Message + Default>(
                 .wait()
                 .await
                 .map_err(|e| Status::unavailable(format!("wait for history query: {e}")))?;
-            if status.code() == Some(index_notice::EXIT_INDEX_OLDER) {
-                return Err(index_older());
+            if let Some(refusal) = index_refusal(status) {
+                return Err(refusal);
             }
             if !status.success() {
                 return Err(Status::unavailable("the history query failed"));
@@ -1033,12 +1033,20 @@ fn start_export(
         .map_err(|e| Status::unavailable(format!("start export: {e}")))
 }
 
-/// What a question of the index is answered while the indexer carries it over from an
-/// earlier release's format.
-fn index_older() -> Status {
-    Status::unavailable(
-        "the index is being carried over to this release's format; try again later (if this lasts, ttxd's journal says why)",
-    )
+/// What a question of the index is answered where its worker's status says that the index
+/// itself is why there is no answer: the indexer is still carrying it over from an earlier
+/// release's format, or it is damaged.
+fn index_refusal(status: std::process::ExitStatus) -> Option<Status> {
+    let why = match status.code()? {
+        index_notice::EXIT_INDEX_OLDER => {
+            "the index is being carried over to this release's format; try again later (if this lasts, ttxd's journal says why)"
+        }
+        index_notice::EXIT_INDEX_DAMAGED => {
+            "the search index is damaged, so this cannot be answered; the recordings are not affected. An administrator checks the disk, then rebuilds the index with `ttx store rebuild-index`"
+        }
+        _ => return None,
+    };
+    Some(Status::unavailable(why))
 }
 
 /// Send a bounded cast stream and reap its child on completion or disconnect.
@@ -1074,8 +1082,8 @@ async fn stream_export(
             .map_err(|e| Status::unavailable(format!("wait for export: {e}")))?;
         if !status.success() {
             check()?;
-            if status.code() == Some(index_notice::EXIT_INDEX_OLDER) {
-                return Err(index_older());
+            if let Some(refusal) = index_refusal(status) {
+                return Err(refusal);
             }
             let Some(reason) = status.code().and_then(ExportFailure::from_exit) else {
                 return Err(Status::failed_precondition(
@@ -5907,6 +5915,18 @@ mod tests {
             tonic::Code::DataLoss
         );
         assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn a_question_a_damaged_index_cannot_answer_is_told_what_mends_it() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let refused = |code: i32| index_refusal(std::process::ExitStatus::from_raw(code << 8));
+        let damaged = refused(index_notice::EXIT_INDEX_DAMAGED).expect("a refusal");
+        assert!(damaged.message().contains("ttx store rebuild-index"));
+        let older = refused(index_notice::EXIT_INDEX_OLDER).expect("a refusal");
+        assert!(!older.message().contains("rebuild-index"));
+        assert!(refused(0).is_none() && refused(1).is_none());
     }
 
     #[tokio::test]
