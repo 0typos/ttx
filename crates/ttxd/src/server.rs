@@ -1551,8 +1551,12 @@ impl Ttxd for Service {
                 }
                 require_live_peer(&peer_pid)?;
             }
+            // Read before the lock is taken: the peer's files may be slow to answer.
+            let read = source.read(data, uid, recording);
             let mirror = lock_mirror();
-            let result = crate::owned::commit_private(data, uid, &owner, recording, source);
+            let result = read.and_then(|segment| {
+                crate::owned::commit_private(data, uid, &owner, recording, segment)
+            });
             let bound = result.is_ok()
                 || crate::owned::private_bound(data, uid, recording, &owner).unwrap_or(false);
             drop(mirror);
@@ -2978,6 +2982,7 @@ impl Ttxd for Service {
                 return Err(selection_changed());
             }
         }
+        require_no_late_copy(tracking)?;
         crate::reset::ask(tracking.deleter.data_dir())
             .map_err(|e| Status::internal(format!("ask for the reset: {e}")))?;
         // On the journal: the store's own record of who asked goes with the store.
@@ -3008,6 +3013,7 @@ impl Ttxd for Service {
                     "the daemon would not start by its configuration as it is: {e:#}"
                 ))
             })?;
+        require_no_late_copy(tracking)?;
         crate::rebuild::ask(tracking.deleter.data_dir())
             .map_err(|e| Status::internal(format!("ask for the rebuild: {e}")))?;
         eprintln!("ttxd: a rebuild of the search index was asked by uid {uid}");
@@ -3081,6 +3087,7 @@ impl Ttxd for Service {
                         "the daemon would not start by its configuration as it is: {e:#}"
                     ))
                 })?;
+            require_no_late_copy(tracking)?;
         }
         crate::config::save(data, &set).map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
         let keys: Vec<&str> = set.iter().map(|(key, _)| key.as_str()).collect();
@@ -5082,6 +5089,23 @@ fn proxy_recording(
     require_read_proxy(proxy, uid)?;
     require_configured_proxy(proxy, binary)?;
     Ok(id)
+}
+
+/// Refuse to start again in place while a copy waits for a user's files. The process cannot
+/// replace itself before they answer, and would have stopped capturing by then.
+fn require_no_late_copy(tracking: &Tracking) -> Result<(), Status> {
+    let late = tracking.pending_spools.late();
+    if late.is_empty() {
+        return Ok(());
+    }
+    Err(Status::failed_precondition(format!(
+        "the recording directory of uid {} does not answer, and until it does the daemon cannot \
+         start again in place: end that user's `ttx shell` or unmount the directory",
+        late.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
 }
 
 /// Refuse reads after the scoped proxy exits, changes UID or its PID is reused.

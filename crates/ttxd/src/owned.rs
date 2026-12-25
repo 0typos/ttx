@@ -16,7 +16,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::sync::Semaphore;
@@ -99,8 +101,16 @@ impl Mirrored {
 
 /// Bring `dst` up to date with the terminal directories in `spool` that
 /// belong to `uid`, copying at most `budget` bytes this pass (the rest
-/// follows on later passes) and nothing once `dst` holds `cap` bytes.
-fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Result<Mirrored> {
+/// follows on later passes) and nothing once `dst` holds `cap` bytes. `lock` is held only to
+/// write to the store, never while the user's own files are asked for anything: they may be on
+/// a filesystem that does not answer, and deletions wait for the lock.
+fn mirror(
+    spool: &File,
+    dst: &Path,
+    uid: u32,
+    (budget, cap): (u64, u64),
+    lock: &Mutex<()>,
+) -> io::Result<Mirrored> {
     const BLOCK: u64 = 4096;
 
     let mut done = Mirrored::default();
@@ -120,6 +130,7 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
     // new file costs its charge and a block at least, not only its bytes.
     let mut room = cap - held;
     let mut files_left = MAX_FILES - files;
+    let mut measured = Instant::now();
     // Walked by descriptor below the spool: every directory and file is
     // opened relative to its parent with O_NOFOLLOW, so nothing swapped in
     // by name after a check can lead elsewhere.
@@ -139,12 +150,7 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
         else {
             continue;
         };
-        // Deleted: nothing comes back.
-        let recording = dst.join(&terminal);
-        if is_tombstoned(&recording)
-            || recording.join(PRIVATE_OWNER).exists()
-            || recording.join(PRIVATE_OWNER_TEMP).exists()
-        {
+        if closed_to_copies(&dst.join(&terminal)) {
             continue;
         }
         let dir = match open_at(
@@ -178,6 +184,14 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
             else {
                 continue;
             };
+            // While the user's files were slow, their commits may have filled the store.
+            if measured.elapsed() > ALLOWANCE {
+                let (held, files) = du(dst);
+                room = cap.saturating_sub(held);
+                budget = budget.min(room);
+                files_left = MAX_FILES.saturating_sub(files);
+                measured = Instant::now();
+            }
             if budget == 0 || room == 0 {
                 return Ok(done);
             }
@@ -215,8 +229,9 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
                     continue;
                 }
             };
-            match append_growth(opened, &to, uid, budget.min(data_room)) {
-                Ok(n) => {
+            match append_growth(opened, &to, uid, budget.min(data_room), lock) {
+                Ok(None) => done.retry = true,
+                Ok(Some(n)) => {
                     done.bytes += n;
                     budget -= n.min(budget);
                     let cost = if new && n > 0 {
@@ -240,10 +255,25 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
     Ok(done)
 }
 
-/// Copy up to `budget` of what `from` has past `to`'s length onto `to`,
-/// checking the bytes `to` already holds still match `from` (an
-/// append-only file that was replaced is not followed).
-fn append_growth(mut src: File, to: &Path, uid: u32, budget: u64) -> io::Result<u64> {
+/// Whether a recording takes nothing from a spool: it is deleted, and nothing comes back, or it
+/// belongs to a proxy that commits it itself.
+fn closed_to_copies(recording: &Path) -> bool {
+    is_tombstoned(recording)
+        || recording.join(PRIVATE_OWNER).exists()
+        || recording.join(PRIVATE_OWNER_TEMP).exists()
+}
+
+/// Copy up to `budget` of what `src` has past `to`'s length onto `to`,
+/// checking the bytes `to` already holds still match `src` (an
+/// append-only file that was replaced is not followed). `None` if the store's side was deleted,
+/// expired or changed while `src` was read: nothing was written.
+fn append_growth(
+    mut src: File,
+    to: &Path,
+    uid: u32,
+    budget: u64,
+    lock: &Mutex<()>,
+) -> io::Result<Option<u64>> {
     let meta = src.metadata()?;
     if !meta.is_file() || meta.uid() != uid {
         return Err(io::Error::other("not a regular file of the proxy's uid"));
@@ -254,22 +284,77 @@ fn append_growth(mut src: File, to: &Path, uid: u32, budget: u64) -> io::Result<
         return Err(io::Error::other("shrank in the spool"));
     }
     if len == have {
-        return Ok(0);
+        return Ok(Some(0));
     }
     if budget == 0 {
         return Err(io::ErrorKind::QuotaExceeded.into());
     }
-    if have > 0 && !same_tail(&mut src, to, have)? {
-        return Err(io::Error::other("changed in the spool"));
+    Ahead::read(&mut src, have, (len - have).min(budget))?.append_to(to, lock)
+}
+
+/// What was read of a user's file before the store was locked: what follows the first `at`
+/// bytes, and the last few of those, to know the file by.
+struct Ahead {
+    at: u64,
+
+    /// How many of `bytes` are before `at`.
+    known: usize,
+
+    bytes: Vec<u8>,
+}
+
+impl Ahead {
+    /// Read up to `more` bytes from `at` on.
+    fn read(src: &mut File, at: u64, more: u64) -> io::Result<Ahead> {
+        let known = at.min(4096);
+        src.seek(SeekFrom::Start(at - known))?;
+        let mut bytes = Vec::new();
+        src.take(known + more).read_to_end(&mut bytes)?;
+        let known = known as usize;
+        if bytes.len() < known {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(Ahead { at, known, bytes })
     }
-    if let Some(dir) = to.parent() {
+
+    /// Append what was read to the store's copy, unless that is no longer what it was read for.
+    fn append_to(&self, to: &Path, lock: &Mutex<()>) -> io::Result<Option<u64>> {
+        let _writing = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = to.parent().unwrap_or(to);
+        if closed_to_copies(dir)
+            || expired_marker(to).exists()
+            || fs::metadata(to).map_or(0, |m| m.len()) != self.at
+        {
+            return Ok(None);
+        }
+        if !self.follows(to)? {
+            return Err(io::Error::other("changed in the spool"));
+        }
         fs::create_dir_all(dir)?;
+        let mut dst = OpenOptions::new().create(true).append(true).open(to)?;
+        dst.write_all(self.new_bytes())?;
+        dst.sync_data()?;
+        Ok(Some(self.new_bytes().len() as u64))
     }
-    let mut dst = OpenOptions::new().create(true).append(true).open(to)?;
-    src.seek(SeekFrom::Start(have))?;
-    let copied = io::copy(&mut (&mut src).take((len - have).min(budget)), &mut dst)?;
-    dst.sync_data()?;
-    Ok(copied)
+
+    fn new_bytes(&self) -> &[u8] {
+        &self.bytes[self.known..]
+    }
+
+    /// Whether the store's copy has the same bytes before `at`: a segment rewritten under its
+    /// name repeats its header, so the check is just before the copy resumes.
+    fn follows(&self, to: &Path) -> io::Result<bool> {
+        if self.known == 0 {
+            return Ok(true);
+        }
+        let mut held = vec![0u8; self.known];
+        let mut dst = File::open(to)?;
+        dst.seek(SeekFrom::Start(self.at - self.known as u64))?;
+        dst.read_exact(&mut held)?;
+        Ok(held == self.bytes[..self.known])
+    }
 }
 
 /// Open `name` read-only, relative to `parent`, never following
@@ -285,21 +370,6 @@ fn open_at(parent: &File, name: &Path, extra: rustix::fs::OFlags) -> io::Result<
 fn fd_path(f: &File) -> PathBuf {
     use std::os::fd::AsRawFd;
     PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()))
-}
-
-/// Whether the last bytes the store holds are still those bytes in the
-/// spool: a segment rewritten under its name repeats its header, so the
-/// check is just before the copy resumes.
-fn same_tail(src: &mut File, to: &Path, have: u64) -> io::Result<bool> {
-    let n = have.min(4096);
-    let mut a = vec![0u8; usize::try_from(n).unwrap_or(4096)];
-    let mut b = a.clone();
-    src.seek(SeekFrom::Start(have - n))?;
-    src.read_exact(&mut a)?;
-    let mut dst = File::open(to)?;
-    dst.seek(SeekFrom::Start(have - n))?;
-    dst.read_exact(&mut b)?;
-    Ok(a == b)
 }
 
 /// What `dir` costs on disk (blocks plus a charge per file) and how many
@@ -730,6 +800,58 @@ impl PrivateSegment {
         }
         Ok(Self { id, data, index })
     }
+
+    /// Read what the store does not have yet, at most one copy budget, before the mirror lock is
+    /// taken: these are the peer's files and may be slow to answer.
+    pub(crate) fn read(self, data: &Path, uid: u32, recording: Id) -> io::Result<PrivateBytes> {
+        let dir = store_dir(data, uid).join(recording.to_string());
+        let held = |end: &str| {
+            fs::symlink_metadata(dir.join(format!("{}.{end}", self.id))).map_or(0, |m| m.len())
+        };
+        let (seg_have, idx_have) = (held("seg"), held("idx"));
+        // Of an expired segment nothing is read: the commit answers that it is.
+        let expired = expired_marker(&dir.join(format!("{}.seg", self.id))).exists();
+        let budget = if expired { 0 } else { BUDGET };
+        let data = self.data.read(seg_have, budget)?;
+        let left = budget - data.ahead.new_bytes().len() as u64;
+        let index = self.index.read(idx_have, left)?;
+        Ok(PrivateBytes {
+            id: self.id,
+            data,
+            index,
+        })
+    }
+}
+
+impl PrivateRange {
+    fn read(mut self, have: u64, budget: u64) -> io::Result<ReadRange> {
+        let at = have.min(self.len);
+        let more = (self.len - at).min(budget);
+        let ahead = Ahead::read(&mut self.file, at, more)?;
+        if (ahead.new_bytes().len() as u64) < more {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "private spool source shrank",
+            ));
+        }
+        Ok(ReadRange {
+            len: self.len,
+            ahead,
+        })
+    }
+}
+
+/// What was read of one of a private segment's files, whose committed prefix is `len` long.
+struct ReadRange {
+    len: u64,
+    ahead: Ahead,
+}
+
+/// A private segment's bytes, ready to be committed.
+pub(crate) struct PrivateBytes {
+    id: Id,
+    data: ReadRange,
+    index: ReadRange,
 }
 
 /// Pin the exact file, then verify its type before reopening it for reads.
@@ -762,7 +884,7 @@ pub(crate) fn commit_private(
     uid: u32,
     owner: &PrivateOwner,
     recording: Id,
-    segment: PrivateSegment,
+    segment: PrivateBytes,
 ) -> io::Result<CommitPrivateSegmentReply> {
     let user_dir = store_dir(data, uid);
     let dir = user_dir.join(recording.to_string());
@@ -820,9 +942,9 @@ pub(crate) fn commit_private(
         segment.index.len.min(idx_have.unwrap_or(0))
     };
     let (segment_bytes, copied) =
-        commit_range(segment.data, &seg_path, seg_have, data_len, budget)?;
+        commit_range(&segment.data.ahead, &seg_path, seg_have, data_len, budget)?;
     let (index_bytes, _) = commit_range(
-        segment.index,
+        &segment.index.ahead,
         &idx_path,
         idx_have,
         index_len,
@@ -882,7 +1004,7 @@ fn target_len(path: &Path) -> io::Result<Option<u64>> {
 
 /// Sync even a retry whose bytes were already copied by an earlier request.
 fn commit_range(
-    mut src: PrivateRange,
+    ahead: &Ahead,
     path: &Path,
     have: Option<u64>,
     limit: u64,
@@ -890,10 +1012,16 @@ fn commit_range(
 ) -> io::Result<(u64, u64)> {
     let current = have.unwrap_or(0);
     let checked = current.min(limit);
-    if checked > 0 && !same_tail(&mut src.file, path, checked)? {
+    let wanted = limit.saturating_sub(current).min(budget);
+    let bytes = usize::try_from(wanted)
+        .ok()
+        .and_then(|wanted| ahead.new_bytes().get(..wanted))
+        .filter(|_| ahead.at == checked)
+        // Expired or replaced since the peer's file was read: the peer tries again.
+        .ok_or_else(|| io::Error::other("the private spool changed in the store meanwhile"))?;
+    if !ahead.follows(path)? {
         return Err(invalid("private spool prefix changed"));
     }
-    let wanted = limit.saturating_sub(current).min(budget);
     if have.is_none() && wanted == 0 {
         return Ok((0, 0));
     }
@@ -903,16 +1031,7 @@ fn commit_range(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
-    if wanted > 0 {
-        src.file.seek(SeekFrom::Start(current))?;
-        let copied = io::copy(&mut src.file.take(wanted), &mut dst)?;
-        if copied != wanted {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "private spool source shrank",
-            ));
-        }
-    }
+    dst.write_all(bytes)?;
     dst.sync_data()?;
     Ok(((current + wanted).min(limit), wanted))
 }
@@ -927,7 +1046,12 @@ type SpoolKey = (u64, u64, u32);
 
 /// Open spool directories queued by proxies that are shutting down.
 #[derive(Default)]
-pub struct PendingSpools(Mutex<BTreeMap<SpoolKey, Arc<File>>>);
+pub struct PendingSpools {
+    queued: Mutex<BTreeMap<SpoolKey, Arc<File>>>,
+
+    /// Users whose files a copy is still waiting for, after its pass went on.
+    late: Mutex<Vec<u32>>,
+}
 
 impl PendingSpools {
     /// Take a directory descriptor from the authenticated Unix socket peer.
@@ -945,7 +1069,7 @@ impl PendingSpools {
             .open(process_path.join("fd").join(fd.to_string()))?;
         let key = spool_key(&spool, uid)?;
         let mut pending = self
-            .0
+            .queued
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !pending.contains_key(&key)
@@ -960,7 +1084,7 @@ impl PendingSpools {
 
     /// Keep the descriptors open without holding the registration lock while copying.
     fn snapshot(&self) -> BTreeMap<SpoolKey, Arc<File>> {
-        self.0
+        self.queued
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -969,7 +1093,7 @@ impl PendingSpools {
     /// Retire the copied registration if a proxy has not since queued more data.
     fn complete(&self, key: SpoolKey, copied: &Arc<File>) {
         let mut pending = self
-            .0
+            .queued
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if pending
@@ -978,6 +1102,15 @@ impl PendingSpools {
         {
             pending.remove(&key);
         }
+    }
+
+    /// The users whose files a copy is waiting for. This process may be unable to end, or to
+    /// start again in place, until they answer.
+    pub fn late(&self) -> Vec<u32> {
+        self.late
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -1000,75 +1133,229 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("ttxd-owned".into())
         .spawn(move || {
-            let mut logged = HashMap::new();
-            let mut pass = 0usize;
+            let mut passes = Passes::new(data, lock, pending, ALLOWANCE);
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(EVERY);
-                pass = pass.wrapping_add(1);
-                let proxies = proxies();
-                // A deletion waits for the pass, and a pass for a deletion.
-                let _pass = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                once(&data, &proxies, &pending, pass, &mut logged);
+                passes.once(&proxies());
             }
         })?;
     Ok(())
 }
 
-/// One pass over live and queued spool directories.
-fn once(
-    data: &Path,
-    proxies: &[u32],
-    pending: &PendingSpools,
+/// How long a pass waits for one user's spools before it goes on to the next user's.
+const ALLOWANCE: Duration = Duration::from_secs(2);
+/// Most users whose spools may keep a thread waiting. Each can hold one copy budget.
+const MAX_LATE: usize = 16;
+
+/// The passes over live and queued spool directories. Each user's are copied on a thread of
+/// their own, so that files which do not answer keep nobody else's waiting.
+struct Passes {
+    data: PathBuf,
+    lock: Arc<Mutex<()>>,
+    pending: Arc<PendingSpools>,
+    allowance: Duration,
     pass: usize,
-    logged: &mut HashMap<u32, HashSet<String>>,
-) {
-    let mut spools = pending.snapshot();
-    for pid in proxies {
-        let Some(uid) = crate::live::uid_of(*pid) else {
-            continue;
-        };
-        let Some(spool) = spool_of(*pid) else {
-            continue;
-        };
-        let Ok(key) = spool_key(&spool, uid) else {
-            continue;
-        };
-        spools.entry(key).or_insert_with(|| Arc::new(spool));
+
+    /// Users whose copying an earlier pass stopped waiting for.
+    late: HashMap<u32, Receiver<Vec<Mirrored>>>,
+
+    /// What was said of each user's spools.
+    logged: HashMap<u32, HashSet<String>>,
+}
+
+/// One user's spools for one pass: those of live proxies, and those queued.
+#[derive(Default)]
+struct Share {
+    proxies: Vec<u32>,
+    queued: BTreeMap<SpoolKey, Arc<File>>,
+}
+
+impl Passes {
+    fn new(
+        data: PathBuf,
+        lock: Arc<Mutex<()>>,
+        pending: Arc<PendingSpools>,
+        allowance: Duration,
+    ) -> Passes {
+        Passes {
+            data,
+            lock,
+            pending,
+            allowance,
+            pass: 0,
+            late: HashMap::new(),
+            logged: HashMap::new(),
+        }
     }
-    let mut spools: Vec<_> = spools.into_iter().collect();
-    // A different spool goes first each pass, so one busy user cannot take
-    // every pass's budget.
-    if !spools.is_empty() {
-        let n = spools.len();
-        spools.rotate_left(pass % n);
-    }
-    let mut budget = BUDGET;
-    for (key @ (_, _, uid), spool) in spools {
-        match mirror(&spool, &store_dir(data, uid), uid, budget, CAP) {
-            Ok(m) => {
-                if m.bytes < budget && !m.retry {
-                    pending.complete(key, &spool);
-                }
-                budget = budget.saturating_sub(m.bytes);
-                let seen = logged.entry(uid).or_default();
-                for r in m.refused.iter().chain(
-                    (m.more_refused > 0)
-                        .then(|| format!("and {} more refused", m.more_refused))
-                        .iter(),
-                ) {
-                    // Each distinct refusal once, and a bounded number per uid.
-                    if seen.len() < LOGGED_PER_UID && seen.insert(r.clone()) {
-                        eprintln!("ttxd: owned spool of uid {uid}: {r}");
-                    }
-                }
+
+    fn once(&mut self, proxies: &[u32]) {
+        self.pass = self.pass.wrapping_add(1);
+        self.collect_late();
+        let mut shares: BTreeMap<u32, Share> = BTreeMap::new();
+        for (key @ (_, _, uid), spool) in self.pending.snapshot() {
+            shares.entry(uid).or_default().queued.insert(key, spool);
+        }
+        for pid in proxies {
+            if let Some(uid) = crate::live::uid_of(*pid) {
+                shares.entry(uid).or_default().proxies.push(*pid);
             }
-            Err(e) => eprintln!("ttxd: mirror the spool of uid {uid}: {e}"),
         }
-        if budget == 0 {
-            break;
+        let mut shares: Vec<_> = shares.into_iter().collect();
+        let users = shares.len().max(1);
+        // Another user goes first each pass, and another of a user's spools each time that
+        // user does, so none can take every pass's budget.
+        shares.rotate_left(self.pass % users);
+        let turn = self.pass / users;
+        let mut budget = BUDGET;
+        for (uid, share) in shares {
+            if budget == 0 {
+                break;
+            }
+            if self.late.contains_key(&uid) {
+                continue;
+            }
+            if self.late.len() >= MAX_LATE {
+                self.say(uid, "not copied while other users' do not answer".into());
+                continue;
+            }
+            match self.copy(uid, share, turn, budget) {
+                Ok(done) => match self.wait(&done) {
+                    Ok(done) => {
+                        let copied = done.iter().map(|m| m.bytes).sum();
+                        budget = budget.saturating_sub(copied);
+                        self.report(uid, done);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.say(uid, "slow to answer, other users' go first".into());
+                        self.late.insert(uid, done);
+                        self.publish_late();
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {}
+                },
+                Err(e) => eprintln!("ttxd: a thread for the spools of uid {uid}: {e}"),
+            }
         }
+    }
+
+    /// Hear from the users an earlier pass did not wait for.
+    fn collect_late(&mut self) {
+        let mut ended = Vec::new();
+        self.late.retain(|&uid, done| match done.try_recv() {
+            Ok(done) => {
+                ended.push((uid, done));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
+        });
+        self.publish_late();
+        for (uid, done) in ended {
+            self.report(uid, done);
+        }
+    }
+
+    fn publish_late(&self) {
+        let mut late = self
+            .pending
+            .late
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *late = self.late.keys().copied().collect();
+    }
+
+    /// Wait for a user's copying, but not long for the user's files.
+    fn wait(&self, done: &Receiver<Vec<Mirrored>>) -> Result<Vec<Mirrored>, RecvTimeoutError> {
+        match done.recv_timeout(self.allowance) {
+            Err(RecvTimeoutError::Timeout) => {
+                // It may have been waiting for the store, which a retention pass can hold as
+                // long: again from when that is free.
+                drop(
+                    self.lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                done.recv_timeout(self.allowance)
+            }
+            answered => answered,
+        }
+    }
+
+    /// Start copying one user's spools.
+    fn copy(
+        &self,
+        uid: u32,
+        share: Share,
+        turn: usize,
+        budget: u64,
+    ) -> io::Result<Receiver<Vec<Mirrored>>> {
+        let (tell, done) = channel();
+        let (data, lock) = (self.data.clone(), Arc::clone(&self.lock));
+        let pending = Arc::clone(&self.pending);
+        std::thread::Builder::new()
+            .name("ttxd-owned-copy".into())
+            .spawn(move || {
+                // Nobody listens once the daemon is stopping.
+                let _ = tell.send(share.copy(&data, uid, turn, budget, &lock, &pending));
+            })?;
+        Ok(done)
+    }
+
+    fn report(&mut self, uid: u32, done: Vec<Mirrored>) {
+        for m in done {
+            let more = (m.more_refused > 0).then(|| format!("and {} more refused", m.more_refused));
+            for why in m.refused.into_iter().chain(more) {
+                self.say(uid, why);
+            }
+        }
+    }
+
+    /// Say something of a user's spools: each distinct thing once, and a bounded number per uid.
+    fn say(&mut self, uid: u32, what: String) {
+        let seen = self.logged.entry(uid).or_default();
+        if seen.len() < LOGGED_PER_UID && !seen.contains(&what) {
+            eprintln!("ttxd: owned spool of uid {uid}: {what}");
+            seen.insert(what);
+        }
+    }
+}
+
+impl Share {
+    /// Copy at most `budget` bytes of these spools, a different one first each `turn`.
+    fn copy(
+        self,
+        data: &Path,
+        uid: u32,
+        turn: usize,
+        mut budget: u64,
+        lock: &Mutex<()>,
+        pending: &PendingSpools,
+    ) -> Vec<Mirrored> {
+        let mut spools = self.queued;
+        for spool in self.proxies.into_iter().filter_map(spool_of) {
+            if let Ok(key) = spool_key(&spool, uid) {
+                spools.entry(key).or_insert_with(|| Arc::new(spool));
+            }
+        }
+        let mut spools: Vec<_> = spools.into_iter().collect();
+        let count = spools.len().max(1);
+        spools.rotate_left(turn % count);
+        let mut done = Vec::new();
+        for (key, spool) in spools {
+            if budget == 0 {
+                break;
+            }
+            match mirror(&spool, &store_dir(data, uid), uid, (budget, CAP), lock) {
+                Ok(m) => {
+                    if m.bytes < budget && !m.retry {
+                        pending.complete(key, &spool);
+                    }
+                    budget = budget.saturating_sub(m.bytes);
+                    done.push(m);
+                }
+                Err(e) => eprintln!("ttxd: mirror the spool of uid {uid}: {e}"),
+            }
+        }
+        done
     }
 }
 
@@ -1090,7 +1377,13 @@ mod tests {
 
     /// Open a fixture spool before exercising the descriptor-based mirror.
     fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Result<Mirrored> {
-        super::mirror(&File::open(src)?, dst, uid, budget, cap)
+        super::mirror(&File::open(src)?, dst, uid, (budget, cap), &Mutex::new(()))
+    }
+
+    /// Passes over `pending` that wait for each user however long it takes.
+    fn passes(data: &Path, pending: &Arc<PendingSpools>) -> Passes {
+        let long = Duration::from_secs(600);
+        Passes::new(data.to_owned(), Arc::default(), Arc::clone(pending), long)
     }
 
     #[test]
@@ -1308,7 +1601,10 @@ mod tests {
             );
         }
 
-        let commit = |source| commit_private(tmp.path(), me(), &owner, recording, source);
+        let commit = |source: PrivateSegment| {
+            let bytes = source.read(tmp.path(), me(), recording)?;
+            commit_private(tmp.path(), me(), &owner, recording, bytes)
+        };
         let dir = store_dir(tmp.path(), me()).join(recording.to_string());
         let idx_path = dir.join(format!("{segment}.idx"));
         let first = commit(open(BUDGET + 4, 5).expect("source")).expect("partial commit");
@@ -1521,12 +1817,119 @@ mod tests {
         let destination = temp.path().join("destination");
         fs::write(&source, b"prefix").expect("source");
         fs::write(&destination, b"prefix").expect("destination");
-        let append =
-            |uid| append_growth(File::open(&source).expect("source"), &destination, uid, 64);
+        let append = |uid| {
+            let source = File::open(&source).expect("source");
+            append_growth(source, &destination, uid, 64, &Mutex::new(()))
+        };
         assert!(append(me() + 1).is_err());
-        assert_eq!(append(me()).expect("already copied"), 0);
+        assert_eq!(append(me()).expect("already copied"), Some(0));
         fs::write(&destination, b"prefix and tail").expect("longer destination");
         assert_eq!(append(me()).unwrap_err().to_string(), "shrank in the spool");
+    }
+
+    #[test]
+    fn what_was_deleted_or_expired_while_it_was_read_is_not_written_back() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let source = tmp.path().join("source");
+        fs::write(&source, b"recorded").expect("source");
+        let append = |to: &Path| {
+            let source = File::open(&source).expect("source");
+            append_growth(source, to, me(), 64, &Mutex::new(())).expect("no refusal")
+        };
+        for marker in [
+            ttx_log::tombstone::TOMBSTONE,
+            PRIVATE_OWNER,
+            PRIVATE_OWNER_TEMP,
+        ] {
+            let recording = tmp.path().join(marker);
+            fs::create_dir(&recording).expect("recording");
+            fs::write(recording.join(marker), b"").expect("marker");
+            assert_eq!(append(&recording.join("a.seg")), None, "{marker}");
+            assert!(!recording.join("a.seg").exists(), "{marker}");
+        }
+        let expired = tmp.path().join("a.seg");
+        fs::write(expired_marker(&expired), b"").expect("marker");
+        assert_eq!(append(&expired), None);
+        assert!(!expired.exists());
+
+        let grown = tmp.path().join("b.seg");
+        fs::write(&grown, b"re").expect("stored");
+        let ahead = Ahead::read(&mut File::open(&source).expect("source"), 2, 64).expect("read");
+        fs::write(&grown, b"reco").expect("another writer");
+        let written = ahead
+            .append_to(&grown, &Mutex::new(()))
+            .expect("no refusal");
+        assert_eq!(written, None);
+        assert_eq!(fs::read(&grown).expect("stored"), b"reco");
+    }
+
+    #[test]
+    fn a_private_commit_read_before_the_store_changed_writes_nothing() {
+        let tmp = tempfile::tempdir().expect("store");
+        let source = Source::new(tmp.path());
+        let (recording, segment) = (Id::from_u128(1), Id::from_u128(2));
+        source
+            .commit(tmp.path(), recording, segment, (4, 4))
+            .expect("first");
+        let opened = PrivateSegment::open(
+            &source.procfs,
+            me(),
+            source.proxy,
+            segment,
+            (source.data.as_raw_fd() as u32, 8),
+            (source.index.as_raw_fd() as u32, 8),
+        );
+        let read = opened
+            .and_then(|s| s.read(tmp.path(), me(), recording))
+            .expect("read");
+        let stored = store_dir(tmp.path(), me()).join(format!("{recording}/{segment}.seg"));
+        fs::write(&stored, b"dd").expect("another copy");
+        commit_private(tmp.path(), me(), &source.owner(), recording, read)
+            .expect_err("not what was read for");
+        assert_eq!(fs::read(&stored).expect("stored"), b"dd");
+    }
+
+    #[test]
+    fn a_user_who_takes_too_long_is_left_to_a_later_pass() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pending = Arc::new(PendingSpools::default());
+        let id = Id::from_u128(1).to_string();
+        queue_spools(tmp.path(), &pending, 1, |_, dir| {
+            fs::create_dir(dir.join(&id)).expect("terminal");
+            fs::write(dir.join(&id).join("a.seg"), b"x").expect("segment");
+        })
+        .expect("queued");
+        let mut passes = passes(tmp.path(), &pending);
+        let copied = store_dir(tmp.path(), me()).join(&id).join("a.seg");
+
+        // An earlier copy for this user has not ended: no second is begun beside it.
+        let (tell, late) = channel();
+        passes.late.insert(me(), late);
+        passes.once(&[]);
+        assert!(!copied.exists());
+        assert_eq!(pending.late(), [me()]);
+        let mut refused = Mirrored::default();
+        refused.refuse("heard late".into());
+        tell.send(vec![refused]).expect("still listened to");
+
+        // Nor one while as many others as may be have not ended.
+        let others: Vec<_> = (1..=MAX_LATE as u32)
+            .map(|n| {
+                let (tell, late) = channel();
+                passes.late.insert(me() + n, late);
+                tell
+            })
+            .collect();
+        passes.once(&[]);
+        assert!(passes.logged[&me()].contains("heard late"));
+        assert_eq!(pending.late().len(), MAX_LATE);
+        assert!(!copied.exists());
+
+        drop(others);
+        passes.once(&[]);
+        assert_eq!(fs::read(copied).expect("copied"), b"x");
+        assert!(pending.snapshot().is_empty());
+        assert!(pending.late().is_empty());
     }
 
     #[test]
@@ -1559,13 +1962,7 @@ mod tests {
             .read_exact(&mut probe)
             .expect("read probe");
         assert_eq!(probe, *b"x");
-        once(
-            tmp.path(),
-            &[proxy.id()],
-            &PendingSpools::default(),
-            0,
-            &mut Default::default(),
-        );
+        passes(tmp.path(), &Arc::default()).once(&[proxy.id()]);
         drop(proxy.stdin.take());
         assert!(proxy.wait().expect("wait for proxy").success());
         let mirrored = store_dir(tmp.path(), me()).join(&id).join("a.seg");
@@ -1585,7 +1982,7 @@ mod tests {
         file.write_all(b"tail").expect("write tail");
         drop(file);
 
-        let pending = PendingSpools::default();
+        let pending = Arc::new(PendingSpools::default());
         let root = File::open(src).expect("spool directory");
         let fd = root.as_raw_fd() as u32;
         let pid = std::process::id();
@@ -1599,11 +1996,11 @@ mod tests {
         pending.queue(me(), pid, fd).expect("queue own spool");
         drop(root);
 
-        let mut logged = HashMap::new();
+        let mut passes = passes(tmp.path(), &pending);
         let mirrored = store_dir(tmp.path(), me()).join(id).join("a.seg");
-        once(tmp.path(), &[], &pending, 0, &mut logged);
+        passes.once(&[]);
         assert_eq!(mirrored.metadata().expect("first copy").len(), BUDGET);
-        once(tmp.path(), &[], &pending, 1, &mut logged);
+        passes.once(&[]);
         let mut copy = File::open(mirrored).expect("completed copy");
         copy.seek(SeekFrom::Start(BUDGET)).expect("seek");
         let mut tail = Vec::new();
@@ -1807,7 +2204,8 @@ mod tests {
                 (self.data.as_raw_fd() as u32, data),
                 (self.index.as_raw_fd() as u32, index),
             )?;
-            commit_private(store, me(), &self.owner(), recording, opened)
+            let bytes = opened.read(store, me(), recording)?;
+            commit_private(store, me(), &self.owner(), recording, bytes)
                 .map(|reply| (reply.segment_bytes, reply.index_bytes))
         }
     }
@@ -2143,7 +2541,7 @@ mod tests {
     #[test]
     fn queued_spools_are_bounded_per_user() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let pending = PendingSpools::default();
+        let pending = Arc::new(PendingSpools::default());
         queue_spools(tmp.path(), &pending, PENDING_PER_UID, |_, _| ()).expect("within the bound");
         fs::create_dir(tmp.path().join("again")).expect("one more spool");
         let again = File::open(tmp.path().join("again")).expect("one more spool");
@@ -2161,9 +2559,9 @@ mod tests {
     fn a_pass_serves_every_spool_and_another_goes_first_next_time() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let user = store_dir(tmp.path(), me());
-        let pending = PendingSpools::default();
-        let mut logged = HashMap::new();
-        once(tmp.path(), &[], &pending, 5, &mut logged);
+        let pending = Arc::new(PendingSpools::default());
+        let mut passes = passes(tmp.path(), &pending);
+        passes.once(&[]);
 
         let small = |i: usize, dir: &Path| {
             let terminal = dir.join(Id::from_u128(i as u128).to_string());
@@ -2171,7 +2569,7 @@ mod tests {
             fs::write(terminal.join("a.seg"), b"x").expect("segment");
         };
         queue_spools(tmp.path(), &pending, 2, small).expect("queued");
-        once(tmp.path(), &[], &pending, 5, &mut logged);
+        passes.once(&[]);
         for i in 0..2u128 {
             assert!(
                 user.join(Id::from_u128(i).to_string())
@@ -2180,7 +2578,7 @@ mod tests {
             );
         }
         assert!(pending.snapshot().is_empty());
-        assert!(logged[&me()].is_empty(), "{logged:?}");
+        assert!(passes.logged.is_empty(), "{:?}", passes.logged);
 
         let large = |i: usize, dir: &Path| {
             let terminal = dir.join(Id::from_u128(10 + i as u128).to_string());
@@ -2193,17 +2591,17 @@ mod tests {
             let segment = user.join(Id::from_u128(10 + i).to_string()).join("a.seg");
             segment.metadata().map_or(0, |m| m.len())
         };
-        once(tmp.path(), &[], &pending, 0, &mut logged);
+        passes.once(&[]);
         assert_eq!(copied(0) + copied(1), BUDGET);
-        once(tmp.path(), &[], &pending, 1, &mut logged);
+        passes.once(&[]);
         assert_eq!((copied(0), copied(1)), (BUDGET, BUDGET));
     }
 
     #[test]
     fn each_refusal_is_logged_once_up_to_a_bound_per_user() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let pending = PendingSpools::default();
-        let mut logged = HashMap::new();
+        let pending = Arc::new(PendingSpools::default());
+        let mut passes = passes(tmp.path(), &pending);
         // Files named like terminals: each is refused by name.
         let junk = |count: usize| {
             move |i: usize, dir: &Path| {
@@ -2214,15 +2612,24 @@ mod tests {
             }
         };
         queue_spools(tmp.path(), &pending, 1, junk(MAX_REFUSALS + 1)).expect("queued");
-        once(tmp.path(), &[], &pending, 0, &mut logged);
-        assert_eq!(logged[&me()].len(), MAX_REFUSALS + 1);
-        assert!(logged[&me()].contains("and 1 more refused"), "{logged:?}");
+        passes.once(&[]);
+        assert_eq!(passes.logged[&me()].len(), MAX_REFUSALS + 1);
+        assert!(
+            passes.logged[&me()].contains("and 1 more refused"),
+            "{:?}",
+            passes.logged
+        );
         queue_spools(tmp.path(), &pending, 1, junk(MAX_REFUSALS)).expect("queued");
-        once(tmp.path(), &[], &pending, 0, &mut logged);
-        assert_eq!(logged[&me()].len(), 2 * MAX_REFUSALS + 1, "{logged:?}");
+        passes.once(&[]);
+        assert_eq!(
+            passes.logged[&me()].len(),
+            2 * MAX_REFUSALS + 1,
+            "{:?}",
+            passes.logged
+        );
         queue_spools(tmp.path(), &pending, 3, junk(MAX_REFUSALS - 1)).expect("queued");
-        once(tmp.path(), &[], &pending, 0, &mut logged);
-        assert_eq!(logged[&me()].len(), LOGGED_PER_UID);
+        passes.once(&[]);
+        assert_eq!(passes.logged[&me()].len(), LOGGED_PER_UID);
     }
 
     #[test]
