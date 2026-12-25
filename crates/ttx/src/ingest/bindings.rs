@@ -158,6 +158,7 @@ impl Bindings {
             facts: out,
             boots,
             released,
+            owners,
             read_ns: _,
         } = host;
         let (bound, orphans) = (&mut self.bound, &mut self.orphans);
@@ -210,6 +211,19 @@ impl Bindings {
                             displaced_at,
                         },
                     );
+                }
+                return;
+            }
+            // Written just before the release, once all that ran there is known.
+            Some(Body::Owner(o)) => {
+                if let Ok(id) = <[u8; 16]>::try_from(o.id.as_slice()) {
+                    let id = Id::from_bytes(id).to_string();
+                    touched.insert(id.clone());
+                    // One record that names a proxy outweighs any that do not.
+                    let owner = owners.entry(id).or_default();
+                    if o.proxy_pid != 0 {
+                        *owner = (o.proxy_pid, o.proxy_start);
+                    }
                 }
                 return;
             }
@@ -625,5 +639,35 @@ mod tests {
         apply(&mut bindings, &mut host, [(6, terminal(2, 3))]);
         assert_eq!(times(&host, 1), [1, 3]);
         assert!(times(&host, 2).is_empty());
+    }
+
+    #[test]
+    fn who_held_a_terminal_is_kept_from_its_owner_frame() {
+        let (mut bindings, mut host) = (Bindings::default(), Host::default());
+        let owner = |id: u128, proxy_pid, proxy_start| {
+            Body::Owner(v1::Owner {
+                id: Id::from_u128(id).to_bytes().to_vec(),
+                proxy_pid,
+                proxy_start,
+                ..Default::default()
+            })
+        };
+        let touched = apply(
+            &mut bindings,
+            &mut host,
+            [
+                (1, owner(1, 0, 0)),
+                (2, owner(2, 91, 7)),
+                (3, owner(2, 0, 0)),
+            ],
+        );
+        let [none, held, unsaid] = [1, 2, 3].map(|id| Id::from_u128(id).to_string());
+        assert!(host.names_no_owner(&none));
+        assert!(!host.names_no_owner(&held) && !host.names_no_owner(&unsaid));
+        assert_eq!(
+            [&held, &unsaid].map(|id| host.owner_start(id)),
+            [Some(7), None]
+        );
+        assert_eq!(touched, HashSet::from([none, held]));
     }
 }

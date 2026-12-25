@@ -63,7 +63,7 @@ const MISSED: Duration = Duration::from_secs(600);
 const IN_ORDER: &str = " in order";
 /// A terminal left out as a copy of an owned recording is decided once (the
 /// evidence for it is in its first segment).
-use ttx_log::tombstone::{COPY_OF_OWNED as COPY, PRIVATE_CLOSED, RENDERED};
+use ttx_log::tombstone::{COPY_OF_OWNED as COPY, PRIVATE_CLOSED, RENDERED, TOMBSTONE};
 
 /// A run or owned recording found indexed as it stands: when its directory and its text's
 /// last changed, and its corrections. A file made or taken changes the first, and bytes
@@ -1037,9 +1037,7 @@ fn preview(data: &Path, dir: &Path, owned: &ProxyPids, idx: &mut Index) -> anyho
     };
     if !ingest::expired_raw(dir)?.is_empty()
         || (dir.starts_with(data.join("terminals"))
-            && !owned.is_empty()
-            && ingest::first_master_writer(&segments[..1])
-                .is_some_and(|writer| owned.values().any(|pids| pids.contains(&writer))))
+            && ingest::first_written_by_any(&segments[..1], owned))
     {
         return Ok(());
     }
@@ -1624,6 +1622,75 @@ fn forget_stale(data: &Path, dir: &Path, idx: &mut Index, owed: &Path) -> anyhow
     Ok(())
 }
 
+/// Whether an ended terminal was left out as a `ttx shell`'s copy by a PID its writer had
+/// before that shell did: an index built from nothing matches every terminal against every
+/// PID there has been. Taken back only where the daemon names no shell for it and no deleted
+/// shell had that PID, as its text must not come back into search.
+#[expect(clippy::too_many_arguments, reason = "the visit's shared state")]
+fn mistaken_copy(
+    data: &Path,
+    dir: &Path,
+    text: &Path,
+    id: &str,
+    key: &str,
+    host: &ingest::Host,
+    owned: &ProxyPids,
+    idx: &Index,
+) -> anyhow::Result<bool> {
+    if !host.released.contains(id) || !host.names_no_owner(id) {
+        return Ok(false);
+    }
+    let Some((boot, proxies)) = host
+        .boots
+        .get(id)
+        .and_then(|boot| Some((boot, owned.get(boot)?)))
+    else {
+        return Ok(false);
+    };
+    // The stamp alone, where a stop came between the marker's removal and the index.
+    if !text.join(COPY).exists() && idx.ingested(key)?.as_deref() != Some(COPY) {
+        return Ok(false);
+    }
+    // Without its raw the decision stands.
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(false);
+    };
+    let mut segments: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "seg"))
+        .collect();
+    segments.sort();
+    let another = ingest::first_written_by_another(&segments, proxies);
+    Ok(another.is_some_and(|pid| !may_be_deleted_shell(data, boot, pid)))
+}
+
+/// Whether a deleted `ttx shell` had this PID on this boot, by what its tombstone notes, or
+/// whether that cannot be told.
+fn may_be_deleted_shell(data: &Path, boot: &str, pid: u32) -> bool {
+    let named = format!("proxy {pid} boot {boot}");
+    let (users, mut complete) = list_dirs(&data.join("owned"));
+    for user in users {
+        let (recordings, listed) = list_dirs(&user);
+        complete &= listed;
+        for recording in recordings {
+            match fs::read_to_string(recording.join(TOMBSTONE)) {
+                Ok(note) => {
+                    let names_it = |line: &str| {
+                        line.strip_prefix(&named)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+                    };
+                    if note.lines().any(names_it) {
+                        return true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return true,
+            }
+        }
+    }
+    !complete
+}
+
 /// Index one recording.
 #[expect(clippy::too_many_arguments, reason = "the pass's shared state")]
 fn one(
@@ -1692,6 +1759,13 @@ fn one(
         open.remove(dir);
         return Ok(());
     }
+    // The host segments speak of observed terminals only: a spool may name
+    // an observed terminal's id, and must not take on its facts.
+    let observed = !dir.starts_with(data.join("owned")) && !run;
+    let mistaken = observed && mistaken_copy(data, dir, &text, &id, &key, host, owned, idx)?;
+    if mistaken {
+        remove_marker(&text, COPY)?;
+    }
     if text.join(COPY).exists() {
         // The marker is on the disk before the index's own word must be: a power cut can
         // take that back, and bring back what a preview had put in search (P109).
@@ -1703,9 +1777,6 @@ fn one(
         }
         return Ok(());
     }
-    // The host segments speak of observed terminals only: a spool may name
-    // an observed terminal's id, and must not take on its facts.
-    let observed = !dir.starts_with(data.join("owned")) && !run;
     // Once this is visible the daemon cannot append another segment.
     let closed = !observed
         && dir
@@ -1905,7 +1976,7 @@ fn one(
     // watermark; retention expires the copy first only on the daemon's own
     // records of who owned the terminal. A release alone is no reason
     // to match a previously indexed writer against a possibly reused PID.
-    let committed_copy = ingested.as_deref() == Some(COPY);
+    let committed_copy = !mistaken && ingested.as_deref() == Some(COPY);
     let mut writer = open.get_mut(dir).and_then(|o| o.writer.take());
     let new_copy = observed
         && !same_input
@@ -1915,7 +1986,9 @@ fn one(
             .get(&id)
             .and_then(|boot| owned.get(boot))
             .zip(segments.first())
-            .is_some_and(|(pids, first)| WriterScan::matches(&mut writer, first, pids));
+            .is_some_and(|(proxies, first)| {
+                WriterScan::matches(&mut writer, first, proxies, host.owner_start(&id))
+            });
     if observed && (committed_copy || new_copy) {
         open.remove(dir);
         fs::create_dir_all(&text)?;
@@ -2463,7 +2536,12 @@ fn rendered_through(dir: &Path, text: &Path, segments: &[PathBuf]) -> bool {
 }
 
 fn revoke_rendered(text: &Path) -> std::io::Result<()> {
-    match fs::remove_file(text.join(RENDERED)) {
+    remove_marker(text, RENDERED)
+}
+
+/// Remove one of a recording's markers, where it is there, for good.
+fn remove_marker(text: &Path, name: &str) -> std::io::Result<()> {
+    match fs::remove_file(text.join(name)) {
         Ok(()) => fs::File::open(text)?.sync_all(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -2956,7 +3034,10 @@ mod tests {
         w.append(&output(1, b"copiedword\r\n")).unwrap();
         w.sync().unwrap();
         let mut idx = ingest::open(&data.join("index.sqlite")).unwrap();
-        let owned = ProxyPids::from([("boot".to_owned(), HashSet::from([91]))]);
+        let owned = ProxyPids::from([(
+            "boot".to_owned(),
+            HashMap::from([(91, vec![ingest::Proxy::default()])]),
+        )]);
         preview(data, &dir, &owned, &mut idx).unwrap();
         assert_eq!(hits(&idx, "copiedword"), 0);
         preview(data, &dir, &ProxyPids::new(), &mut idx).unwrap();
@@ -3075,7 +3156,10 @@ mod tests {
             .insert(recording_key(data, &dir).unwrap().0, "now".into());
         let mut open = HashMap::new();
         let mut index = |idx: &mut Index, boot: &str| {
-            let owned = ProxyPids::from([(boot.to_owned(), HashSet::from([91]))]);
+            let owned = ProxyPids::from([(
+                boot.to_owned(),
+                HashMap::from([(91, vec![ingest::Proxy::default()])]),
+            )]);
             one(
                 data,
                 &dir,
@@ -3147,7 +3231,10 @@ mod tests {
 
         // An unrelated shell acquired the writer's old PID in the same boot.
         host.released.insert(key.clone());
-        let owned = ProxyPids::from([("boot".to_owned(), HashSet::from([91]))]);
+        let owned = ProxyPids::from([(
+            "boot".to_owned(),
+            HashMap::from([(91, vec![ingest::Proxy::default()])]),
+        )]);
         index_after_restart(data, &dir, &host, &owned, &mut idx).unwrap();
         let text = text_dir(data, &dir).unwrap();
         assert!(!text.join(COPY).exists());
@@ -3164,6 +3251,88 @@ mod tests {
         assert_eq!(idx.ingested(&key).unwrap(), Some(stamp));
         assert!(!text.join(COPY).exists());
         assert!(hits(&idx, "recognizedword") > 0);
+    }
+
+    #[test]
+    fn a_terminal_hidden_as_a_copy_by_a_reused_pid_is_read_again() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let (dir, _, _) = observed(data);
+        let id = Id::from_u128(1);
+        let mut raw = ttx_log::Writer::create(&dir.join(format!("{id}.seg")), id).unwrap();
+        raw.append(&ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Input(v1::Input {
+                writer: Some(v1::Writer {
+                    tgid: 91,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            time: Some(v1::Time {
+                mono_ns: 10,
+                unix_ns: 10,
+            }),
+        }))
+        .unwrap();
+        raw.append(&output(1, b"hiddenword\r\n")).unwrap();
+        raw.sync().unwrap();
+        let mut idx = ingest::open(&data.join("index.sqlite")).unwrap();
+        let key = recording_key(data, &dir).unwrap().0;
+        let marker = text_dir(data, &dir).unwrap().join(COPY);
+        let mut host = ingest::Host::default();
+        host.boots.insert(key.clone(), "boot".into());
+        host.released.insert(key.clone());
+        let began = |since| {
+            let proxy = ingest::Proxy { start: 7, since };
+            ProxyPids::from([("boot".to_owned(), HashMap::from([(91, vec![proxy])]))])
+        };
+        let (writer, later) = (began(5), began(20));
+
+        // The shell was there when it was written, whatever the daemon could tell of it.
+        for owner in [None, Some((0, 0)), Some((91, 7))] {
+            host.owners.extend(owner.map(|owner| (key.clone(), owner)));
+            index_after_restart(data, &dir, &host, &writer, &mut idx).unwrap();
+            assert!(marker.exists(), "{owner:?}");
+            assert_eq!(hits(&idx, "hiddenword"), 0, "{owner:?}");
+        }
+
+        // Nor is it taken back while the daemon names this shell or has no record of it,
+        // while no shell is known by that PID, or where one that had it was deleted.
+        let stays = |host: &ingest::Host, owned: &ProxyPids, idx: &mut Index| {
+            index_after_restart(data, &dir, host, owned, idx).unwrap();
+            assert!(marker.exists());
+            assert_eq!(hits(idx, "hiddenword"), 0);
+        };
+        stays(&host, &later, &mut idx);
+        host.owners.clear();
+        stays(&host, &later, &mut idx);
+        host.owners.insert(key.clone(), (0, 0));
+        stays(&host, &ProxyPids::new(), &mut idx);
+        let deleted = data.join("owned/1000").join(Id::from_u128(5).to_string());
+        fs::create_dir_all(&deleted).unwrap();
+        let note = |pid| format!("deleted\nproxy {pid} boot boot start 3\n");
+        fs::write(deleted.join(TOMBSTONE), note(91)).unwrap();
+        stays(&host, &later, &mut idx);
+        fs::write(deleted.join(TOMBSTONE), note(9)).unwrap();
+
+        // The one shell with that PID came later. A stop can come between marker and index.
+        for stopped in [false, true] {
+            if stopped {
+                idx.replace(&key, COPY, &Derived::default()).unwrap();
+            }
+            index_after_restart(data, &dir, &host, &later, &mut idx).unwrap();
+            assert!(!marker.exists());
+            assert!(hits(&idx, "hiddenword") > 0, "stopped: {stopped}");
+        }
+
+        // Matched anew, an earlier shell is not it where the daemon knew another start.
+        for (start, copy) in [(8, false), (7, true)] {
+            idx.replace(&key, "older", &Derived::default()).unwrap();
+            host.owners.insert(key.clone(), (91, start));
+            index_after_restart(data, &dir, &host, &writer, &mut idx).unwrap();
+            assert_eq!(marker.exists(), copy);
+            assert_eq!(hits(&idx, "hiddenword") == 0, copy);
+        }
     }
 
     #[test]

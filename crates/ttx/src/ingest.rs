@@ -36,8 +36,13 @@ pub(crate) mod screens;
 mod session;
 pub(crate) mod stamp;
 
+#[cfg(test)]
+pub(crate) use proxy::Proxy;
 use proxy::owned_proxies;
-pub(crate) use proxy::{OwnedProxies, ProxyPids, WriterScan, first_master_writer};
+pub(crate) use proxy::{
+    OwnedProxies, ProxyPids, WriterScan, first_written_by, first_written_by_another,
+    first_written_by_any,
+};
 pub(crate) use session::{Session, stdio_words};
 
 /// `ttx index build`'s arguments, also the old `ttx index DIR...` form's.
@@ -1696,9 +1701,8 @@ fn ingest(
     // proxy's own spool is indexed too, the spool is the recording (it has
     // input sources and survives a daemon outage) and this copy is left out.
     if !same_input
-        && let Some(pids) = host.boots.get(&terminal).and_then(|boot| owned.get(boot))
-        && let Some(writer) = first_master_writer(&segments)
-        && pids.contains(&writer)
+        && let Some(proxies) = host.boots.get(&terminal).and_then(|boot| owned.get(boot))
+        && first_written_by(&segments, proxies, host.owner_start(&terminal))
     {
         idx.replace(&terminal, &source, &Derived::default())
             .with_context(|| format!("index terminal {terminal}"))?;
@@ -1787,8 +1791,25 @@ pub(crate) struct Host {
     /// Terminals whose tty object was released: ended.
     pub(crate) released: std::collections::HashSet<String>,
 
+    /// The `ttx` proxy each ended terminal was the daemon's copy for, by pid and start, as the
+    /// daemon recorded at its release: pid 0 where it knew of none, or could not tell which.
+    pub(crate) owners: HashMap<String, (u32, u64)>,
+
     /// When the host segments were last read, before the first of them.
     pub(crate) read_ns: u64,
+}
+
+impl Host {
+    /// Whether the daemon followed this terminal to its end and names no `ttx` for it. One
+    /// it did not follow, as over its own restart, has no record at all.
+    pub(crate) fn names_no_owner(&self, terminal: &str) -> bool {
+        self.owners.get(terminal).is_some_and(|(pid, _)| *pid == 0)
+    }
+
+    /// The start of the proxy the daemon recorded for this terminal, where it did.
+    pub(crate) fn owner_start(&self, terminal: &str) -> Option<u64> {
+        self.owners.get(terminal).map(|(_, start)| *start)
+    }
 }
 
 /// The daemon's host segments in replay order.
@@ -2479,12 +2500,16 @@ mod tests {
             let terminal = v1::Terminal {
                 boot_id: boot.to_owned(),
                 proxy_pid: proxy,
+                proxy_start: 7,
                 ..Default::default()
             };
             segment
                 .append(&ttx_frame::encode(&v1::Frame {
+                    time: Some(v1::Time {
+                        mono_ns: 5,
+                        unix_ns: 9,
+                    }),
                     body: Some(Body::Terminal(terminal)),
-                    ..Default::default()
                 }))
                 .unwrap();
             segment.sync().unwrap();
@@ -2495,7 +2520,8 @@ mod tests {
         assert!(host_segments(linked.path()).is_empty());
         assert!(host_segments(&linked.path().join("alias")).is_empty());
         let dirs = [root.path().display().to_string()];
-        let expected = ProxyPids::from([(expected.0, HashSet::from([expected.1]))]);
+        let proxy = Proxy { start: 7, since: 5 };
+        let expected = ProxyPids::from([(expected.0, HashMap::from([(expected.1, vec![proxy])]))]);
         assert_eq!(owned_proxies(&dirs), expected);
         // Read once and remembered: its segments are not opened again, and a recording
         // that is gone is forgotten.
@@ -2517,7 +2543,7 @@ mod tests {
             }))
             .unwrap();
         segment.sync().unwrap();
-        assert!(remembered.read(&dirs)["boot-c"].contains(&789));
+        assert!(remembered.read(&dirs)["boot-c"].contains_key(&789));
         fs::remove_dir_all(&late).unwrap();
         assert_eq!(remembered.read(&dirs), expected);
         fs::remove_file(recording.join(format!("{}.seg", Id::from_u128(1)))).unwrap();
@@ -3528,7 +3554,10 @@ mod tests {
         host.released.insert(id);
 
         // A later proxy happens to have reused the writer's PID.
-        let owned = ProxyPids::from([("boot".to_owned(), HashSet::from([91]))]);
+        let owned = ProxyPids::from([(
+            "boot".to_owned(),
+            HashMap::from([(91, vec![Proxy::default()])]),
+        )]);
         assert!(ingest(&mut idx, &dir, &host, &owned, &Assertions::default()).unwrap());
         let done = idx.commands(10).unwrap();
         assert_eq!(done[0].end_ns, Some(3));
