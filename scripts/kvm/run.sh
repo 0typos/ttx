@@ -8,7 +8,7 @@ repo=$(cd "$here/../.." && pwd)
 bin=${TTX_KVM_BIN:-$repo/target/release}
 kernel=${TTX_KVM_KERNEL:-/boot/vmlinuz-$(uname -r)}
 scenarios=("$@")
-[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage exclusions mix muted skips kin held spliced rules levels hooks lowering relays slowfile stuck spools)
+[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage exclusions mix muted skips kin held spliced rules levels hooks lowering relays slowfile stuck spools fulldelete)
 for needed in "$bin/ttxd" "$bin/ttx" "$kernel"; do
     [[ -r "$needed" ]] || { echo "missing $needed" >&2; exit 2; }
 done

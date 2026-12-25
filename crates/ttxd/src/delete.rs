@@ -355,8 +355,9 @@ impl Deleter {
         let mut removed = Vec::new();
         // By the tombstone itself, which holds the proxy's line: a ledger line whose
         // tombstone a crash lost (a batch flushes them together, in no order) is deleted
-        // again from the start, proxy and all.
-        let proxy = if dir.join(tombstone::TOMBSTONE).exists() {
+        // again from the start, proxy and all. So is one whose tombstone is empty, by what is
+        // left of the spool.
+        let proxy = if tombstone::is_noted(dir) {
             // Deleted before: finish it, and look again for its pty's
             // recording (it may have ended, or been recorded, since).
             self.finish_or_defer(dir, deferred.as_deref_mut())?;
@@ -372,10 +373,7 @@ impl Deleter {
                 ));
             }
             // The proxy goes in the tombstone, for a later look for its pty.
-            let noted = match &proxy {
-                Some((boot, pid, start)) => format!("proxy {pid} boot {boot} start {start}\n"),
-                None => String::new(),
-            };
+            let noted = proxy.as_ref().map(proxy_line).unwrap_or_default();
             self.bury(dir, (by, now_ns), &noted, deferred.as_deref_mut())?;
             removed.push(id.to_owned());
             proxy
@@ -558,20 +556,26 @@ impl Deleter {
         let Some((parent, name)) = place(dir) else {
             return Err(format!("{}: not a recording", dir.display()));
         };
-        if self.keeps_directory(dir) {
-            tombstone::mark(dir, &format!("deleted by uid {by} at {now_ns}\n{proxy}"))
-                .map_err(failed)?;
-            if deferred.is_none() {
-                // The note and its name first: a ledger line on the disk without them would
-                // have the next start empty the directory with the proxy's line unread.
-                fs::File::open(dir.join(tombstone::TOMBSTONE))
-                    .and_then(|note| note.sync_all())
-                    .and_then(|()| fs::File::open(dir)?.sync_all())
-                    .map_err(failed)?;
-            }
-        }
         let removal = Removal::recording(name, by, now_ns);
-        removals::append(parent, &[removal], deferred.is_none()).map_err(failed)?;
+        let sync = deferred.is_none();
+        if self.keeps_directory(dir) {
+            let begun = dir.join(tombstone::TOMBSTONE).exists();
+            let note = format!("deleted by uid {by} at {now_ns}\n{proxy}");
+            tombstone::mark(dir, &note).map_err(failed)?;
+            // The note and its name first: a ledger line on the disk without them would
+            // have the next start empty the directory with the proxy's line unread.
+            let noted = if sync { flush_note(dir) } else { Ok(()) };
+            if let Err(e) = noted.and_then(|()| removals::append(parent, &[removal], sync)) {
+                // Not deleted, so not to be read as deleted: asked again, it is done from
+                // the start.
+                if !begun {
+                    let _ = fs::remove_file(dir.join(tombstone::TOMBSTONE));
+                }
+                return Err(failed(e));
+            }
+        } else {
+            removals::append(parent, &[removal], sync).map_err(failed)?;
+        }
         match deferred {
             None => self.finish(dir).map_err(failed)?,
             Some(later) => later.push(dir.to_owned()),
@@ -595,6 +599,12 @@ impl Deleter {
             _ => Ok(()),
         }
     }
+}
+
+/// Wait until the tombstone in `dir`, and its name, are on the disk.
+fn flush_note(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir.join(tombstone::TOMBSTONE))?.sync_all()?;
+    fs::File::open(dir)?.sync_all()
 }
 
 /// Whether an owner record names `uid` and no one else.
@@ -732,6 +742,25 @@ pub fn ledger_parents(data: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(parents)
 }
 
+/// Fill in an empty tombstone (a crash, or an older daemon on a full disk, left it) with the
+/// proxy that the spool still names, before its files go: a deletion asked again finds the
+/// pty's recording by it. One that names none, or cannot be read, is left empty.
+fn note_proxy(dir: &Path) -> io::Result<()> {
+    if tombstone::is_noted(dir) {
+        return Ok(());
+    }
+    let Ok((Some(proxy), _)) = spool_proxy(dir) else {
+        return Ok(());
+    };
+    tombstone::mark(dir, &format!("deleted\n{}", proxy_line(&proxy)))?;
+    flush_note(dir)
+}
+
+/// A tombstone's line for the proxy that wrote the recording, which [`proxy_noted`] reads.
+fn proxy_line((boot, pid, start): &Claimed) -> String {
+    format!("proxy {pid} boot {boot} start {start}\n")
+}
+
 /// Finish the deletions of managed recordings a crash interrupted, by their tombstones
 /// (whose proxy line a deletion begun again still has to read). Runs and observed
 /// recordings are not walked at a start: [`sweep`] finishes theirs.
@@ -745,7 +774,7 @@ pub fn finish_all(data: &Path) {
         .map(|e| e.path())
         .filter(|d| d.join(tombstone::TOMBSTONE).exists());
     for d in tombstoned {
-        if let Err(e) = tombstone::finish(&d) {
+        if let Err(e) = note_proxy(&d).and_then(|()| tombstone::finish(&d)) {
             eprintln!("ttxd: finish deleting {}: {e}", d.display());
         }
     }
@@ -1241,49 +1270,71 @@ mod tests {
 
     #[test]
     fn an_owned_recording_takes_its_ptys_recording_by_the_daemons_records() {
-        let data = tempfile::tempdir().expect("tempdir");
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .expect("boot")
             .trim()
             .to_owned();
+        // Never deleted; an older daemon's try on a full disk, whose tombstone names no
+        // proxy; and that with a start of the daemon since, which takes the spool's files.
+        for (empty_tombstone, started) in [(false, false), (true, false), (true, true)] {
+            let case = format!("empty tombstone {empty_tombstone}, started {started}");
+            let data = tempfile::tempdir().expect("tempdir");
+            let id = recording(data.path(), 1000, u32::MAX - 1);
+            let (twin, others, live) = (
+                observed(data.path()),
+                observed(data.path()),
+                observed(data.path()),
+            );
+            owned_by(
+                data.path(),
+                &[
+                    (twin.as_str(), &[1000], u32::MAX - 1, boot.as_str()),
+                    // Another uid's terminal under that proxy pid: not taken.
+                    (others.as_str(), &[1001], u32::MAX - 1, boot.as_str()),
+                    (live.as_str(), &[1000], u32::MAX - 1, boot.as_str()),
+                ],
+            );
+            let spool = data.path().join("owned/1000").join(&id);
+            if empty_tombstone {
+                fs::write(spool.join(tombstone::TOMBSTONE), b"").expect("empty");
+            }
+            if started {
+                finish_all(data.path());
+                assert_eq!(fs::read_dir(&spool).expect("list").count(), 1, "{case}");
+            }
+            let d = Deleter::new(data.path().to_owned());
+            let is_live = |t: &str| t == live;
+            let mut got = d
+                .delete(&id, Some(1000), 1000, 7, &is_live)
+                .expect("delete");
+            got.sort();
+            let mut want = vec![id.clone(), twin.clone()];
+            want.sort();
+            assert_eq!(got, want, "{case}");
+            for kept in [&others, &live] {
+                let kept = data.path().join("terminals").join(kept).join("a.seg");
+                assert!(kept.exists(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_deletion_the_ledger_cannot_note_leaves_the_recording_undeleted() {
+        let data = tempfile::tempdir().expect("tempdir");
         let id = recording(data.path(), 1000, u32::MAX - 1);
-        let (twin, others, live) = (
-            observed(data.path()),
-            observed(data.path()),
-            observed(data.path()),
-        );
-        owned_by(
-            data.path(),
-            &[
-                (twin.as_str(), &[1000], u32::MAX - 1, boot.as_str()),
-                // Another uid's terminal under that proxy pid: not taken.
-                (others.as_str(), &[1001], u32::MAX - 1, boot.as_str()),
-                (live.as_str(), &[1000], u32::MAX - 1, boot.as_str()),
-            ],
-        );
+        let spool = data.path().join("owned/1000").join(&id);
+        let before = fs::read_dir(&spool).expect("list").count();
+        let ledger = spool.with_file_name(removals::LEDGER);
+        fs::create_dir(&ledger).expect("no file to append to");
         let d = Deleter::new(data.path().to_owned());
-        let is_live = |t: &str| t == live;
-        let mut got = d
-            .delete(&id, Some(1000), 1000, 7, &is_live)
-            .expect("delete");
-        got.sort();
-        let mut want = vec![id.clone(), twin.clone()];
-        want.sort();
-        assert_eq!(got, want);
-        assert!(
-            data.path()
-                .join("terminals")
-                .join(&others)
-                .join("a.seg")
-                .exists()
-        );
-        assert!(
-            data.path()
-                .join("terminals")
-                .join(&live)
-                .join("a.seg")
-                .exists()
-        );
+        d.delete(&id, Some(1000), 1000, 7, &|_| false)
+            .expect_err("no line");
+        assert!(!tombstone::is_tombstoned(&spool));
+        assert_eq!(fs::read_dir(&spool).expect("list").count(), before);
+        fs::remove_dir(&ledger).expect("room");
+        d.delete(&id, Some(1000), 1000, 7, &|_| false)
+            .expect("asked again");
+        assert!(removals::removed(&spool) && tombstone::is_noted(&spool));
     }
 
     #[test]

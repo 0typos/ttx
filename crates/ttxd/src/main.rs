@@ -4222,7 +4222,10 @@ mod tests {
         writer.write_all(b"x").expect("write");
         assert!(ring_pending(&reader).expect("readable descriptor"));
         reader.read_exact(&mut [0]).expect("read");
-        drop(writer);
+        // Not by dropping it: a child another test is starting can hold it a moment longer.
+        writer
+            .shutdown(std::net::Shutdown::Both)
+            .expect("close the writer");
         let error = ring_pending(&reader).expect_err("closed writer");
         assert_eq!(error.to_string(), "capture ring poll failed");
     }

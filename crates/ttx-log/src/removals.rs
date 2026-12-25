@@ -202,6 +202,9 @@ struct Ledger {
     /// A whole record follows what was read, or more than one torn record that is not an
     /// unwritten stretch of zeros: a bad record inside the file.
     damaged: bool,
+    /// The file's name is known to be on the disk: its directory was synced since it was
+    /// opened. A full disk, or an append left unflushed, can leave it made and not synced.
+    placed: bool,
 }
 
 impl Ledger {
@@ -462,7 +465,7 @@ pub fn append(parent: &Path, removals: &[Removal], sync: bool) -> io::Result<()>
             "a recording's name too long for the ledger",
         ));
     }
-    let (file, made) = with(parent, |ledger, path| {
+    let (file, placed) = with(parent, |ledger, path| {
         let made = matches!(fs::metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound);
         // Opened to write here: what reading holds open is for reading.
         let file = create(path)?;
@@ -488,12 +491,13 @@ pub fn append(parent: &Path, removals: &[Removal], sync: bool) -> io::Result<()>
         }
         let writing = file.try_clone()?;
         ledger.file = Some((file, meta.dev(), meta.ino()));
-        Ok::<_, io::Error>((writing, made))
+        Ok::<_, io::Error>((writing, ledger.placed))
     })??;
     if sync {
         file.sync_all()?;
-        if made {
+        if !placed {
             File::open(parent)?.sync_all()?;
+            with(parent, |ledger, _| ledger.placed = true)?;
         }
     }
     Ok(())

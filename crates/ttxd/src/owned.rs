@@ -57,13 +57,17 @@ fn spool_of(pid: u32) -> Option<File> {
 }
 
 /// Open the directory `path` as seen from `root`: `..` stops at `root` and
-/// absolute symlinks resolve against it (`openat2(RESOLVE_IN_ROOT)`).
+/// absolute symlinks resolve against it (`openat2(RESOLVE_IN_ROOT)`). The kernel answers
+/// EAGAIN to a path with `..` where anything on the machine was renamed or mounted just
+/// then: a few more tries, and past them the next pass's.
 fn open_in_root(root: &File, path: &Path) -> Option<File> {
     use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let resolve = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
-    openat2(root, path, flags, Mode::empty(), resolve)
+    (0..16)
+        .map(|_| openat2(root, path, flags, Mode::empty(), resolve))
+        .find(|opened| !matches!(opened, Err(rustix::io::Errno::AGAIN)))?
         .ok()
         .map(File::from)
 }

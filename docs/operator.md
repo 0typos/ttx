@@ -799,6 +799,14 @@ the filesystem is and how many segments went. When it says none was left
 to expire, ttx can free no more by itself, and recording stops when the
 disk is full.
 
+A deletion needs a few kilobytes for its note, so with no byte free `ttx store
+delete` fails with `No space left on device` and leaves the recording as it
+was. Make a little room outside the store, then ask again. Before P131 such a
+failed deletion of a `ttx shell` recording could be asked again and be called
+done while the copy its terminal showed stayed: `ttx store prune --kind ptys
+--older-than 1s` lists what is stored of terminals (it deletes nothing without
+`--yes`), and `ttx store delete` removes that copy by its own id.
+
 #### The host log's cap
 
 The host log (`host/` in the data directory, readable by root only) holds the

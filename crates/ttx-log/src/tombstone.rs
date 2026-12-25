@@ -5,11 +5,13 @@
 //! whether or not the directory is there.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::Path;
 use ttx_id::Id;
 
 pub const TOMBSTONE: &str = "TOMBSTONE";
+/// A tombstone being written, until its note is whole.
+const NEXT: &str = ".TOMBSTONE.next";
 
 /// What the indexer leaves in `<data>/text/<terminal id>/` for retention:
 /// the newest segment whose text is fully logged, and the mark of a
@@ -128,24 +130,36 @@ pub fn is_tombstoned(dir: &Path) -> bool {
 /// tombstone is on disk before the first removal, so a crash in between
 /// leaves a directory [`finish`] completes.
 pub fn bury(dir: &Path, note: &str) -> io::Result<()> {
-    // By the file alone: a ledger's line does not make the tombstone.
-    if !dir.join(TOMBSTONE).exists() {
-        let mut f = File::create(dir.join(TOMBSTONE))?;
-        f.write_all(note.as_bytes())?;
-        f.sync_all()?;
+    if !is_noted(dir) {
+        mark(dir, note)?;
+        File::open(dir.join(TOMBSTONE))?.sync_all()?;
         File::open(dir)?.sync_all()?;
     }
     finish(dir)
 }
 
+/// Whether the tombstone in `dir` says something. An empty one is what an older daemon left
+/// where the disk was full, or a crash: the recording is deleted, but by whom, and which
+/// proxy wrote it, was lost. By the file alone: a ledger's line does not make the tombstone.
+pub fn is_noted(dir: &Path) -> bool {
+    fs::metadata(dir.join(TOMBSTONE)).is_ok_and(|m| m.len() != 0)
+}
+
 /// Tombstone a directory without waiting for the disk: the caller makes it durable (with
 /// the whole filesystem's, say) before it removes the files or says the deletion is done.
+/// The note is whole or not there where it cannot be written: a full disk leaves the
+/// recording as it was, not read as deleted with its proxy forgotten. A crash before the
+/// disk has it can still leave it empty.
 pub fn mark(dir: &Path, note: &str) -> io::Result<()> {
-    // By the file alone: a ledger's line does not make the tombstone.
-    if !dir.join(TOMBSTONE).exists() {
-        File::create(dir.join(TOMBSTONE))?.write_all(note.as_bytes())?;
+    if is_noted(dir) {
+        return Ok(());
     }
-    Ok(())
+    let next = dir.join(NEXT);
+    let written = fs::write(&next, note).and_then(|()| fs::rename(&next, dir.join(TOMBSTONE)));
+    if written.is_err() {
+        let _ = fs::remove_file(&next);
+    }
+    written
 }
 
 /// Remove what a tombstoned directory still holds besides its tombstone, without waiting
@@ -253,5 +267,28 @@ mod tests {
             fs::read_to_string(dir.path().join(TOMBSTONE)).expect("note"),
             "deleted by uid 7 at 1\n"
         );
+    }
+
+    #[test]
+    fn an_empty_tombstone_is_a_deletion_whose_note_is_still_to_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join(TOMBSTONE), b"").expect("empty");
+        assert!(is_tombstoned(dir.path()) && !is_noted(dir.path()));
+        mark(dir.path(), "deleted by uid 7 at 1\n").expect("mark");
+        mark(dir.path(), "other").expect("again");
+        assert_eq!(
+            fs::read_to_string(dir.path().join(TOMBSTONE)).expect("note"),
+            "deleted by uid 7 at 1\n"
+        );
+        assert!(!dir.path().join(NEXT).exists());
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_written_leaves_no_tombstone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::os::unix::fs::symlink("/dev/full", dir.path().join(NEXT)).expect("full");
+        let e = mark(dir.path(), "deleted\n").expect_err("no room");
+        assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read_dir(dir.path()).expect("read").count(), 0);
     }
 }
