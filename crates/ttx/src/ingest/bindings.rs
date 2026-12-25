@@ -7,7 +7,7 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_model::Fact;
 
-use super::Host;
+use super::{Host, TerminalOwner};
 
 #[derive(Default)]
 pub(super) struct Bindings {
@@ -219,10 +219,21 @@ impl Bindings {
                 if let Ok(id) = <[u8; 16]>::try_from(o.id.as_slice()) {
                     let id = Id::from_bytes(id).to_string();
                     touched.insert(id.clone());
+                    let said = TerminalOwner {
+                        pid: o.proxy_pid,
+                        start: o.proxy_start,
+                        uid: match o.uids[..] {
+                            [uid] => Some(uid),
+                            _ => None,
+                        },
+                    };
                     // One record that names a proxy outweighs any that do not.
-                    let owner = owners.entry(id).or_default();
-                    if o.proxy_pid != 0 {
-                        *owner = (o.proxy_pid, o.proxy_start);
+                    let owner = owners.entry(id).or_insert(said);
+                    if *owner != said {
+                        if said.pid != 0 {
+                            *owner = said;
+                        }
+                        owner.uid = None;
                     }
                 }
                 return;
@@ -668,6 +679,28 @@ mod tests {
             [&held, &unsaid].map(|id| host.owner_start(id)),
             [Some(7), None]
         );
-        assert_eq!(touched, HashSet::from([none, held]));
+        assert_eq!(touched, HashSet::from([none, held.clone()]));
+
+        // Its one user, unless the records differ, however often it is said again.
+        assert_eq!(host.owners[&held].uid, None);
+        let said = |uids: &[u32]| {
+            Body::Owner(v1::Owner {
+                id: Id::from_u128(4).to_bytes().to_vec(),
+                uids: uids.to_vec(),
+                proxy_pid: 91,
+                proxy_start: 7,
+                ..Default::default()
+            })
+        };
+        let fourth = Id::from_u128(4).to_string();
+        for (uids, one) in [
+            (&[8][..], Some(8)),
+            (&[8], Some(8)),
+            (&[8, 9], None),
+            (&[8], None),
+        ] {
+            apply(&mut bindings, &mut host, [(4, said(uids))]);
+            assert_eq!(host.owners[&fourth].uid, one, "{uids:?}");
+        }
     }
 }

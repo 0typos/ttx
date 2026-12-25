@@ -2,6 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
@@ -12,7 +13,7 @@ pub(crate) type ProxyPids = HashMap<String, HashMap<u32, Vec<Proxy>>>;
 
 /// One `ttx shell` proxy, as its recording's first frame says. A PID is reused within a boot,
 /// so it alone does not say which process wrote to a terminal.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Proxy {
     /// Its start in clock ticks since boot, or 0 where that is not known.
     pub(crate) start: u64,
@@ -20,6 +21,49 @@ pub(crate) struct Proxy {
     /// When its recording began (monotonic), before it could write to the terminal it
     /// opened, or 0 where that is not known.
     pub(crate) since: u64,
+
+    /// Its recording.
+    pub(crate) dir: PathBuf,
+
+    /// Whether that recording holds every frame, once it was asked.
+    whole: Arc<OnceLock<bool>>,
+}
+
+impl Proxy {
+    pub(crate) fn new(start: u64, since: u64, dir: PathBuf) -> Self {
+        Self {
+            start,
+            since,
+            dir,
+            whole: Arc::default(),
+        }
+    }
+
+    /// Whether its recording, which must be closed, can be read to its end and tells of no
+    /// frame it lost. All of it is read, once.
+    pub(crate) fn lost_nothing(&self) -> bool {
+        *self
+            .whole
+            .get_or_init(|| lost_nothing(&self.dir).unwrap_or(false))
+    }
+}
+
+fn lost_nothing(recording: &Path) -> Option<bool> {
+    let mut payload = Vec::new();
+    for entry in fs::read_dir(recording).ok()? {
+        let path = entry.ok()?.path();
+        if path.extension().is_none_or(|ext| ext != "seg") {
+            continue;
+        }
+        let mut reader = Reader::open(&path).ok()?;
+        while let Some(read) = reader.next_into(&mut payload) {
+            read.ok()?;
+            if matches!(ttx_frame::decode(&payload).ok()?.body, Some(Body::Gap(_))) {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Who first wrote a terminal's master, and when (monotonic, 0 where not known).
@@ -84,7 +128,7 @@ impl OwnedProxies {
                 by_boot.insert(boot.clone(), HashMap::new());
             }
             if let Some(pids) = by_boot.get_mut(boot) {
-                pids.entry(*pid).or_default().push(*proxy);
+                pids.entry(*pid).or_default().push(proxy.clone());
             }
         }
         by_boot
@@ -106,10 +150,8 @@ fn owned_proxy(recording: &Path) -> Option<Option<(String, u32, Proxy)>> {
             time,
             body: Some(Body::Terminal(term)),
         } if term.proxy_pid != 0 => {
-            let proxy = Proxy {
-                start: term.proxy_start,
-                since: time.map_or(0, |time| time.mono_ns),
-            };
+            let since = time.map_or(0, |time| time.mono_ns);
+            let proxy = Proxy::new(term.proxy_start, since, recording.to_owned());
             Some((term.boot_id, term.proxy_pid, proxy))
         }
         _ => None,
@@ -255,7 +297,16 @@ mod tests {
 
     #[test]
     fn a_reused_pid_is_not_the_proxy_that_had_it() {
-        let shell = |start, since| HashMap::from([(41, vec![Proxy { start, since }])]);
+        let shell = |start, since| {
+            HashMap::from([(
+                41,
+                vec![Proxy {
+                    start,
+                    since,
+                    ..Default::default()
+                }],
+            )])
+        };
         // Written before that `ttx shell` was there: another process had the number.
         assert!(!can_be(&shell(7, 100), (41, 99), None));
         assert!(can_be(&shell(7, 100), (41, 100), None));
@@ -269,10 +320,12 @@ mod tests {
                 Proxy {
                     start: 9,
                     since: 300,
+                    ..Default::default()
                 },
                 Proxy {
                     start: 7,
                     since: 100,
+                    ..Default::default()
                 },
             ],
         )]);
@@ -334,8 +387,13 @@ mod tests {
             w.sync().unwrap();
         }
         let pids = owned_proxies(&[tmp.path().display().to_string()]);
-        assert_eq!(pids["current"], self::pids([11, 12]));
-        assert_eq!(pids["old"], self::pids([11]));
+        let had = |boot: &str| {
+            let mut had: Vec<u32> = pids[boot].keys().copied().collect();
+            had.sort_unstable();
+            had
+        };
+        assert_eq!(had("current"), [11, 12]);
+        assert_eq!(had("old"), [11]);
     }
 
     #[test]

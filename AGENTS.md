@@ -18,3 +18,4 @@
 - MUST [when: showing recorded text that could be a secret because the terminal showed it] Require the terminal's line to equal it, never to contain it. (why: matching by containment gave out a far-side password) {src: ttx 2026-12-23}
 - SHOULD [when: copying a built binary out of a checkout] Take the path from cargo metadata's `target_directory`, not `target/`. (why: a stale November binary went into the test VM) {src: ttx 2026-12-23}
 - MUST [when: the root daemon opens or stats a file a user chose] Do it off the capture thread with a bounded wait, and never take an overlay for a local filesystem. (why: an overlay on a user's own FUSE mount blocked fstat for as long as the user liked) {src: ttx 2026-12-24}
+- MUST [when: derived state is rebuilt from nothing] List the decisions that the old state kept closed, and check each against evidence that still holds. (why: the index rebuild matched reused PIDs again and hid 33 terminals) {src: ttx 2026-12-25}

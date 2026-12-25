@@ -874,6 +874,8 @@ const PENDING: &str = ", pending";
 /// Ends the stamp of a closed terminal read to its end, where the last record is cut short:
 /// nothing more will come of it. Not [`PENDING`], which a slice also leaves (P109).
 const TORN: &str = ", torn";
+/// In the stamp of a private recording read after it was closed: no more of it will come.
+const CLOSED: &str = ", private recording closed";
 
 /// Every recording directory in the store: observed terminals, then each uid's owned ones.
 fn recordings(data: &Path) -> (Vec<PathBuf>, bool) {
@@ -1664,6 +1666,47 @@ fn mistaken_copy(
     Ok(another.is_some_and(|pid| !may_be_deleted_shell(data, boot, pid)))
 }
 
+/// Whether a `ttx shell`'s recording can stand for the daemon's copy, which may be in search
+/// already: closed complete with nothing lost or expired, and all of it in the index.
+fn stands_for_copy(data: &Path, proxy: &ingest::Proxy, idx: &Index) -> anyhow::Result<bool> {
+    let complete = fs::read(proxy.dir.join(PRIVATE_CLOSED)).is_ok_and(|mark| mark.is_empty());
+    let Some((_, key)) = recording_key(data, &proxy.dir).filter(|_| complete) else {
+        return Ok(false);
+    };
+    let source = idx.ingested(&key)?.map(ingest::stamp::expand);
+    let all_read = source.is_some_and(|source| {
+        source.contains(", expired [], text expired 0, ")
+            && source.contains(CLOSED)
+            && !source.ends_with(PENDING)
+            && !source.ends_with(TORN)
+    });
+    Ok(all_read && proxy.lost_nothing())
+}
+
+/// Leave this copy of a `ttx shell`'s recording out of the index, and out of every later pass.
+/// `decided` is whether the index says so already.
+fn leave_out_copy(
+    dir: &Path,
+    text: &Path,
+    key: &str,
+    decided: bool,
+    idx: &mut Index,
+    open: &mut HashMap<PathBuf, Open>,
+) -> anyhow::Result<()> {
+    open.remove(dir);
+    fs::create_dir_all(text)?;
+
+    // Clear provisional hits and remember the decision together. After
+    // a crash between the commit and the marker, retry only publication.
+    revoke_rendered(text)?;
+    if !decided {
+        idx.replace(key, COPY, &Derived::default())?;
+    }
+    ingest::screens::prune(text, None)?;
+    write_atomic(&text.join(COPY), b"")?;
+    Ok(())
+}
+
 /// Whether a deleted `ttx shell` had this PID on this boot, by what its tombstone notes, or
 /// whether that cannot be told.
 fn may_be_deleted_shell(data: &Path, boot: &str, pid: u32) -> bool {
@@ -1777,6 +1820,16 @@ fn one(
         }
         return Ok(());
     }
+    // One nobody typed in shows no writer to match while it is open: it is told at its end, by
+    // the daemon's record, which names a process and so settles it for one long indexed too.
+    if observed {
+        for proxy in host.recorded_as(&id, owned) {
+            if stands_for_copy(data, proxy, idx)? {
+                let decided = idx.ingested(&key)?.as_deref() == Some(COPY);
+                return leave_out_copy(dir, &text, &key, decided, idx, open);
+            }
+        }
+    }
     // Once this is visible the daemon cannot append another segment.
     let closed = !observed
         && dir
@@ -1801,11 +1854,7 @@ fn one(
         &[][..]
     };
     let asserts = assertions.in_force.get(&key).map_or(&[][..], Vec::as_slice);
-    let closure = if closed {
-        ", private recording closed"
-    } else {
-        ""
-    };
+    let closure = if closed { CLOSED } else { "" };
     // What a run's commands wrote, in files beside its segments: their changes are changes too.
     let mut outputs: Vec<String> = entries
         .iter()
@@ -1990,18 +2039,7 @@ fn one(
                 WriterScan::matches(&mut writer, first, proxies, host.owner_start(&id))
             });
     if observed && (committed_copy || new_copy) {
-        open.remove(dir);
-        fs::create_dir_all(&text)?;
-
-        // Clear provisional hits and remember the decision together. After
-        // a crash between the commit and the marker, retry only publication.
-        revoke_rendered(&text)?;
-        if !committed_copy {
-            idx.replace(&key, COPY, &Derived::default())?;
-        }
-        ingest::screens::prune(&text, None)?;
-        write_atomic(&text.join(COPY), b"")?;
-        return Ok(());
+        return leave_out_copy(dir, &text, &key, committed_copy, idx, open);
     }
     let result = index_one(
         &key,
@@ -2992,6 +3030,12 @@ mod tests {
         logged_once(data, &dir);
     }
 
+    /// A terminal's owner record: the proxy that held it, and user 1000's alone.
+    fn held(pid: u32, start: u64) -> ingest::TerminalOwner {
+        let uid = Some(1000);
+        ingest::TerminalOwner { pid, start, uid }
+    }
+
     fn index_after_restart(
         data: &Path,
         dir: &Path,
@@ -3283,13 +3327,13 @@ mod tests {
         host.boots.insert(key.clone(), "boot".into());
         host.released.insert(key.clone());
         let began = |since| {
-            let proxy = ingest::Proxy { start: 7, since };
+            let proxy = ingest::Proxy::new(7, since, PathBuf::new());
             ProxyPids::from([("boot".to_owned(), HashMap::from([(91, vec![proxy])]))])
         };
         let (writer, later) = (began(5), began(20));
 
         // The shell was there when it was written, whatever the daemon could tell of it.
-        for owner in [None, Some((0, 0)), Some((91, 7))] {
+        for owner in [None, Some(held(0, 0)), Some(held(91, 7))] {
             host.owners.extend(owner.map(|owner| (key.clone(), owner)));
             index_after_restart(data, &dir, &host, &writer, &mut idx).unwrap();
             assert!(marker.exists(), "{owner:?}");
@@ -3306,7 +3350,7 @@ mod tests {
         stays(&host, &later, &mut idx);
         host.owners.clear();
         stays(&host, &later, &mut idx);
-        host.owners.insert(key.clone(), (0, 0));
+        host.owners.insert(key.clone(), held(0, 0));
         stays(&host, &ProxyPids::new(), &mut idx);
         let deleted = data.join("owned/1000").join(Id::from_u128(5).to_string());
         fs::create_dir_all(&deleted).unwrap();
@@ -3328,11 +3372,115 @@ mod tests {
         // Matched anew, an earlier shell is not it where the daemon knew another start.
         for (start, copy) in [(8, false), (7, true)] {
             idx.replace(&key, "older", &Derived::default()).unwrap();
-            host.owners.insert(key.clone(), (91, start));
+            host.owners.insert(key.clone(), held(91, start));
             index_after_restart(data, &dir, &host, &writer, &mut idx).unwrap();
             assert_eq!(marker.exists(), copy);
             assert_eq!(hits(&idx, "hiddenword") == 0, copy);
         }
+    }
+
+    #[test]
+    fn a_copy_nobody_typed_in_is_left_out_at_its_end_by_the_daemons_record() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let (dir, _, _) = observed(data);
+        let id = Id::from_u128(1);
+        let mut raw = ttx_log::Writer::create(&dir.join(format!("{id}.seg")), id).unwrap();
+        raw.append(&output(1, b"untypedword\r\n")).unwrap();
+        raw.sync().unwrap();
+        let mut idx = ingest::open(&data.join("index.sqlite")).unwrap();
+        let key = recording_key(data, &dir).unwrap().0;
+        let marker = text_dir(data, &dir).unwrap().join(COPY);
+        let mut host = ingest::Host::default();
+        host.boots.insert(key.clone(), "boot".into());
+        let recording = data.join("owned/1000").join(Id::from_u128(5).to_string());
+        fs::create_dir_all(&recording).unwrap();
+        let own_key = recording_key(data, &recording).unwrap().1;
+        let shell = |boot: &str, start| {
+            let proxy = ingest::Proxy::new(start, 1, recording.clone());
+            ProxyPids::from([(boot.to_owned(), HashMap::from([(91, vec![proxy])]))])
+        };
+        let hidden = |host: &ingest::Host, owned: &ProxyPids, idx: &mut Index| {
+            index_after_restart(data, &dir, host, owned, idx).unwrap();
+            assert_eq!(marker.exists(), hits(idx, "untypedword") == 0);
+            marker.exists()
+        };
+        let closed = recording.join(PRIVATE_CLOSED);
+        fs::write(&closed, b"").unwrap();
+        let read = format!("rules 8, expired [], text expired 0, output []{CLOSED}");
+        idx.replace(&own_key, &read, &Derived::default()).unwrap();
+
+        let other = ingest::TerminalOwner {
+            uid: Some(1001),
+            ..held(91, 7)
+        };
+        let shared = ingest::TerminalOwner {
+            uid: None,
+            ..held(91, 7)
+        };
+
+        // Open, or ended with no process named that has a recording here.
+        host.owners.insert(key.clone(), held(91, 7));
+        assert!(!hidden(&host, &shell("boot", 7), &mut idx));
+        host.released.insert(key.clone());
+        for owner in [
+            held(0, 0),
+            held(91, 0),
+            held(91, 8),
+            held(92, 7),
+            other,
+            shared,
+        ] {
+            host.owners.insert(key.clone(), owner);
+            assert!(!hidden(&host, &shell("boot", 7), &mut idx), "{owner:?}");
+        }
+        host.owners.insert(key.clone(), held(91, 7));
+        assert!(!hidden(&host, &shell("earlier", 7), &mut idx));
+        host.owners.insert(key.clone(), held(91, 0));
+        assert!(!hidden(&host, &shell("boot", 0), &mut idx));
+
+        // Named, but that recording was cut short, or is not in the index, or not all of it.
+        host.owners.insert(key.clone(), held(91, 7));
+        let named = shell("boot", 7);
+        fs::write(&closed, ttx_log::tombstone::PRIVATE_INTERRUPTED).unwrap();
+        assert!(!hidden(&host, &named, &mut idx));
+        fs::remove_file(&closed).unwrap();
+        assert!(!hidden(&host, &named, &mut idx));
+        fs::write(&closed, b"").unwrap();
+        for source in [
+            ttx_index::DELETED.to_owned(),
+            format!("{read}{PENDING}"),
+            format!("{read}{TORN}"),
+            read.replace(CLOSED, ""),
+            read.replace("text expired 0", "text expired 1"),
+        ] {
+            idx.replace(&own_key, &source, &Derived::default()).unwrap();
+            assert!(!hidden(&host, &named, &mut idx), "{source}");
+        }
+        idx.replace(&own_key, &read, &Derived::default()).unwrap();
+
+        // Or lost frames on the way. What a closed recording holds is asked once, so each
+        // of these is another run's look at it.
+        let own = Id::from_u128(6);
+        let segment = recording.join(format!("{own}.seg"));
+        let mut w = ttx_log::Writer::create(&segment, own).unwrap();
+        w.append(&output(1, b"untypedword\r\n")).unwrap();
+        w.sync().unwrap();
+        let sound = fs::read(&segment).unwrap();
+        w.append(&ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Gap(v1::Gap::default())),
+            ..Default::default()
+        }))
+        .unwrap();
+        w.sync().unwrap();
+        assert!(!hidden(&host, &shell("boot", 7), &mut idx));
+        fs::write(&segment, &sound[..sound.len() - 1]).unwrap();
+        assert!(!hidden(&host, &shell("boot", 7), &mut idx));
+        fs::write(&segment, &sound).unwrap();
+
+        // Named, though it was indexed long before.
+        assert!(hidden(&host, &shell("boot", 7), &mut idx));
+        assert!(hidden(&host, &ProxyPids::new(), &mut idx));
     }
 
     #[test]

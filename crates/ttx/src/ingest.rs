@@ -36,7 +36,6 @@ pub(crate) mod screens;
 mod session;
 pub(crate) mod stamp;
 
-#[cfg(test)]
 pub(crate) use proxy::Proxy;
 use proxy::owned_proxies;
 pub(crate) use proxy::{
@@ -1791,9 +1790,8 @@ pub(crate) struct Host {
     /// Terminals whose tty object was released: ended.
     pub(crate) released: std::collections::HashSet<String>,
 
-    /// The `ttx` proxy each ended terminal was the daemon's copy for, by pid and start, as the
-    /// daemon recorded at its release: pid 0 where it knew of none, or could not tell which.
-    pub(crate) owners: HashMap<String, (u32, u64)>,
+    /// Who held each ended terminal.
+    pub(crate) owners: HashMap<String, TerminalOwner>,
 
     /// When the host segments were last read, before the first of them.
     pub(crate) read_ns: u64,
@@ -1803,13 +1801,49 @@ impl Host {
     /// Whether the daemon followed this terminal to its end and names no `ttx` for it. One
     /// it did not follow, as over its own restart, has no record at all.
     pub(crate) fn names_no_owner(&self, terminal: &str) -> bool {
-        self.owners.get(terminal).is_some_and(|(pid, _)| *pid == 0)
+        self.owners
+            .get(terminal)
+            .is_some_and(|owner| owner.pid == 0)
+    }
+
+    /// The recordings this ended terminal can be a copy of, by the daemon's own record of who
+    /// held it: the same process by boot, PID and start, all known, and its one owner's.
+    pub(crate) fn recorded_as<'a>(&self, terminal: &str, owned: &'a ProxyPids) -> Vec<&'a Proxy> {
+        let of_owner = |owner: &TerminalOwner| {
+            let uid = owner.uid?.to_string();
+            let proxies = owned.get(self.boots.get(terminal)?)?.get(&owner.pid)?;
+            let its = proxies.iter().filter(|proxy| {
+                let user = proxy.dir.parent().and_then(Path::file_name);
+                proxy.start == owner.start && user.is_some_and(|user| *user == *uid)
+            });
+            Some(its.collect())
+        };
+        self.owners
+            .get(terminal)
+            .filter(|owner| owner.start != 0 && self.released.contains(terminal))
+            .and_then(of_owner)
+            .unwrap_or_default()
     }
 
     /// The start of the proxy the daemon recorded for this terminal, where it did.
     pub(crate) fn owner_start(&self, terminal: &str) -> Option<u64> {
-        self.owners.get(terminal).map(|(_, start)| *start)
+        self.owners.get(terminal).map(|owner| owner.start)
     }
+}
+
+/// Who held a terminal that ended, as the daemon recorded at its release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TerminalOwner {
+    /// The `ttx` proxy it was the daemon's copy for: 0 where the daemon knew of none, or
+    /// could not tell which.
+    pub(crate) pid: u32,
+
+    /// That proxy's start in clock ticks since boot, or 0 where that is not known.
+    pub(crate) start: u64,
+
+    /// The one user it was recorded as belonging to, where there is one and every record of
+    /// it says the same.
+    pub(crate) uid: Option<u32>,
 }
 
 /// The daemon's host segments in replay order.
@@ -2520,7 +2554,7 @@ mod tests {
         assert!(host_segments(linked.path()).is_empty());
         assert!(host_segments(&linked.path().join("alias")).is_empty());
         let dirs = [root.path().display().to_string()];
-        let proxy = Proxy { start: 7, since: 5 };
+        let proxy = Proxy::new(7, 5, recording.clone());
         let expected = ProxyPids::from([(expected.0, HashMap::from([(expected.1, vec![proxy])]))]);
         assert_eq!(owned_proxies(&dirs), expected);
         // Read once and remembered: its segments are not opened again, and a recording
