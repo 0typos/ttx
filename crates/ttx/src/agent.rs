@@ -318,6 +318,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
                             ..v1::Process::default()
                         }),
                         ctty: Some(v1::TtyRef { tty_ptr: 0, index }),
+                        reads_terminal: false,
                         argv: if paused { Vec::new() } else { req.argv.clone() },
                         cwd: if paused {
                             String::new()

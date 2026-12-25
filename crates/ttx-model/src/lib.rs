@@ -54,6 +54,9 @@ pub enum Fact {
         pgid: u32,
         sid: u32,
         comm: String,
+
+        /// A relay whose standard input was seen to be this terminal.
+        reads_terminal: bool,
     },
     /// A process ended with this wait status.
     Exit { pid: u32, status: i32 },
@@ -263,6 +266,10 @@ struct Level {
     at_b: usize,
 
     at_prompt: bool,
+
+    /// Its group had the terminal back from another in front of it, as a shell has from its
+    /// jobs.
+    had_back: bool,
 }
 
 impl Level {
@@ -366,6 +373,14 @@ impl Deriver {
         self.held.filter(|group| *group != shell)
     }
 
+    /// The group that reads what is typed, or `None` where that is the shell's as far as anyone
+    /// can tell. A relay seen to read the terminal does so also once its group's leader ended
+    /// (`echo host | xargs -o ssh`).
+    fn reader(&self) -> Option<u32> {
+        let left = || self.held.filter(|group| self.relayed(*group));
+        self.foreground.or_else(left)
+    }
+
     /// The level of whoever holds the terminal now.
     fn level(&mut self) -> &mut Level {
         let front = self.front();
@@ -391,7 +406,7 @@ impl Deriver {
     /// run; a far side that has not is another host's, and not known.
     fn cwd(&self) -> Option<String> {
         for level in self.levels.iter().rev() {
-            if level.cwd.is_some() || level.group.is_some_and(|group| self.relays(group)) {
+            if level.cwd.is_some() || level.group.is_some_and(|group| self.relayed(group)) {
                 return level.cwd.clone();
             }
         }
@@ -407,6 +422,17 @@ impl Deriver {
             Some(stated) => stated.contains(comm),
             None => RELAY_COMMANDS.contains(&comm.as_str()),
         }
+    }
+
+    /// Whether what is typed with `group` in the foreground goes to a relay's far side: its
+    /// leader is one, or a member that was seen to read the terminal, as where a script runs
+    /// `ssh`. Any other member reads something else (`git push` gives its `ssh` a pipe).
+    fn relayed(&self, group: u32) -> bool {
+        let reads = |(pid, fact): (&u32, &Fact)| {
+            matches!(fact, Fact::Exec { pgid, reads_terminal: true, .. } if *pgid == group)
+                && self.relays(*pid)
+        };
+        self.relays(group) || self.procs.iter().any(reads)
     }
 
     /// What is a relay from here on: the commands the recording states, or with `None` the
@@ -448,6 +474,46 @@ impl Deriver {
         }
     }
 
+    /// Whether the group of an exec is a shell's own, whose relays it runs beneath itself
+    /// (`x=$(ssh host ls)`, a completion): the session leader's, one that had the terminal back
+    /// from a job, or one that marked its commands or said where it is before the relay started.
+    /// A script does none of these, but the far side of a relay it runs may do the last two.
+    fn is_a_shells(&self, pgid: u32, sid: u32) -> bool {
+        let says = self.marking.contains(&pgid)
+            || self
+                .levels
+                .iter()
+                .any(|level| level.group == Some(pgid) && level.cwd.is_some());
+        let ran_jobs = self
+            .levels
+            .iter()
+            .any(|level| level.group == Some(pgid) && level.had_back);
+        pgid == sid || ran_jobs || (says && !self.relayed(pgid))
+    }
+
+    /// The far side is gone when the relay a script ran ends (`exited`) and its group has no
+    /// other: what still ran there ended too, and the next one's says anew where it is and what
+    /// it marks. A relay that leads its group is left to the handoff that follows.
+    fn far_side_ended(&mut self, unix_ns: u64, exited: Option<Fact>) {
+        let Some(Fact::Exec {
+            pid,
+            pgid,
+            reads_terminal: true,
+            ..
+        }) = exited
+        else {
+            return;
+        };
+        if pid == pgid || self.relayed(pgid) {
+            return;
+        }
+        self.marking.remove(&pgid);
+        if let Some(i) = self.levels.iter().position(|l| l.group == Some(pgid)) {
+            self.close_at(i, unix_ns, None);
+            self.levels.remove(i);
+        }
+    }
+
     /// The line as it stood when input started: the prompt.
     pub fn prompt(&mut self, line: &str) {
         let p = line.trim_end();
@@ -470,7 +536,16 @@ impl Deriver {
     }
 
     /// A process fact about this terminal, in time order with the rest.
-    pub fn fact(&mut self, unix_ns: u64, fact: Fact) {
+    pub fn fact(&mut self, unix_ns: u64, mut fact: Fact) {
+        if let Fact::Exec {
+            pgid,
+            sid,
+            reads_terminal: reads @ true,
+            ..
+        } = &mut fact
+        {
+            *reads = !self.is_a_shells(*pgid, *sid);
+        }
         match &fact {
             Fact::Exec {
                 pid,
@@ -532,7 +607,8 @@ impl Deriver {
                 if self.foreground == Some(*pid) {
                     self.foreground = None;
                 }
-                self.procs.remove(pid);
+                let gone = self.procs.remove(pid);
+                self.far_side_ended(unix_ns, gone);
             }
             Fact::Handoff { pgrp } => {
                 self.foreground = Some(*pgrp);
@@ -546,6 +622,7 @@ impl Deriver {
                     // Back with a nested shell: its own job gave the terminal up.
                     let back = self.levels.iter().position(|l| l.group == Some(*pgrp));
                     if let Some(level) = back {
+                        self.levels[level].had_back |= self.levels.len() > level + 1;
                         self.drop_above(level, unix_ns);
                     }
                     self.levels[0].left_shell = true;
@@ -558,6 +635,13 @@ impl Deriver {
                 self.procs.retain(
                     |_, fact| !matches!(fact, Fact::Exec { comm, .. } if comm.as_str() == RECORDER),
                 );
+                // Nor would anything tell that a relay beneath a script ended, and what the
+                // script then asks is no command.
+                for fact in self.procs.values_mut() {
+                    if let Fact::Exec { reads_terminal, .. } = fact {
+                        *reads_terminal = false;
+                    }
+                }
                 self.gap(unix_ns);
             }
         }
@@ -574,8 +658,8 @@ impl Deriver {
     fn weak_method(&self) -> Option<Method> {
         let shell = self.shell.filter(|_| !self.shows_session())?;
         // No handoff seen: the shell has held the foreground throughout.
-        let fg = self.foreground.unwrap_or(shell);
-        if self.relays(fg) {
+        let fg = self.reader().unwrap_or(shell);
+        if self.relayed(fg) {
             // Also `exec ssh host`, which keeps the session leader's pid.
             Some(Method::QuietAfterCr)
         } else {
@@ -844,7 +928,7 @@ impl Deriver {
         // again as far as anyone can tell, unless what still holds it marks its prompts or is ttx.
         let top = &self.levels[self.levels.len() - 1];
         let marks = top.group.is_some() && top.marked;
-        if self.foreground.is_none() && !marks && !self.shows_session() {
+        if self.reader().is_none() && !marks && !self.shows_session() {
             self.drop_above(0, unix_ns);
             self.held = None;
         }
@@ -1123,7 +1207,12 @@ impl Deriver {
     /// pipeline's status is its last member's, which exec order cannot
     /// tell.
     fn close(&mut self, unix_ns: u64, exit: Option<i32>) {
-        let level = self.top();
+        self.close_at(self.levels.len() - 1, unix_ns, exit);
+    }
+
+    /// End the command that runs at level `index`.
+    fn close_at(&mut self, index: usize, unix_ns: u64, exit: Option<i32>) {
+        let level = &mut self.levels[index];
         level.open_witness = None;
         if let Some(i) = level.open.take() {
             let lead = level.lead_exit.filter(|_| level.job_execs == 1);
@@ -1278,6 +1367,7 @@ mod tests {
             pgid: 50,
             sid: 50,
             comm: argv[0].into(),
+            reads_terminal: false,
         };
         d.stated(5, fact);
         let argv: Vec<String> = argv.iter().map(|&word| word.to_owned()).collect();
@@ -1539,6 +1629,7 @@ mod tests {
             pgid: pid,
             sid,
             comm: comm.into(),
+            reads_terminal: false,
         }
     }
 
@@ -1701,6 +1792,7 @@ mod tests {
                 pgid: 100,
                 sid: 100,
                 comm: "starship".into(),
+                reads_terminal: false,
             },
         );
         d.fact(
@@ -1722,6 +1814,7 @@ mod tests {
                     pgid: 200,
                     sid: 100,
                     comm: comm.into(),
+                    reads_terminal: false,
                 },
             );
         }
@@ -1764,6 +1857,211 @@ mod tests {
         let methods: Vec<_> = cmds.iter().map(|c| c.method).collect();
         assert_eq!(methods, vec![Method::Osc133, Method::FgShellCr]);
         assert_eq!(cmds[0].submission, Some(subs[1].id), "fish's own return");
+    }
+
+    #[test]
+    fn a_line_goes_to_the_far_side_of_an_ssh_a_script_runs_only_where_it_reads_the_terminal() {
+        for reads_terminal in [true, false] {
+            let mut d = Deriver::new(Id::from_u128(1));
+            d.fact(1, exec(100, 1, 100, "bash"));
+            d.mark(at(1), 1, Mark::Cwd("/here".into()));
+            d.enter(at(2), 2, None);
+            d.submitted_line("$ wrap");
+            d.fact(3, Fact::Handoff { pgrp: 200 });
+            d.fact(4, exec(200, 100, 100, "wrap"));
+            // The script's own question, before and after.
+            d.enter(at(5), 5, None);
+            let ssh = Fact::Exec {
+                pid: 201,
+                ppid: 200,
+                pgid: 200,
+                sid: 100,
+                comm: "ssh".into(),
+                reads_terminal,
+            };
+            d.fact(6, ssh);
+            d.enter(at(7), 7, None);
+            d.submitted_line("far$ uptime");
+            d.fact(
+                8,
+                Fact::Exit {
+                    pid: 201,
+                    status: 0,
+                },
+            );
+            d.enter(at(9), 9, None);
+            d.fact(10, Fact::Handoff { pgrp: 100 });
+            let (_, commands) = d.finish();
+            let found: Vec<_> = commands
+                .iter()
+                .map(|c| (c.start.offset, c.method, c.end_ns, c.ppid, c.cwd.as_deref()))
+                .collect();
+            let own = (2, Method::FgShellCr, Some(10), None, Some("/here"));
+
+            // It ends with its `ssh`, not with the script.
+            let far = (7, Method::QuietAfterCr, Some(8), Some(200), None);
+            let want = if reads_terminal {
+                vec![own, far]
+            } else {
+                vec![own]
+            };
+            assert_eq!(found, want, "reads the terminal: {reads_terminal}");
+        }
+    }
+
+    #[test]
+    fn what_the_far_side_of_one_ssh_of_a_script_said_does_not_hold_for_the_next() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        d.fact(2, Fact::Handoff { pgrp: 200 });
+        d.fact(3, exec(200, 100, 100, "wrap"));
+        let status = 0;
+        d.fact(4, ssh_within(200, 201));
+        d.mark(at(5), 5, Mark::Cwd("/on/a".into()));
+        d.mark(at(5), 5, Mark::PromptStart);
+        d.prompt("a$ ");
+        d.mark(at(6), 6, Mark::InputStart);
+        d.enter(at(7), 7, None);
+        d.submitted_line("a$ exit");
+        d.mark(at(8), 8, Mark::Executed { cmdline: None });
+        d.fact(9, Fact::Exit { pid: 201, status });
+
+        d.fact(10, ssh_within(200, 202));
+        d.enter(at(11), 11, None);
+        d.submitted_line("a$ uptime");
+        d.fact(12, Fact::Exit { pid: 202, status });
+        let (_, commands) = d.finish();
+        let found: Vec<_> = commands
+            .iter()
+            .map(|c| {
+                (
+                    c.start.offset,
+                    c.end_ns,
+                    c.cwd.as_deref(),
+                    c.text.as_deref(),
+                )
+            })
+            .collect();
+        let on_a = (8, Some(9), Some("/on/a"), Some("exit"));
+        let on_b = (11, Some(12), None, Some("a$ uptime"));
+        assert_eq!(found, [on_a, on_b]);
+    }
+
+    #[test]
+    fn an_ssh_that_outlives_its_groups_leader_still_has_the_lines_typed_to_it() {
+        // `echo host | xargs -o ssh`
+        let mut d = Deriver::new(Id::from_u128(1));
+        let status = 0;
+        d.fact(1, exec(100, 1, 100, "bash"));
+        d.mark(at(1), 1, Mark::Cwd("/here".into()));
+        d.enter(at(2), 2, None);
+        d.fact(3, Fact::Handoff { pgrp: 200 });
+        d.fact(4, exec(200, 100, 100, "echo"));
+        d.fact(5, Fact::Exit { pid: 200, status });
+        d.fact(6, ssh_within(200, 201));
+        d.enter(at(7), 7, None);
+        d.fact(8, Fact::Exit { pid: 201, status });
+
+        // Nobody took the terminal back, so this is the shell's again.
+        d.enter(at(9), 9, None);
+        d.fact(10, Fact::Handoff { pgrp: 100 });
+        let (_, commands) = d.finish();
+        let found: Vec<_> = commands
+            .iter()
+            .map(|c| (c.start.offset, c.method, c.ppid, c.cwd.as_deref()))
+            .collect();
+        let far = (7, Method::QuietAfterCr, Some(200), None);
+        let own = |offset| (offset, Method::FgShellCr, None, Some("/here"));
+        assert_eq!(found, [own(2), far, own(9)]);
+    }
+
+    #[test]
+    fn typeahead_during_a_substitution_of_a_nested_shell_is_no_command_of_the_far_side() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        d.fact(2, Fact::Handoff { pgrp: 200 });
+        d.fact(2, exec(200, 100, 100, "bash"));
+
+        // A job of its own is what tells it from a script: it marks nothing.
+        d.fact(3, Fact::Handoff { pgrp: 300 });
+        d.fact(4, Fact::Handoff { pgrp: 200 });
+        d.fact(5, ssh_within(200, 201));
+        d.enter(at(6), 6, None);
+        assert_eq!(d.finish().1, []);
+    }
+
+    #[test]
+    fn after_a_gap_what_a_script_asks_is_not_taken_for_its_ssh() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        d.fact(2, Fact::Handoff { pgrp: 200 });
+        d.fact(3, exec(200, 100, 100, "wrap"));
+        d.fact(4, ssh_within(200, 201));
+
+        // The end of the `ssh` is among what was lost.
+        d.fact(5, Fact::Gap);
+        d.enter(at(6), 6, None);
+        assert_eq!(d.finish().1, []);
+    }
+
+    /// An `ssh` that reads the terminal, in the group of the shell or script that runs it.
+    fn ssh_within(group: u32, pid: u32) -> Fact {
+        Fact::Exec {
+            pid,
+            ppid: group,
+            pgid: group,
+            sid: 100,
+            comm: "ssh".into(),
+            reads_terminal: true,
+        }
+    }
+
+    #[test]
+    fn an_ssh_that_a_shell_runs_beneath_itself_leaves_the_shells_commands_as_they_are() {
+        // The session's shell, and one nested in it; at the prompt (a completion), and in a
+        // command (`x=$(ssh host ls)`).
+        for (group, completes) in [(100, true), (100, false), (200, true), (200, false)] {
+            let mut d = Deriver::new(Id::from_u128(1));
+            d.fact(1, exec(100, 1, 100, "bash"));
+            if group == 200 {
+                d.fact(2, Fact::Handoff { pgrp: 200 });
+                d.fact(2, exec(200, 100, 100, "bash"));
+            }
+            d.mark(at(3), 3, Mark::Cwd("/src".into()));
+            d.mark(at(3), 3, Mark::PromptStart);
+            d.prompt("$ ");
+            d.mark(at(4), 4, Mark::InputStart);
+            let ssh = |d: &mut Deriver, at_ns| {
+                d.fact(at_ns, ssh_within(group, 300));
+                let status = 0;
+                d.fact(at_ns + 1, Fact::Exit { pid: 300, status });
+            };
+            if completes {
+                ssh(&mut d, 5);
+            }
+            d.enter(at(7), 7, None);
+            d.submitted_line("$ make");
+            d.mark(at(8), 8, Mark::Executed { cmdline: None });
+            if !completes {
+                ssh(&mut d, 9);
+            }
+            d.mark(at(20), 20, Mark::Finished { exit: Some(3) });
+            let (_, commands) = d.finish();
+            let found: Vec<_> = commands
+                .iter()
+                .map(|c| {
+                    (
+                        c.start.offset,
+                        c.end_ns,
+                        c.exit,
+                        c.cwd.as_deref(),
+                        c.text.as_deref(),
+                    )
+                })
+                .collect();
+            let want = [(8, Some(20), Some(3), Some("/src"), Some("make"))];
+            assert_eq!(found, want, "group {group}, completes: {completes}");
+        }
     }
 
     /// A local shell that ran `ssh` (pid 200), which holds the terminal.
@@ -2111,6 +2409,7 @@ mod tests {
                     pgid: 200,
                     sid: 100,
                     comm: "ttx".into(),
+                    reads_terminal: false,
                 },
             );
             d.fact(7, Fact::Handoff { pgrp: 200 });
@@ -2158,6 +2457,7 @@ mod tests {
             pgid: 200,
             sid: 100,
             comm: comm.into(),
+            reads_terminal: false,
         };
         d.fact(1, exec(100, 1, 100, "bash"));
         marked_line(&mut d, 1, "./work.sh", None);
@@ -2185,6 +2485,7 @@ mod tests {
             pgid: 200,
             sid: 100,
             comm: "ttx".into(),
+            reads_terminal: false,
         };
         d.fact(7, ttx);
         let status = 0;

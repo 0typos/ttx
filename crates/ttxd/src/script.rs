@@ -13,11 +13,12 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::Duration;
 
 use ttx_frame::v1::{self, frame::Body};
 
+use crate::aside::Aside;
 use crate::grants::Proxy;
 use crate::{live, proxyctl};
 
@@ -76,15 +77,9 @@ pub(crate) enum Place {
 pub(crate) struct Scripts {
     started: Vec<Started>,
     to_proxies: SyncSender<(Proxy, Vec<u8>)>,
-    to_reader: SyncSender<(Started, Answer)>,
-
-    /// The read that capture did not wait for the end of.
-    late: Option<Receiver<Option<v1::Script>>>,
+    reader: Aside<Started, Option<v1::Script>>,
     said_full: bool,
 }
-
-/// Where the reader puts what it found.
-type Answer = SyncSender<Option<v1::Script>>;
 
 impl Scripts {
     /// Start the threads that read scripts and hand them to proxies. A file or a proxy may take
@@ -94,20 +89,10 @@ impl Scripts {
         std::thread::Builder::new()
             .name("ttxd-scripts".into())
             .spawn(move || hand_over(&waiting))?;
-        let (to_reader, asked) = sync_channel::<(Started, Answer)>(1);
-        std::thread::Builder::new()
-            .name("ttxd-script-read".into())
-            .spawn(move || {
-                for (started, answer) in asked {
-                    // Too late, where nobody waits for it any more.
-                    let _ = answer.send(read(&started));
-                }
-            })?;
         Ok(Scripts {
             started: Vec::new(),
             to_proxies,
-            to_reader,
-            late: None,
+            reader: Aside::start("ttxd-script-read", read)?,
             said_full: false,
         })
     }
@@ -129,22 +114,11 @@ impl Scripts {
     /// The script `started` was given, unless reading it takes too long. Until that read ends,
     /// no other is begun.
     pub(crate) fn read(&mut self, started: &Started) -> Option<v1::Script> {
-        if let Some(late) = &self.late
-            && matches!(late.try_recv(), Err(TryRecvError::Empty))
-        {
+        let answer = self.reader.ask(*started, MAX_READ);
+        if answer.is_none() {
             self.full();
-            return None;
         }
-        self.late = None;
-        let (answer, found) = sync_channel(1);
-        self.to_reader.try_send((*started, answer)).ok()?;
-        match found.recv_timeout(MAX_READ) {
-            Ok(script) => script,
-            Err(_) => {
-                self.late = Some(found);
-                None
-            }
-        }
+        answer.flatten()
     }
 
     /// Hand `script` to the proxy that writes its terminal's recording.
@@ -185,7 +159,7 @@ fn read(started: &Started) -> Option<v1::Script> {
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, started.tgid, 0u32) };
     let pidfd = owned(pidfd)?;
     let start = live::start_ticks(started.tgid)?;
-    if !is_the_one(started, start) {
+    if !is_the_one(started.ts_ns, start) {
         return None;
     }
 
@@ -269,15 +243,14 @@ fn bounded(path: &str, max: u64) -> Option<Vec<u8>> {
     ((bytes.len() as u64) < max).then_some(bytes)
 }
 
-/// Whether the process that started at `start` ticks can be the one of the event, and the event
-/// is recent.
-fn is_the_one(started: &Started, start: u64) -> bool {
+/// Whether the process that started at `start` ticks can be the one of an event at `ts_ns`, and
+/// the event is recent.
+pub(crate) fn is_the_one(ts_ns: u64, start: u64) -> bool {
     let monotonic = live::clock_ns(libc::CLOCK_MONOTONIC);
     let asleep = live::clock_ns(libc::CLOCK_BOOTTIME).saturating_sub(monotonic);
 
     // Starts are told in ticks, rounded down.
-    start <= crate::mute::ticks(started.ts_ns + asleep)
-        && monotonic.saturating_sub(started.ts_ns) < MAX_AGE_NS
+    start <= crate::mute::ticks(ts_ns + asleep) && monotonic.saturating_sub(ts_ns) < MAX_AGE_NS
 }
 
 /// What `/proc/<pid>/fdinfo/<fd>` says of a descriptor.
@@ -520,45 +493,6 @@ mod tests {
         ] {
             assert!(!sends(line), "{line}");
         }
-    }
-
-    #[test]
-    fn a_read_that_does_not_end_is_not_waited_for_and_starts_no_other() {
-        let (to_proxies, _proxies) = sync_channel(1);
-        let (to_reader, asked) = sync_channel(1);
-        let mut scripts = Scripts {
-            started: Vec::new(),
-            to_proxies,
-            to_reader,
-            late: None,
-            said_full: false,
-        };
-        let started = Started {
-            tgid: 1,
-            uid: 1,
-            ts_ns: 1,
-            tty_ptr: 0,
-        };
-        assert_eq!(scripts.read(&started), None, "not waited for");
-        let (_, answer) = asked.try_recv().unwrap();
-        assert_eq!(scripts.read(&started), None);
-        assert!(asked.try_recv().is_err(), "none begun behind it");
-
-        // It ends after all: what it found is too late, and the next is read.
-        answer.send(Some(v1::Script::default())).unwrap();
-        let reader = std::thread::spawn(move || {
-            let (_, answer) = asked.recv().unwrap();
-            let name = "next.sh".into();
-            answer
-                .send(Some(v1::Script {
-                    name,
-                    ..v1::Script::default()
-                }))
-                .unwrap();
-        });
-        let found = scripts.read(&started).map(|script| script.name);
-        reader.join().unwrap();
-        assert_eq!(found.as_deref(), Some("next.sh"));
     }
 
     #[test]

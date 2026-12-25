@@ -172,6 +172,7 @@ impl Bindings {
             pgid: p.pgid,
             sid: p.sid,
             comm: p.comm,
+            reads_terminal: false,
         };
         let (tty, fact) = match frame.body {
             Some(Body::Terminal(t)) => {
@@ -226,7 +227,13 @@ impl Bindings {
                 return;
             }
             Some(Body::Exec(e)) => match e.process {
-                Some(p) => (tty(e.ctty), exec(p)),
+                Some(p) => {
+                    let mut fact = exec(p);
+                    if let Fact::Exec { reads_terminal, .. } = &mut fact {
+                        *reads_terminal = e.reads_terminal;
+                    }
+                    (tty(e.ctty), fact)
+                }
                 None => return,
             },
             Some(Body::Ctty(c)) => match c.process {

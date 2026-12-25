@@ -373,6 +373,7 @@ mod tests {
             pgid: pid,
             sid,
             comm: "sh".into(),
+            reads_terminal: false,
         }
     }
 

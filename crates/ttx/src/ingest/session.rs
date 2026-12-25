@@ -827,6 +827,7 @@ impl Session {
                     pgid: p.pgid,
                     sid: p.sid,
                     comm: p.comm,
+                    reads_terminal: false,
                 };
                 deriver.stated(at, fact);
             }
@@ -1476,6 +1477,7 @@ mod tests {
             pgid: pid,
             sid: 100,
             comm: comm.into(),
+            reads_terminal: false,
         };
         let facts = [
             (1, exec(100, "bash")),

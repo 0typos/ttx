@@ -359,6 +359,11 @@ message Exec {
   repeated string argv = 3;
   string cwd = 4;
   string path = 5;
+  // A relay command (see Relays) on an observed terminal whose standard input is that
+  // terminal, as the daemon found it at the exec: what is typed goes to its far side, also
+  // where a script leads its group. Not set where it is anything else, or was not looked at:
+  // a relay that leads its group, one in the session leader's own, one gone too soon.
+  bool reads_terminal = 6;
 }
 
 message Exit {

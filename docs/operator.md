@@ -994,11 +994,19 @@ relay_commands = ["ssh", "mosh-client", "telnet", "et", "kubectl", "autossh"]
   list it was made under, and `ttx shell` always goes by the built-in one.
 - A list that is not the built-in one is written into each such recording, where whoever
   may read the recording can see it.
-- Install `ttx` before or with `ttxd`: an older indexer passes over the list, and what it
-  has indexed is not corrected later.
+- Install `ttx` before or with `ttxd`: an older indexer passes over the list, and over what
+  is said below of scripts, and what it has indexed is not corrected later.
 - A program that opens a terminal on this host, such as `docker exec` into a local
   container, has that terminal recorded as well. Listed as a relay, its lines appear twice,
   once for each terminal.
+- A relay that a script or a subshell runs counts where its input is the terminal. The
+  daemon looks at that as the relay starts, and never at what goes through it. An `ssh` that
+  reads a pipe, as under `git push` or in `cat list | ssh staging`, lists nothing, and
+  neither does one in `$(…)`, one that ended before the daemon looked, or one run by a
+  script the terminal was opened with (`xterm -e ./script`). In a `ttx shell`, and in
+  recordings made before this was built, only a relay that leads its job counts.
+- One exception: in a nested shell with no prompt marks that has run nothing yet, a line
+  typed ahead during `$(ssh …)` is listed as the far side's.
 
 ### A script file given to ssh
 

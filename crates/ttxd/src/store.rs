@@ -46,6 +46,8 @@ use ttx_id::Id;
 use ttx_log::Rotating;
 
 use crate::receipts::{self, Receipts};
+use crate::relay_input::{Relay, RelayInputs};
+
 /// Close a terminal's segment after this long without a frame, to keep
 /// descriptors bounded; a later sighting of the same tty object reopens the
 /// same terminal in a new segment.
@@ -325,6 +327,8 @@ pub struct Store {
     pub record_commands: bool,
     /// The scripts given to `ssh` to look at, where they are kept (`ssh_scripts`).
     pub(crate) scripts: Option<crate::script::Scripts>,
+    /// What tells whether a relay reads its terminal; none in a store no daemon captures to.
+    pub(crate) relay_inputs: Option<RelayInputs>,
     /// Where this store records (the machine and host), for the frames that name a
     /// terminal; none in a store opened without one.
     pub(crate) origin: Option<v1::Origin>,
@@ -550,6 +554,7 @@ impl Store {
             runs,
             record_commands: false,
             scripts: None,
+            relay_inputs: None,
             origin: None,
             args_lost: None,
             out_lost: 0,
@@ -1027,6 +1032,42 @@ impl Store {
         });
     }
 
+    /// Whether `ev` is the start of a relay whose standard input the index has a use for. One
+    /// that leads its group is a relay whatever it reads, and one in the session leader's own
+    /// group is beneath a shell. Nor is it asked where the terminal's process events are not
+    /// recorded, or a rule of root's keeps the command's output out.
+    pub(crate) fn wants_relay_input(&self, ev: &MetaEvent) -> bool {
+        ev.kind == ttx_bpf_event::KIND_EXEC
+            && ev.tty_ptr != 0
+            && ev.pgid != ev.tgid
+            && ev.pgid != ev.sid
+            && ev.ret & ttx_bpf_event::RULE_NO_OUTPUT as i64 == 0
+            && self.is_relay(&comm(&ev.comm))
+            && !self.legacy_metadata
+            && !self.private.contains(&ev.tty_ptr)
+            && !self.in_outage()
+    }
+
+    /// Whether the relay that `ev` tells of was seen to read its terminal.
+    pub(crate) fn reads_terminal(&mut self, ev: &MetaEvent) -> bool {
+        let relay = Relay {
+            tgid: ev.tgid,
+            ts_ns: ev.ts_ns,
+            index: ev.tty_index,
+        };
+        self.relay_inputs
+            .as_mut()
+            .is_some_and(|inputs| inputs.is_terminal(relay))
+    }
+
+    /// Whether the daemon takes the program `comm` for a relay to another terminal.
+    fn is_relay(&self, comm: &str) -> bool {
+        match &self.relays {
+            Some(stated) => stated.commands.iter().any(|own| own == comm),
+            None => ttx_model::RELAY_COMMANDS.contains(&comm),
+        }
+    }
+
     /// Append a discontinuity in its own segment without reopening the capture.
     fn record_boundary(&self, id: Id, frame: &v1::Frame) -> io::Result<()> {
         let dir = self.root.join("terminals").join(id.to_string());
@@ -1412,15 +1453,17 @@ impl Store {
 
     #[cfg(test)]
     pub fn meta(&mut self, ev: &MetaEvent, w: &mut Written) -> io::Result<()> {
-        self.record_meta(ev, true, w)
+        self.record_meta(ev, true, false, w)
     }
 
     /// Keep process facts and exclusion coverage even if the old terminal
-    /// reference cannot be joined to the one now at that address.
+    /// reference cannot be joined to the one now at that address. `reads_terminal` is what
+    /// [`Store::reads_terminal`] saw.
     pub(super) fn record_meta(
         &mut self,
         ev: &MetaEvent,
         current: bool,
+        reads_terminal: bool,
         w: &mut Written,
     ) -> io::Result<()> {
         let release = ev.kind == ttx_bpf_event::KIND_RELEASE;
@@ -1514,6 +1557,7 @@ impl Store {
             ttx_bpf_event::KIND_EXEC => Body::Exec(v1::Exec {
                 process,
                 ctty: tty,
+                reads_terminal,
                 ..v1::Exec::default()
             }),
             ttx_bpf_event::KIND_EXIT => {

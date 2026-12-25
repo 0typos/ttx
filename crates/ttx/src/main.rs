@@ -637,7 +637,16 @@ fn describe(frame: &v1::Frame) -> String {
             }
             text
         }
-        Some(Body::Exec(e)) => format!("{} {}", process(e.process.as_ref()), tty(e.ctty.as_ref())),
+        Some(Body::Exec(e)) => format!(
+            "{} {}{}",
+            process(e.process.as_ref()),
+            tty(e.ctty.as_ref()),
+            if e.reads_terminal {
+                " reads the terminal"
+            } else {
+                ""
+            }
+        ),
         Some(Body::Run(r)) => format!(
             "uid {} launcher {} {}[{}] started {} ns after boot{}",
             r.uid,

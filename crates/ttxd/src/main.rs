@@ -11,6 +11,7 @@
 //! after flushing every open segment; the pins stay.
 
 mod addr_map;
+mod aside;
 mod bell;
 mod config;
 mod container;
@@ -33,6 +34,7 @@ mod program;
 mod proxyctl;
 mod rebuild;
 mod receipts;
+mod relay_input;
 mod reset;
 mod retention;
 mod retention_policy;
@@ -405,6 +407,9 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         .with_context(|| format!("open store at {}", data_dir.display()))?;
     store.record_commands = level == Level::Pipes;
     store.state_relays(&opts.relay_commands);
+    let relay_inputs = relay_input::RelayInputs::start(relay_input::WAIT)
+        .context("start the thread for relays")?;
+    store.relay_inputs = Some(relay_inputs);
     if opts.ssh_scripts {
         let scripts = script::Scripts::start().context("start the thread for ssh scripts")?;
         store.scripts = Some(scripts);
@@ -2628,13 +2633,7 @@ fn write_byte(
     // What holds the terminal, asked as input reaches it: only then is its holder seen, and
     // a holder further out may have been seen since.
     if id.is_some() && !store.in_outage() && h.subtype == ttx_bpf_event::PTY_TYPE_MASTER {
-        // A holder that forked and never exec'd (sshd's child for a login, a multiplexer's
-        // server) raised no event: taken from /proc, as those the daemon found running were.
-        if !live.knows(h.tgid)
-            && let Ok(stat) = std::fs::read(format!("/proc/{}/stat", h.tgid))
-        {
-            live.learn(h.tgid, &stat);
-        }
+        learn_unseen(h.tgid, live);
         if let Some(held) = live.held_by(h.tty_ptr) {
             stored(store, |s| s.held(h, held, totals)).context("write held frame")?;
         }
@@ -2666,6 +2665,34 @@ fn write_byte(
 /// `CLOCK_MONOTONIC` now, as `bpf_ktime_get_ns` stamps events.
 fn monotonic_ns() -> u64 {
     clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+/// Take a process that raised no event from `/proc`, as those the daemon found running were:
+/// one that forked and never exec'd (sshd's child for a login, a multiplexer's server).
+fn learn_unseen(pid: u32, live: &mut Live) {
+    if !live.knows(pid)
+        && let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat"))
+    {
+        live.learn(pid, &stat);
+    }
+}
+
+/// Whether the terminal of `ev` is recorded by the daemon alone, and not paused. A `ttx shell`
+/// is told by its session leader's parent as well, which holds before its proxy is seen to
+/// write (after a restart). Where that is not known, the answer is no.
+fn observed(ev: &MetaEvent, live: &mut Live) -> bool {
+    if live.untracked.contains(&ev.tty_ptr)
+        || live.recording_proxy(ev.tty_ptr).is_some()
+        || live.owner_proxy(ev.tty_ptr).is_some()
+    {
+        return false;
+    }
+    learn_unseen(ev.sid, live);
+    let Some(parent) = live.process(ev.sid).map(|leader| leader.ppid) else {
+        return false;
+    };
+    learn_unseen(parent, live);
+    live.knows(parent) && !live.is_proxy(parent)
 }
 
 fn apply_meta(
@@ -2707,7 +2734,9 @@ fn apply_meta(
 
     // A full store still needs the lifetimes of private terminals and
     // search exclusions. Store::record_meta counts the unwritten events.
-    let result = store.record_meta(ev, current, totals);
+    let reads_terminal =
+        current && store.wants_relay_input(ev) && observed(ev, live) && store.reads_terminal(ev);
+    let result = store.record_meta(ev, current, reads_terminal, totals);
     storage_result(store, result).context("write process frame")?;
     if current {
         live.meta(ev);
@@ -5127,6 +5156,109 @@ mod tests {
             })
             .collect();
         assert_eq!(lost, [4 + 5 + 1]);
+    }
+
+    #[test]
+    fn a_relays_input_is_looked_at_only_where_the_daemons_own_recording_takes_the_command() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::fs::MetadataExt;
+        let (mut master, mut slave) = (0, 0);
+
+        // SAFETY: writable descriptors and no optional outputs.
+        let opened = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0);
+
+        // SAFETY: both descriptors are freshly owned here.
+        let (_master, slave) = unsafe {
+            (
+                OwnedFd::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+            )
+        };
+        let index = i32::try_from(libc::minor(slave.metadata().unwrap().rdev())).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(slave)
+            .spawn()
+            .expect("start the relay");
+
+        type Change = fn(&mut Fixture, &mut MetaEvent);
+        let nothing: Change = |_, _| {};
+        let cases: [(&str, bool, Change); 11] = [
+            ("recorded", true, nothing),
+            ("no relay", false, |_, ev| {
+                ev.comm = *b"cat\0\0\0\0\0\0\0\0\0\0\0\0\0"
+            }),
+            ("another terminal", false, |_, ev| ev.tty_index += 1),
+            ("under a rule", false, |_, ev| {
+                ev.ret = i64::from(ttx_bpf_event::RULE_NO_OUTPUT);
+            }),
+            ("private", false, |f, ev| {
+                f.store.set_private(ev.tty_ptr, true)
+            }),
+            ("paused", false, |f, ev| {
+                f.live.untracked.insert(ev.tty_ptr);
+            }),
+            ("a session of ttx", false, |f, ev| {
+                f.apply(&event(KIND_EXEC, 7, 1, 0, "ttx"));
+                f.apply(&event(KIND_EXEC, ev.sid, 7, ev.tty_ptr, "bash"));
+            }),
+            ("a session of ttx, after a restart", false, |f, ev| {
+                // The census knows a terminal by its number alone.
+                f.live = Live::default();
+                f.live.learn(7, b"7 (ttx) S 1 7 7 0 -1");
+                let tty = libc::makedev(136, ev.tty_index as u32);
+                let shell = format!("{0} (bash) S 7 {0} {0} {tty} {0}", ev.sid);
+                f.live.learn(ev.sid, shell.as_bytes());
+            }),
+            ("another process of that number", false, |_, ev| {
+                // Recent, and two ticks before this one started.
+                let start = live::start_ticks(ev.tgid).expect("the child runs");
+                let monotonic = live::clock_ns(libc::CLOCK_MONOTONIC);
+                let asleep = live::clock_ns(libc::CLOCK_BOOTTIME).saturating_sub(monotonic);
+                ev.ts_ns = (start - 2) * 10_000_000 - asleep;
+            }),
+            ("leads its job", false, |_, ev| ev.pgid = ev.pid),
+            ("beneath the session's shell", false, |_, ev| {
+                ev.pgid = ev.sid
+            }),
+        ];
+        for (case, seen, change) in cases {
+            let mut f = Fixture::new();
+            f.store.relay_inputs =
+                Some(relay_input::RelayInputs::start(Duration::from_secs(60)).expect("thread"));
+            let mut ev = MetaEvent {
+                ts_ns: live::clock_ns(libc::CLOCK_MONOTONIC),
+                pgid: 9,
+                sid: 8,
+                tty_index: index,
+                ..event(KIND_EXEC, child.id(), 9, 30, "ssh")
+            };
+            f.apply(&MetaEvent {
+                tty_index: index,
+                ..event(KIND_EXEC, 8, 1, 30, "bash")
+            });
+            change(&mut f, &mut ev);
+
+            // A private terminal's frame would not show that the daemon had looked.
+            assert!(case != "private" || !f.store.wants_relay_input(&ev));
+            f.apply(&ev);
+            let said = f
+                .host()
+                .into_iter()
+                .any(|frame| matches!(frame.body, Some(Body::Exec(exec)) if exec.reads_terminal));
+            assert_eq!(said, seen, "{case}");
+        }
+        child.kill().expect("end the relay");
+        child.wait().expect("reap the relay");
     }
 
     /// A shell that lives until its input closes, and its process id.
