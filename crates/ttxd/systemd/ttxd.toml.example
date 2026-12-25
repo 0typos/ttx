@@ -50,7 +50,9 @@ allow_input = false
 # Flag: --ssh-scripts.
 ssh_scripts = false
 
-# Commands taken as relays to another terminal.
+# Commands taken as relays to another terminal: a line typed to one is a command of its own,
+# live and in the index. A list that is not the built-in one is stated in each recording of
+# an observed terminal from the next start on.
 # Takes a list of command names.
 # Flag: --relay-commands.
 relay_commands = ["ssh", "mosh-client", "telnet", "et", "kubectl"]

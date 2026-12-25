@@ -61,7 +61,19 @@ pub(crate) struct Session {
     /// The last segment whose end was dealt with: a pass that finds nothing after it meets
     /// that end again.
     ended_segment: Option<Id>,
+
+    /// A terminal the daemon observed, by its key: its recording alone says what was a relay.
+    observed: bool,
+
+    /// The segment read now states its relay commands.
+    relays_stated: bool,
 }
+
+/// The longest name the kernel has for a program: a longer relay command matches none.
+const COMM_BYTES: usize = 15;
+
+/// The most relay commands taken from a segment.
+const RELAYS_MAX: usize = 1024;
 
 /// A run's command whose output is kept in its run's directory (decision 33).
 #[derive(Clone)]
@@ -311,6 +323,8 @@ impl Session {
             screens: None,
             taken: Vec::new(),
             ended_segment: None,
+            observed: !key.contains('/'),
+            relays_stated: false,
         })
     }
 
@@ -466,6 +480,11 @@ impl Session {
             }
             if self.last_segment != Some(segment) {
                 self.resume(segment, expired)?;
+                // Each segment speaks for itself, so that one read after others expired is
+                // read as it was with them.
+                if std::mem::take(&mut self.relays_stated) {
+                    self.deriver.relay_commands(None);
+                }
             }
             self.torn = false;
             self.last_segment = Some(segment);
@@ -810,6 +829,12 @@ impl Session {
                     comm: p.comm,
                 };
                 deriver.stated(at, fact);
+            }
+            Some(Body::Relays(stated)) if self.observed => {
+                self.relays_stated = true;
+                let names = stated.commands.into_iter();
+                let names = names.filter(|name| name.len() <= COMM_BYTES);
+                deriver.relay_commands(Some(names.take(RELAYS_MAX).collect()));
             }
             Some(Body::Handoff(h)) if !self.run && h.ret == 0 && h.target_pgrp > 0 => {
                 let pgrp = h.target_pgrp.unsigned_abs();
@@ -1403,6 +1428,96 @@ mod tests {
         assert_eq!(
             stdio_words(&[output, error]).as_deref(),
             Some("stdout: file (appending) · stderr: same")
+        );
+    }
+
+    #[test]
+    fn each_segment_is_read_by_the_relay_commands_it_states() {
+        let root = tempfile::tempdir().expect("recording directory");
+        // Two returns typed to `autossh` in each.
+        let segment = |id: u64, stated: Option<&[&str]>| {
+            let path = root.path().join(format!("{id}.seg"));
+            let mut writer =
+                ttx_log::Writer::create(&path, Id::from_u128(id.into())).expect("segment");
+            let enter = |line: u8| {
+                [
+                    Body::Input(v1::Input {
+                        enters: 1,
+                        ..v1::Input::default()
+                    }),
+                    Body::Output(v1::Output {
+                        data: vec![b'0' + line, b'\r', b'\n'],
+                        ..v1::Output::default()
+                    }),
+                ]
+            };
+            let relays = stated.map(|commands| {
+                Body::Relays(v1::Relays {
+                    commands: commands.iter().map(|&c| c.to_owned()).collect(),
+                })
+            });
+            let bodies = relays.into_iter().chain(enter(1)).chain(enter(2));
+            for (n, body) in (10 * id..).zip(bodies) {
+                let frame = v1::Frame {
+                    time: Some(v1::Time {
+                        mono_ns: n,
+                        unix_ns: n,
+                    }),
+                    body: Some(body),
+                };
+                writer.append(&ttx_frame::encode(&frame)).expect("frame");
+            }
+            writer.sync().expect("sync");
+            path
+        };
+        let exec = |pid, comm: &str| Fact::Exec {
+            pid,
+            ppid: 1,
+            pgid: pid,
+            sid: 100,
+            comm: comm.into(),
+        };
+        let facts = [
+            (1, exec(100, "bash")),
+            (2, exec(200, "autossh")),
+            (3, Fact::Handoff { pgrp: 200 }),
+        ];
+        let all = [
+            segment(1, Some(&["autossh"])),
+            segment(2, None),
+            segment(3, Some(&["ssh", "autossh"])),
+            segment(4, Some(&[])),
+        ];
+        let segments_of = |derived: Derived| -> Vec<u128> {
+            let starts = derived.commands.iter().map(|c| c.start.segment.as_u128());
+            starts.collect()
+        };
+        let read = |from: usize| {
+            let mut session = Session::new(&Id::from_u128(1).to_string()).expect("session");
+            session.feed(&all[from..], &[], &facts).expect("feed");
+            segments_of(session.finish(&facts).expect("derive"))
+        };
+        assert_eq!(read(0), [1, 1, 3, 3]);
+        // A rebuild after the first ones expired reads the rest alike.
+        assert_eq!(read(1), [3, 3]);
+        assert_eq!(read(2), [3, 3]);
+
+        // A session's own recording is its user's to shape, and is not asked.
+        let id = Id::from_u128(1).to_string();
+        let mut owned = Session::keyed(&format!("owned/1000/{id}"), &id).expect("session");
+        owned.feed(&all, &[], &facts).expect("feed");
+        assert!(segments_of(owned.finish(&facts).expect("derive")).is_empty());
+
+        // So does a session that follows the recording, whose facts come after the frames.
+        let mut live = Session::new(&Id::from_u128(1).to_string()).expect("session");
+        live.feed(&all[..1], &[], &[]).expect("feed");
+        live.feed(&all[..2], &[], &facts[..2]).expect("feed");
+        live.feed(&all, &[], &facts).expect("feed");
+        live.feed(&all, &[], &facts).expect("feed");
+        assert!(!live.missed_fact());
+        assert_eq!(
+            segments_of(live.finish(&facts).expect("derive")),
+            [1, 1, 3, 3]
         );
     }
 

@@ -701,6 +701,7 @@ fn describe(frame: &v1::Frame) -> String {
             h.by.join(" < "),
             if h.whole { "" } else { " < ?" }
         ),
+        Some(Body::Relays(r)) => client::clean(&r.commands.join(", ")),
         // Shown whole only with its command, on request.
         Some(Body::Script(s)) => format!(
             "pid {} {} {} bytes from {}{}",

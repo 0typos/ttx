@@ -404,6 +404,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let mut store = Store::open(&data_dir, boot_id.clone(), clock)
         .with_context(|| format!("open store at {}", data_dir.display()))?;
     store.record_commands = level == Level::Pipes;
+    store.state_relays(&opts.relay_commands);
     if opts.ssh_scripts {
         let scripts = script::Scripts::start().context("start the thread for ssh scripts")?;
         store.scripts = Some(scripts);

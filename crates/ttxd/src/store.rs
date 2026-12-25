@@ -131,6 +131,9 @@ struct Segment {
     inner: Rotating,
     last: Option<v1::Time>,
     encoded: Vec<u8>,
+
+    /// What each segment states before anything else: see [`Store::state_relays`].
+    relays: Option<v1::Relays>,
 }
 
 impl Segment {
@@ -139,12 +142,50 @@ impl Segment {
             inner: Rotating::open(dir)?,
             last: None,
             encoded: Vec::new(),
+            relays: None,
         })
+    }
+
+    /// A new segment of the observed terminal recorded in `dir`, stating `relays`.
+    fn of_terminal(dir: &Path, relays: Option<&v1::Relays>) -> io::Result<Segment> {
+        let mut segment = Segment::open(dir)?;
+        segment.relays = relays.cloned();
+        Ok(segment)
+    }
+
+    /// Before a frame of time `time`: what a segment with none yet states first.
+    fn head(&mut self, time: Option<v1::Time>) -> io::Result<()> {
+        let Some(relays) = self.relays.as_ref().filter(|_| self.inner.is_fresh()) else {
+            return Ok(());
+        };
+        let frame = v1::Frame {
+            time,
+            body: Some(Body::Relays(relays.clone())),
+        };
+        ttx_frame::encode_into(&frame, &mut self.encoded);
+        self.inner
+            .append(time.map(|t| t.unix_ns / 1_000_000), &self.encoded)
+    }
+
+    /// Append a frame already encoded, dated `time`, telling `before` where it goes.
+    fn append_with(
+        &mut self,
+        time: v1::Time,
+        payload: &[u8],
+        before: impl FnOnce(Id, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        injected()?;
+        self.head(Some(time))?;
+        self.inner
+            .append_with(Some(time.unix_ns / 1_000_000), payload, before)?;
+        self.last = Some(time);
+        Ok(())
     }
 
     /// Append a frame already encoded, dated `time`.
     fn append_encoded(&mut self, time: v1::Time, payload: &[u8]) -> io::Result<()> {
         injected()?;
+        self.head(Some(time))?;
         self.inner.append(Some(time.unix_ns / 1_000_000), payload)?;
         self.last = Some(time);
         Ok(())
@@ -152,6 +193,7 @@ impl Segment {
 
     fn append(&mut self, frame: &v1::Frame) -> io::Result<()> {
         injected()?;
+        self.head(frame.time)?;
         let key = frame.time.map(|t| t.unix_ns / 1_000_000);
         ttx_frame::encode_into(frame, &mut self.encoded);
         self.inner.append(key, &self.encoded)?;
@@ -271,6 +313,8 @@ impl Known {
 
 pub struct Store {
     root: PathBuf,
+    /// See [`Store::state_relays`].
+    relays: Option<v1::Relays>,
     boot_id: String,
     clock: Clock,
     host: Segment,
@@ -510,6 +554,7 @@ impl Store {
             args_lost: None,
             out_lost: 0,
             root: root.to_path_buf(),
+            relays: None,
             boot_id,
             clock,
             host,
@@ -970,11 +1015,23 @@ impl Store {
             .is_some_and(Receipts::current_is_recorded)
     }
 
+    /// The relay commands the daemon is set to. Where they are not the built-in ones, each
+    /// segment of an observed terminal opened from here on says so, for the index to go by
+    /// what was in force as it was recorded.
+    pub fn state_relays(&mut self, commands: &[String]) {
+        let built_in = ttx_model::RELAY_COMMANDS;
+        let same = built_in.iter().all(|c| commands.iter().any(|own| own == c))
+            && commands.iter().all(|own| built_in.contains(&own.as_str()));
+        self.relays = (!same).then(|| v1::Relays {
+            commands: commands.to_vec(),
+        });
+    }
+
     /// Append a discontinuity in its own segment without reopening the capture.
     fn record_boundary(&self, id: Id, frame: &v1::Frame) -> io::Result<()> {
         let dir = self.root.join("terminals").join(id.to_string());
         if dir.is_dir() && !ttx_log::tombstone::is_tombstoned(&dir) {
-            let mut segment = Segment::open(&dir)?;
+            let mut segment = Segment::of_terminal(&dir, self.relays.as_ref())?;
             segment.append(frame)?;
             segment.sync()?;
         }
@@ -1115,13 +1172,11 @@ impl Store {
             }
             let encoded = &self.scratch.encoded;
             if let Some(receipts) = self.receipts.as_mut() {
-                injected()?;
-                terminal.segment.inner.append_with(
-                    Some(time.unix_ns / 1_000_000),
-                    encoded,
-                    |segment, offset| receipts.record(id, segment, offset, data.len()),
-                )?;
-                terminal.segment.last = Some(time);
+                terminal
+                    .segment
+                    .append_with(time, encoded, |segment, offset| {
+                        receipts.record(id, segment, offset, data.len())
+                    })?;
             } else {
                 terminal.segment.append_encoded(time, encoded)?;
             }
@@ -1954,7 +2009,7 @@ impl Store {
                         .filter(|id| ttx_frame::valid_container(id))
                         .map(str::to_owned)
                 };
-                let mut segment = Segment::open(&dir)?;
+                let mut segment = Segment::of_terminal(&dir, self.relays.as_ref())?;
                 segment.inner.set_gate(self.journal.gate());
                 let binding = binding(id, first_bound_ns);
                 self.host.append(&frame(binding))?;
@@ -2797,6 +2852,74 @@ mod tests {
         assert_eq!(kinds, ["state", "output", "output", "state", "output"]);
         assert!(matches!(&got[0].body, Some(Body::State(s)) if (s.rows, s.cols) == (24, 80)));
         assert!(matches!(&got[3].body, Some(Body::State(s)) if (s.rows, s.cols) == (50, 132)));
+    }
+
+    #[test]
+    fn every_segment_states_relay_commands_that_are_not_the_built_in_ones_first() {
+        let built_in = ttx_model::RELAY_COMMANDS;
+        let mut reordered: Vec<&str> = built_in.to_vec();
+        reordered.reverse();
+        for (set, stated) in [
+            (reordered, false),
+            (vec!["ssh", "autossh"], true),
+            (vec![], true),
+        ] {
+            let root = tempfile::tempdir().expect("store");
+            let set: Vec<String> = set.into_iter().map(str::to_owned).collect();
+            let open = || {
+                let mut store =
+                    Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+                store.state_relays(&set);
+                store
+            };
+            let container = format!("docker:{}", "ab".repeat(32));
+            let mut w = Written::default();
+            let h = header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1);
+            let mut store = open();
+            // A container, then a rotation after which a line the daemon types comes first,
+            // then restarts: one, and one where a held program's marker comes first.
+            store
+                .bytes_from(&h, b"a", None, Some(&container), &mut w)
+                .expect("output");
+            let segment = &mut store.terminals.get_mut(&0xabc).expect("open").segment;
+            segment.inner.rotate().expect("rotate");
+            let time = store.clock.time(2);
+            store
+                .typed(0xabc, b"ls\r", "root", time, &mut w)
+                .expect("typed");
+            store.bytes(&h, b"b", &mut w).expect("output");
+            store.sync().expect("sync");
+            drop(store);
+            let mut store = open();
+            store.bytes(&h, b"c", &mut w).expect("resumed");
+            store.sync().expect("sync");
+            drop(store);
+            let mut store = open();
+            store.hold_index(77, 3, &mut w).expect("hold");
+            store.bytes(&h, b"d", &mut w).expect("held");
+            store.sync().expect("sync");
+
+            let mut segments: Vec<PathBuf> = fs::read_dir(&terminal_dirs(root.path())[0])
+                .expect("recording")
+                .map(|entry| entry.expect("entry").path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "seg"))
+                .collect();
+            segments.sort();
+            assert_eq!(segments.len(), 4, "{set:?}");
+            for segment in segments {
+                let found: Vec<Option<Vec<String>>> = ttx_log::Reader::open(&segment)
+                    .expect("segment")
+                    .map(|payload| ttx_frame::decode(&payload.expect("frame")).expect("decode"))
+                    .map(|frame| match frame.body {
+                        Some(Body::Relays(relays)) => Some(relays.commands),
+                        _ => None,
+                    })
+                    .collect();
+                let first = stated.then(|| set.clone());
+                assert_eq!(found[0], first, "{set:?}");
+                assert!(found[1..].iter().all(Option::is_none), "{set:?}: once");
+            }
+        }
     }
 
     #[test]

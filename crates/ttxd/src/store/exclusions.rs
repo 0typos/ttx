@@ -11,7 +11,7 @@ use ttx_bpf_event::MetaEvent;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 
-use super::{Known, Segment, Store, Written, holds, injected};
+use super::{Known, Segment, Store, Written, holds};
 
 impl Store {
     fn terminal_rule(ev: &MetaEvent) -> bool {
@@ -443,7 +443,11 @@ impl Store {
             if !dir.is_dir() || ttx_log::tombstone::is_tombstoned(&dir) {
                 return Ok(());
             }
-            (id, index, idle.insert(Segment::open(&dir)?))
+            (
+                id,
+                index,
+                idle.insert(Segment::of_terminal(&dir, self.relays.as_ref())?),
+            )
         };
         let frame = v1::Frame {
             time: Some(time),
@@ -463,17 +467,11 @@ impl Store {
                 private: false,
             })),
         };
-        injected()?;
         let mut at = None;
-        segment.inner.append_with(
-            Some(time.unix_ns / 1_000_000),
-            &ttx_frame::encode(&frame),
-            |segment, offset| {
-                at = Some((segment, offset));
-                Ok(())
-            },
-        )?;
-        segment.last = Some(time);
+        segment.append_with(time, &ttx_frame::encode(&frame), |segment, offset| {
+            at = Some((segment, offset));
+            Ok(())
+        })?;
         if let Some(mut segment) = idle {
             segment.sync()?;
         }

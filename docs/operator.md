@@ -671,7 +671,7 @@ value.
 | `--shells-max-age`, `--ptys-max-age`, `--pipes-max-age AGE` | `max_age` in the same tables | None | How long after its last write a segment of that kind is kept |
 | `--pin-dir DIR` / `--no-pin` | `pin_dir` / `pin = false` | `/sys/fs/bpf/ttx` | Kernel capture continuity across daemon restarts |
 | `--indexer TTX` / `--no-indexer` | `indexer.path` / `indexer.enabled = false` | `ttx` beside `ttxd` when available | Derived history, search, and retained text |
-| `--relay-commands A,B` | `relay_commands = ["a", "b"]` | Built-in remote-client list | Commands considered possible relays to another terminal |
+| `--relay-commands A,B` | `relay_commands = ["a", "b"]` | Built-in remote-client list | [Relay commands](#relay-commands): programs whose far side reads what is typed, so that each line typed to one is a command of its own. The list given replaces the built-in one |
 | `--ssh-scripts` | `ssh_scripts = true` | Off | Keep the text of [a script file given to `ssh`](#a-script-file-given-to-ssh) with the command that sent it |
 | `--interactive-programs A,B` | `interactive_programs = ["a", "b"]` | Built-in list of emulators, multiplexers and sshd | Programs someone sits at: a terminal held in the end by one is listed as interactive. Names as the kernel has them (15 bytes); the list given replaces the built-in one, and what is already recorded is judged by it after a restart |
 
@@ -979,6 +979,26 @@ exactly that; anything else, such as a password for the far side, is said to
 have been sent and not given. An input given before the last was answered is
 marked, since the output could belong to either. Of a very long command only the
 latest part is read. An observed terminal does not say who gave an input.
+
+### Relay commands
+
+What is typed while a relay holds the terminal goes to its far side, which nothing here
+sees, so each line sent is listed as a command of its own. The built-in relays are `ssh`,
+`mosh-client`, `telnet`, `et` and `kubectl`. To add one, give the whole list and restart:
+
+```toml
+relay_commands = ["ssh", "mosh-client", "telnet", "et", "kubectl", "autossh"]
+```
+
+- It holds for observed terminals, from that start on. What was recorded before keeps the
+  list it was made under, and `ttx shell` always goes by the built-in one.
+- A list that is not the built-in one is written into each such recording, where whoever
+  may read the recording can see it.
+- Install `ttx` before or with `ttxd`: an older indexer passes over the list, and what it
+  has indexed is not corrected later.
+- A program that opens a terminal on this host, such as `docker exec` into a local
+  container, has that terminal recorded as well. Listed as a relay, its lines appear twice,
+  once for each terminal.
 
 ### A script file given to ssh
 

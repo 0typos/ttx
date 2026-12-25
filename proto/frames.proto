@@ -53,6 +53,7 @@ message Frame {
     Run run = 19;
     Held held = 20;
     Script script = 21;
+    Relays relays = 22;
   }
 }
 
@@ -140,6 +141,14 @@ message Stdio {
   uint64 start = 7;
   // On descriptor 2: it is the same open file as descriptor 1 (`2>&1`).
   bool same_as_fd1 = 8;
+}
+
+// The relay commands the daemon was set to (`relay_commands`) while it recorded this
+// segment: programs whose far side reads what is typed. The first frame of each segment of
+// an observed terminal where they are not the built-in ones, which a segment without it had.
+// An empty list is one: nothing was a relay.
+message Relays {
+  repeated string commands = 1;
 }
 
 // Who an observed terminal belonged to, written when its tty object is

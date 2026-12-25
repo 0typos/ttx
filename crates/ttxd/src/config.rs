@@ -1080,7 +1080,9 @@ pub(crate) const SETTINGS: &[Setting] = &[
         key: "relay_commands",
         takes: "a list of command names",
         flag: "--relay-commands",
-        doc: "Commands taken as relays to another terminal.",
+        doc: "Commands taken as relays to another terminal: a line typed to one is a command \
+              of its own, live and in the index. A list that is not the built-in one is \
+              stated in each recording of an observed terminal from the next start on.",
         example: None,
     },
     Setting {

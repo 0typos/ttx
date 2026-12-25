@@ -8,7 +8,7 @@ repo=$(cd "$here/../.." && pwd)
 bin=${TTX_KVM_BIN:-$repo/target/release}
 kernel=${TTX_KVM_KERNEL:-/boot/vmlinuz-$(uname -r)}
 scenarios=("$@")
-[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage exclusions mix muted skips kin held spliced rules levels hooks lowering)
+[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage exclusions mix muted skips kin held spliced rules levels hooks lowering relays)
 for needed in "$bin/ttxd" "$bin/ttx" "$kernel"; do
     [[ -r "$needed" ]] || { echo "missing $needed" >&2; exit 2; }
 done
@@ -39,6 +39,9 @@ install_program "$bin/ttxd"
 install_program "$bin/ttx"
 if [[ " ${scenarios[*]} " =~ " "(restart|modes|upgrade|control|devpts|privacy|containers|rules|spliced)" " ]]; then
     install_program "$(system_tool jq)"
+fi
+if [[ " ${scenarios[*]} " == *" relays "* ]]; then
+    install_program "$(system_tool diff)"
 fi
 if [[ " ${scenarios[*]} " == *" devpts "* ]]; then
     install_program "$(system_tool unshare)"

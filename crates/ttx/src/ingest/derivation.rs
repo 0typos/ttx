@@ -20,6 +20,10 @@ const STEP_BYTES: usize = 1 << 20;
 enum Step {
     /// A `ttx shell`'s own word on what holds its terminal, in its place among its frames.
     Fact(u64, Fact),
+
+    /// The relay commands the segment states, or that it states none.
+    Relays(Option<Vec<String>>),
+
     Gap(u64),
     Mark {
         at: Coord,
@@ -44,6 +48,7 @@ impl Step {
     fn apply(&self, deriver: &mut Deriver) {
         match self {
             Step::Fact(unix_ns, fact) => deriver.stated(*unix_ns, fact.clone()),
+            Step::Relays(commands) => deriver.relay_commands(commands.clone()),
             Step::Gap(unix_ns) => deriver.gap(*unix_ns),
             Step::Mark {
                 at,
@@ -80,6 +85,7 @@ impl Step {
             Step::Executed { argv, cwd, .. } => {
                 cwd.len() + argv.iter().map(String::len).sum::<usize>()
             }
+            Step::Relays(commands) => commands.iter().flatten().map(String::len).sum(),
             Step::Fact(_, Fact::Exec { comm, .. }) => comm.len(),
             Step::Fact(..) | Step::Gap(_) | Step::Exited(..) => 0,
         }
@@ -246,6 +252,11 @@ impl Derivation {
     /// A fact the recording's own frame states, unlike those that come from the host's log.
     pub(super) fn stated(&mut self, unix_ns: u64, fact: Fact) {
         self.step(Step::Fact(unix_ns, fact));
+    }
+
+    /// The segment read now states these relay commands, or none.
+    pub(super) fn relay_commands(&mut self, stated: Option<Vec<String>>) {
+        self.step(Step::Relays(stated));
     }
 
     /// The process group in front of the terminal's shell, for the facts known by now.

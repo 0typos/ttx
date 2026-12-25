@@ -37,7 +37,7 @@ pub const RULE_VERSION: u32 = 8;
 
 /// Foreground commands whose far side is across a network hop: a return
 /// while one holds the foreground is a remote command (DISCOVERY, Relay
-/// rule 3; the daemon's default list).
+/// rule 3; the daemon's default list, and a recording's that states no other).
 pub const RELAY_COMMANDS: &[&str] = &["ssh", "mosh-client", "telnet", "et", "kubectl"];
 
 /// The recorder's own program: a session it runs or shows has a recording of its own.
@@ -304,6 +304,9 @@ pub struct Deriver {
 
     procs: std::collections::HashMap<u32, Fact>,
 
+    /// The relay commands the recording states; [`RELAY_COMMANDS`] where it states none.
+    relay_commands: Option<Vec<String>>,
+
     /// The session leader on this terminal.
     shell: Option<u32>,
 
@@ -345,6 +348,7 @@ impl Deriver {
             launches: Vec::new(),
             running: std::collections::HashMap::new(),
             procs: std::collections::HashMap::new(),
+            relay_commands: None,
             shell: None,
             foreground: None,
             held: None,
@@ -396,8 +400,19 @@ impl Deriver {
 
     /// Whether process `pid` is a relay client.
     fn relays(&self, pid: u32) -> bool {
-        matches!(self.procs.get(&pid), Some(Fact::Exec { comm, .. })
-            if RELAY_COMMANDS.contains(&comm.as_str()))
+        let Some(Fact::Exec { comm, .. }) = self.procs.get(&pid) else {
+            return false;
+        };
+        match &self.relay_commands {
+            Some(stated) => stated.contains(comm),
+            None => RELAY_COMMANDS.contains(&comm.as_str()),
+        }
+    }
+
+    /// What is a relay from here on: the commands the recording states, or with `None` the
+    /// built-in ones.
+    pub fn relay_commands(&mut self, stated: Option<Vec<String>>) {
+        self.relay_commands = stated;
     }
 
     /// Whether ttx holds the terminal: `ttx shell`, `attach`, `exec` or `replay`. The marks that
