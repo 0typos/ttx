@@ -67,7 +67,7 @@ use ttx_bpf_event::{
     STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL, decode,
 };
 
-use bell::Rung;
+use bell::{Nudge, Rung};
 use live::{Live, clock_ns};
 use losses::Cause;
 use pauses::{HoldStep, Pauses, TimedPause};
@@ -95,7 +95,7 @@ const PROCESS_EVERY: Duration = Duration::from_millis(10);
 /// How long after the last process event it keeps looking that often.
 const PROCESS_RECENT: Duration = Duration::from_millis(20);
 /// How often the loop looks again while recorded commands may be writing: their output ring
-/// wakes no one, so this bounds how long their output waits unread.
+/// wakes no one until a quarter of it waits, so this bounds how long less waits unread.
 const PIPED_EVERY: Duration = Duration::from_millis(200);
 /// How long after the last command output read [`PIPED_EVERY`] still holds, for commands
 /// followed from before a level was lowered or a start took the programs over.
@@ -773,6 +773,11 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         );
     }
 
+    let output = cap
+        .out()
+        .map(|ring| Nudge::new(ring.as_raw_fd()))
+        .transpose()
+        .context("watch the command output ring")?;
     let fds = [
         libc::pollfd {
             fd: cap.bytes().as_raw_fd(),
@@ -792,6 +797,12 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         // A change to the rules' directories; none watched, the kernel skips it.
         libc::pollfd {
             fd: rules_watch.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        // The kernel's word that much command output waits.
+        libc::pollfd {
+            fd: output.as_ref().map_or(-1, Nudge::fd),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -898,6 +909,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         health,
         _pins_lock,
         fds,
+        output,
         bell,
         privacy_stopped,
         pinned: opts.pin_dir.is_some(),
@@ -1032,7 +1044,7 @@ struct Waits {
     soon: bool,
     /// Process events were read lately: those whose wakeup was skipped are read on a timer.
     processes: bool,
-    /// Commands' output may be arriving, which wakes no one.
+    /// Commands' output may be arriving, which wakes no one until there is much of it.
     piped: bool,
     /// Until the first timed pause ends.
     timed: Option<Duration>,
@@ -1144,9 +1156,11 @@ struct Daemon {
     health: Arc<health::Health>,
     /// The pin directory, held until the daemon is gone.
     _pins_lock: Option<PinsLock>,
-    /// The byte and metadata rings, the bell, and the rules' watch (left out while a change
-    /// waits to be resolved), polled for readiness.
-    fds: [libc::pollfd; 4],
+    /// The byte and metadata rings, the bell, the rules' watch (left out while a change
+    /// waits to be resolved) and the output ring's nudge, polled for readiness.
+    fds: [libc::pollfd; 5],
+    /// Commands' output is read on a timer, and at the kernel's word when much of it waits.
+    output: Option<Nudge>,
     /// Rung when the server queues work for the loop, or a stop signal comes.
     bell: bell::Bell,
     /// Host capture stopped after a privacy mark failed.
@@ -1353,7 +1367,7 @@ impl Daemon {
         let piped_before = self.run.store.piped_consumer();
         let work = self.run.drain()?;
 
-        // Pipe output wakes no one. Use the short process timer while a
+        // A little pipe output wakes no one. Use the short process timer while a
         // known backlog remains instead of waiting out the idle interval.
         if work == Drain::CommandsPending || self.run.store.meta_consumer() != meta_before {
             self.process_seen = Instant::now();
@@ -1406,6 +1420,12 @@ impl Daemon {
         if self.fds[2].revents & libc::POLLIN != 0 {
             self.bell.answer();
         }
+        // Before the ring is read, for the same reason.
+        if self.fds[4].revents & libc::POLLIN != 0
+            && let Some(output) = &self.output
+        {
+            output.answer();
+        }
 
         // Only a ring's readiness says frames may be waiting.
         self.spoken |= self.fds[..2].iter().any(|fd| fd.revents != 0);
@@ -1427,8 +1447,8 @@ impl Daemon {
             processes: self.process_seen.elapsed() < PROCESS_RECENT,
             // shortcut: command output is looked for on a timer at pipes, as before, and for
             // a while after any is read (a command followed from before a lower level, quiet
-            // longer than that, waits up to a second); a throttled wakeup of its ring, as
-            // process events have, would let pipes sleep too.
+            // longer than that, waits up to a second); a throttled wakeup of its ring for a
+            // little too, as process events have, would let pipes sleep.
             piped: self.run.store.record_commands || self.piped_seen.elapsed() < PIPED_RECENT,
             timed: self
                 .run

@@ -496,11 +496,13 @@ Neither value establishes completeness for an individual recording.
 
 The four output limit counters sum to `limited_output_bytes`. They are
 all null for older daemons or when a write spans the individual counter
-reads and the totals disagree. `output_contention_bytes` counts whole
-writes skipped because a concurrent writer held the destination budget.
+reads and the totals disagree. `output_contention_bytes` counts the
+part of a write past the first 5 MiB that was skipped because a concurrent
+writer held the destination budget.
 Otherwise bytes are counted once, first against the destination's lifetime
 ceiling (`output_ceiling_bytes`), then the available rate budget
-(`output_rate_bytes`), then the per-write cap (`output_write_limit_bytes`).
+(`output_rate_bytes`), then the per-write cap (`output_write_limit_bytes`,
+always 0 since that cap was removed).
 Bytes lost during copying or enqueueing contribute to `missing_output_bytes`
 separately.
 

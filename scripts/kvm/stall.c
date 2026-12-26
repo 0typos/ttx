@@ -122,7 +122,9 @@ int fixture_poll(struct pollfd *fds, nfds_t count, int timeout) __asm__("poll");
 int fixture_poll(struct pollfd *fds, nfds_t count, int timeout) {
     static atomic_int ring_interrupted, wait_interrupted;
     int saved_errno = errno;
-    if (count == 4 && getenv("TTX_GATE_CONTROL")) {
+    // The capture thread's own wait is the one on this many.
+    int main_wait = count >= 4;
+    if (main_wait && getenv("TTX_GATE_CONTROL")) {
         if (control_bell < 0) {
             char link[64], path[128];
             snprintf(link, sizeof(link), "/proc/self/fd/%d", fds[0].fd);
@@ -143,7 +145,7 @@ int fixture_poll(struct pollfd *fds, nfds_t count, int timeout) {
         return -1;
     }
     atomic_int *interrupted = ring ? &ring_interrupted : &wait_interrupted;
-    if ((ring || count == 4) && !atomic_load(interrupted)) {
+    if ((ring || main_wait) && !atomic_load(interrupted)) {
         char link[64], path[128];
         snprintf(link, sizeof(link), "/proc/self/fd/%d", fds[0].fd);
         ssize_t n = readlink(link, path, sizeof(path) - 1);

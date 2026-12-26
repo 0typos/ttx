@@ -26,6 +26,10 @@ use ttx_log::tombstone;
 /// Shared budget for tail queues and their byte buffers. When space runs out a
 /// destination keeps its latest ranges and the missing offsets show as a gap.
 const TAIL_HELD: u64 = 64 << 20;
+/// Chunks this close in time are held as one, up to so many bytes: held apart, a tail written a
+/// few bytes at a time takes a hundred times its size, and more than the budget.
+const TOGETHER: Duration = Duration::from_micros(100);
+const TOGETHER_MOST: usize = 4096;
 /// Commands followed at once: past it, a new one's output is not kept.
 const FOLLOWED: usize = 4096;
 /// How long a destination waits after its command's exit for the kernel's end of it.
@@ -208,20 +212,33 @@ impl Dest {
                 self.trim_tail(i, end - next.offset);
             }
         }
-        let data = bytes.to_vec();
-        self.tail_capacity += data.capacity() as u64;
-        self.tail.insert(
-            i,
-            (
-                start,
-                Record {
-                    ts_unix_ns,
-                    offset: at,
-                    kind: Kind::Data,
-                    data,
-                },
-            ),
-        );
+        // One cut short by another keeps its own place, by which later ones are cut.
+        if start == at
+            && i == self.tail.len()
+            && let Some((_, last)) = self.tail.back_mut()
+            && last.offset + last.data.len() as u64 == at
+            && last.data.len() + bytes.len() <= TOGETHER_MOST
+            && u128::from(last.ts_unix_ns.abs_diff(ts_unix_ns)) <= TOGETHER.as_nanos()
+        {
+            let held = last.data.capacity();
+            last.data.extend_from_slice(bytes);
+            self.tail_capacity += (last.data.capacity() - held) as u64;
+        } else {
+            let data = bytes.to_vec();
+            self.tail_capacity += data.capacity() as u64;
+            self.tail.insert(
+                i,
+                (
+                    start,
+                    Record {
+                        ts_unix_ns,
+                        offset: at,
+                        kind: Kind::Data,
+                        data,
+                    },
+                ),
+            );
+        }
         self.tail_len += bytes.len() as u64;
         while self.tail_len > limit {
             self.trim_tail(0, self.tail_len - limit);
@@ -416,7 +433,14 @@ impl Piped {
             return Some(output);
         }
         self.tail_held -= dest.charge();
-        dest.keep_tail(ts_unix_ns, offset, at, rest, half);
+        // No record of more than is joined: the first is trimmed at each chunk that comes, and
+        // what is left of it moved.
+        let mut start = offset;
+        for piece in rest.chunks(TOGETHER_MOST) {
+            dest.keep_tail(ts_unix_ns, start, at, piece, half);
+            at += piece.len() as u64;
+            start = at;
+        }
         dest.fit(TAIL_HELD - self.tail_held);
         self.tail_held += dest.charge();
         Some(output)
@@ -1257,7 +1281,7 @@ mod tests {
             [None, None],
         );
         for offset in 512..1024 {
-            piped.data(offset, 5, 0, offset, &[offset as u8]);
+            piped.data(offset * 1_000_000, 5, 0, offset, &[offset as u8]);
         }
         let dest = piped.cmds[&5].slots[0].as_ref().unwrap();
         let storage = dest.tail.capacity() * size_of::<(u64, Record)>()
@@ -1286,6 +1310,37 @@ mod tests {
         assert_eq!(bulk.kept(), 512);
         assert_eq!(bulk.text(|_| Vec::new()), vec![42; 512]);
         assert_eq!(piped.tail_held, others);
+    }
+
+    #[test]
+    fn a_tail_written_a_byte_at_a_time_takes_little_more_than_its_size() {
+        let run = tempfile::tempdir().unwrap();
+        let mut piped = Piped::new(200_000);
+        let pipe = stdio(1, v1::stdio::Kind::Pipe);
+        piped.follow(
+            5,
+            (50, own()),
+            run.path().into(),
+            std::slice::from_ref(&pipe),
+            [None, None],
+        );
+        let byte = |offset: u64| (offset % 251) as u8;
+        for offset in 100_000..250_000u64 {
+            piped.data(offset * 1_000, 5, 0, offset, &[byte(offset)]);
+        }
+        assert!(piped.tail_held < 400_000, "{} bytes held", piped.tail_held);
+        piped.end(250_000_000, 5, 0, 250_000);
+        let p = kept(run.path(), 5, 0);
+        let last: Vec<u8> = (150_000..250_000).map(byte).collect();
+        assert_eq!(p.text(|_| Vec::new()), last);
+        // What was written later than the chunk before it, by more than a moment, keeps its time.
+        let at: Vec<u64> = p.records.iter().map(|r| r.ts_unix_ns).collect();
+        assert!(at.windows(2).all(|two| two[0] < two[1]));
+        let moment = TOGETHER.as_nanos() as u64;
+        for r in p.records.iter().filter(|r| r.kind == Kind::Data) {
+            assert!(r.data.len() as u64 <= moment / 1_000 + 1);
+            assert!(r.offset * 1_000 >= r.ts_unix_ns);
+        }
     }
 
     #[test]

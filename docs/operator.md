@@ -612,20 +612,27 @@ writes. **Unsent output** covers followed command output across the host in
 the displayed interval. **Why limited** explains the portion excluded by
 capture limits when the counters agree.
 
-- **Per-write cap** applies to each write. A 512 KiB scalar write with a
-  full budget keeps its first 256 KiB. Vector writes and splice transfers
-  retain a 16 KiB cap and have additional buffer limits.
-- **Rate limit** applies to bursts above 1 MiB per destination. The budget
-  refills at about 1 MiB/s for ten minutes, then about 15 KiB/s.
+The first 5 MiB of each destination are sent whatever the speed and size of
+the writes. These limits apply to what comes after:
+
+- **Rate limit**: bursts above 1 MiB per destination. The budget refills at
+  about 1 MiB/s for ten minutes, then about 15 KiB/s.
 - **Lifetime cap** stops capture after 1 GiB for that destination.
 - **Concurrent writers** can skip a write while another writer updates
   the same budget. The hook never waits for that writer.
+- **Per-write cap**: releases before P142 kept at most 256 KiB of one write.
+  It is always 0 now.
 
-Use smaller writes for a per-write cap or pace sustained output for a
-rate limit. Followed commands share a 32 MiB output ring, separate from
-terminal capture. When roughly 64 KiB remains, payloads yield space to
+With `retention.output_max` above 10 MiB, part of the head it asks for is
+under these limits too.
+
+Followed commands share a 32 MiB output ring, separate from terminal
+capture. The recorder empties it five times a second, and at once when a
+quarter of it is full. When roughly 64 KiB remains, payloads yield space to
 final offsets and privacy notices. A confirmed end can still have gaps.
-If the recorder falls behind, even a write within budget can lose bytes.
+If more waits in the ring than it holds, bytes are lost at any offset.
+Up to 64 MiB of the ends of outputs are held in memory at once, for the
+whole host. Both losses count under `output-cut-short`.
 Increasing disk retention cannot restore skipped bytes.
 
 ### Restart with active commands

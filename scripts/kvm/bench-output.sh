@@ -1,8 +1,9 @@
-# Compare equal bursts on a followed destination, then exhaust its rate budget.
+# Compare equal bursts on a followed destination, all kept whole, then exhaust its rate budget.
 # Run with `just kvm-acceptance bench-output`. Check actual gaps after draining.
 set -euo pipefail
 : "${data:?guest store}" "${session:?guest cgroup}"
-start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+# Room for all that is written: what is missing is then what the kernel did not send.
+start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes --output-max 64M
 : "${daemon:?guest daemon}"
 missing=0
 destinations=0
@@ -25,21 +26,21 @@ for rep in {1..5}; do
         burst "r$rep.write$size" 1048576 "$size"
     done
 
-    # Let the recorder drain between rounds so ring pressure doesn't mask the cap.
+    # Let the recorder drain between rounds: what the ring cannot hold would be lost too.
     sleep 0.25
 done
-burst over 262145 262145
+bursts=$missing
 burst sustained 33554432 4096
 
-# Older objects provide a baseline without the split. Each pair of 512 KiB
-# writes loses half a MiB. The single write just over 256 KiB loses one byte.
+# Older objects provide a baseline without the split.
 bpfstat snap /tmp/after "$daemon"
 declare -A counters
 while read -r key value _; do
     if [[ $key == stat:out_* ]]; then counters[${key#stat:out_}]=$value; fi
 done </tmp/after
 if [[ -v counters[write_bytes] ]]; then
-    (( counters[write_bytes] == 5 * 524288 + 1 )) || fail "per-write accounting"
+    (( bursts == 0 )) || fail "$bursts bytes of the bursts lost"
+    (( counters[write_bytes] == 0 )) || fail "a write is limited by its size"
     (( counters[rate_bytes] > 0 )) || fail "rate budget not exercised"
     (( counters[rate_bytes] + counters[write_bytes] == counters[limit_bytes] )) ||
         fail "unexpected limits on independent writers"

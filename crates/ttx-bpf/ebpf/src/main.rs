@@ -25,7 +25,7 @@ use aya_ebpf::{
     EbpfContext as _,
     bindings::{
         BPF_F_NO_PREALLOC, BPF_LOCAL_STORAGE_GET_F_CREATE, BPF_NOEXIST, BPF_RB_AVAIL_DATA,
-        BPF_RB_NO_WAKEUP,
+        BPF_RB_FORCE_WAKEUP, BPF_RB_NO_WAKEUP,
     },
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel,
@@ -38,14 +38,14 @@ use aya_ebpf::{
     },
 };
 use ttx_bpf_event::{
-    ARGS_LARGE, ARGS_VERSION, ArgsEvent, ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY,
+    ARGS_LARGE, ARGS_VERSION, ArgsEvent, BULK, ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY,
     KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, OUT_END,
-    OUT_HELD, OUT_VERSION, OutBudget, OutCmd, OutEvent, OutHeader, PTY_TYPE_MASTER, PTY_TYPE_SLAVE,
-    RULE_DESCENDANTS, RULE_NO_OUTPUT, RULE_RUN, SMALL, STAT_ARGS_DROP, STAT_BYTE_DROP,
-    STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT, STAT_FD_MISS,
-    STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_OUT_DROP, STAT_OUT_LOST_BYTES,
-    STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL, STAT_PTY_CALLS, STAT_RELEASE, STAT_UNTRACKED,
-    STDIO_APPEND, StdioFact, TIOCGPGRP, TIOCSPGRP,
+    OUT_HELD, OUT_VERSION, OUT_WHOLE, OutBudget, OutCmd, OutEvent, OutHeader, PTY_TYPE_MASTER,
+    PTY_TYPE_SLAVE, RULE_DESCENDANTS, RULE_NO_OUTPUT, RULE_RUN, SMALL, STAT_ARGS_DROP,
+    STAT_BYTE_DROP, STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT,
+    STAT_FD_MISS, STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_OUT_DROP,
+    STAT_OUT_LOST_BYTES, STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL, STAT_PTY_CALLS, STAT_RELEASE,
+    STAT_UNTRACKED, STDIO_APPEND, StdioFact, TIOCGPGRP, TIOCSPGRP,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -593,8 +593,9 @@ static SPLICE_TO: HashMap<u64, u64> = HashMap::with_max_entries(4096, 0);
 #[map]
 static SPLICE_AT: HashMap<u64, u64> = HashMap::with_max_entries(4096, 0);
 
-/// Buffers of one splice looked at.
-const SPLICE_BUFS: u32 = 16;
+/// Buffers of one splice looked at: what a pipe of the size an unprivileged user may ask for
+/// (1 MiB) holds.
+const SPLICE_BUFS: u32 = 256;
 
 /// Each live destination's budget, by (cid, slot). RCU keeps a value that
 /// a probe has looked up alive until that probe returns. Entered and removed only through
@@ -612,21 +613,22 @@ static OUT_LIVE: Array<u64> = Array::with_max_entries(1, 0);
 #[map]
 static EXITED_GROUPS: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
 
-/// Bytes a destination may send at once, and after that at a rate: about a MiB a second
-/// for a command's first ten minutes ([`RATE_SHIFT`]), then about 15 KiB a second.
+/// Bytes a destination may send at once past [`OUT_WHOLE`], and after that at a rate: about a
+/// MiB a second for a command's first ten minutes ([`RATE_SHIFT`]), then about 15 KiB a second.
 const OUT_BURST: u64 = 1 << 20;
 const RATE_SHIFT: u64 = 10;
 const SLOW_SHIFT: u64 = 16;
 const SLOW_AFTER_NS: u64 = 600_000_000_000;
-/// What one destination sends in all.
+/// What one destination sends in all past [`OUT_WHOLE`].
 const OUT_CEILING: u64 = 1 << 30;
-/// Contiguous writes can fill 256 KiB. Vector and splice readers have
-/// separate buffer bounds and keep their existing 16 KiB allowance.
-const OUT_CHUNKS: u32 = 64;
-const SCALAR_CAP: u64 = OUT_CHUNKS as u64 * LARGE as u64;
-const SCATTERED_CAP: u64 = 4 * LARGE as u64;
-/// Buffers of one writev looked at.
-const OUT_IOVECS: u64 = 8;
+/// Buffers of one writev looked at: every one the kernel takes (`UIO_MAXIOV`).
+const OUT_IOVECS: u32 = 1024;
+/// Pieces one write is sent in at most: each holds [`LARGE`] bytes or more, but the last of
+/// each of its buffers, and a [`BULK`] one that cannot be read is tried again in smaller ones.
+const OUT_PIECES: u32 = ((OUT_WHOLE + OUT_BURST) / LARGE as u64) as u32 + OUT_IOVECS + 1;
+/// The daemon looks at the ring on a timer. From here on a piece wakes it, so that what is left
+/// holds what arrives until it runs.
+const OUT_WAKE: u64 = OUT_SIZE as u64 / 4;
 
 fn private_tty(tty_ptr: u64) -> bool {
     unsafe { UNTRACKED.get(&tty_ptr) }.is_some_and(|value| *value == PRIVATE)
@@ -778,9 +780,25 @@ fn write_call(calls: [&u32; 2]) -> Option<[u64; 3]> {
 #[inline(always)]
 fn write_done(fd: u32, buf: *const u8, ret: i64, program: Program) -> u32 {
     if ret > 0
-        && let Some(out) = followed(fd, ret as u64, SCALAR_CAP, program)
+        && let Some(out) = followed(fd, ret as u64, program)
     {
-        send_out(&out, buf);
+        let mut pieces = Pieces::new(out, true);
+        pieces.src = buf;
+        pieces.here = pieces.left;
+        if pieces.here <= LARGE as u64 {
+            pieces.send_next();
+        } else {
+            // SAFETY: a synchronous callback; its context lives on this stack for the whole loop.
+            unsafe {
+                generated::bpf_loop(
+                    OUT_PIECES,
+                    write_piece as *mut _,
+                    (&raw mut pieces).cast(),
+                    0,
+                );
+            }
+        }
+        pieces.finish();
     }
     0
 }
@@ -809,52 +827,102 @@ pub fn on_writev_again(ctx: RetProbeContext) -> u32 {
 #[inline(always)]
 fn writev_done([fd, vec, vlen]: [u64; 3], ret: i64, program: Program) -> u32 {
     if ret > 0
-        && let Some(out) = followed(fd as u32, ret as u64, SCATTERED_CAP, program)
+        && let Some(out) = followed(fd as u32, ret as u64, program)
     {
-        // The lengths read, as the 16-byte entries this assumes, add up to at least what was
-        // written, or nothing of the write is taken for its output. A length that cannot be
-        // read counts as enough, and past `OUT_IOVECS` buffers the sum is not asked.
-        let mut sum: u64 = 0;
-        for i in 0..OUT_IOVECS {
-            if i >= vlen {
-                break;
+        let vec = unknown(vec);
+        let mut buffers = Vectors {
+            pieces: Pieces::new(out, true),
+            vec,
+            rest: vlen,
+            unseen: ret as u64,
+        };
+        // SAFETY: synchronous callbacks; their context lives on this stack for both loops.
+        unsafe {
+            let ctx = (&raw mut buffers).cast();
+            // A 32-bit caller's buffers are described in half the space. Read as these are, one's
+            // address can pass for another's length, and memory that was never written be sent.
+            if wide_vectors() {
+                generated::bpf_loop(OUT_IOVECS, vector_length as *mut _, ctx, 0);
             }
-            let iov = (vec + i * 16) as usize as *const u64;
-            sum = sum.saturating_add(
-                unsafe { bpf_probe_read_user(iov.wrapping_add(1)) }.unwrap_or(u64::MAX),
-            );
-        }
-        let whole = ret as u64;
-        if vlen <= OUT_IOVECS && sum < whole {
-            add_stat(STAT_OUT_LOST_BYTES, out.n);
-            return 0;
-        }
-        // Each buffer's head, up to a chunk, at its place in the stream: the rest is a gap.
-        let (mut at, mut left) = (out.offset, out.n);
-        let mut sent = 0;
-        for i in 0..OUT_IOVECS {
-            if i >= vlen || left == 0 {
-                break;
+            // Lengths that do not add up to what was written were changed since.
+            if buffers.unseen == 0 {
+                (buffers.vec, buffers.rest) = (vec, vlen);
+                generated::bpf_loop(OUT_PIECES, vector_piece as *mut _, ctx, 0);
             }
-            let iov = (vec + i * 16) as usize as *const u64;
-            let base = unsafe { bpf_probe_read_user(iov) }.unwrap_or(0);
-            // Where the later buffers fall is unknown without this one's length: lost.
-            let Ok(len) = (unsafe { bpf_probe_read_user(iov.wrapping_add(1)) }) else {
-                break;
-            };
-            let written = len.min(left);
-            let take = written.min(LARGE as u64);
-            if base != 0
-                && take > 0
-                && send_one(&out, base as usize as *const u8, at, take as u32, true)
-            {
-                sent += take;
-            }
-            at += written;
-            left -= written;
         }
-        add_stat(STAT_OUT_LOST_BYTES, out.n - sent);
+        buffers.pieces.finish();
     }
+    0
+}
+
+/// Whether the writev the current task is in was called with 64-bit buffers. Where the kernel's
+/// saved registers cannot be found, it is taken to be.
+#[inline(always)]
+fn wide_vectors() -> bool {
+    off(&OFF_REGS_NR) == 0 || write_call([&NR_WRITEV, &NR_PWRITEV2]).is_some()
+}
+
+/// `n`, of which the verifier no longer knows anything. It checks a loop's body again for each
+/// range (or pointer) that a number carried through it may have, and gives up on a program whose
+/// loop starts with many.
+#[inline(always)]
+fn unknown(n: u64) -> u64 {
+    kread((&raw const n).cast(), 0, 0)
+}
+
+/// The buffers of a writev, on their way out: [`vector_length`] adds their lengths up, then
+/// [`vector_piece`] sends them.
+struct Vectors {
+    pieces: Pieces,
+    /// The buffers not looked at yet: where the first is described, and how many there are.
+    vec: u64,
+    rest: u64,
+    /// Bytes written that no length seen so far accounts for.
+    unseen: u64,
+}
+
+impl Vectors {
+    /// The next buffer's address and length. A length that cannot be read is `None`.
+    #[inline(always)]
+    fn next(&mut self) -> Option<(u64, u64)> {
+        let at = self.vec as usize as *const u64;
+        self.vec += 16;
+        self.rest -= 1;
+        // SAFETY: the writer's own memory, read with the probe helper.
+        unsafe {
+            let base = bpf_probe_read_user(at).unwrap_or(0);
+            let len = bpf_probe_read_user(at.wrapping_add(1)).ok()?;
+            Some((base, len))
+        }
+    }
+}
+
+extern "C" fn vector_length(_: u32, v: &mut Vectors) -> i64 {
+    if v.unseen == 0 || v.rest == 0 {
+        return 1;
+    }
+    // One that cannot be read counts as enough: those before it can still be sent.
+    let len = v.next().map_or(u64::MAX, |(_, len)| len);
+    v.unseen = v.unseen.saturating_sub(len);
+    0
+}
+
+extern "C" fn vector_piece(_: u32, v: &mut Vectors) -> i64 {
+    if v.pieces.here > 0 {
+        v.pieces.send_next();
+    }
+    if v.pieces.here > 0 {
+        return 0;
+    }
+    if v.rest == 0 || v.pieces.left == 0 {
+        return 1;
+    }
+    // Where the later buffers fall is unknown without this one's length: lost.
+    let Some((base, len)) = v.next() else {
+        return 1;
+    };
+    v.pieces.src = base as usize as *const u8;
+    v.pieces.here = len.min(v.pieces.left);
     0
 }
 
@@ -877,7 +945,7 @@ struct Out {
 /// the descriptor now, so a `2>&1` or a descriptor it was copied to is the same, and a file
 /// opened since is not. Charges the write to that destination's budget.
 #[inline(always)]
-fn followed(fd: u32, ret: u64, cap: u64, program: Program) -> Option<Out> {
+fn followed(fd: u32, ret: u64, program: Program) -> Option<Out> {
     // Below `ptys` nothing is followed (programs taken over cannot be detached); between it
     // and `pipes`, what was followed already is, to its end. With no budget live, nothing is.
     if none_followed() || level() < LEVEL_PTYS {
@@ -896,7 +964,93 @@ fn followed(fd: u32, ret: u64, cap: u64, program: Program) -> Option<Out> {
     }
     let table: *const u8 = kptr(fdt, &OFF_FDT_FD);
     let file: u64 = kread(table, fd as usize * 8, 0u64);
-    followed_file(tgid, &cmd, file, ret, cap)
+    followed_file(tgid, &cmd, file, ret)
+}
+
+/// A write being sent, a piece of the buffer at hand at a time.
+struct Pieces {
+    out: Out,
+    /// What is left of the buffer at hand, and how many bytes that is.
+    src: *const u8,
+    here: u64,
+    /// Its place in the stream.
+    at: u64,
+    /// Bytes of the write still to go, this buffer's among them.
+    left: u64,
+    /// The bytes are the writer's own memory, not the kernel's.
+    user: bool,
+    /// No [`BULK`] piece: one could not be sent.
+    small: bool,
+}
+
+impl Pieces {
+    /// `out`, with no buffer at hand yet.
+    #[inline(always)]
+    fn new(mut out: Out, user: bool) -> Pieces {
+        out.n = unknown(out.n);
+        Pieces {
+            src: core::ptr::null(),
+            here: 0,
+            at: out.offset,
+            left: out.n,
+            user,
+            small: false,
+            out,
+        }
+    }
+
+    /// Send the next piece of the buffer at hand, in the smallest class that holds it. One that
+    /// cannot be sent is passed over: a gap, unless it can be sent in smaller ones.
+    #[inline(always)]
+    fn send_next(&mut self) {
+        let bulk = self.here >= BULK as u64 && !self.small;
+        // What will be left is worked out in each arm, not from the length after: the verifier
+        // cannot tell that they agree, and would follow every length they might not.
+        let (len, rest) = if bulk {
+            (BULK as u32, self.here - BULK as u64)
+        } else if self.here > LARGE as u64 {
+            (LARGE as u32, self.here - LARGE as u64)
+        } else {
+            (self.here as u32, 0)
+        };
+        let sent = if bulk {
+            emit_out::<BULK>(&self.out, self.src, self.at, len, self.user)
+        } else if len <= SMALL as u32 {
+            emit_out::<SMALL>(&self.out, self.src, self.at, len, self.user)
+        } else if len <= MID as u32 {
+            emit_out::<MID>(&self.out, self.src, self.at, len, self.user)
+        } else {
+            emit_out::<LARGE>(&self.out, self.src, self.at, len, self.user)
+        };
+        if bulk && !sent {
+            self.small = true;
+            return;
+        }
+        let len = u64::from(len);
+        if !sent {
+            stat(STAT_OUT_DROP);
+            add_stat(STAT_OUT_LOST_BYTES, len);
+        }
+        self.src = self.src.wrapping_add(len as usize);
+        self.here = rest;
+        self.at += len;
+        // Never more than is left, which the verifier cannot tell: a range that reached below
+        // nothing would be a new one at every step.
+        self.left = self.left.saturating_sub(len);
+    }
+
+    /// Count what no buffer was found for.
+    #[inline(always)]
+    fn finish(&self) {
+        if self.left > 0 {
+            add_stat(STAT_OUT_LOST_BYTES, self.left);
+        }
+    }
+}
+
+extern "C" fn write_piece(_: u32, pieces: &mut Pieces) -> i64 {
+    pieces.send_next();
+    i64::from(pieces.here == 0)
 }
 
 /// What of the current task one of two programs has taken: the kernel skips either now and then,
@@ -965,7 +1119,7 @@ fn take_exit() -> bool {
 
 /// [`followed`], for the open file written.
 #[inline(always)]
-fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64, cap: u64) -> Option<Out> {
+fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
     if privacy_stopped() {
         return None;
     }
@@ -989,47 +1143,15 @@ fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64, cap: u64) -> Opti
     }
     let budget = OUT_BUDGET.get_ptr_mut(&[cmd.cid, slot as u64])?;
     let now = unsafe { bpf_ktime_get_ns() };
-    // SAFETY: the map value lives for this probe. Both shared fields are accessed atomically.
-    let (offset, n) = unsafe {
-        let offset = fetch_add(&raw mut (*budget).seen, ret);
-        let busy = &raw mut (*budget).busy;
-        let n = if try_lock(busy) {
-            let shift = if now.saturating_sub(cmd.cid) < SLOW_AFTER_NS {
-                RATE_SHIFT
-            } else {
-                SLOW_SHIFT
-            };
-            // Whole tokens only: the time short of the next one stays on the clock, or a
-            // destination written faster than a token comes would never earn one.
-            let earned = now.saturating_sub((*budget).last_ns) >> shift;
-            let tokens = ((*budget).tokens + earned).min(OUT_BURST);
-            let remaining = OUT_CEILING.saturating_sub((*budget).sent);
-            let (n, [ceiling, rate, write]) =
-                ttx_bpf_event::output_allowance(ret, remaining, tokens, cap);
-            (*budget).last_ns += earned << shift;
-            (*budget).tokens = tokens - n;
-            (*budget).sent += n;
-            unlock(busy);
-
-            // Keep counter lookups off the uncontended, fully funded path
-            // and out of the critical section shared by concurrent writers.
-            if n < ret {
-                if ceiling != 0 {
-                    add_stat(ttx_bpf_event::STAT_OUT_CEILING_BYTES, ceiling);
-                }
-                if rate != 0 {
-                    add_stat(ttx_bpf_event::STAT_OUT_RATE_BYTES, rate);
-                }
-                if write != 0 {
-                    add_stat(ttx_bpf_event::STAT_OUT_WRITE_BYTES, write);
-                }
-            }
-            n
-        } else {
-            add_stat(ttx_bpf_event::STAT_OUT_CONTENTION_BYTES, ret);
-            0
-        };
-        (offset, n)
+    // SAFETY: the map value lives for this probe, and the field is only ever added to atomically.
+    let offset = unsafe { fetch_add(&raw mut (*budget).seen, ret) };
+    // The start of what is written there is sent whatever its rate, and asks nothing of the
+    // writers beside it.
+    let whole = OUT_WHOLE.saturating_sub(offset).min(ret);
+    let n = if whole == ret {
+        ret
+    } else {
+        whole + spend(budget, now, cmd.cid, ret - whole)
     };
     if n < ret {
         add_stat(STAT_OUT_LOST_BYTES, ret - n);
@@ -1043,6 +1165,45 @@ fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64, cap: u64) -> Opti
         offset,
         n,
     })
+}
+
+/// How many of the `asked` bytes a destination may send now: those past [`OUT_WHOLE`] are held to
+/// a rate and a ceiling, and are refused while another writer is being charged.
+#[inline(always)]
+fn spend(budget: *mut OutBudget, now: u64, cid: u64, asked: u64) -> u64 {
+    // SAFETY: the map value lives for this probe. `busy` is only accessed atomically, and the
+    // fields under it only by its holder.
+    unsafe {
+        let busy = &raw mut (*budget).busy;
+        if !try_lock(busy) {
+            add_stat(ttx_bpf_event::STAT_OUT_CONTENTION_BYTES, asked);
+            return 0;
+        }
+        let shift = if now.saturating_sub(cid) < SLOW_AFTER_NS {
+            RATE_SHIFT
+        } else {
+            SLOW_SHIFT
+        };
+        // Whole tokens only: the time short of the next one stays on the clock, or a
+        // destination written faster than a token comes would never earn one.
+        let earned = now.saturating_sub((*budget).last_ns) >> shift;
+        let tokens = ((*budget).tokens + earned).min(OUT_BURST);
+        let remaining = OUT_CEILING.saturating_sub((*budget).sent);
+        let (n, [ceiling, rate]) = ttx_bpf_event::output_allowance(asked, remaining, tokens);
+        (*budget).last_ns += earned << shift;
+        (*budget).tokens = tokens - n;
+        (*budget).sent += n;
+        unlock(busy);
+
+        // Counted out of the section other writers wait to enter.
+        if ceiling != 0 {
+            add_stat(ttx_bpf_event::STAT_OUT_CEILING_BYTES, ceiling);
+        }
+        if rate != 0 {
+            add_stat(ttx_bpf_event::STAT_OUT_RATE_BYTES, rate);
+        }
+        n
+    }
 }
 
 /// No destination has a budget: no write is followed output. A missing slot reads as followed.
@@ -1135,46 +1296,6 @@ unsafe fn unlock(word: *mut u64) {
     }
 }
 
-/// Send `out.n` bytes from `buf` as up to [`OUT_CHUNKS`] chunks, the first at `out.offset`.
-#[inline(always)]
-fn send_out(out: &Out, buf: *const u8) {
-    let (offset, n) = (out.offset, out.n);
-    let mut done: u64 = 0;
-    for _ in 0..OUT_CHUNKS {
-        if done >= n {
-            break;
-        }
-        let len = (n - done).min(LARGE as u64) as u32;
-        if !send_one(
-            out,
-            buf.wrapping_add(done as usize),
-            offset + done,
-            len,
-            true,
-        ) {
-            add_stat(STAT_OUT_LOST_BYTES, n - done);
-            return;
-        }
-        done += u64::from(len);
-    }
-}
-
-/// One chunk, in the smallest class that holds it.
-#[inline(always)]
-fn send_one(out: &Out, src: *const u8, offset: u64, len: u32, user: bool) -> bool {
-    let sent = if len <= SMALL as u32 {
-        emit_out::<SMALL>(out, src, offset, len, user)
-    } else if len <= MID as u32 {
-        emit_out::<MID>(out, src, offset, len, user)
-    } else {
-        emit_out::<LARGE>(out, src, offset, len, user)
-    };
-    if !sent {
-        stat(STAT_OUT_DROP);
-    }
-    sent
-}
-
 /// Reserve an output event of class `N` and fill it from the writer's own memory; the
 /// length re-read and re-checked here, as [`emit`] does.
 #[inline(never)]
@@ -1185,7 +1306,8 @@ fn emit_out<const N: usize>(out: &Out, src: *const u8, offset: u64, len: u32, us
     }
     // Only payloads yield. The caller counts the unsent range exactly as
     // for a failed reservation. End and held notices can use the whole ring.
-    if OUT.query(BPF_RB_AVAIL_DATA as u64) >= u64::from(OUT_SIZE - OUT_HEADROOM) {
+    let unread = OUT.query(BPF_RB_AVAIL_DATA as u64);
+    if unread + size_of::<OutEvent<N>>() as u64 > u64::from(OUT_SIZE - OUT_HEADROOM) {
         return false;
     }
     let Some(mut entry) = OUT.reserve::<OutEvent<N>>(0) else {
@@ -1203,7 +1325,11 @@ fn emit_out<const N: usize>(out: &Out, src: *const u8, offset: u64, len: u32, us
         }
     };
     if read == 0 {
-        entry.submit(UNWATCHED);
+        entry.submit(if unread < OUT_WAKE {
+            UNWATCHED
+        } else {
+            BPF_RB_FORCE_WAKEUP as u64
+        });
         true
     } else {
         entry.discard(0);
@@ -1330,66 +1456,120 @@ fn splice_read_exit(pipe: *const u8, ret: i64) -> u32 {
     // shortcut: bytes are charged as they are read into the task's pipe on the way to a file,
     // not as the file takes them; a short write there and a retry puts them in twice. Charge
     // at do_splice_direct's exit if that shows up.
-    if let Some(out) = followed_file(tgid, &cmd, file, ret as u64, SCATTERED_CAP) {
-        send_spliced(&out, pipe, from as u32, ret as u64);
+    if let Some(out) = followed_file(tgid, &cmd, file, ret as u64) {
+        send_spliced(out, pipe, from as u32, ret as u64);
     }
     0
 }
 
 /// Send what the buffers `pipe` gained since its head was `from` hold, up to `out.n` bytes:
-/// [`SPLICE_BUFS`] buffers at most, each a page or less, read through the direct map. Where
+/// [`SPLICE_BUFS`] buffers at most, read through the direct map. Where
 /// this splice's start and the end of one before it were both skipped, `from` is that one's: its
 /// buffers may have left the pipe, and their pages be anyone's by now, or be followed by another
 /// writer's. So nothing is read (counted) unless they are all in the pipe and hold the `spliced`
 /// bytes and no more.
 #[inline(always)]
-fn send_spliced(out: &Out, pipe: *const u8, from: u32, spliced: u64) {
-    const PAGE_SIZE: u64 = 4096;
-    let base = unsafe { read_volatile(&PAGE_OFFSET_BASE_AT) } as usize as *const u8;
-    let vmemmap_at = unsafe { read_volatile(&VMEMMAP_BASE_AT) } as usize as *const u8;
-    let direct: u64 = kread(base, 0, 0u64);
-    let vmemmap: u64 = kread(vmemmap_at, 0, 0u64);
-    let page_struct_size = unsafe { read_volatile(&PAGE_STRUCT_SIZE) };
+fn send_spliced(out: Out, pipe: *const u8, from: u32, spliced: u64) {
     let head: u32 = kread(pipe, off(&OFF_PIPE_HEAD), 0u32);
     let tail: u32 = kread(pipe, off(&OFF_PIPE_TAIL), 0u32);
-    let mask = kread(pipe, off(&OFF_PIPE_RING), 0u32).wrapping_sub(1);
-    let bufs: *const u8 = kptr(pipe, &OFF_PIPE_BUFS);
-    let pbuf_size = unsafe { read_volatile(&PBUF_SIZE) } as usize;
     let gained = head.wrapping_sub(from);
-    let mut held = 0u64;
-    for i in 0..SPLICE_BUFS.min(gained) {
-        let b = bufs.wrapping_add((from.wrapping_add(i) & mask) as usize * pbuf_size);
-        held += u64::from(kread(b, off(&OFF_PBUF_LEN), 0u32));
-    }
-    let whole = gained <= SPLICE_BUFS;
-    let ours = gained <= head.wrapping_sub(tail) && (held == spliced || (!whole && held < spliced));
-    if direct == 0 || vmemmap == 0 || page_struct_size == 0 || !ours {
-        add_stat(STAT_OUT_LOST_BYTES, out.n);
-        return;
-    }
-    let end = out.offset + out.n;
-    let (mut at, mut sent, mut i) = (out.offset, 0u64, from);
-    for _ in 0..SPLICE_BUFS {
-        if i == head || at >= end {
-            break;
+    let looked_at = unknown(u64::from(gained.min(SPLICE_BUFS))) as u32;
+    // SAFETY: globals set before the load.
+    let (base, vmemmap) = unsafe {
+        (
+            read_volatile(&PAGE_OFFSET_BASE_AT) as usize as *const u8,
+            read_volatile(&VMEMMAP_BASE_AT) as usize as *const u8,
+        )
+    };
+    let mut buffers = Spliced {
+        pieces: Pieces::new(out, false),
+        bufs: kptr(pipe, &OFF_PIPE_BUFS),
+        mask: kread(pipe, off(&OFF_PIPE_RING), 0u32).wrapping_sub(1),
+        next: from,
+        rest: looked_at,
+        held: unknown(0),
+        direct: kread(base, 0, 0u64),
+        vmemmap: kread(vmemmap, 0, 0u64),
+        page_struct: unsafe { read_volatile(&PAGE_STRUCT_SIZE) },
+    };
+    // SAFETY: synchronous callbacks; their context lives on this stack for both loops.
+    unsafe {
+        let ctx = (&raw mut buffers).cast();
+        generated::bpf_loop(SPLICE_BUFS, spliced_length as *mut _, ctx, 0);
+        let whole = gained == looked_at;
+        let ours = gained <= head.wrapping_sub(tail)
+            && (buffers.held == spliced || (!whole && buffers.held < spliced));
+        if buffers.direct != 0 && buffers.vmemmap != 0 && buffers.page_struct != 0 && ours {
+            (buffers.next, buffers.rest) = (from, looked_at);
+            generated::bpf_loop(OUT_PIECES, spliced_piece as *mut _, ctx, 0);
         }
-        let b = bufs.wrapping_add((i & mask) as usize * pbuf_size);
-        i = i.wrapping_add(1);
-        let len = u64::from(kread(b, off(&OFF_PBUF_LEN), 0u32));
-        let page: u64 = kread(b, off(&OFF_PBUF_PAGE), 0u64);
-        let within: u32 = kread(b, off(&OFF_PBUF_OFFSET), 0u32);
-        let take = len.min(end - at).min(LARGE as u64);
-        if take > 0 && page >= vmemmap {
-            let addr = direct + (page - vmemmap) / page_struct_size * PAGE_SIZE + u64::from(within);
-            if send_one(out, addr as usize as *const u8, at, take as u32, false) {
-                sent += take;
-            }
-        }
-        at += len;
     }
-    if sent < out.n {
-        add_stat(STAT_OUT_LOST_BYTES, out.n - sent);
+    buffers.pieces.finish();
+}
+
+/// The buffers a splice put in a pipe, on their way out: [`spliced_length`] adds up what they
+/// hold, then [`spliced_piece`] sends it.
+struct Spliced {
+    pieces: Pieces,
+    /// The pipe's ring of buffers.
+    bufs: *const u8,
+    mask: u32,
+    /// The buffer to look at next, and how many are left to.
+    next: u32,
+    rest: u32,
+    held: u64,
+    /// Where the kernel maps all memory, and where it keeps its pages' descriptions.
+    direct: u64,
+    vmemmap: u64,
+    page_struct: u64,
+}
+
+impl Spliced {
+    #[inline(always)]
+    fn next(&mut self) -> *const u8 {
+        // SAFETY: a global set before the load.
+        let size = unsafe { read_volatile(&PBUF_SIZE) } as usize;
+        let at = (self.next & self.mask) as usize * size;
+        self.next = self.next.wrapping_add(1);
+        self.rest -= 1;
+        self.bufs.wrapping_add(at)
     }
+}
+
+extern "C" fn spliced_length(_: u32, s: &mut Spliced) -> i64 {
+    if s.rest == 0 {
+        return 1;
+    }
+    let buffer = s.next();
+    s.held += u64::from(kread(buffer, off(&OFF_PBUF_LEN), 0u32));
+    0
+}
+
+extern "C" fn spliced_piece(_: u32, s: &mut Spliced) -> i64 {
+    const PAGE_SIZE: u64 = 4096;
+    if s.pieces.here > 0 {
+        s.pieces.send_next();
+    }
+    if s.pieces.here > 0 {
+        return 0;
+    }
+    if s.rest == 0 || s.pieces.left == 0 {
+        return 1;
+    }
+    let buffer = s.next();
+    let len = u64::from(kread(buffer, off(&OFF_PBUF_LEN), 0u32)).min(s.pieces.left);
+    let page: u64 = kread(buffer, off(&OFF_PBUF_PAGE), 0u64);
+    let within: u32 = kread(buffer, off(&OFF_PBUF_OFFSET), 0u32);
+    if page >= s.vmemmap && s.page_struct != 0 {
+        let address = s.direct + (page - s.vmemmap) / s.page_struct * PAGE_SIZE + u64::from(within);
+        s.pieces.src = address as usize as *const u8;
+        s.pieces.here = len;
+    } else {
+        // Not memory the kernel maps: its bytes are a gap.
+        s.pieces.at += len;
+        s.pieces.left = s.pieces.left.saturating_sub(len);
+    }
+    0
 }
 
 /// The file a `sendfile` (`do_splice_direct`) or `copy_file_range` (`splice_file_range`) in

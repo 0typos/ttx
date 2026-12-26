@@ -7,7 +7,7 @@ start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
 bpfstat snap /tmp/spliced.before "$daemon"
 run() { ( echo "$BASHPID" >"$session/cgroup.procs"; setsid -w "$@" | wc -c >/dev/null ); }
 
-# One splice of several buffers, under the 16 KiB kept of one, with nothing to skip it. Lines
+# One splice of several buffers, with nothing to skip it. Lines
 # of 16 bytes: each page is a frame, and none is cut across two.
 for ((i=0; i<1000; i++)); do printf 'WHOLE-%09d\n' "$i"; done >/tmp/whole
 run kin pass /tmp/whole || fail "a whole file was not spliced"

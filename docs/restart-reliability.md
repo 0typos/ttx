@@ -1,5 +1,8 @@
 # Command output across recorder restarts
 
+Since P142 there is no write cap: the first 5 MiB of each destination are sent
+whole. What follows was measured before it.
+
 Measured on 2026-12-16. Keep the 256 KiB scalar write cap and 32 MiB
 output ring. Use pinned capture where collection during a deliberate
 daemon stop is acceptable. The tests below measure continuity and the

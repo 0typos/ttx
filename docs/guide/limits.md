@@ -14,6 +14,9 @@
   missing, or shown as part of the one that started it. `ttx status` says how often
   the kernel may have skipped both, for the host as a whole.
   A recording size alone cannot establish continuity or visible output.
+- What a command writes to a socket with `send` or `sendmsg`, or anywhere through `io_uring`,
+  is not seen. [Shared buffers](guarantees.md#limits-of-the-host) bound how much all commands
+  together can write at once and still be kept whole.
 - Without shell integration (OSC 133), command boundaries are inferred, and
   a command's output is cut from the session by its echoed line or by time.
 - Output that commands `splice`, `sendfile` or `copy_file_range` is kept on
