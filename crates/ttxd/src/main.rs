@@ -24,6 +24,7 @@ mod keys;
 mod labels;
 mod levels;
 mod live;
+mod losses;
 mod marks;
 mod mute;
 mod observed;
@@ -68,6 +69,7 @@ use ttx_bpf_event::{
 
 use bell::Rung;
 use live::{Live, clock_ns};
+use losses::Cause;
 use pauses::{HoldStep, Pauses, TimedPause};
 use server::{BUSY, SharedLive};
 use store::{Clock, Store, Written};
@@ -362,6 +364,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         "{boot_id}/{}",
         health::unix_ns()
     )));
+    health.losses.open(&data_dir, &boot_id);
     if ids.repeated {
         health.emit(
             "ids-migrated",
@@ -499,6 +502,9 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     if clean.is_none() && had_store {
         recovered_kernel =
             end_unclean_run(installed.as_mut(), &receipt_file, &data_dir, &mut store)?;
+        // Its gap is on record: no later start counts it.
+        health.losses.take(Cause::Crash, &mut store.missed.crash);
+        health.losses.keep();
     }
     program::set_ttx(opts.indexer.clone().or_else(indexer::default_binary));
     live::set_interactive(opts.interactive_programs);
@@ -520,7 +526,9 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         &receipt_file,
         installed.filter(|_| keep_pinned_evidence),
         &rule_table,
+        &health.losses,
     )?;
+    health.losses.kernel(&cap);
     if !took_over
         && let (Some(pins), Some(dir)) = (&_pins_lock, &opts.pin_dir)
         && let Some(map) = Capture::pinned_rule_map_id(dir)?
@@ -708,6 +716,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         eprintln!("ttxd: publish the machine id: {e}");
     }
     install_signals();
+    losses::spawn(Arc::clone(&health), &STOP).context("start the thread that saves losses")?;
     {
         let live = Arc::clone(&live);
         owned::spawn(
@@ -1634,6 +1643,7 @@ impl Daemon {
         )?;
         let skipped = std::mem::take(&mut self.run.store.runs.skipped);
         if skipped != 0 {
+            self.health.losses.add(Cause::RunLimit, skipped, 0);
             self.health.emit(
                 "run-capacity",
                 skipped,
@@ -1662,6 +1672,33 @@ impl Daemon {
         }
         (self.told_bytes, self.told_meta) = (self.byte_drops, self.run.meta_drops);
         Ok(())
+    }
+
+    /// Add what was lost since the last call to the totals `ttx status` shows.
+    fn count_losses(&mut self) {
+        let losses = &self.health.losses;
+        losses.kernel(&self.run.cap);
+        let store = &mut self.run.store;
+        losses.take(Cause::Storage, &mut store.missed.storage);
+        losses.take(Cause::Crash, &mut store.missed.crash);
+        losses.take(Cause::Uncertain, &mut store.missed.uncertain);
+        if let Some(scripts) = &mut store.scripts {
+            losses.take(Cause::Scripts, &mut scripts.missed);
+        }
+        if let Some(piped) = &mut store.runs.piped {
+            losses.take(Cause::Unfollowed, &mut piped.turned_away);
+            losses.take(Cause::CutShort, &mut piped.short);
+            losses.take(Cause::EndUnknown, &mut piped.unended);
+            losses.take(Cause::Unwritten, &mut piped.failed);
+        }
+    }
+
+    /// The last count of a stop, starts left out while it drained among it.
+    fn save_losses(&mut self) {
+        let skipped = std::mem::take(&mut self.run.store.runs.skipped);
+        self.health.losses.add(Cause::RunLimit, skipped, 0);
+        self.count_losses();
+        self.health.losses.keep();
     }
 
     /// Answer the queued requests to watch a terminal's output.
@@ -1753,6 +1790,7 @@ impl Daemon {
                 self.run.refresh_pauses()?;
             }
             self.last_sync = Instant::now();
+            self.count_losses();
             self.evidence.publish(&self.run);
         }
         // A directory changing as a package manager writes it is looked at no more than four
@@ -1864,9 +1902,11 @@ impl Daemon {
             .runs
             .pause(generation.as_ref().copied().unwrap_or(None), &self.run.live);
         if let Some(piped) = self.run.store.runs.piped.as_mut() {
-            piped.stop(health::unix_ns());
+            piped.stop(health::unix_ns(), true);
         }
-        stored(&mut self.run.store, Store::sync).context("final sync")?;
+        let synced = stored(&mut self.run.store, Store::sync).context("final sync");
+        self.save_losses();
+        synced?;
         handoff.context("cannot rule out a stale command handoff at shutdown")?;
         generation.context("check recording state at shutdown")?;
 
@@ -1874,6 +1914,7 @@ impl Daemon {
         // replay whose gap and releases never reached the disk.
         if self.run.store.in_outage() {
             let _ = recover_store(&mut self.run.store, &mut self.run.totals, &self.deleter);
+            self.save_losses();
         }
         if self.run.store.in_outage() {
             eprintln!("ttxd: stopped with the store failing: the next start trusts no binding");
@@ -3627,6 +3668,7 @@ fn start_receipts(
 /// into the store first so its ring contents are not lost, then unloaded.
 /// Returns whether the set was taken over; if not, there was a time with no
 /// hooks attached, and the store has forgotten every terminal.
+#[expect(clippy::too_many_arguments, reason = "one start of capture")]
 fn capture(
     plan: Option<deploy::Plan<'_>>,
     data_dir: &Path,
@@ -3635,6 +3677,7 @@ fn capture(
     receipt_file: &Path,
     installed: Option<Capture>,
     rules: &[ttx_bpf::loader::RuleFile],
+    losses: &losses::Losses,
 ) -> anyhow::Result<(Capture, bool)> {
     let object = ttx_bpf_object::object();
     let Some(deploy::Plan {
@@ -3716,6 +3759,7 @@ fn capture(
                     };
                     stored(store, |s| s.marker(&cut, &mut totals))
                         .context("note the cut-short takeover")?;
+                    losses.add(Cause::Takeover, 1, 0);
                     break;
                 }
             }
@@ -3723,6 +3767,9 @@ fn capture(
             store
                 .sync()
                 .context("flush old rings before replacing them")?;
+            // Its counters go with it, whether or not the new set loads.
+            losses.kernel(&old);
+            losses.keep();
             let mut live = lock(live)?;
             live.lose_metadata(monotonic_ns());
             live.held.clear();
@@ -3809,7 +3856,7 @@ fn stop_recording_for_privacy(
     store.record_commands = false;
     store.cut_all_observed("host capture stopped after a privacy mark failed");
     if let Some(piped) = store.runs.piped.as_mut() {
-        piped.stop(health::unix_ns());
+        piped.stop(health::unix_ns(), false);
     }
     store.runs.interrupt();
     health.emit(

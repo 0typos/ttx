@@ -168,7 +168,8 @@ impl Loop {
         self.store.record_commands = false;
         if level == Level::Shells {
             if let Some(piped) = self.store.runs.piped.as_mut() {
-                piped.stop(health::unix_ns());
+                // At this level the kernel sends no ends.
+                piped.stop(health::unix_ns(), false);
             }
             self.store.runs.interrupt();
         }

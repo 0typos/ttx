@@ -79,6 +79,9 @@ pub(crate) struct Scripts {
     to_proxies: SyncSender<(Proxy, Vec<u8>)>,
     reader: Shortly<Started, Option<v1::Script>>,
     said_full: bool,
+
+    /// Commands not looked at, and scripts not kept, for want of room or time.
+    pub(crate) missed: (u64, u64),
 }
 
 impl Scripts {
@@ -94,6 +97,7 @@ impl Scripts {
             to_proxies,
             reader: Shortly::new("a script given to ssh", read, MAX_READ),
             said_full: false,
+            missed: (0, 0),
         })
     }
 
@@ -114,7 +118,9 @@ impl Scripts {
     /// The script `started` was given, unless reading it takes too long. Until that read ends,
     /// no other is begun.
     pub(crate) fn read(&mut self, started: &Started) -> Option<v1::Script> {
-        self.reader.ask(*started).flatten()
+        let answer = self.reader.ask(*started);
+        self.missed.0 += u64::from(answer.is_none());
+        answer.flatten()
     }
 
     /// Hand `script` to the proxy that writes its terminal's recording.
@@ -128,8 +134,9 @@ impl Scripts {
         }
     }
 
-    /// Say once that some are not kept.
+    /// Count one, and say once that some are not kept.
     fn full(&mut self) {
+        self.missed.0 += 1;
         if !std::mem::replace(&mut self.said_full, true) {
             eprintln!("ttxd: too many scripts given to ssh at once: some are not kept");
         }

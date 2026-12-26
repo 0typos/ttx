@@ -32,7 +32,7 @@ notice() {
 }
 
 if head -c 30000000 /dev/zero >"$data/fill" 2>/tmp/fill.err; then fail 'guest store did not fill'; fi
-a 'head -c 65536 /dev/zero'
+a 'head -c 65536 /dev/zero | tr "\0" Z'
 notice storage-failing
 a '/bin/watched /tmp/gate'
 exec 8>/tmp/gate
@@ -41,6 +41,16 @@ notice storage-recovered
 echo TTXRECOVEREDHIDDEN >&8
 exec 8>&-
 settle 0.4
+ttx status --json >/tmp/status
+lost=$(jq '[.capture.losses[] | select(.cause == "storage")][0].bytes // 0' /tmp/status)
+# What reads back: the frame the disk cut off does not.
+held=0
+for seg in "$data"/terminals/*/*.seg; do
+    for n in $(ttx debug dump "$seg" 2>/dev/null | sed -n 's/.* tr\[[0-9]*\] fd 1 \([0-9]*\) bytes .*/\1/p'); do held=$((held + n)); done
+done
+echo "TTX-BENCH outage written=65536 held=$held lost=$lost"
+# The prompts shown meanwhile are counted too.
+((held > 0 && held + lost >= 65536 && held + lost < 65536 + 256)) || { cat /tmp/status; fail 'status does not count what the full disk took'; }
 echo TTXRECOVEREDVISIBLE >/tmp/plain
 a 'cat /tmp/plain'
 a 'exit'

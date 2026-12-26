@@ -574,6 +574,36 @@ new file never held their text, so only its log is emptied. The
 command works on a sound index too, and loses the same things. Do not
 keep a copy of the old index: it would keep text deleted afterwards.
 
+### See what was lost
+
+`ttx status` ends its capture lines with what was lost on this host since
+counting began: a total for each cause, and when it last happened. The totals
+are kept over restarts and new kernel programs in `losses.json` in the data
+directory. Anyone may read them. Only root is given bytes
+(`sudo ttx status`). A store reset starts them anew.
+
+| Cause in `--json` | What is counted |
+|---|---|
+| `terminal-writes` | terminal writes missed in whole or in part |
+| `terminal-uncertain` | terminal writes dropped after process events were lost, when it was not certain whose they were |
+| `process-events` | process events lost; the terminals open then end there |
+| `commands` | commands without a terminal whose start was not recorded |
+| `output-unfollowed` | commands, or processes they started, whose output was not followed |
+| `output-cut-short` | outputs kept with less than [is promised](guide/guarantees.md) |
+| `output-end-unknown` | outputs whose end never came, so that their last bytes may be missing; an output that could not be followed may be here too |
+| `output-unwritten` | outputs given up because the store could not take them |
+| `run-limit` | command starts and ends left out because a user had too many at once |
+| `scripts` | `ssh` commands not looked at for a script file, or whose script was not kept |
+| `storage` | records dropped while the store's disk was full or failing |
+| `crash` | times the daemon ended without a clean stop, a power cut among them |
+| `takeover-cut` | times a deployment unloaded busy kernel programs with records still unread |
+| `unindexed` | segments a hard limit removed before their text could be searched |
+
+The middle of an output larger than `retention.output_max` is left out on
+purpose and not counted. Nor is anything you mute, pause or delete. Hooks the
+kernel skipped have a line of their own, because what each one lost is not
+known.
+
 ### Diagnose missing command output
 
 Open **Storage → Health → Capture evidence**. Terminal loss covers PTY

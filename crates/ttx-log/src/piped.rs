@@ -94,6 +94,11 @@ impl Record {
         );
         out
     }
+
+    /// The offsets of its bytes in the destination's stream.
+    pub fn range(&self) -> std::ops::Range<u64> {
+        self.offset..self.offset + self.data.len() as u64
+    }
 }
 
 /// Append a record directly to a reusable buffer, borrowing its payload.

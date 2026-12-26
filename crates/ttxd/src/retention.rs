@@ -29,6 +29,7 @@ use ttx_api::v1::StorageStatus;
 use ttx_id::Id;
 use ttx_log::tombstone;
 
+use crate::losses::Cause;
 use crate::owned;
 use crate::retention_policy::{Kind, Policy, kind_of, run_owner};
 
@@ -607,6 +608,7 @@ fn unindexed_notice(pass: &Pass) -> Option<(u64, String)> {
 fn notify(health: &crate::health::Health, policy: &Policy, pass: &Pass) {
     if let Some((n, why)) = unindexed_notice(pass) {
         health.emit("retention-unindexed", n, &why);
+        health.losses.add(Cause::Unindexed, n, 0);
     }
     if pass.aged > 0 {
         health.emit(

@@ -375,6 +375,12 @@ the notice ring could overlap this hour, `notices.truncated` is true and
 the available entries are still included. A failed read leaves both
 fields null and sets `notices.error`.
 
+`capture.losses` has one entry for each cause that lost anything since
+`losses_since`, over restarts of the daemon: an empty list says that
+nothing was lost, null that the daemon is too old to count. Only root is
+given `bytes`. [What was lost](operator.md#see-what-was-lost) lists the
+causes; more may be added.
+
 ```json
 {
   "schema": "ttx.status/1",
@@ -385,7 +391,10 @@ fields null and sets `notices.error`.
     "started": "2026-11-25T19:21:11.000000000Z",
     "error": null
   },
-  "capture": { "level": "ptys", "input": false, "detached": false, "skipped_hooks": 0, "splices": true, "error": null },
+  "capture": { "level": "ptys", "input": false, "detached": false, "skipped_hooks": 0, "splices": true,
+    "losses_since": "2026-11-20T08:00:00.000000000Z",
+    "losses": [ { "cause": "output-cut-short", "count": 2, "bytes": null, "last": "2026-11-24T10:02:07.000000000Z" } ],
+    "error": null },
   "terminal": {
     "tty": "pts4",
     "shell_recording": null,

@@ -12,7 +12,7 @@ or delete is left out on purpose and is not a loss.
 
 | | Rule | Checked by | Met? |
 |---|---|---|---|
-| 1 | **No silent loss.** A loss is marked in the recording it belongs to or, where that cannot be known, counted for the host. | `loss`, `skips`, `mix`, `outage` | Partly. Output that was cut short, commands whose output was not followed and script files not kept have no total in `ttx status` |
+| 1 | **No silent loss.** A loss is marked in the recording it belongs to or, where that cannot be known, counted for the host. | `loss`, `short`, `skips`, `mix`, `outage` | Yes. `ttx status` gives [a total for each cause](../operator.md#see-what-was-lost), kept over restarts |
 | 2 | **Terminals lose no bytes.** The one exception is a disk too slow for what is printed, and there every loss is counted. | `bench-budget`, in every run | Yes |
 | 3 | **Up to 5 MiB of what a command writes to one destination is kept whole, at any speed.** Of more, the first and last 2.5 MiB are kept, its last bytes always. The size is `retention.output_max`. A command is followed for a day at most. | – | No. Past the first 1 MiB, only about 1 MiB a second is kept |
 | 4 | **Every command's start and end is recorded.** | `spliced`, the count | Nearly. The kernel now and then skips the hook, about once in 50,000 commands at most on a busy host. `ttx status` counts them for the host |

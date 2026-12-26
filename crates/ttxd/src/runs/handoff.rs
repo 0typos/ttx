@@ -14,8 +14,9 @@ use crate::server::SharedLive;
 use crate::server::run_activity::RunKey;
 
 const HANDOFF: &str = "command-handoff-v1";
-// At most 4096 commands with two recent-offset windows of 256 entries
-// apiece, plus one offset for each range in the shared 64 MiB tail budget.
+// At most 4096 commands with two recent-offset windows of 256 entries and
+// two lists of 64 ranges held apiece, plus one offset for each range in the
+// shared 64 MiB tail budget.
 const MAX_BYTES: u64 = 64 << 20;
 
 #[derive(Serialize, Deserialize)]

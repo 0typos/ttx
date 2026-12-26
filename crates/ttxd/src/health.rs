@@ -51,6 +51,9 @@ pub struct Health {
     /// "system notice marker attributed to ttx"): sent to the drain loop,
     /// held until it is listening.
     record: Mutex<(Option<Recorder>, Vec<ttx_frame::v1::Marker>)>,
+
+    /// What was lost, by cause, over every run.
+    pub(crate) losses: crate::losses::Losses,
 }
 
 /// A stream's place under the caps, given back when it ends.
@@ -86,6 +89,7 @@ impl Health {
             changed: tokio::sync::Notify::new(),
             streams: Arc::default(),
             record: Mutex::default(),
+            losses: crate::losses::Losses::default(),
         }
     }
 

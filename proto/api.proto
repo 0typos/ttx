@@ -1225,6 +1225,20 @@ message LevelReply {
   optional uint64 skipped_hooks = 7;
   // Whether what commands splice, sendfile or copy_file_range is recorded.
   optional bool splices = 8;
+  // What was lost on this host since `losses_since_ms`, one for each cause that took anything,
+  // over restarts of the daemon. Kinds and counts only, so anyone may read them.
+  repeated LossTotal losses = 9;
+  // When counting began. Zero from a daemon that keeps no such totals.
+  uint64 losses_since_ms = 10;
+}
+
+message LossTotal {
+  // docs/operator.md lists them. A new one may be added.
+  string cause = 1;
+  uint64 count = 2;
+  // Of those whose size is known; root only.
+  optional uint64 bytes = 3;
+  uint64 last_ms = 4;
 }
 
 message MuteReply {

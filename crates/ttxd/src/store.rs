@@ -317,6 +317,19 @@ impl Known {
     }
 }
 
+/// Losses a store counts itself, each a number and the bytes known of it.
+#[derive(Debug, Default)]
+pub(crate) struct Missed {
+    /// Records dropped in an outage.
+    pub(crate) storage: (u64, u64),
+
+    /// Ends without a clean stop.
+    pub(crate) crash: (u64, u64),
+
+    /// Terminal writes whose terminal was not certain.
+    pub(crate) uncertain: (u64, u64),
+}
+
 pub struct Store {
     root: PathBuf,
     /// See [`Store::state_relays`].
@@ -341,6 +354,8 @@ pub struct Store {
     /// The kernel's counts, as last read, of commands its queue had no room for and of
     /// private processes it had no room to mark.
     args_lost: Option<[u64; 3]>,
+    /// What this store could not keep, until the daemon's totals take it.
+    pub(crate) missed: Missed,
     /// The kernel's count, as last read, of output records its ring had no room for.
     out_lost: u64,
     terminals: crate::addr_map::AddrMap<Terminal>,
@@ -410,10 +425,12 @@ pub struct Store {
     /// The output ring's cursors, mapped once.
     pub out_positions: Option<receipts::RingPositions>,
     byte_map_id: u32,
-    pending_crash: Option<v1::Frame>,
+    /// With the output bytes it alone tells of: the kernel's own are counted from its counters.
+    pending_crash: Option<(v1::Frame, u64)>,
     storage_boundary_written: bool,
     uncertain_bindings: HashMap<u64, Id>,
     discarded_output: u64,
+    discarded_writes: u64,
     discard_terminals: HashSet<Id>,
     committed_discard: Option<Id>,
     legacy_metadata: bool,
@@ -568,6 +585,7 @@ impl Store {
             ),
             origin: None,
             args_lost: None,
+            missed: Missed::default(),
             out_lost: 0,
             root: root.to_path_buf(),
             relays: None,
@@ -607,6 +625,7 @@ impl Store {
             storage_boundary_written: false,
             uncertain_bindings: HashMap::new(),
             discarded_output: 0,
+            discarded_writes: 0,
             discard_terminals: HashSet::new(),
             committed_discard: None,
             legacy_metadata: false,
@@ -657,8 +676,8 @@ impl Store {
         }
         if lost[2] > seen[2] {
             eprintln!(
-                "ttxd: {} commands' output went unkept: the kernel's table of followed \
-                 commands was full",
+                "ttxd: the output of {} commands, or of processes they started, went unkept: \
+                 the kernel could not add them to the commands it follows",
                 lost[2] - seen[2]
             );
         }
@@ -708,6 +727,7 @@ impl Store {
     pub fn lost_to_storage(&mut self) {
         if let Some((_, n, _)) = &mut self.outage {
             *n += 1;
+            self.missed.storage.0 += 1;
         }
     }
 
@@ -715,6 +735,7 @@ impl Store {
     pub fn lost_output(&mut self, len: usize) {
         if let Some((_, _, bytes)) = &mut self.outage {
             *bytes = bytes.saturating_add(len as u64);
+            self.missed.storage.1 = self.missed.storage.1.saturating_add(len as u64);
         }
     }
 
@@ -738,6 +759,8 @@ impl Store {
                 || replay(&host, &self.boot_id, false, Some(&window), None)
                     .is_some_and(|scan| scan.discard_committed);
             if reported {
+                // Their own gap got to disk, though the sync that wrote it failed after.
+                self.count_discards();
                 receipts::Loss::default()
             } else {
                 r.pending_loss(&self.root)?
@@ -755,12 +778,12 @@ impl Store {
             lost,
             "storage unavailable (host-wide record count)",
         );
+        let without_receipts = if self.receipts.is_none() {
+            self.discarded_output
+        } else {
+            0
+        };
         if let Some(Body::Gap(g)) = &mut terminal_gap.body {
-            let without_receipts = if self.receipts.is_none() {
-                self.discarded_output
-            } else {
-                0
-            };
             g.lost_output_bytes = Some(
                 bytes
                     .saturating_add(buffered.bytes)
@@ -787,7 +810,10 @@ impl Store {
         self.host.append(&host_gap)?;
         self.host.sync()?;
         self.storage_boundary_written = true;
+        // Discards no gap told of yet are in this one: they count as storage's, and only so.
+        self.missed.storage.1 += buffered.bytes + without_receipts;
         self.discarded_output = 0;
+        self.discarded_writes = 0;
         self.discard_terminals.clear();
         w.frames += 1;
         self.finish_outage(lost)
@@ -851,13 +877,13 @@ impl Store {
                 ));
             }
         }
-        self.pending_crash = Some(frame);
+        self.pending_crash = Some((frame, loss.bytes));
         self.persist_pending_crash()?;
         Ok(loss.kernel.map(|k| k.1))
     }
 
     fn persist_pending_crash(&mut self) -> io::Result<()> {
-        let Some(frame) = &self.pending_crash else {
+        let Some((frame, lost)) = &self.pending_crash else {
             return Ok(());
         };
         let window = match &frame.body {
@@ -873,6 +899,9 @@ impl Store {
         }
         self.host.append(frame)?;
         self.host.sync()?;
+        // Counted with the gap: until that is on disk, the next start finds the same loss again.
+        self.missed.crash.0 += 1;
+        self.missed.crash.1 += lost;
         self.pending_crash = None;
         Ok(())
     }
@@ -1778,6 +1807,7 @@ impl Store {
             )?;
         }
         self.discarded_output = self.discarded_output.saturating_add(len as u64);
+        self.discarded_writes += 1;
         self.discard_terminals.extend(terminal);
         Ok(())
     }
@@ -1983,9 +2013,15 @@ impl Store {
         self.host.append(&frame)?;
         self.host.sync()?;
         self.committed_discard = self.receipts.as_ref().map(Receipts::window);
-        self.discarded_output = 0;
+        self.count_discards();
         self.discard_terminals.clear();
         Ok(true)
+    }
+
+    /// The gap that tells of the output discarded so far is on disk.
+    fn count_discards(&mut self) {
+        self.missed.uncertain.0 += std::mem::take(&mut self.discarded_writes);
+        self.missed.uncertain.1 += std::mem::take(&mut self.discarded_output);
     }
 
     fn ensure_terminal(
@@ -4200,8 +4236,11 @@ mod tests {
         let attempt = store.end_unclean(loss());
         FAIL.with(|flag| flag.set(false));
         assert!(storage_trouble(&attempt.expect_err("disk full")));
+        // Counted once its gap is on disk, without the 35 the kernel's own counter tells of.
+        assert_eq!(store.missed.crash, (0, 0));
         store.enter_outage();
         store.try_recover(&mut w).expect("retry crash boundary");
+        assert_eq!(store.missed.crash, (1, 21));
         drop(store);
 
         let mut store = open();
@@ -4222,6 +4261,7 @@ mod tests {
             })
             .collect();
         assert_eq!(counts, [56]);
+        assert_eq!(store.missed.crash, (0, 0), "counted before");
         let later = Id::from_u128(3);
         store
             .end_unclean(receipts::Loss {
@@ -4266,6 +4306,7 @@ mod tests {
         FAIL.with(|f| f.set(false));
         assert_eq!(store.try_recover(&mut w).expect("room again"), Some(2));
         assert!(!store.in_outage());
+        assert_eq!(store.missed.storage, (2, 17));
 
         // The tty's next bytes are another recording, opening with its state
         // (stamped after the gap, as the kernel's would be; one stamped
@@ -4463,6 +4504,11 @@ mod tests {
             })
             .collect();
         assert_eq!(lost, [13]);
+        // One loss, told of by one gap, is counted under one cause.
+        assert_eq!(
+            (store.missed.storage, store.missed.uncertain),
+            ((0, 13), (0, 0))
+        );
     }
 
     #[test]
@@ -4591,12 +4637,15 @@ mod tests {
                     ..receipts::Loss::default()
                 })
                 .expect("recover");
-            host(root.path())
+            let recorded = host(root.path())
                 .into_iter()
                 .find_map(|frame| match frame.body {
                     Some(Body::Gap(gap)) if gap.reason == COUNTED_CRASH => gap.lost_output_bytes,
                     _ => None,
-                })
+                });
+            // The daemon's total agrees with the recording.
+            assert_eq!(Some(store.missed.crash), recorded.map(|bytes| (1, bytes)));
+            recorded
         };
         assert_eq!(crash_loss(ttx_frame::OUTPUT_DISCARD_REASON), Some(0));
         assert_eq!(crash_loss("kernel capture loss"), Some(21));

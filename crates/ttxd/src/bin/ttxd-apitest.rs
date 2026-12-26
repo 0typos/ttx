@@ -36,6 +36,9 @@ mod labels;
 #[path = "../live.rs"]
 mod live;
 #[allow(dead_code)]
+#[path = "../losses.rs"]
+mod losses;
+#[allow(dead_code)]
 #[path = "../marks.rs"]
 mod marks;
 #[allow(dead_code)]

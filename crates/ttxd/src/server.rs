@@ -3145,6 +3145,7 @@ impl Ttxd for Service {
         let settings = Arc::clone(&tracking.settings);
         let coverage = tracking.coverage.as_ref();
         let read = || -> Result<ttx_api::v1::LevelReply, Status> {
+            let lost = tracking.health.losses.totals();
             let s = settings
                 .lock()
                 .map_err(|_| Status::internal("settings poisoned"))?;
@@ -3157,6 +3158,17 @@ impl Ttxd for Service {
                 started_unix_ns: tracking.health.started_unix_ns,
                 skipped_hooks: coverage.and_then(|c| c.skipped().ok()),
                 splices: coverage.map(ttx_bpf::loader::Coverage::splices),
+                losses_since_ms: lost.since_ms,
+                losses: lost
+                    .causes
+                    .into_iter()
+                    .map(|(cause, total)| ttx_api::v1::LossTotal {
+                        cause,
+                        count: total.count,
+                        bytes: (uid == 0).then_some(total.bytes),
+                        last_ms: total.last_ms,
+                    })
+                    .collect(),
             })
         };
         if req.level.is_none() && req.input.is_none() {
@@ -3223,6 +3235,8 @@ impl Ttxd for Service {
             started_unix_ns,
             skipped_hooks: None,
             splices: None,
+            losses: Vec::new(),
+            losses_since_ms: 0,
         }))
         })
         .await

@@ -276,6 +276,7 @@ impl Report {
         let Some(why) = self.down.clone() else {
             let mut lines = vec![("ttxd", self.daemon())];
             lines.extend(self.capture());
+            lines.extend(self.lost());
             lines.push(("indexer", self.indexer()));
             lines.extend(self.here());
             lines.extend(self.notices());
@@ -329,6 +330,41 @@ impl Report {
                 ));
             }
         }
+        lines
+    }
+
+    /// What was lost here since counting began, a line for each cause.
+    fn lost(&self) -> Vec<(&'static str, String)> {
+        let l = match &self.level {
+            Ok(l) => l,
+            Err(e) => return vec![("lost", format!("unknown: {e}"))],
+        };
+        if l.losses_since_ms == 0 {
+            return vec![("lost", "unknown: this ttxd keeps no totals".to_owned())];
+        }
+        let since = self.ago(l.losses_since_ms * 1_000_000);
+        if l.losses.is_empty() {
+            return vec![(
+                "lost",
+                format!("nothing in the {since} since counting began"),
+            )];
+        }
+        let mut lines = vec![("lost", format!("in the {since} since counting began:"))];
+        lines.extend(l.losses.iter().map(|loss| {
+            let bytes = match loss.bytes {
+                Some(n @ 1..) => format!(", {} known missing", human(n)),
+                _ => String::new(),
+            };
+            let last = self.ago(loss.last_ms * 1_000_000);
+            (
+                "",
+                format!(
+                    "{} {}{bytes} (last {last} ago)",
+                    loss.count,
+                    lost_what(&loss.cause)
+                ),
+            )
+        }));
         lines
     }
 
@@ -561,6 +597,19 @@ impl Report {
                     "detached": level.map(|l| l.detached),
                     "skipped_hooks": level.and_then(|l| l.skipped_hooks),
                     "splices": level.and_then(|l| l.splices),
+                    "losses_since": level.map_or(Value::Null, |l| crate::json::time(l.losses_since_ms * 1_000_000)),
+                    // Null where no totals are kept: an empty list says that nothing was lost.
+                    "losses": level.filter(|l| l.losses_since_ms > 0).map(|l| {
+                        l.losses
+                            .iter()
+                            .map(|loss| json!({
+                                "cause": loss.cause,
+                                "count": loss.count,
+                                "bytes": loss.bytes,
+                                "last": crate::json::time(loss.last_ms * 1_000_000),
+                            }))
+                            .collect::<Vec<_>>()
+                    }),
                     "error": error(self.level.as_ref().map(|_| ())),
                 },
                 "terminal": {
@@ -599,6 +648,28 @@ impl Report {
     }
 }
 
+/// What a count of `cause` is of. One a newer ttxd counts is said as it names it.
+fn lost_what(cause: &str) -> String {
+    let what = match cause {
+        "terminal-writes" => "terminal writes missed in whole or in part",
+        "terminal-uncertain" => "terminal writes dropped: it was not certain whose they were",
+        "process-events" => "process events lost: terminals open then end there",
+        "commands" => "commands without a terminal not recorded",
+        "output-unfollowed" => "commands or their children whose output was not followed",
+        "output-cut-short" => "command outputs kept with less than is promised",
+        "output-end-unknown" => "command outputs whose end never came",
+        "output-unwritten" => "command outputs the store could not take",
+        "run-limit" => "command starts and ends left out: a user had too many at once",
+        "scripts" => "ssh commands not looked at for a script, or whose script was not kept",
+        "storage" => "records dropped while the store could not be written",
+        "crash" => "times ttxd ended without a clean stop",
+        "takeover-cut" => "times replaced kernel programs were unloaded with records unread",
+        "unindexed" => "segments expired before they could be searched",
+        other => return clean(other),
+    };
+    what.to_owned()
+}
+
 /// Labelled lines, the labels in a column.
 fn render(lines: &[(&str, String)]) -> String {
     lines
@@ -628,6 +699,7 @@ mod tests {
                 level: "ptys".into(),
                 version: "0.1.0".into(),
                 started_unix_ns: NOW - (3 * 3600 + 12 * 60) * SEC,
+                losses_since_ms: (NOW - 50 * 3600 * SEC) / 1_000_000,
                 ..Default::default()
             }),
             tty: Some(4),
@@ -703,6 +775,7 @@ mod tests {
                 "ttxd      up 3h 12m, version 0.1.0, at /run/ttx/ttxd.sock\n\
                  capture   level ptys: every terminal\n\
                  \x20         typing into terminals that are not a ttx shell: off\n\
+                 lost      nothing in the 2d 2h since counting began\n\
                  indexer   1 failure notice in the past hour, the last 4m ago: the indexer exited (signal 9): search lags\n\
                  here      pts4, recording {id}, owner uid 1000, labelled build\n\
                  notices   2 in the past hour\n\
@@ -732,6 +805,36 @@ mod tests {
         level.splices = None;
         assert!(!report.text().contains("skipped") && !report.text().contains("splice"));
         assert!(report.json()["capture"]["splices"].is_null());
+    }
+
+    #[test]
+    fn nothing_lost_is_said_only_by_a_daemon_that_counts() {
+        use ttx_api::v1::LossTotal;
+        let mut report = healthy();
+        report.level.as_mut().unwrap().losses_since_ms = 0;
+        assert!(report.text().contains("this ttxd keeps no totals"));
+        assert_eq!(report.json()["capture"]["losses"], Value::Null);
+        report.level.as_mut().unwrap().losses_since_ms = NOW / 1_000_000;
+
+        let loss = |cause: &str, count, bytes| LossTotal {
+            cause: cause.into(),
+            count,
+            bytes,
+            last_ms: (NOW - 60 * SEC) / 1_000_000,
+        };
+        report.level.as_mut().unwrap().losses = vec![
+            loss("output-cut-short", 2, Some(3 << 20)),
+            loss("commands", 4, None),
+            loss("one\x1b[2Jnew", 1, None),
+        ];
+        let text = report.text();
+        assert!(!text.contains("nothing in") && !text.contains('\x1b'));
+        assert!(text.contains("2 command outputs kept with less than is promised, "));
+        assert!(text.contains("4 commands without a terminal not recorded (last "));
+        let json = report.json();
+        crate::contract::assert_documented(&json);
+        assert_eq!(json["capture"]["losses"][0]["bytes"], 3 << 20);
+        assert_eq!(json["capture"]["losses"][1]["bytes"], Value::Null);
     }
 
     #[test]
@@ -773,7 +876,7 @@ mod tests {
             ..Default::default()
         });
         let text = report.text();
-        let lines: Vec<&str> = text.lines().skip(3).collect();
+        let lines: Vec<&str> = text.lines().skip(4).collect();
         assert_eq!(
             lines,
             [
@@ -867,6 +970,8 @@ mod tests {
                 "detached": false,
                 "skipped_hooks": null,
                 "splices": null,
+                "losses_since": crate::json::rfc3339(NOW - 50 * 3600 * SEC),
+                "losses": [],
                 "error": null,
             })
         );
