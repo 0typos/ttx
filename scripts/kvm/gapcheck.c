@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 
 struct range { uint64_t start, end; };
@@ -17,9 +18,25 @@ static uint64_t from_le(const unsigned char *bytes, size_t count) {
     return decoded;
 }
 
+/* The bytes of from..to that are in the first or the last `half` of the `seen`. */
+static uint64_t promised(uint64_t from, uint64_t to, uint64_t half, uint64_t seen) {
+    uint64_t first = half < seen ? half : seen;
+    uint64_t last = seen - first > first ? seen - first : first;
+    uint64_t bytes = 0;
+    if (from < first) bytes += (to < first ? to : first) - from;
+    if (to > last) bytes += to - (from > last ? from : last);
+    return bytes;
+}
+
+/* With --ends HALF, only what is missing of the first and the last HALF bytes of each. */
 int main(int argc, char **argv) {
-    uint64_t missing = 0, finished = 0;
-    for (int i = 1; i < argc; i++) {
+    uint64_t missing = 0, finished = 0, written = 0, records = 0, half = UINT64_MAX;
+    int paths = 1;
+    if (argc > 2 && !strcmp(argv[1], "--ends")) {
+        half = strtoull(argv[2], NULL, 10);
+        paths = 3;
+    }
+    for (int i = paths; i < argc; i++) {
         FILE *input = fopen(argv[i], "rb");
         struct stat info;
         if (!input || fstat(fileno(input), &info) || !S_ISREG(info.st_mode)) {
@@ -58,11 +75,13 @@ int main(int argc, char **argv) {
         qsort(ranges, count, sizeof(*ranges), compare);
         uint64_t at = 0, gaps = 0;
         for (size_t r = 0; r < count; r++) {
-            if (ranges[r].start > at) gaps += ranges[r].start - at;
+            if (ranges[r].start > at) gaps += promised(at, ranges[r].start, half, seen);
             if (ranges[r].end > at) at = ranges[r].end;
         }
         if (seen < at) goto invalid;
-        gaps += seen - at;
+        gaps += promised(at, seen, half, seen);
+        written += seen;
+        records += count;
         if (missing > UINT64_MAX - gaps) goto invalid;
         missing += gaps;
         free(ranges);
@@ -71,7 +90,10 @@ invalid:
         fprintf(stderr, "TTX-CONTROL-FAIL: invalid or incomplete pipe recording: %s\n", argv[i]);
         return 2;
     }
-    printf("TTX-MIX-PIPE-GAPS bytes=%lu destinations=%d clean_ends=%lu\n",
-           (unsigned long)missing, argc - 1, (unsigned long)finished);
+    printf("TTX-MIX-PIPE-GAPS bytes=%lu destinations=%d clean_ends=%lu",
+           (unsigned long)missing, argc - paths, (unsigned long)finished);
+    if (paths == 3)
+        printf(" written=%lu records=%lu", (unsigned long)written, (unsigned long)records);
+    putchar('\n');
     return !missing;
 }

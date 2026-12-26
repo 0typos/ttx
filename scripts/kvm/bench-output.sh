@@ -1,4 +1,5 @@
-# Compare equal bursts on a followed destination, all kept whole, then exhaust its rate budget.
+# Compare equal bursts on a followed destination, all kept whole, then one written faster than the
+# ring may be filled, whose middle is passed over.
 # Run with `just kvm-acceptance bench-output`. Check actual gaps after draining.
 set -euo pipefail
 : "${data:?guest store}" "${session:?guest cgroup}"
@@ -41,11 +42,12 @@ done </tmp/after
 if [[ -v counters[write_bytes] ]]; then
     (( bursts == 0 )) || fail "$bursts bytes of the bursts lost"
     (( counters[write_bytes] == 0 )) || fail "a write is limited by its size"
-    (( counters[rate_bytes] > 0 )) || fail "rate budget not exercised"
-    (( counters[rate_bytes] + counters[write_bytes] == counters[limit_bytes] )) ||
-        fail "unexpected limits on independent writers"
-    (( missing == counters[limit_bytes] )) || fail "bytes lost outside the capture budget"
+    (( missing == 0 && counters[limit_bytes] == 0 )) || fail "lost, not passed over"
 fi
+settle 1.5
+missing=$(ttx status --json |
+    jq '[.capture.losses[] | select(.cause | startswith("output")) | .bytes // 0] | add // 0')
+(( missing > 0 && missing <= 33554432 - 5242880 - 2621440 )) || fail "$missing bytes passed over"
 stop
 gaps=$(gapcheck "$data"/runs/*/*/*.out) || fail "reading recorded gaps: $gaps"
 echo "TTX-BENCH $gaps"

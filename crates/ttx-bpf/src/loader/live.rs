@@ -163,7 +163,7 @@ pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<Strin
         bytes.push(0);
     }
     for name in PINNED_MAPS.into_iter().chain(EXTRA_MAPS) {
-        let info = checked_map(dir, name, &mut elf)?;
+        let info = checked_map(&dir.join(name), name, &mut elf)?;
         bytes.extend(name.as_bytes());
         bytes.extend(info.id().to_le_bytes());
         bytes.extend(info.max_entries().to_le_bytes());
@@ -171,6 +171,8 @@ pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<Strin
     // Not shared by such a set: only one program runs at an event there, so a release starts with
     // its own empty one. Shared, it would make every release from before it one to drain for.
     elf.maps.remove("TAKEN");
+    // Never offered in such a set.
+    elf.maps.remove(ENDS_MAP);
     if elf
         .maps
         .values()

@@ -37,7 +37,7 @@ start() {
         if ttx list >/dev/null 2>&1; then return; fi
         sleep "${ready_interval:-0.05}"
     done
-    fail "daemon did not answer"
+    cat /tmp/daemon.err; fail "daemon did not answer"
 }
 stop() { kill "-${1:-TERM}" "$daemon"; wait "$daemon"; stopped=$?; }
 said() { grep -qF -- "$1" /tmp/daemon.err || { cat /tmp/daemon.err; fail "daemon did not say: $1"; }; }

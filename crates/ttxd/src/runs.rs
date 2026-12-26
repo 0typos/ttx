@@ -934,7 +934,8 @@ impl Runs {
     pub(crate) fn sync(&mut self) -> io::Result<()> {
         self.settle()?;
         if let Some(piped) = self.piped.as_mut() {
-            piped.sync(crate::health::unix_ns());
+            let wrote = piped.sync(crate::health::unix_ns());
+            self.wrote(wrote);
         }
         self.opened.clear();
         // A launcher silent for a day after its seal loses only the link to its last run.

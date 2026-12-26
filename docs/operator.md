@@ -601,7 +601,7 @@ directory. Anyone may read them. Only root is given bytes
 | `unindexed` | segments a hard limit removed before their text could be searched |
 
 The middle of an output larger than `retention.output_max` is left out on
-purpose and not counted. Nor is anything you mute, pause or delete. Hooks the
+purpose and not counted, whether the recorder or the kernel left it out. Nor is anything you mute, pause or delete. Hooks the
 kernel skipped have a line of their own, because what each one lost is not
 known.
 
@@ -613,7 +613,15 @@ the displayed interval. **Why limited** explains the portion excluded by
 capture limits when the counters agree.
 
 The first 5 MiB of each destination are sent whatever the speed and size of
-the writes. These limits apply to what comes after:
+the writes. What comes after goes the same way up to the limits below. Past
+them, the destination is given one of 16 places in kernel memory, which
+always holds the latest 2.5 MiB written to it. The recorder reads the place
+when the output ends, or once less than about 64 KiB a second is written.
+What was written over before that is the middle, and not a loss. The places
+take about 42 MiB of kernel memory for as long as the programs are loaded.
+With `live_upgrades` on there are none.
+
+Where no place is free, these limits cost bytes, and they are counted:
 
 - **Rate limit**: bursts above 1 MiB per destination. The budget refills at
   about 1 MiB/s for ten minutes, then about 15 KiB/s.
@@ -623,8 +631,10 @@ the writes. These limits apply to what comes after:
 - **Per-write cap**: releases before P142 kept at most 256 KiB of one write.
   It is always 0 now.
 
-With `retention.output_max` above 10 MiB, part of the head it asks for is
-under these limits too.
+With `retention.output_max` above 5 MiB more is asked for than a place holds.
+The recorder then reads each place about once a second, so an output written
+faster than about 2.5 MiB a second is kept with a hole after its first 5 MiB,
+which counts as a loss.
 
 Followed commands share a 32 MiB output ring, separate from terminal
 capture. The recorder empties it five times a second, and at once when a

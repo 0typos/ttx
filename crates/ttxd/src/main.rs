@@ -552,6 +552,9 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     // The drain loop alone changes the untracked set, so a change is
     // ordered against the bytes around it; the server sees a mirror.
     let untracked = cap.take_untracked();
+    if let Some(piped) = &mut store.runs.piped {
+        piped.ends = cap.take_ends();
+    }
     // Typing into a terminal needs the kernel's word on which terminal a
     // descriptor is, and the operator's leave.
     let able = std::fs::read("/proc/self/status").is_ok_and(|status| server::holds_admin(&status));

@@ -29,6 +29,7 @@ use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
 use crate::btf::{Btf, BtfError};
 
 mod coverage;
+pub mod ends;
 mod hooks;
 pub mod live;
 
@@ -443,6 +444,7 @@ pub struct Capture {
     meta: RingBuf<MapData>,
     args: Option<RingBuf<MapData>>,
     out: Option<RingBuf<MapData>>,
+    ends: Option<ends::Ends>,
     dark: Option<HashMap<MapData, u32, u8>>,
     /// Root's rules, by each program file's device and inode number.
     rules: Option<HashMap<MapData, [u64; 2], [u32; 3]>>,
@@ -565,6 +567,16 @@ impl Untracked {
     }
 }
 
+/// The ends of outputs ([`ends::Ends`]). Not part of a set with stable entry points.
+const ENDS_MAP: &str = "ENDS";
+
+/// Where the ends are pinned: under a name that every release since stable entry points removes,
+/// so that a build put back leaves none of their memory behind. A set that has the ends has no
+/// such table.
+fn ends_pin(dir: &Path) -> PathBuf {
+    live::table(dir, "on_splice_range")
+}
+
 const PINNED_MAPS: [&str; 15] = [
     "BYTES",
     "META",
@@ -589,18 +601,21 @@ pub fn check_pinned_maps(dir: &Path, object: &[u8], dispatch: bool) -> Result<()
     let mut elf = aya_obj::Object::parse(object).map_err(|_| LoadError::Live("invalid ELF"))?;
     let extra = dispatch.then_some(live::EXTRA_MAPS).into_iter().flatten();
     for name in PINNED_MAPS.into_iter().chain(extra) {
-        checked_map(dir, name, &mut elf)?;
+        checked_map(&dir.join(name), name, &mut elf)?;
+    }
+    if !dispatch {
+        checked_map(&ends_pin(dir), ENDS_MAP, &mut elf)?;
     }
     Ok(())
 }
 
 fn checked_map(
-    dir: &Path,
+    pin: &Path,
     name: &'static str,
     elf: &mut aya_obj::Object,
 ) -> Result<MapInfo, LoadError> {
     let spec = elf.maps.remove(name).ok_or(LoadError::MissingMap(name))?;
-    let info = MapInfo::from_pin(dir.join(name)).map_err(|e| LoadError::Map(name, e))?;
+    let info = MapInfo::from_pin(pin).map_err(|e| LoadError::Map(name, e))?;
     if info.name() != name.as_bytes() {
         return Err(LoadError::WrongMapName(name));
     }
@@ -747,7 +762,13 @@ impl Loaded {
                 for name in live::EXTRA_MAPS {
                     loader.map_pin_path(name, dir.join(name));
                 }
+            } else {
+                loader.map_pin_path(ENDS_MAP, ends_pin(dir));
             }
+        }
+        if live {
+            // Never offered: two builds of such a set run side by side, each with its own.
+            loader.map_max_entries(ENDS_MAP, 1);
         }
         Ok(Self {
             ebpf: loader.load(object)?,
@@ -909,6 +930,11 @@ impl Capture {
             .ok()
             .and_then(|map| HashMap::try_from(map).ok());
 
+        let ends = if dispatcher.is_none() {
+            offer_ends(take_map(&mut ebpf, ENDS_MAP)?)
+        } else {
+            None
+        };
         let out_live = Array::try_from(take_map(&mut ebpf, LIVE_MAP)?)
             .map_err(|e| LoadError::Map(LIVE_MAP, e))?;
         let mut capture = Capture {
@@ -922,6 +948,7 @@ impl Capture {
             meta,
             args: Some(args),
             out: Some(out),
+            ends,
             dark: Some(dark),
             rules: reads_files.then_some(rule_map),
             rule_tasks: Some(rule_tasks),
@@ -1130,6 +1157,14 @@ impl Capture {
             meta,
             args: added_pin(pins, ARGS_MAP, takeover)?,
             out: added_pin(pins, OUT_MAP, takeover)?,
+            ends: if takeover && !live::installed(pins) && ends_pin(pins).exists() {
+                let map = MapData::from_pin(ends_pin(pins))
+                    .and_then(Map::from_map_data)
+                    .map_err(|e| LoadError::Map(ENDS_MAP, e))?;
+                offer_ends(map)
+            } else {
+                None
+            },
             dark: added_pin(pins, DARK_TASKS_MAP, takeover)?,
             rules: takeover
                 .then(|| typed_pin(pins, RULE_FILES_MAP))
@@ -1356,6 +1391,11 @@ impl Capture {
             }
         }
         Ok(())
+    }
+
+    /// The ends of commands' outputs, once, for whoever keeps those.
+    pub fn take_ends(&mut self) -> Option<ends::Ends> {
+        self.ends.take()
     }
 
     /// The untracked set, once: the daemon hands it to whoever changes it.
@@ -1646,6 +1686,20 @@ fn byte_ring(map: Map) -> Result<(RingBuf<MapData>, u32, u32), LoadError> {
     let info = data.info().map_err(|e| LoadError::Map("BYTES", e))?;
     let ring = RingBuf::try_from(Map::RingBuf(data)).map_err(|e| LoadError::Map("BYTES", e))?;
     Ok((ring, info.id(), info.max_entries()))
+}
+
+/// Best effort: without them an output is kept at the ring's rate, end and all.
+fn offer_ends(map: Map) -> Option<ends::Ends> {
+    let Map::Array(data) = map else {
+        eprintln!("ttxd: the ends of outputs are not kept apart: not an array");
+        return None;
+    };
+    data.fd()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(ends::Ends::open)
+        .inspect_err(|e| eprintln!("ttxd: the ends of outputs are not kept apart: {e}"))
+        .ok()
 }
 
 fn pin_link(link: FdLink, path: &Path) -> Result<(), LoadError> {
@@ -1985,6 +2039,7 @@ mod tests {
             "targets-on_ksys_write_ret",
             "targets-on_pty_output",
             "targets-on_pty_write",
+            "targets-on_splice_range",
         ];
         let dir = Path::new("");
         let mut pins: Vec<_> = [OUTPUT_AGAIN, NEW_TASK_AGAIN, EXEC_MARKS]
@@ -1993,6 +2048,7 @@ mod tests {
             .chain(&WRITES_AGAIN)
             .map(|(hook, _)| link_pin(dir, hook))
             .chain(WRITES_AGAIN.map(|(hook, _)| write_program(dir, hook)))
+            .chain([ends_pin(dir)])
             .collect();
         pins.sort();
         assert_eq!(pins, removed.map(PathBuf::from));

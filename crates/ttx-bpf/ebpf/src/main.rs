@@ -19,13 +19,13 @@
 //! not used: their BPF programs skip most calls on this kernel (E2).
 
 use core::arch::asm;
-use core::ptr::read_volatile;
+use core::ptr::{read_volatile, write_volatile};
 
 use aya_ebpf::{
     EbpfContext as _,
     bindings::{
-        BPF_F_NO_PREALLOC, BPF_LOCAL_STORAGE_GET_F_CREATE, BPF_NOEXIST, BPF_RB_AVAIL_DATA,
-        BPF_RB_FORCE_WAKEUP, BPF_RB_NO_WAKEUP,
+        BPF_F_MMAPABLE, BPF_F_NO_PREALLOC, BPF_LOCAL_STORAGE_GET_F_CREATE, BPF_NOEXIST,
+        BPF_RB_AVAIL_DATA, BPF_RB_FORCE_WAKEUP, BPF_RB_NO_WAKEUP,
     },
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel,
@@ -40,12 +40,13 @@ use aya_ebpf::{
 use ttx_bpf_event::{
     ARGS_LARGE, ARGS_VERSION, ArgsEvent, BULK, ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY,
     KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, OUT_END,
-    OUT_HELD, OUT_VERSION, OUT_WHOLE, OutBudget, OutCmd, OutEvent, OutHeader, PTY_TYPE_MASTER,
-    PTY_TYPE_SLAVE, RULE_DESCENDANTS, RULE_NO_OUTPUT, RULE_RUN, SMALL, STAT_ARGS_DROP,
-    STAT_BYTE_DROP, STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT,
-    STAT_FD_MISS, STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_OUT_DROP,
-    STAT_OUT_LOST_BYTES, STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL, STAT_PTY_CALLS, STAT_RELEASE,
-    STAT_UNTRACKED, STDIO_APPEND, StdioFact, TIOCGPGRP, TIOCSPGRP,
+    OUT_END_BYTES, OUT_END_FREE, OUT_ENDS, OUT_HELD, OUT_SEEN_BITS, OUT_VERSION, OUT_WHOLE,
+    OutBudget, OutCmd, OutEndSlot, OutEvent, OutHeader, PTY_TYPE_MASTER, PTY_TYPE_SLAVE,
+    RULE_DESCENDANTS, RULE_NO_OUTPUT, RULE_RUN, SMALL, STAT_ARGS_DROP, STAT_BYTE_DROP,
+    STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT, STAT_FD_MISS,
+    STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_OUT_DROP, STAT_OUT_LOST_BYTES,
+    STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL, STAT_PTY_CALLS, STAT_RELEASE, STAT_UNTRACKED,
+    STDIO_APPEND, StdioFact, TIOCGPGRP, TIOCSPGRP, out_end_key, out_seen, out_tag,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -604,6 +605,12 @@ const SPLICE_BUFS: u32 = 256;
 #[map]
 static OUT_BUDGET: HashMap<[u64; 2], OutBudget> =
     HashMap::with_max_entries(16384, BPF_F_NO_PREALLOC);
+
+/// The ends of outputs written faster than the ring may be filled. The daemon offers them, and
+/// maps their memory (`BPF_F_MMAPABLE`).
+#[map]
+static ENDS: Array<OutEndSlot> = Array::with_max_entries(OUT_ENDS, BPF_F_MMAPABLE);
+
 /// How many budgets [`OUT_BUDGET`] holds. While none, no write is a followed command's,
 /// whatever [`CMD_OF`] still holds, and the write hooks return before looking. Pinned only for the lifetime
 /// of the loaded programs, so a successor knows when the write hooks can detach.
@@ -624,8 +631,9 @@ const OUT_CEILING: u64 = 1 << 30;
 /// Buffers of one writev looked at: every one the kernel takes (`UIO_MAXIOV`).
 const OUT_IOVECS: u32 = 1024;
 /// Pieces one write is sent in at most: each holds [`LARGE`] bytes or more, but the last of
-/// each of its buffers, and a [`BULK`] one that cannot be read is tried again in smaller ones.
-const OUT_PIECES: u32 = ((OUT_WHOLE + OUT_BURST) / LARGE as u64) as u32 + OUT_IOVECS + 1;
+/// each of its buffers, and those that end where the start of an output does or its end's memory.
+/// A [`BULK`] one that cannot be read is tried again in smaller ones.
+const OUT_PIECES: u32 = ((OUT_WHOLE + OUT_END_BYTES) / LARGE as u64) as u32 + OUT_IOVECS + 8;
 /// The daemon looks at the ring on a timer. From here on a piece wakes it, so that what is left
 /// holds what arrives until it runs.
 const OUT_WAKE: u64 = OUT_SIZE as u64 / 4;
@@ -787,7 +795,8 @@ fn write_done(fd: u32, buf: *const u8, ret: i64, program: Program) -> u32 {
         pieces.here = pieces.left;
         if pieces.here <= LARGE as u64 {
             pieces.send_next();
-        } else {
+        }
+        if pieces.here > 0 {
             // SAFETY: a synchronous callback; its context lives on this stack for the whole loop.
             unsafe {
                 generated::bpf_loop(
@@ -938,6 +947,21 @@ struct Out {
     offset: u64,
     /// Bytes of it to send.
     n: u64,
+    /// The tag of the entry of [`ENDS`] that takes those past [`OUT_WHOLE`], entered, or 0.
+    end: u64,
+    /// The destination's [`OutBudget::seen`]; null where nothing is sent.
+    seen: *const u64,
+}
+
+impl Out {
+    /// How often the place of the byte at `at` in the output's end has been given to a later one.
+    #[inline(always)]
+    fn laps(&self, at: u64) -> u64 {
+        // SAFETY: the budget's value lives for this probe, and the field is only accessed
+        // atomically.
+        let seen = out_seen(unsafe { read_volatile(self.seen) });
+        seen.saturating_sub(at + 1) / OUT_END_BYTES
+    }
 }
 
 /// Whether the current process's descriptor `fd`, just written `ret` bytes to, is the
@@ -986,9 +1010,8 @@ struct Pieces {
 impl Pieces {
     /// `out`, with no buffer at hand yet.
     #[inline(always)]
-    fn new(mut out: Out, user: bool) -> Pieces {
-        out.n = unknown(out.n);
-        Pieces {
+    fn new(out: Out, user: bool) -> Pieces {
+        let mut pieces = Pieces {
             src: core::ptr::null(),
             here: 0,
             at: out.offset,
@@ -996,41 +1019,132 @@ impl Pieces {
             user,
             small: false,
             out,
-        }
+        };
+        pieces.forget();
+        pieces.out.n = pieces.left;
+        pieces
     }
 
-    /// Send the next piece of the buffer at hand, in the smallest class that holds it. One that
-    /// cannot be sent is passed over: a gap, unless it can be sent in smaller ones.
+    /// Send the next piece of the buffer at hand. One that cannot be sent is passed over: a gap,
+    /// unless it can be sent in smaller ones.
     #[inline(always)]
     fn send_next(&mut self) {
-        let bulk = self.here >= BULK as u64 && !self.small;
+        if self.out.end != 0 {
+            self.send_apart();
+            return;
+        }
         // What will be left is worked out in each arm, not from the length after: the verifier
         // cannot tell that they agree, and would follow every length they might not.
-        let (len, rest) = if bulk {
+        let (len, rest) = if self.here >= BULK as u64 && !self.small {
             (BULK as u32, self.here - BULK as u64)
         } else if self.here > LARGE as u64 {
             (LARGE as u32, self.here - LARGE as u64)
         } else {
             (self.here as u32, 0)
         };
-        let sent = if bulk {
-            emit_out::<BULK>(&self.out, self.src, self.at, len, self.user)
-        } else if len <= SMALL as u32 {
+        let sent = self.emit(len);
+        self.pass(len, rest, sent);
+    }
+
+    /// [`Self::send_next`] for an output whose end has a place: the ring takes its start, its end
+    /// what is past that, but for bytes that later ones of the same write would replace.
+    #[inline(always)]
+    fn send_apart(&mut self) {
+        let (at, here) = (self.at, self.here);
+        let ring = at < OUT_WHOLE;
+        let room = if ring {
+            OUT_WHOLE - at
+        } else {
+            let kept_from = (self.out.offset + self.out.n).saturating_sub(OUT_END_BYTES);
+            if at < kept_from {
+                let skipped = (kept_from - at).min(here);
+                self.go_on(skipped, here - skipped);
+                self.forget();
+                return;
+            }
+            OUT_END_BYTES - at % OUT_END_BYTES
+        };
+        let most = here.min(room);
+        let len = if most >= BULK as u64 && !self.small {
+            BULK as u32
+        } else if most > LARGE as u64 {
+            LARGE as u32
+        } else {
+            most as u32
+        };
+        let rest = here.saturating_sub(u64::from(len));
+        let sent = if ring {
+            self.emit(len)
+        } else {
+            self.copy_end(at, len)
+        };
+        if !sent && !ring && len < BULK as u32 {
+            raise_end(self.out.end, at + u64::from(len), true);
+        }
+        self.pass(len, rest, sent);
+        self.forget();
+    }
+
+    /// Have the verifier know nothing of what the next step starts from: it follows the loop's
+    /// body again for each range that these may have.
+    #[inline(always)]
+    fn forget(&mut self) {
+        let step = (self.src, self.here, self.at, self.left);
+        let none = (core::ptr::null(), 0, 0, 0);
+        (self.src, self.here, self.at, self.left) = kread((&raw const step).cast(), 0, none);
+    }
+
+    /// Send the next `len` bytes to the ring, in the smallest class that holds them.
+    #[inline(always)]
+    fn emit(&self, len: u32) -> bool {
+        if len <= SMALL as u32 {
             emit_out::<SMALL>(&self.out, self.src, self.at, len, self.user)
         } else if len <= MID as u32 {
             emit_out::<MID>(&self.out, self.src, self.at, len, self.user)
-        } else {
+        } else if len <= LARGE as u32 {
             emit_out::<LARGE>(&self.out, self.src, self.at, len, self.user)
-        };
-        if bulk && !sent {
-            self.small = true;
-            return;
+        } else {
+            emit_out::<BULK>(&self.out, self.src, self.at, len, self.user)
         }
-        let len = u64::from(len);
+    }
+
+    /// Go on past the next `len` bytes, after which `rest` are left of the buffer. If they could
+    /// not be `sent`, they are lost, but a [`BULK`] of them is tried again in smaller pieces.
+    #[inline(always)]
+    fn pass(&mut self, len: u32, rest: u64, sent: bool) {
         if !sent {
+            if len == BULK as u32 {
+                self.small = true;
+                return;
+            }
             stat(STAT_OUT_DROP);
-            add_stat(STAT_OUT_LOST_BYTES, len);
+            add_stat(STAT_OUT_LOST_BYTES, u64::from(len));
         }
+        self.go_on(u64::from(len), rest);
+    }
+
+    /// Copy the next `len` bytes, at `at`, into the output's end. False if they could not be read.
+    ///
+    /// A writer held up while others write [`OUT_END_BYTES`] more finds its place taken by later
+    /// bytes: it leaves them alone, or, where it only finds out after, says that they cannot be
+    /// read. Nor can its own, whether or not the later ones are there yet.
+    #[inline(always)]
+    fn copy_end(&self, at: u64, len: u32) -> bool {
+        let past = at + u64::from(len);
+        if self.out.laps(at) > 0 {
+            raise_end(self.out.end, past, true);
+            return true;
+        }
+        let copied = copy_end(self.out.end, self.src, at, len, self.user);
+        let laps = self.out.laps(at);
+        if laps > 0 {
+            raise_end(self.out.end, past + laps * OUT_END_BYTES, true);
+        }
+        copied
+    }
+
+    #[inline(always)]
+    fn go_on(&mut self, len: u64, rest: u64) {
         self.src = self.src.wrapping_add(len as usize);
         self.here = rest;
         self.at += len;
@@ -1039,11 +1153,14 @@ impl Pieces {
         self.left = self.left.saturating_sub(len);
     }
 
-    /// Count what no buffer was found for.
+    /// Count what no buffer was found for, and leave the output's end.
     #[inline(always)]
     fn finish(&self) {
         if self.left > 0 {
             add_stat(STAT_OUT_LOST_BYTES, self.left);
+        }
+        if self.out.end != 0 {
+            leave(&self.out, self.left > 0);
         }
     }
 }
@@ -1143,19 +1260,41 @@ fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
     }
     let budget = OUT_BUDGET.get_ptr_mut(&[cmd.cid, slot as u64])?;
     let now = unsafe { bpf_ktime_get_ns() };
-    // SAFETY: the map value lives for this probe, and the field is only ever added to atomically.
-    let offset = unsafe { fetch_add(&raw mut (*budget).seen, ret) };
-    // The start of what is written there is sent whatever its rate, and asks nothing of the
-    // writers beside it.
-    let whole = OUT_WHOLE.saturating_sub(offset).min(ret);
-    let n = if whole == ret {
-        ret
-    } else {
-        whole + spend(budget, now, cmd.cid, ret - whole)
-    };
-    if n < ret {
-        add_stat(STAT_OUT_LOST_BYTES, ret - n);
-        add_stat(ttx_bpf_event::STAT_OUT_LIMIT_BYTES, ret - n);
+    let key = out_end_key(cmd.cid, slot as u8);
+
+    // What is past the start of an output goes to its end's place if it has one, and to the ring
+    // while its rate allows. One that is over it is given a place.
+    // SAFETY: the map value lives for this probe, and the field is only accessed atomically.
+    let before = unsafe { read_volatile(&raw const (*budget).seen) };
+    let mut end = before >> OUT_SEEN_BITS;
+    if !enter(end, key) {
+        end = 0;
+    }
+    let mut refused = Refused::default();
+    let asked = (out_seen(before) + ret).saturating_sub(OUT_WHOLE).min(ret);
+    if end == 0 && asked > 0 {
+        refused = spend(budget, now, cmd.cid, asked);
+        // A ring that is filling is no place for it either.
+        if refused.any() || OUT.query(BPF_RB_AVAIL_DATA as u64) > u64::from(OUT_SIZE) / 2 {
+            end = claim(budget, key, before >> OUT_SEEN_BITS);
+        }
+    }
+    // SAFETY: as above.
+    let word = unsafe { fetch_add(&raw mut (*budget).seen, ret) };
+    let offset = out_seen(word);
+    if word >> OUT_SEEN_BITS != end {
+        // Another writer has given it one since.
+        if end != 0 {
+            leave_unwritten(end);
+        }
+        end = word >> OUT_SEEN_BITS;
+        if !enter(end, key) {
+            end = 0;
+        }
+    }
+    let mut n = ret;
+    if end == 0 && refused.any() {
+        n -= refused.count();
     }
     (n > 0).then_some(Out {
         ts_ns: now,
@@ -1164,20 +1303,250 @@ fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
         slot: slot as u8,
         offset,
         n,
+        end,
+        // SAFETY: a field of the budget found above.
+        seen: unsafe { &raw const (*budget).seen },
     })
 }
 
-/// How many of the `asked` bytes a destination may send now: those past [`OUT_WHOLE`] are held to
-/// a rate and a ceiling, and are refused while another writer is being charged.
+/// The entry of [`ENDS`] a tag names.
 #[inline(always)]
-fn spend(budget: *mut OutBudget, now: u64, cid: u64, asked: u64) -> u64 {
+fn end_slot(tag: u64) -> Option<*mut OutEndSlot> {
+    ENDS.get_ptr_mut(((tag & 31) as u32).wrapping_sub(1))
+}
+
+/// Enter the end that `tag` names, if it is still that of the output `key`. Whoever does leaves it
+/// by [`leave`] or [`leave_unwritten`].
+#[inline(never)]
+fn enter(tag: u64, key: u64) -> bool {
+    if tag == 0 {
+        return false;
+    }
+    let Some(slot) = end_slot(tag) else {
+        return false;
+    };
+    // SAFETY: the array's memory lives as long as the programs, and is only accessed atomically.
+    unsafe {
+        let end = &raw mut (*slot).end;
+        // Before the look at the owner: the daemon changes that, then looks for writers.
+        fetch_add(&raw mut (*end).writers, 1);
+        let index = ((tag & 31) as u32).wrapping_sub(1);
+        if read_volatile(&raw const (*end).owner) == key
+            && out_tag(read_volatile(&raw const (*end).turn), index) == tag
+        {
+            return true;
+        }
+        fetch_add(&raw mut (*end).writers, u64::MAX);
+    }
+    false
+}
+
+/// Leave an end that nothing was written to.
+#[inline(always)]
+fn leave_unwritten(tag: u64) {
+    if let Some(slot) = end_slot(tag) {
+        // SAFETY: as in [`enter`].
+        unsafe { fetch_add(&raw mut (*slot).end.writers, u64::MAX) };
+    }
+}
+
+/// Take a free end for the output `key` and enter it: what is written there from now on goes to
+/// it. Returns its tag, or 0 where none is free, or `tried` is no longer the output's tag, which
+/// is another writer's doing.
+#[inline(never)]
+fn claim(budget: *mut OutBudget, key: u64, tried: u64) -> u64 {
+    let mut index = OUT_ENDS;
+    for i in 0..OUT_ENDS {
+        let Some(slot) = ENDS.get_ptr_mut(i) else {
+            return 0;
+        };
+        // SAFETY: as in [`enter`].
+        unsafe {
+            let end = &raw mut (*slot).end;
+            let owner = &raw mut (*end).owner;
+            if read_volatile(owner) != OUT_END_FREE {
+                continue;
+            }
+            // Entered before it is taken: the daemon can then not free it under this writer.
+            fetch_add(&raw mut (*end).writers, 1);
+            if cmpxchg(owner, OUT_END_FREE, key) == OUT_END_FREE {
+                index = i;
+                break;
+            }
+            fetch_add(&raw mut (*end).writers, u64::MAX);
+        }
+    }
+    let Some(slot) = ENDS.get_ptr_mut(index) else {
+        return 0;
+    };
+    // SAFETY: as in [`enter`]. The fields are this writer's until the tag is in `seen`.
+    unsafe {
+        let end = &raw mut (*slot).end;
+        let tag = out_tag(read_volatile(&raw const (*end).turn), index);
+        let seen = &raw mut (*budget).seen;
+        let mut word = read_volatile(seen);
+        for _ in 0..CLAIM_TRIES {
+            if word >> OUT_SEEN_BITS != tried {
+                break;
+            }
+            let start = out_seen(word).max(OUT_WHOLE);
+            write_volatile(&raw mut (*end).start, start);
+            write_volatile(&raw mut (*end).through, start);
+            write_volatile(&raw mut (*end).valid_from, start);
+            let found = cmpxchg(seen, word, tag << OUT_SEEN_BITS | out_seen(word));
+            if found == word {
+                return tag;
+            }
+            word = found;
+        }
+        // As it was found, for whichever output it is next.
+        write_volatile(&raw mut (*end).start, 0);
+        write_volatile(&raw mut (*end).through, 0);
+        write_volatile(&raw mut (*end).valid_from, 0);
+        cmpxchg(&raw mut (*end).owner, key, OUT_END_FREE);
+        fetch_add(&raw mut (*end).writers, u64::MAX);
+    }
+    0
+}
+
+/// How often [`claim`] is passed by another writer of the output before it leaves it at that: the
+/// next write tries again.
+const CLAIM_TRIES: u32 = 8;
+
+/// Raise how far an end reaches, or (`from`) where what it holds begins, to at least `to`.
+///
+/// By its symbol, a function the verifier checks once and by itself. Any other it would follow
+/// again from every call, with all that the caller knows.
+#[inline(never)]
+#[unsafe(no_mangle)]
+extern "C" fn raise_end(tag: u64, to: u64, from: bool) {
+    let Some(slot) = end_slot(tag) else {
+        return;
+    };
+    // SAFETY: as in [`enter`].
+    unsafe {
+        let end = &raw mut (*slot).end;
+        let word = if from {
+            &raw mut (*end).valid_from
+        } else {
+            &raw mut (*end).through
+        };
+        let mut at = read_volatile(word);
+        for _ in 0..RAISE_TRIES {
+            if at >= to {
+                return;
+            }
+            let found = cmpxchg(word, at, to);
+            if found == at {
+                return;
+            }
+            at = found;
+        }
+        write_volatile(&raw mut (*end).broken, 1);
+    }
+}
+
+/// Every try lost to another writer's, which raised it too.
+const RAISE_TRIES: u32 = 32;
+
+/// Say what of an end was written, and leave it. `short`: not all of it was found.
+#[inline(never)]
+fn leave(out: &Out, short: bool) {
+    let through = out.offset + out.n;
+    if through > OUT_WHOLE {
+        if short {
+            raise_end(out.end, through, true);
+        }
+        raise_end(out.end, through, false);
+    }
+    let Some(slot) = end_slot(out.end) else {
+        return;
+    };
+    // SAFETY: as in [`enter`].
+    unsafe {
+        let end = &raw mut (*slot).end;
+        if through > OUT_WHOLE {
+            write_volatile(&raw mut (*end).ts_ns, out.ts_ns);
+            fetch_add(&raw mut (*end).bytes, through - out.offset.max(OUT_WHOLE));
+        }
+        fetch_add(&raw mut (*end).writers, u64::MAX);
+    }
+}
+
+/// Copy `len` bytes, at `at` in the output, into the end `tag` names, which this writer entered.
+/// False if they could not be read. Each field by itself: a program passes five at most.
+#[inline(never)]
+fn copy_end(tag: u64, src: *const u8, at: u64, len: u32, user: bool) -> bool {
+    let place = unknown(at % OUT_END_BYTES);
+    let len = unsafe { read_volatile(&len) };
+    if len == 0 || len > BULK as u32 || place > OUT_END_BYTES - u64::from(len) {
+        return false;
+    }
+    let Some(slot) = end_slot(tag) else {
+        return false;
+    };
+    // SAFETY: `place + len` is within the entry's bytes.
+    let read = unsafe {
+        let dst = (&raw mut (*slot).data)
+            .cast::<u8>()
+            .add(place as usize)
+            .cast();
+        if user {
+            generated::bpf_probe_read_user(dst, len, src.cast())
+        } else {
+            generated::bpf_probe_read_kernel(dst, len, src.cast())
+        }
+    };
+    read == 0
+}
+
+/// Bytes of a write past [`OUT_WHOLE`] that may not go to the ring, by why.
+#[derive(Clone, Copy, Default)]
+struct Refused {
+    ceiling: u64,
+    rate: u64,
+    contention: u64,
+}
+
+impl Refused {
+    #[inline(always)]
+    fn any(&self) -> bool {
+        self.ceiling | self.rate | self.contention != 0
+    }
+
+    /// Count them lost, and return how many they are.
+    #[inline(always)]
+    fn count(&self) -> u64 {
+        let all = self.ceiling + self.rate + self.contention;
+        add_stat(STAT_OUT_LOST_BYTES, all);
+        add_stat(ttx_bpf_event::STAT_OUT_LIMIT_BYTES, all);
+        if self.ceiling != 0 {
+            add_stat(ttx_bpf_event::STAT_OUT_CEILING_BYTES, self.ceiling);
+        }
+        if self.rate != 0 {
+            add_stat(ttx_bpf_event::STAT_OUT_RATE_BYTES, self.rate);
+        }
+        if self.contention != 0 {
+            add_stat(ttx_bpf_event::STAT_OUT_CONTENTION_BYTES, self.contention);
+        }
+        all
+    }
+}
+
+/// Charge a destination for `asked` bytes past [`OUT_WHOLE`], and say how many of them it may not
+/// send to the ring now: they are held to a rate and a ceiling, and all are refused while another
+/// writer is being charged.
+#[inline(always)]
+fn spend(budget: *mut OutBudget, now: u64, cid: u64, asked: u64) -> Refused {
     // SAFETY: the map value lives for this probe. `busy` is only accessed atomically, and the
     // fields under it only by its holder.
     unsafe {
         let busy = &raw mut (*budget).busy;
         if !try_lock(busy) {
-            add_stat(ttx_bpf_event::STAT_OUT_CONTENTION_BYTES, asked);
-            return 0;
+            return Refused {
+                contention: asked,
+                ..Refused::default()
+            };
         }
         let shift = if now.saturating_sub(cid) < SLOW_AFTER_NS {
             RATE_SHIFT
@@ -1194,15 +1563,11 @@ fn spend(budget: *mut OutBudget, now: u64, cid: u64, asked: u64) -> u64 {
         (*budget).tokens = tokens - n;
         (*budget).sent += n;
         unlock(busy);
-
-        // Counted out of the section other writers wait to enter.
-        if ceiling != 0 {
-            add_stat(ttx_bpf_event::STAT_OUT_CEILING_BYTES, ceiling);
+        Refused {
+            ceiling,
+            rate,
+            contention: 0,
         }
-        if rate != 0 {
-            add_stat(ttx_bpf_event::STAT_OUT_RATE_BYTES, rate);
-        }
-        n
     }
 }
 
@@ -1265,21 +1630,28 @@ unsafe fn fetch_add(word: *mut u64, mut value: u64) -> u64 {
     value
 }
 
-/// Try once to acquire the budget guard. A probe never waits for another CPU.
+/// Put `new` in a live, aligned map value if it holds `old`, and return what it held.
 #[inline(always)]
-unsafe fn try_lock(word: *mut u64) -> bool {
+unsafe fn cmpxchg(word: *mut u64, old: u64, new: u64) -> u64 {
     let previous: u64;
     // SAFETY: the caller supplies a live, aligned u64 in a map value.
     unsafe {
         asm!(
-            "r0 = cmpxchg_64({word} + 0, r0, {locked})",
+            "r0 = cmpxchg_64({word} + 0, r0, {new})",
             word = in(reg) word,
-            locked = in(reg) 1u64,
-            inout("r0") 0u64 => previous,
+            new = in(reg) new,
+            inout("r0") old => previous,
             options(nostack),
         );
     }
-    previous == 0
+    previous
+}
+
+/// Try once to acquire the budget guard. A probe never waits for another CPU.
+#[inline(always)]
+unsafe fn try_lock(word: *mut u64) -> bool {
+    // SAFETY: as the caller's.
+    unsafe { cmpxchg(word, 0, 1) == 0 }
 }
 
 /// Release the budget guard, publishing the fields updated while holding it.
@@ -1566,6 +1938,10 @@ extern "C" fn spliced_piece(_: u32, s: &mut Spliced) -> i64 {
         s.pieces.here = len;
     } else {
         // Not memory the kernel maps: its bytes are a gap.
+        add_stat(STAT_OUT_LOST_BYTES, len);
+        if s.pieces.out.end != 0 {
+            raise_end(s.pieces.out.end, s.pieces.at + len, true);
+        }
         s.pieces.at += len;
         s.pieces.left = s.pieces.left.saturating_sub(len);
     }
@@ -1691,7 +2067,7 @@ fn end_out(tgid: u32, flags: u8) {
             continue;
         }
         // SAFETY: the non-preallocated map value lives for this probe.
-        let seen = unsafe { fetch_add(&raw mut (*budget).seen, 0) };
+        let seen = out_seen(unsafe { fetch_add(&raw mut (*budget).seen, 0) });
         let out = Out {
             ts_ns: now,
             cid: cmd.cid,
@@ -1699,6 +2075,8 @@ fn end_out(tgid: u32, flags: u8) {
             slot: slot as u8,
             offset: seen,
             n: 0,
+            end: 0,
+            seen: core::ptr::null(),
         };
         match OUT.reserve::<OutHeader>(0) {
             Some(mut entry) => {
@@ -1729,6 +2107,8 @@ fn held_out(cmd: &OutCmd, tgid: u32) {
             slot: slot as u8,
             offset: 0,
             n: 0,
+            end: 0,
+            seen: core::ptr::null(),
         };
         match OUT.reserve::<OutHeader>(0) {
             Some(mut entry) => {

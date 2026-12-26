@@ -469,8 +469,99 @@ pub struct OutBudget {
     pub tokens: u64,
     /// When `tokens` was last refilled.
     pub last_ns: u64,
-    /// Bytes seen written.
+    /// Bytes seen written, in the low [`OUT_SEEN_BITS`] bits, and above them the tag of the
+    /// [`OutEnd`] that holds what is written from then on, if one does ([`out_tag`]): a writer
+    /// that adds its bytes learns in the same step where they go.
     pub seen: u64,
     /// Bytes sent past [`OUT_WHOLE`].
     pub sent: u64,
 }
+
+/// How many outputs can have an [`OutEnd`] at once.
+pub const OUT_ENDS: u32 = 16;
+
+/// How much of an output's end an [`OutEnd`] holds.
+pub const OUT_END_BYTES: u64 = 5 << 19;
+
+/// Bits of [`OutBudget::seen`] that count bytes: 4 PiB.
+pub const OUT_SEEN_BITS: u32 = 52;
+
+/// The bytes counted by a value of [`OutBudget::seen`].
+#[inline(always)]
+pub const fn out_seen(word: u64) -> u64 {
+    word & ((1 << OUT_SEEN_BITS) - 1)
+}
+
+/// What [`OutBudget::seen`] says of the [`OutEnd`] at `index` while its turn is `turn`: never 0.
+#[inline(always)]
+pub const fn out_tag(turn: u64, index: u32) -> u64 {
+    (turn & 0x7f) << 5 | (index as u64 + 1)
+}
+
+/// The [`OutEnd::owner`] of the end of what command `cid` writes to its destination `slot`.
+#[inline(always)]
+pub const fn out_end_key(cid: u64, slot: u8) -> u64 {
+    cid << 1 | slot as u64
+}
+
+/// [`OutEnd::owner`]: any output may take it. One that was never offered has 0.
+pub const OUT_END_FREE: u64 = 1;
+
+/// [`OutEnd::owner`]: the daemon is taking what it holds. No writer enters it.
+pub const OUT_END_CLOSED: u64 = 2;
+
+/// The latest [`OUT_END_BYTES`] of one output, in memory the daemon maps: an output written faster
+/// than the ring may be filled goes here past [`OUT_WHOLE`], each byte over the one written there
+/// that many bytes before. A writer enters it (`writers`), then checks that it is still its
+/// output's; the daemon closes it, then waits for the writers in it to leave.
+///
+/// What it holds is `start..through`, all of it if `bytes` is as many: each writer adds its own.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OutEnd {
+    /// The output it is for ([`out_end_key`]), [`OUT_END_FREE`], [`OUT_END_CLOSED`] or 0.
+    pub owner: u64,
+
+    /// Writers in it now.
+    pub writers: u64,
+
+    /// Raised by the daemon each time it is freed: part of its tag ([`out_tag`]).
+    pub turn: u64,
+
+    /// Where in the output it starts.
+    pub start: u64,
+
+    /// Bytes written to it by those who have left.
+    pub bytes: u64,
+
+    /// Past the last of them.
+    pub through: u64,
+
+    /// Nothing before this is to be read: some of it could not be copied, or a slow writer's
+    /// bytes were put over later ones.
+    pub valid_from: u64,
+
+    /// 1 once `through` or `valid_from` could not be raised.
+    pub broken: u64,
+
+    /// When it was last written to.
+    pub ts_ns: u64,
+}
+
+/// An [`OutEnd`] and its bytes, as they lie in the map: each part can be mapped by itself with
+/// pages of up to 64 KiB.
+#[repr(C)]
+pub struct OutEndSlot {
+    pub end: OutEnd,
+    pub head_rest: [u8; OUT_END_AT - size_of::<OutEnd>()],
+    pub data: [u8; OUT_END_BYTES as usize],
+
+    /// Never written. The kernel's verifier checks a copy's place and its length apart, so the
+    /// longest one must fit after the last place.
+    pub past: [u8; OUT_END_AT],
+}
+
+/// Where in an [`OutEndSlot`] its bytes begin.
+pub const OUT_END_AT: usize = 64 << 10;
+
+const _: () = assert!(OUT_END_BYTES % OUT_END_AT as u64 == 0);

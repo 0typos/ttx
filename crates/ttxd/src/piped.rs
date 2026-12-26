@@ -19,6 +19,8 @@ use crate::aside::Shortly;
 use crate::outputs::Held;
 use crate::retention_policy::FOLLOW_LIMIT;
 use crate::server::run_activity::RunKey;
+use ttx_bpf::loader::ends::{Ends, HeldEnd};
+use ttx_bpf_event::{OUT_END_BYTES, OUT_ENDS, out_end_key};
 use ttx_frame::v1;
 use ttx_log::piped::{self, Kind, Record};
 use ttx_log::tombstone;
@@ -34,6 +36,9 @@ const TOGETHER_MOST: usize = 4096;
 const FOLLOWED: usize = 4096;
 /// How long a destination waits after its command's exit for the kernel's end of it.
 const END_WAIT: Duration = Duration::from_secs(10);
+/// An output that has a place for its end in the kernel, and writes less to it between two looks
+/// than this, gives it back: there are only [`OUT_ENDS`].
+const END_IDLE: u64 = 64 << 10;
 /// How long capture waits for files to be read back at once, and again in each second.
 const READ_WAIT: Duration = Duration::from_millis(if cfg!(test) { 60_000 } else { 100 });
 
@@ -45,6 +50,10 @@ pub(crate) struct Piped {
     cmds: HashMap<u64, Cmd>,
     tgids: HashMap<u32, u64>,
     tail_held: u64,
+    /// Where the kernel keeps the ends of outputs written faster than its ring may be filled.
+    pub(crate) ends: Option<Ends>,
+    /// Those ends as they were last looked at, by their place.
+    looked: [Option<HeldEnd>; OUT_ENDS as usize],
     /// One kernel chunk at a time, shared across all destinations.
     head_buf: Vec<u8>,
     /// Chunks that belonged to no command being followed.
@@ -79,6 +88,17 @@ struct Cmd {
     slots: [Option<Dest>; 2],
     since: Instant,
     exited: Option<Instant>,
+}
+
+impl Cmd {
+    /// That it wrote something `at` this time.
+    fn output(&self, at: u64) -> Output {
+        Output {
+            run: self.run,
+            tgid: self.exited.is_none().then_some(self.tgid),
+            at,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -151,7 +171,53 @@ impl Ranges {
     }
 }
 
+/// One of a command's two destinations, in its run.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    dir: &'a std::path::Path,
+    cid: u64,
+    slot: u8,
+}
+
 impl Dest {
+    /// Keep `bytes`, which begin at `offset`: those of the first `half` in the file as they come,
+    /// the rest held for the tail, within `budget`.
+    fn keep(
+        &mut self,
+        to: Place<'_>,
+        ts_unix_ns: u64,
+        offset: u64,
+        bytes: &[u8],
+        half: u64,
+        (head_buf, budget): (&mut Vec<u8>, u64),
+    ) -> io::Result<()> {
+        let len = bytes.len() as u64;
+        self.next = self.next.max(offset + len);
+        let (mut at, mut rest) = (offset, bytes);
+        if at < half {
+            let n = (half - at).min(len) as usize;
+            head_buf.clear();
+            piped::encode_into(head_buf, ts_unix_ns, at, Kind::Data, &rest[..n]);
+            write(self, to.dir, to.cid, to.slot, head_buf)?;
+            self.written.add(at..at + n as u64);
+            at += n as u64;
+            rest = &rest[n..];
+        }
+        if rest.is_empty() {
+            return Ok(());
+        }
+        // No record of more than is joined: the first is trimmed at each chunk that comes, and
+        // what is left of it moved.
+        let mut start = offset;
+        for piece in rest.chunks(TOGETHER_MOST) {
+            self.keep_tail(ts_unix_ns, start, at, piece, half);
+            at += piece.len() as u64;
+            start = at;
+        }
+        self.fit(budget);
+        Ok(())
+    }
+
     // Reserve headroom for deque growth so crossing a power of two does not evict
     // the entire tail. Count buffer capacity even after a partial overlap.
     fn charge(&self) -> u64 {
@@ -268,6 +334,8 @@ impl Piped {
             cmds: HashMap::new(),
             tgids: HashMap::new(),
             tail_held: 0,
+            ends: None,
+            looked: [None; OUT_ENDS as usize],
             head_buf: Vec::new(),
             strays: 0,
             failed: (0, 0),
@@ -344,6 +412,7 @@ impl Piped {
             dir = cmd.dir;
         }
         for slot in 0..2 {
+            self.drop_end(out_end_key(cid, slot));
             let _ = fs::remove_file(piped::path(&dir, cid, slot));
         }
     }
@@ -380,6 +449,7 @@ impl Piped {
             self.strays += 1;
             return None;
         };
+        let output = cmd.output(ts_unix_ns);
         let Some(dest) = cmd
             .slots
             .get_mut(usize::from(slot))
@@ -388,12 +458,6 @@ impl Piped {
             self.strays += 1;
             return None;
         };
-        let output = Output {
-            run: cmd.run,
-            tgid: cmd.exited.is_none().then_some(cmd.tgid),
-            at: ts_unix_ns,
-        };
-        let len = bytes.len() as u64;
         // Two writers given one place in the stream: the second goes after what is known, so
         // its bytes are kept, if not in their place.
         let offset = if !dest.recent.is_empty()
@@ -412,38 +476,143 @@ impl Piped {
         if offset > dest.next {
             dest.gaps = true;
         }
-        dest.next = dest.next.max(offset + len);
-        let (mut at, mut rest) = (offset, bytes);
-        if at < half {
-            let n = (half - at).min(len) as usize;
-            self.head_buf.clear();
-            piped::encode_into(&mut self.head_buf, ts_unix_ns, at, Kind::Data, &rest[..n]);
-            if write(dest, &cmd.dir, cid, slot, &self.head_buf).is_err() {
-                self.failed.0 += u64::from(!gone(&cmd.dir, cid));
-                self.tail_held -= dest.charge();
-                cmd.slots[usize::from(slot)] = None;
-                self.forget_if_done(cid);
-                return None;
-            }
-            dest.written.add(at..at + n as u64);
-            at += n as u64;
-            rest = &rest[n..];
-        }
-        if rest.is_empty() {
-            return Some(output);
-        }
         self.tail_held -= dest.charge();
-        // No record of more than is joined: the first is trimmed at each chunk that comes, and
-        // what is left of it moved.
-        let mut start = offset;
-        for piece in rest.chunks(TOGETHER_MOST) {
-            dest.keep_tail(ts_unix_ns, start, at, piece, half);
-            at += piece.len() as u64;
-            start = at;
+        let to = Place {
+            dir: &cmd.dir,
+            cid,
+            slot,
+        };
+        let room = (&mut self.head_buf, TAIL_HELD - self.tail_held);
+        if dest
+            .keep(to, ts_unix_ns, offset, bytes, half, room)
+            .is_err()
+        {
+            self.failed.0 += u64::from(!gone(&cmd.dir, cid));
+            cmd.slots[usize::from(slot)] = None;
+            self.forget_if_done(cid);
+            return None;
         }
-        dest.fit(TAIL_HELD - self.tail_held);
         self.tail_held += dest.charge();
         Some(output)
+    }
+
+    /// Take what the kernel holds of the end of the output at `to` into `dest`, if it holds any.
+    /// What it was written after went by the ring, or was passed over: more of it is not to come.
+    fn take_end(&mut self, to: Place<'_>, dest: &mut Dest) -> io::Result<()> {
+        let half = self.max / 2;
+        let key = out_end_key(to.cid, to.slot);
+        let Some(ends) = &self.ends else {
+            return Ok(());
+        };
+        for held in ends.held().into_iter().filter(|held| held.key == key) {
+            // One not given back in time, or not to be read, shows as missing.
+            let Some(mut taken) = ends.take(held.index, key) else {
+                dest.gaps = true;
+                dest.next = dest.next.max(held.through);
+                continue;
+            };
+            let through = taken.through();
+            let bytes = taken
+                .bytes()
+                .inspect_err(|e| eprintln!("ttxd: read the end of an output: {e}"))
+                .unwrap_or_default();
+            let from = bytes.as_ref().map_or(through, |bytes| bytes.from);
+            // Of what was passed over, only the part in the first or the last `half` is missed.
+            if from > dest.next && (dest.next < half || through - from < half) {
+                dest.gaps = true;
+            }
+            if let Some(bytes) = bytes {
+                let ago = crate::monotonic_ns().saturating_sub(bytes.ts_ns);
+                let ts_unix_ns = crate::health::unix_ns().saturating_sub(ago);
+                let mut at = from;
+                for part in bytes.parts.into_iter().filter(|part| !part.is_empty()) {
+                    self.tail_held -= dest.charge();
+                    let room = (&mut self.head_buf, TAIL_HELD - self.tail_held);
+                    let kept = dest.keep(to, ts_unix_ns, at, part, half, room);
+                    self.tail_held += dest.charge();
+                    kept?;
+                    at += part.len() as u64;
+                }
+            }
+            dest.next = dest.next.max(through);
+        }
+        Ok(())
+    }
+
+    /// [`Self::take_end`], for an output that is still followed.
+    fn take_end_early(&mut self, cid: u64, slot: u8) {
+        let Some(cmd) = self.cmds.get_mut(&cid) else {
+            return;
+        };
+        let Some(mut dest) = cmd.slots[usize::from(slot)].take() else {
+            return;
+        };
+        let dir = cmd.dir.clone();
+        let to = Place {
+            dir: &dir,
+            cid,
+            slot,
+        };
+        if self.take_end(to, &mut dest).is_ok() {
+            if let Some(cmd) = self.cmds.get_mut(&cid) {
+                cmd.slots[usize::from(slot)] = Some(dest);
+            }
+        } else {
+            self.failed.0 += u64::from(!gone(&dir, cid));
+            self.tail_held -= dest.charge();
+            self.forget_if_done(cid);
+        }
+    }
+
+    /// Give back the kernel's place for the end of an output, with what it holds.
+    fn drop_end(&self, key: u64) {
+        let Some(ends) = &self.ends else {
+            return;
+        };
+        for held in ends.held().into_iter().filter(|held| held.key == key) {
+            drop(ends.take(held.index, key));
+        }
+    }
+
+    /// Take the end of each output that is written to slowly by now, and drop those of outputs
+    /// that are not followed. Returns the commands that wrote to theirs since the last look, as
+    /// nothing they write comes by the ring.
+    fn look_at_ends(&mut self, now_ns: u64, now_unix_ns: u64) -> HashMap<u64, Output> {
+        let mut wrote = HashMap::new();
+        let Some(ends) = &self.ends else {
+            return wrote;
+        };
+        // Where more than a place holds is kept, it is taken before it is written over.
+        let long = self.max / 2 > OUT_END_BYTES;
+        let mut before = std::mem::replace(&mut self.looked, [None; OUT_ENDS as usize]);
+        for held in ends.held() {
+            let (cid, slot) = (held.key >> 1, (held.key & 1) as u8);
+            let Some(cmd) = self
+                .cmds
+                .get(&cid)
+                .filter(|cmd| cmd.slots[usize::from(slot)].is_some())
+            else {
+                // It is named for when it started, and word of that may still be on its way here.
+                if u128::from(now_ns.saturating_sub(cid)) >= END_WAIT.as_nanos() {
+                    self.drop_end(held.key);
+                }
+                continue;
+            };
+            let last = before[held.index as usize]
+                .take()
+                .filter(|last| last.key == held.key);
+            let grew = last.map(|last| held.bytes.wrapping_sub(last.bytes));
+            if grew != Some(0) {
+                wrote.insert(cid, cmd.output(now_unix_ns));
+            }
+            let idle = grew.is_some_and(|grew| grew < END_IDLE);
+            if (idle || long) && held.writers == 0 {
+                self.take_end_early(cid, slot);
+                continue;
+            }
+            self.looked[held.index as usize] = Some(held);
+        }
+        wrote
     }
 
     pub(crate) fn active_dirs(&self) -> impl Iterator<Item = &std::path::Path> {
@@ -485,12 +654,14 @@ impl Piped {
     }
 
     /// Finish what is overdue: a destination whose command exited and whose end did not come,
-    /// one whose command is gone unseen, and every one in a run that was deleted.
-    pub(crate) fn sync(&mut self, now_unix_ns: u64) {
-        if self.cmds.is_empty() {
-            return;
-        }
+    /// one whose command is gone unseen, and every one in a run that was deleted. Returns the
+    /// commands found to have written: [`Self::look_at_ends`].
+    pub(crate) fn sync(&mut self, now_unix_ns: u64) -> HashMap<u64, Output> {
         let now = Instant::now();
+        let wrote = self.look_at_ends(crate::monotonic_ns(), now_unix_ns);
+        if self.cmds.is_empty() {
+            return wrote;
+        }
         let mut tombstoned: HashMap<&std::path::Path, bool> = HashMap::new();
         let pid_alive = |tgid: u32| -> bool {
             let Ok(pid) = i32::try_from(tgid) else {
@@ -532,6 +703,7 @@ impl Piped {
             let ended = cmd.exited.is_some();
             self.cut(cid, now_unix_ns, ended);
         }
+        wrote
     }
 
     /// The daemon stops: every destination is finished with what it has.
@@ -554,6 +726,7 @@ impl Piped {
         for slot in 0..2u8 {
             if let Some(dest) = cmd.slots[usize::from(slot)].take() {
                 if deleted {
+                    self.drop_end(out_end_key(cid, slot));
                     self.tail_held -= dest.charge();
                 } else {
                     let short = self.finish(
@@ -609,7 +782,12 @@ impl Piped {
         seen: Option<u64>,
         kind: Kind,
     ) -> Option<u64> {
+        let taken = self.take_end(Place { dir, cid, slot }, &mut dest);
         self.tail_held -= dest.charge();
+        if taken.is_err() {
+            self.failed.0 += u64::from(!gone(dir, cid));
+            return None;
+        }
         let half = self.max / 2;
         let confirmed = seen.unwrap_or_default().max(dest.next);
         let end = |offset| Record {
@@ -932,11 +1110,14 @@ impl Piped {
         let Some(&cid) = self.tgids.get(&tgid) else {
             return Ok(None);
         };
-        let Some(cmd) = self
-            .cmds
-            .get_mut(&cid)
-            .filter(|cmd| cmd.exited.is_none() && cmd.dir == dir)
-        else {
+        let to_pause = |cmd: &Cmd| cmd.exited.is_none() && cmd.dir == dir;
+        if !self.cmds.get(&cid).is_some_and(to_pause) {
+            return Ok(None);
+        }
+        for slot in 0..2 {
+            self.take_end_early(cid, slot);
+        }
+        let Some(cmd) = self.cmds.get_mut(&cid) else {
             return Ok(None);
         };
         let since_ns = now_ns.saturating_sub(cmd.since.elapsed().as_nanos() as u64);
@@ -1189,6 +1370,8 @@ fn read_back(grown: &Grown) -> Option<Vec<Part>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::offset_of;
+    use ttx_bpf_event::{OUT_END_AT, OutEnd, OutEndSlot};
     use ttx_log::piped::Found;
 
     fn own() -> RunKey {
@@ -1379,6 +1562,135 @@ mod tests {
                 b"ABCD[4]IJKL",
                 "{order:?}"
             );
+        }
+    }
+
+    /// The kernel's memory for outputs' ends, as a file laid out the same.
+    struct EndsMap(File);
+
+    impl EndsMap {
+        fn new(piped: &mut Piped) -> EndsMap {
+            let map = tempfile::tempfile().expect("a file");
+            map.set_len(u64::from(OUT_ENDS) * size_of::<OutEndSlot>() as u64)
+                .expect("its size");
+            piped.ends =
+                Some(Ends::open(map.try_clone().expect("held twice").into()).expect("mapped"));
+            EndsMap(map)
+        }
+
+        /// The end at `index` as the programs leave it: `bytes` written from `start` on, by
+        /// writers that are gone.
+        fn write(&self, index: u32, (cid, slot): (u64, u8), start: u64, bytes: &[u8]) {
+            use std::os::unix::fs::FileExt;
+            let at = u64::from(index) * size_of::<OutEndSlot>() as u64;
+            let through = start + bytes.len() as u64;
+            for (offset, byte) in (start..).zip(bytes) {
+                let place = at + OUT_END_AT as u64 + offset % OUT_END_BYTES;
+                self.0.write_all_at(&[*byte], place).expect("written");
+            }
+            for (field, value) in [
+                (offset_of!(OutEnd, start), start),
+                (offset_of!(OutEnd, bytes), bytes.len() as u64),
+                (offset_of!(OutEnd, through), through),
+                (offset_of!(OutEnd, valid_from), start),
+                (offset_of!(OutEnd, ts_ns), crate::monotonic_ns()),
+                (offset_of!(OutEnd, owner), out_end_key(cid, slot)),
+            ] {
+                self.set(index, field, value);
+            }
+        }
+
+        fn set(&self, index: u32, field: usize, value: u64) {
+            use std::os::unix::fs::FileExt;
+            let at = u64::from(index) * size_of::<OutEndSlot>() as u64 + field as u64;
+            self.0
+                .write_all_at(&value.to_ne_bytes(), at)
+                .expect("written");
+        }
+    }
+
+    fn held(piped: &Piped) -> usize {
+        piped.ends.as_ref().expect("given").held().len()
+    }
+
+    #[test]
+    fn an_output_ends_with_what_the_kernel_held_of_it() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let mut piped = Piped::new(8);
+        let map = EndsMap::new(&mut piped);
+        let both = [
+            stdio(1, v1::stdio::Kind::Pipe),
+            stdio(2, v1::stdio::Kind::Pipe),
+        ];
+        piped.follow(5, (50, own()), run.path().into(), &both, [None, None]);
+        piped.data(1, 5, 0, 0, b"abcdef");
+        // Written across the end of its memory, after a middle that is left out on purpose.
+        let start = OUT_END_BYTES - 3;
+        map.write(2, (5, 0), start, b"uvwxyz");
+        piped.data(1, 5, 1, 0, b"abcdef");
+        // A write that belongs in this one went elsewhere: where the rest fall is not known.
+        map.write(3, (5, 1), 20, b"uvwxyz");
+        map.set(3, offset_of!(OutEnd, bytes), 5);
+        piped.end(3, 5, 0, start + 6);
+        assert_eq!((held(&piped), piped.short), (1, (0, 0)));
+        piped.end(3, 5, 1, 26);
+        assert_eq!((held(&piped), piped.short), (0, (1, 4)));
+        let gap = |n: u64| format!("[{n}]").into_bytes();
+        let text = format!("abcd[{}]wxyz", start + 2 - 4);
+        assert_eq!(kept(run.path(), 5, 0).text(gap), text.as_bytes());
+        assert_eq!(kept(run.path(), 5, 1).seen(), Some(26));
+        assert_eq!((piped.tail_held, piped.failed), (0, (0, 0)));
+    }
+
+    #[test]
+    fn an_end_no_longer_written_fast_is_given_back_and_what_follows_joins_it() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let mut piped = Piped::new(16);
+        let map = EndsMap::new(&mut piped);
+        let pipe = [stdio(1, v1::stdio::Kind::Pipe)];
+        piped.follow(5, (50, own()), run.path().into(), &pipe, [None, None]);
+        piped.data(1, 5, 0, 0, b"01234567");
+        map.write(0, (5, 0), 12, b"cdef");
+        // One nobody follows, whose command started just now, and one's of long ago.
+        let now = 2 * END_WAIT.as_nanos() as u64;
+        map.write(1, (now, 0), 12, b"cdef");
+        map.write(2, (6, 0), 12, b"cdef");
+        let wrote = |piped: &mut Piped| !piped.look_at_ends(now, 7).is_empty();
+        assert!(wrote(&mut piped));
+        assert_eq!(held(&piped), 2);
+        // Written on, and then not.
+        map.set(0, offset_of!(OutEnd, bytes), 4 + END_IDLE);
+        assert!(wrote(&mut piped));
+        assert_eq!(held(&piped), 2);
+        map.set(0, offset_of!(OutEnd, bytes), 4);
+        assert!(wrote(&mut piped));
+        map.set(0, offset_of!(OutEnd, writers), 1);
+        assert!(!wrote(&mut piped));
+        assert_eq!(held(&piped), 2);
+        map.set(0, offset_of!(OutEnd, writers), 0);
+        assert!(!wrote(&mut piped));
+        assert_eq!(held(&piped), 1);
+        // What was still on its way by the ring, from before it and from after.
+        piped.data(2, 5, 0, 8, b"89ab");
+        piped.data(3, 5, 0, 16, b"gh");
+        piped.end(4, 5, 0, 18);
+        let gap = |n: u64| format!("[{n}]").into_bytes();
+        assert_eq!(kept(run.path(), 5, 0).text(gap), b"01234567[2]abcdefgh");
+        assert_eq!((piped.short, piped.failed), ((0, 0), (0, 0)));
+        assert_eq!(piped.tail_held, 0);
+    }
+
+    #[test]
+    fn an_end_is_taken_at_once_where_more_than_it_holds_is_kept() {
+        let run = tempfile::tempdir().expect("tempdir");
+        for (max, left) in [(2 * OUT_END_BYTES, 1), (2 * OUT_END_BYTES + 2, 0)] {
+            let mut piped = Piped::new(max);
+            let map = EndsMap::new(&mut piped);
+            let pipe = [stdio(1, v1::stdio::Kind::Pipe)];
+            piped.follow(5, (50, own()), run.path().into(), &pipe, [None, None]);
+            map.write(0, (5, 0), 12, b"cdef");
+            piped.look_at_ends(0, 7);
+            assert_eq!(held(&piped), left, "{max} bytes kept");
         }
     }
 

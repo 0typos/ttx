@@ -14,7 +14,7 @@ or delete is left out on purpose and is not a loss.
 |---|---|---|---|
 | 1 | **No silent loss.** A loss is marked in the recording it belongs to or, where that cannot be known, counted for the host. | `loss`, `short`, `skips`, `beside`, `mix`, `outage` | Yes. `ttx status` gives [a total for each cause](../operator.md#see-what-was-lost), kept over restarts. Hooks the kernel skipped are counted for the host |
 | 2 | **Terminals lose no bytes.** The one exception is a disk too slow for what is printed, and there every loss is counted. | `bench-budget`, in every run | Yes |
-| 3 | **Up to 5 MiB of what a command writes to one destination is kept whole, at any speed.** Of more, the first and last 2.5 MiB are kept, its last bytes always. The size is `retention.output_max`. A command is followed for a day at most. | `whole`, `short` | Up to 5 MiB, yes, [within the host's limits](#limits-of-the-host). Of more, the first 2.5 MiB are kept, and the last can have holes: past 5 MiB about 1 MiB a second is taken |
+| 3 | **Up to 5 MiB of what a command writes to one destination is kept whole, at any speed.** Of more, the first and last 2.5 MiB are kept, its last bytes always. The size is `retention.output_max`. A command is followed for a day at most. | `whole`, `ends`, `short` | Yes, [within the host's limits](#limits-of-the-host). With `live_upgrades` on, the end of more than 5 MiB can have holes |
 | 4 | **Every command's start and end is recorded.** | `held` | Yes. The kernel can skip a hook, so each start and end has two that it skips for different reasons. `ttx status` counts what both could have missed. With `live_upgrades` on there is one, and about 1 in 50,000 commands on a busy host can lack a start or end |
 | 5 | **A restart of the recorder loses nothing. A power cut loses at most the last 2 seconds.** | `restart`, `upgrade` | Restarts, yes, while the kernel's buffers last. Power cuts, not tested; what commands without a terminal write is not yet forced to disk each second |
 
@@ -23,13 +23,16 @@ a disposable virtual machine.
 
 ### Limits of the host
 
-Two buffers are shared by all commands without a terminal. What does not fit is lost and counted.
+Three buffers are shared by all commands without a terminal. What does not fit is lost and counted.
 
 - **32 MiB not read yet.** Six commands can each write 5 MiB in the same instant, in writes of
   4 KiB or more. More can if the recorder reads in between, which it starts to once 8 MiB wait.
   Smaller writes take more room: one of 16 bytes takes about 80.
-- **64 MiB of ends held in memory.** Each running command that has written 5 MiB holds 2.5, so
-  25 of them fit.
+- **16 outputs past 5 MiB and still written fast.** Each has a place in memory for its latest
+  2.5 MiB, and gives it back when it ends or writes less than about 64 KiB a second. The end of
+  a 17th is taken at about 1 MiB a second, and can have holes.
+- **64 MiB of ends held by the recorder.** Each running command that has written 5 MiB and has
+  no such place holds 2.5, so 25 of them fit.
 
 Some ways to write are not seen at all, and so not counted: a socket's own calls (`send`,
 `sendmsg`) and `io_uring`. What a 32-bit program writes with `writev` is counted and not kept.

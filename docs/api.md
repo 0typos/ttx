@@ -502,7 +502,9 @@ writer held the destination budget.
 Otherwise bytes are counted once, first against the destination's lifetime
 ceiling (`output_ceiling_bytes`), then the available rate budget
 (`output_rate_bytes`), then the per-write cap (`output_write_limit_bytes`,
-always 0 since that cap was removed).
+always 0 since that cap was removed). None are counted while the destination
+has a place in kernel memory for its latest bytes: what is written over there
+is the middle of a long output, which is not promised.
 Bytes lost during copying or enqueueing contribute to `missing_output_bytes`
 separately.
 
