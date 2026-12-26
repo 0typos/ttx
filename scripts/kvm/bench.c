@@ -2,6 +2,7 @@
 //   bench lines BYTES LEN   lines of LEN bytes (newline included) to stdout, 64 KiB a write
 //   bench blocks BYTES [SIZE]   newline-free writes to stdout, 64 KiB by default
 //   bench devnull N         N one-byte writes to /dev/null: the cost every write(2) pays
+//   bench vectors N TAG     N lines `TAG-0;` and on, a writev of two buffers each
 //   bench spawn N PATH      N fork+exec+wait of PATH
 //   bench winsize TTY ROWS COLS   set a terminal's window size, as an emulator's resize does
 #include <fcntl.h>
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -49,6 +51,16 @@ int main(int argc, char **argv) {
         if (!size || size > sizeof(block)) return 1;
         for (size_t i = 0; i < size; i++) block[i] = 'a' + i % 26;
         return stream(strtoull(argv[2], 0, 10), block, size);
+    }
+    if (argc == 4 && strcmp(argv[1], "vectors") == 0) {
+        char line[64];
+        uint64_t n = strtoull(argv[2], 0, 10);
+        for (uint64_t i = 0; i < n; i++) {
+            int len = snprintf(line, sizeof(line), "%s-%lu;", argv[3], i);
+            struct iovec parts[2] = {{line, (size_t)len}, {"\n", 1}};
+            if (len >= (int)sizeof(line) || writev(STDOUT_FILENO, parts, 2) != len + 1) return 3;
+        }
+        return 0;
     }
     if (argc == 3 && strcmp(argv[1], "devnull") == 0) {
         uint64_t n = strtoull(argv[2], 0, 10), start;

@@ -8,7 +8,7 @@ repo=$(cd "$here/../.." && pwd)
 bin=${TTX_KVM_BIN:-$repo/target/release}
 kernel=${TTX_KVM_KERNEL:-/boot/vmlinuz-$(uname -r)}
 scenarios=("$@")
-[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage short exclusions mix muted skips kin held spliced rules levels hooks lowering relays slowfile stuck spools fulldelete)
+[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage short exclusions mix muted skips beside kin held spliced rules levels hooks lowering relays slowfile stuck spools fulldelete)
 for needed in "$bin/ttxd" "$bin/ttx" "$kernel"; do
     [[ -r "$needed" ]] || { echo "missing $needed" >&2; exit 2; }
 done
@@ -60,9 +60,9 @@ fi
 helpers=(mix gapcheck handoffs)
 # The bench scenarios' own (bench, bench-*), which need the kernel's headers.
 [[ " ${scenarios[*]} " != *" bench"* ]] || helpers+=(bench bpfstat)
-[[ " ${scenarios[*]} " != *" short "* || " ${scenarios[*]} " == *" bench"* ]] || helpers+=(bench)
+[[ " ${scenarios[*]} " != *" short "* && " ${scenarios[*]} " != *" beside "* || " ${scenarios[*]} " == *" bench"* ]] || helpers+=(bench)
 [[ " ${scenarios[*]} " != *" bench-bulk "* ]] || helpers+=(bulk)
-[[ ! " ${scenarios[*]} " =~ " "(bench-budget|skips)" " ]] || { helpers+=(budget bpfstat); install_program "$(system_tool sort)"; }
+[[ ! " ${scenarios[*]} " =~ " "(bench-budget|skips|beside)" " ]] || { helpers+=(budget bpfstat); install_program "$(system_tool sort)"; }
 [[ ! " ${scenarios[*]} " =~ " "(kin|held|spliced|slowfile|stuck)" " ]] || { helpers+=(kin bpfstat); install_program "$(system_tool sort)"; }
 [[ " ${scenarios[*]} " != *" slowfile "* ]] || helpers+=(lease)
 if [[ " ${scenarios[*]} " =~ " "(stuck|spools)" " ]]; then

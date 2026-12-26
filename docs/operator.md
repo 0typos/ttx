@@ -125,7 +125,8 @@ disk, is root's: root sees it, and `ttx status --storage` asks `sudo` for it.
 `--json` prints every section for scripts
 ([`ttx.status/1`](api.md#examples)), each with an `error` that is `null` when
 it was read. At level `pipes` it also says when what commands `splice` is not
-kept, and how often the kernel skipped a hook whose loss nothing else counts.
+kept, and how often the kernel skipped a hook whose loss nothing else counts
+(where a second hook stands beside it, how often it may have skipped both).
 That number is for the host since the hooks were loaded, across daemon
 restarts, and is the most that can be missing: most skipped writes were ones
 nothing would have recorded. Notices cover the current daemon run. If the notice

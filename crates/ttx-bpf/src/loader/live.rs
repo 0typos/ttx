@@ -23,6 +23,11 @@ pub(super) const EXTRA_MAPS: [&str; 7] = [
     "EXITED_GROUPS",
 ];
 
+/// Whether the pinned set was installed with stable entry points and their tables.
+pub(super) fn installed(dir: &Path) -> bool {
+    dir.join(ACTIVE).exists()
+}
+
 pub(super) fn table(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("targets-{name}"))
 }
@@ -58,7 +63,7 @@ pub(super) fn pins(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
 
 // Recording levels can detach links while another process stages. Program
 // tables are stable for the lifetime of this install, even while detached.
-fn installed(dir: &Path, name: &str) -> Result<bool, LoadError> {
+fn has_table(dir: &Path, name: &str) -> Result<bool, LoadError> {
     let path = table(dir, name);
     path.try_exists().map_err(|e| LoadError::PinDir(path, e))
 }
@@ -91,7 +96,7 @@ fn targets_id(dir: &Path, index: u32) -> Result<u64, LoadError> {
     // added since the first is left out, and the fingerprint tells the two sets apart.
     let added = [OUTPUT_AGAIN.0, NEW_TASK_AGAIN.0, EXEC_MARKS.0];
     for (name, _, optional) in hooks().filter(|(name, ..)| !added.contains(name)) {
-        if optional && !installed(dir, name)? {
+        if optional && !has_table(dir, name)? {
             continue;
         }
         let map = MapData::from_pin(table(dir, name))
@@ -163,6 +168,9 @@ pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<Strin
         bytes.extend(info.id().to_le_bytes());
         bytes.extend(info.max_entries().to_le_bytes());
     }
+    // Not shared by such a set: only one program runs at an event there, so a release starts with
+    // its own empty one. Shared, it would make every release from before it one to drain for.
+    elf.maps.remove("TAKEN");
     if elf
         .maps
         .values()
@@ -183,7 +191,7 @@ pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<Strin
             ProgramSection::FExit { sleepable: false } => 2,
             _ => return Err(LoadError::Live("unsupported hook type")),
         });
-        if optional && !installed(dir, name)? {
+        if optional && !has_table(dir, name)? {
             continue;
         }
         if optional {
@@ -193,6 +201,10 @@ pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<Strin
         bytes.extend(name.as_bytes());
         bytes.extend(function.as_bytes());
         bytes.extend(targets.id().to_le_bytes());
+    }
+    // Not part of such a set.
+    for (name, _) in LIFETIMES_AGAIN.into_iter().chain(WRITES_AGAIN) {
+        elf.programs.remove(name);
     }
     if !elf.programs.is_empty() {
         return Err(LoadError::Live("unrecognized hook"));
@@ -296,7 +308,7 @@ pub fn stage(dir: &Path, object: &[u8], dispatcher: &[u8], marker: &str) -> Resu
     }
     for (name, function, optional) in hooks() {
         if optional {
-            if !installed(dir, name)? {
+            if !has_table(dir, name)? {
                 continue;
             }
             if !available(&loaded, name) {

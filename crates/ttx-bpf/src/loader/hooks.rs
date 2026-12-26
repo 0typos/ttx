@@ -7,13 +7,16 @@ use std::time::{Duration, Instant};
 
 use aya::Ebpf;
 use aya::programs::links::FdLink;
-use aya::programs::{FEntry, FExit, Program, ProgramError};
+use aya::programs::{BtfTracePoint, FEntry, FExit, KProbe, ProbeKind, Program, ProgramError};
 
 mod pinned;
 
-pub(super) use pinned::program_info;
+pub(super) use pinned::{probe_missed, program_info};
 
-use super::{AyaBtf, LoadError, WRITES, link_pin, pin_link, program, write_program};
+use super::{
+    AyaBtf, LoadError, WRITES, WRITES_AGAIN, link_pin, live, pin_link, program, unload_if_loaded,
+    write_program,
+};
 
 pub(super) struct Links {
     pins: Option<PathBuf>,
@@ -60,6 +63,81 @@ impl Links {
         self.attach(ebpf, name, Instant::now())
     }
 
+    pub(super) fn load_tracepoint(
+        &mut self,
+        ebpf: &mut Ebpf,
+        btf: &AyaBtf,
+        (name, event): (&'static str, &str),
+    ) -> Result<(), LoadError> {
+        let tp: &mut BtfTracePoint = program(ebpf, name)?;
+        tp.load(event, btf)
+            .map_err(|e| LoadError::Program(name, e))?;
+        self.attach(ebpf, name, Instant::now())
+    }
+
+    /// Load and attach the second program at each write. Best effort: without one, the writes the
+    /// kernel skips the first at are lost, and [`super::Coverage`] counts them.
+    pub(super) fn load_writes_again(&mut self, ebpf: &mut Ebpf) {
+        for hook in WRITES_AGAIN {
+            if let Err(e) = self.load_write_again(ebpf, hook) {
+                eprintln!("ttxd: no second hook at {}: {e}", hook.1);
+            }
+        }
+    }
+
+    fn load_write_again(
+        &mut self,
+        ebpf: &mut Ebpf,
+        hook @ (name, _): (&'static str, &str),
+    ) -> Result<(), LoadError> {
+        let probe: &mut KProbe = program(ebpf, name)?;
+        probe.load().map_err(|e| LoadError::Program(name, e))?;
+        let pin = self.pins.as_deref().map(|dir| write_program(dir, name));
+        if let Some(path) = &pin {
+            probe
+                .pin(path)
+                .map_err(|e| LoadError::Pin(path.clone(), e))?;
+        }
+        let attached = self.probe_write(Some(ebpf), hook);
+        if attached.is_err() {
+            // Without its pin and unloaded, it is not attached again, or counted on.
+            if let Some(path) = &pin {
+                unlink(path)?;
+            }
+            unload_if_loaded(ebpf, name)?;
+        }
+        attached
+    }
+
+    /// Attach a write's second program, if this set has it. A return probe can be attached beside
+    /// one that is still being retired: the write that both see is taken once.
+    fn probe_write(
+        &mut self,
+        ebpf: Option<&mut Ebpf>,
+        (name, func): (&'static str, &str),
+    ) -> Result<(), LoadError> {
+        match (&self.pins, ebpf) {
+            (Some(dir), _) => {
+                let (path, pin) = (write_program(dir, name), link_pin(dir, name));
+                if live::installed(dir) || !path.exists() || pin.exists() {
+                    return Ok(());
+                }
+                let mut probe = KProbe::from_pin(path, ProbeKind::Return)
+                    .map_err(|e| LoadError::Program(name, e))?;
+                pin_link(return_probe(&mut probe, name, func)?, &pin)
+            }
+            (None, Some(ebpf)) if !self.attached(name) => {
+                let probe: &mut KProbe = program(ebpf, name)?;
+                if probe.fd().is_ok() {
+                    let link = return_probe(probe, name, func)?;
+                    self.active.insert(name, Some(link));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Where the links are pinned, if they are.
     pub(super) fn pins(&self) -> Option<&Path> {
         self.pins.as_deref()
@@ -84,6 +162,9 @@ impl Links {
                 .map(Into::into),
             Some(Program::FExit(f)) => retry_busy(deadline, || f.attach())
                 .and_then(|id| f.take_link(id))
+                .map(Into::into),
+            Some(Program::BtfTracePoint(tp)) => retry_busy(deadline, || tp.attach())
+                .and_then(|id| tp.take_link(id))
                 .map(Into::into),
             _ => return Err(LoadError::MissingProgram(name)),
         }
@@ -149,8 +230,31 @@ impl Links {
                 self.attach(ebpf, name, deadline)?;
             }
         }
+        for hook @ (name, func) in WRITES_AGAIN {
+            if enable {
+                if let Err(e) = self.probe_write(ebpf.as_deref_mut(), hook) {
+                    eprintln!("ttxd: no second hook at {func}: {e}");
+                }
+            } else if let Some(dir) = &self.pins {
+                if !live::installed(dir) {
+                    unlink(&link_pin(dir, name))?;
+                }
+            } else {
+                self.detach(name)?;
+            }
+        }
         Ok(())
     }
+}
+
+/// Attach at a kernel function's return, by a link that can be pinned (Linux 5.15).
+fn return_probe(probe: &mut KProbe, name: &'static str, func: &str) -> Result<FdLink, LoadError> {
+    probe
+        .attach(func, 0)
+        .and_then(|id| probe.take_link(id))
+        .map_err(|e| LoadError::Program(name, e))?
+        .try_into()
+        .map_err(|e| LoadError::Link(name, e))
 }
 
 fn unlink(path: &Path) -> Result<(), LoadError> {

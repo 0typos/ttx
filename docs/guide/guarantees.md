@@ -12,10 +12,10 @@ or delete is left out on purpose and is not a loss.
 
 | | Rule | Checked by | Met? |
 |---|---|---|---|
-| 1 | **No silent loss.** A loss is marked in the recording it belongs to or, where that cannot be known, counted for the host. | `loss`, `short`, `skips`, `mix`, `outage` | Yes. `ttx status` gives [a total for each cause](../operator.md#see-what-was-lost), kept over restarts |
+| 1 | **No silent loss.** A loss is marked in the recording it belongs to or, where that cannot be known, counted for the host. | `loss`, `short`, `skips`, `beside`, `mix`, `outage` | Yes. `ttx status` gives [a total for each cause](../operator.md#see-what-was-lost), kept over restarts. Hooks the kernel skipped are counted for the host |
 | 2 | **Terminals lose no bytes.** The one exception is a disk too slow for what is printed, and there every loss is counted. | `bench-budget`, in every run | Yes |
 | 3 | **Up to 5 MiB of what a command writes to one destination is kept whole, at any speed.** Of more, the first and last 2.5 MiB are kept, its last bytes always. The size is `retention.output_max`. A command is followed for a day at most. | – | No. Past the first 1 MiB, only about 1 MiB a second is kept |
-| 4 | **Every command's start and end is recorded.** | `spliced`, the count | Nearly. The kernel now and then skips the hook, about once in 50,000 commands at most on a busy host. `ttx status` counts them for the host |
+| 4 | **Every command's start and end is recorded.** | `held` | Yes. The kernel can skip a hook, so each start and end has two that it skips for different reasons. `ttx status` counts what both could have missed. With `live_upgrades` on there is one, and about 1 in 50,000 commands on a busy host can lack a start or end |
 | 5 | **A restart of the recorder loses nothing. A power cut loses at most the last 2 seconds.** | `restart`, `upgrade` | Restarts, yes, while the kernel's buffers last. Power cuts, not tested; what commands without a terminal write is not yet forced to disk each second |
 
 The names under *Checked by* are scenarios in [`scripts/kvm`](../../scripts/kvm), which run in

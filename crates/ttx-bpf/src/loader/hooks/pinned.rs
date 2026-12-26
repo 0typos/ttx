@@ -13,7 +13,7 @@ use aya::programs::ProgramError;
 use aya::programs::links::{FdLink, LinkType, PinnedLink};
 use aya::sys::SyscallError;
 use aya_obj::btf::BtfKind;
-use aya_obj::generated::{bpf_attr, bpf_cmd, bpf_prog_info, bpf_prog_type};
+use aya_obj::generated::{bpf_attr, bpf_cmd, bpf_link_info, bpf_prog_info, bpf_prog_type};
 
 use super::super::{AyaBtf, FEXITS, LoadError, WRITES, link_pin, write_program};
 use super::retry_busy;
@@ -114,7 +114,14 @@ fn c_path(path: &Path) -> Result<CString, SyscallError> {
 
 /// Inspect the same FD we may later attach.
 fn open(program: &Path) -> Result<(OwnedFd, bpf_prog_info), ProgramError> {
-    let source = c_path(program)?;
+    let prog = get(program)?;
+    let info = program_info(prog.as_fd())?;
+    Ok((prog, info))
+}
+
+/// The object behind a pin.
+fn get(path: &Path) -> Result<OwnedFd, SyscallError> {
+    let source = c_path(path)?;
 
     // SAFETY: bpf_attr is the kernel's plain union. All unused bytes must
     // be zero, including the extension fields of each operation.
@@ -122,25 +129,51 @@ fn open(program: &Path) -> Result<(OwnedFd, bpf_prog_info), ProgramError> {
     get.__bindgen_anon_4.pathname = source.as_ptr() as u64;
 
     // SAFETY: source stays live for OBJ_GET, which returns a new FD.
-    let prog =
-        unsafe { OwnedFd::from_raw_fd(call(bpf_cmd::BPF_OBJ_GET, &mut get, "bpf_obj_get")?) };
-    let info = program_info(prog.as_fd())?;
-    Ok((prog, info))
+    Ok(unsafe { OwnedFd::from_raw_fd(call(bpf_cmd::BPF_OBJ_GET, &mut get, "bpf_obj_get")?) })
 }
 
 /// The kernel's own record of a program: Aya's ProgramInfo exposes neither the tracing target
 /// nor the runs the kernel skipped.
 pub(in crate::loader) fn program_info(prog: BorrowedFd<'_>) -> Result<bpf_prog_info, ProgramError> {
-    // SAFETY: all optional output buffers and their lengths start empty.
-    let (mut query, mut info) = unsafe {
-        (
-            std::mem::zeroed::<bpf_attr>(),
-            std::mem::zeroed::<bpf_prog_info>(),
-        )
+    // SAFETY: a zeroed record is one whose optional output buffers and their lengths are empty.
+    let mut info = unsafe { std::mem::zeroed::<bpf_prog_info>() };
+    // SAFETY: a program's record is what the kernel writes for a program's descriptor.
+    unsafe { object_info(prog, &mut info)? };
+    Ok(info)
+}
+
+/// How often the kernel had no instance free for the return probe of a pinned link. None where it
+/// does not say (before Linux 6.7).
+pub(in crate::loader) fn probe_missed(pin: &Path) -> Result<Option<u64>, SyscallError> {
+    let link = get(pin)?;
+
+    // SAFETY: a zeroed record asks for no name.
+    let mut info = unsafe { std::mem::zeroed::<bpf_link_info>() };
+    // SAFETY: a link's record is what the kernel writes for a link's descriptor.
+    let written = unsafe { object_info(link.as_fd(), &mut info)? };
+    // SAFETY: the record was zeroed, and every member of its union is made of plain integers.
+    let missed = unsafe {
+        &info
+            .__bindgen_anon_1
+            .perf_event
+            .__bindgen_anon_1
+            .kprobe
+            .missed
     };
-    query.info.bpf_fd = prog.as_raw_fd() as u32;
-    query.info.info_len = size_of::<bpf_prog_info>() as u32;
-    query.info.info = (&raw mut info) as u64;
+    let end = (&raw const *missed).addr() + size_of::<u64>() - (&raw const info).addr();
+    Ok((written as usize >= end).then_some(*missed))
+}
+
+/// Read the kernel's record of a BPF object, and return the bytes of it that it wrote.
+///
+/// # Safety
+/// `T` is the zeroed record of the kind of object `fd` is.
+unsafe fn object_info<T>(fd: BorrowedFd<'_>, info: &mut T) -> Result<u32, SyscallError> {
+    // SAFETY: bpf_attr is a plain union whose unused bytes must be zero.
+    let mut query = unsafe { std::mem::zeroed::<bpf_attr>() };
+    query.info.bpf_fd = fd.as_raw_fd() as u32;
+    query.info.info_len = size_of::<T>() as u32;
+    query.info.info = (&raw mut *info) as u64;
 
     // SAFETY: the kernel writes at most the advertised size, with exclusive
     // access to info throughout this synchronous call.
@@ -150,8 +183,8 @@ pub(in crate::loader) fn program_info(prog: BorrowedFd<'_>) -> Result<bpf_prog_i
             &mut query,
             "bpf_obj_get_info_by_fd",
         )?;
+        Ok(query.info.info_len)
     }
-    Ok(info)
 }
 
 pub(super) fn reconnect(prog: OwnedFd, link: &Path, deadline: Instant) -> Result<(), ProgramError> {

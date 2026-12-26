@@ -8,10 +8,11 @@
   frames and reports a gap. Kernel capture can lose events across terminals,
   most of all while one prints at full speed. Terminal output lost this way is
   counted and reported as a gap. What a command without a terminal writes is lost
-  without a gap when the kernel skips the hook that would record it, which happens to
-  a few writes on a busy host. A command whose start is skipped that way is
+  without a gap when the kernel skips both hooks that would record it. It skips them for
+  different reasons, so that is very rare; a `splice` has one hook, and so has everything
+  with `live_upgrades` on and what a 32-bit program writes. A command whose start is skipped that way is
   missing, or shown as part of the one that started it. `ttx status` says how often
-  the kernel skipped such a hook, for the host as a whole.
+  the kernel may have skipped both, for the host as a whole.
   A recording size alone cannot establish continuity or visible output.
 - Without shell integration (OSC 133), command boundaries are inferred, and
   a command's output is cut from the session by its echoed line or by time.

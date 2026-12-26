@@ -72,7 +72,7 @@ pub enum LoadError {
 
 /// Read-only globals in the eBPF object and the kernel struct member whose
 /// byte offset each one carries: `(global, struct, member)`.
-pub const OFFSETS: [(&str, &str, &str); 30] = [
+pub const OFFSETS: [(&str, &str, &str); 31] = [
     ("OFF_TTY_INDEX", "tty_struct", "index"),
     ("OFF_TTY_DRIVER", "tty_struct", "driver"),
     ("OFF_DRV_SUBTYPE", "tty_driver", "subtype"),
@@ -94,6 +94,7 @@ pub const OFFSETS: [(&str, &str, &str); 30] = [
     ("OFF_TASK_SIGNAL", "task_struct", "signal"),
     ("OFF_TASK_EXIT_CODE", "task_struct", "exit_code"),
     ("OFF_TASK_COMM", "task_struct", "comm"),
+    ("OFF_TASK_EXEC_ID", "task_struct", "self_exec_id"),
     ("OFF_TASK_REAL_CRED", "task_struct", "real_cred"),
     ("OFF_CRED_UID", "cred", "uid"),
     ("OFF_CRED_GID", "cred", "gid"),
@@ -169,15 +170,32 @@ fn tasks_max() -> u32 {
     .max(1 << 16)
 }
 
-/// Where a task's saved registers keep its system call's number and first argument, and the
-/// native calls a pty write's descriptor is the first argument of (write, writev, pwritev2):
-/// the programs read the descriptor there. Elsewhere none is known.
+/// Where a task's saved registers keep its system call's number and first three arguments, and
+/// the native calls whose first argument is a descriptor written (write, writev, pwritev2): the
+/// programs read them there. Elsewhere none is known.
+struct SyscallFrame {
+    nr: &'static str,
+
+    /// Each argument's member of `pt_regs`, and its bytes into it.
+    args: [(&'static str, u32); 3],
+
+    calls: [u32; 3],
+}
+
 #[cfg(target_arch = "x86_64")]
-const SYSCALL_FRAME: Option<(&str, &str, [u32; 3])> = Some(("orig_ax", "di", [1, 20, 328]));
+const SYSCALL_FRAME: Option<SyscallFrame> = Some(SyscallFrame {
+    nr: "orig_ax",
+    args: [("di", 0), ("si", 0), ("dx", 0)],
+    calls: [1, 20, 328],
+});
 #[cfg(target_arch = "aarch64")]
-const SYSCALL_FRAME: Option<(&str, &str, [u32; 3])> = Some(("syscallno", "orig_x0", [64, 66, 287]));
+const SYSCALL_FRAME: Option<SyscallFrame> = Some(SyscallFrame {
+    nr: "syscallno",
+    args: [("regs", 0), ("regs", 8), ("regs", 16)],
+    calls: [64, 66, 287],
+});
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const SYSCALL_FRAME: Option<(&str, &str, [u32; 3])> = None;
+const SYSCALL_FRAME: Option<SyscallFrame> = None;
 
 const OWNER_OFFSETS: [(&str, &str, &str); 2] = [
     ("OFF_DENTRY_INODE", "dentry", "d_inode"),
@@ -187,6 +205,12 @@ const OWNER_OFFSETS: [(&str, &str, &str); 2] = [
 const TRACEPOINTS: [(&str, &str, &str); 2] = [
     ("on_exec", "sched", "sched_process_exec"),
     ("on_exit", "sched", "sched_process_exit"),
+];
+/// The second programs at a process's exec and exit, in the order of [`TRACEPOINTS`]. The kernel
+/// skips the two kinds for different reasons, so one that skips both is rare.
+const LIFETIMES_AGAIN: [(&str, &str); 2] = [
+    ("on_exec_again", "sched_process_exec"),
+    ("on_exit_again", "sched_process_exit"),
 ];
 const FENTRIES: [(&str, &str); 3] = [
     ("on_pty_write", "pty_write"),
@@ -265,9 +289,20 @@ pub fn user_slice_id() -> u64 {
 const SETTINGS_MAP: &str = "SETTINGS";
 const LIVE_MAP: &str = "OUT_LIVE";
 const WRITES: [&str; 2] = ["on_ksys_write_ret", "on_do_writev_ret"];
+/// The second programs at a command's write, in the order of [`WRITES`]: return probes, attached
+/// with them where the kernel has such probes.
+const WRITES_AGAIN: [(&str, &str); 2] = [
+    ("on_write_again", "vfs_write"),
+    ("on_writev_again", "do_writev"),
+];
 
+/// The pin a write program is attached again from.
 fn write_program(dir: &Path, name: &str) -> PathBuf {
-    dir.join(format!("prog-{name}"))
+    match name {
+        _ if name == WRITES_AGAIN[0].0 => live::table(dir, "on_pty_write"),
+        _ if name == WRITES_AGAIN[1].0 => live::table(dir, "on_pty_output"),
+        _ => dir.join(format!("prog-{name}")),
+    }
 }
 /// What records, by program: detached at [`Level::Shells`] and attached again above it. The
 /// rest keep private and dark processes marked, and terminals' owners known, whatever the
@@ -331,8 +366,11 @@ const OUTPUT_HOOK: (&str, &str) = ("on_pty_output", "pty_write");
 const OUTPUT_AGAIN: (&str, &str) = ("on_pty_output_again", "pty_write");
 /// The pin of its link. Builds from before 2026-11-27 had something of their own under this name,
 /// [`NEW_TASK_AGAIN_PIN`] and [`EXEC_MARKS_PIN`], and every later one removes all three with the
-/// set: so one put back takes the hook with it instead of leaving it attached for good. No such
-/// name is left: the next hook added needs another way out.
+/// set: so one put back takes the hook with it instead of leaving it attached for good.
+///
+/// The hooks added after these have the names of a live upgrade's tables ([`live::table`]), which
+/// every build since 2026-12-16 removes with its set. A set with such tables is without those
+/// hooks ([`live::installed`]).
 const OUTPUT_AGAIN_PIN: &str = "link-on_do_writev";
 
 /// Every program name, for link pins.
@@ -349,6 +387,10 @@ fn link_pin(dir: &Path, prog: &str) -> PathBuf {
         _ if prog == OUTPUT_AGAIN.0 => dir.join(OUTPUT_AGAIN_PIN),
         _ if prog == NEW_TASK_AGAIN.0 => dir.join(NEW_TASK_AGAIN_PIN),
         _ if prog == EXEC_MARKS.0 => dir.join(EXEC_MARKS_PIN),
+        _ if prog == LIFETIMES_AGAIN[0].0 => live::table(dir, "on_jobctrl"),
+        _ if prog == LIFETIMES_AGAIN[1].0 => live::table(dir, "on_exit"),
+        _ if prog == WRITES_AGAIN[0].0 => live::table(dir, "on_ksys_write_ret"),
+        _ if prog == WRITES_AGAIN[1].0 => live::table(dir, "on_do_writev_ret"),
         _ => dir.join(format!("link-{prog}")),
     }
 }
@@ -586,6 +628,9 @@ struct Loaded {
     reads_files: bool,
     owner: bool,
     splice: bool,
+
+    /// A write's second program can read the call's arguments, and tell whether the first ran.
+    writes_again: bool,
 }
 
 impl Loaded {
@@ -633,18 +678,22 @@ impl Loaded {
         // worker or work run at a call's exit did not make for this write.
         let frame = SYSCALL_FRAME
             .filter(|_| stdio_offsets.iter().all(Result::is_ok))
-            .and_then(|(nr, arg0, calls)| {
+            .and_then(|SyscallFrame { nr, args, calls }| {
+                let register = |name| resolver.member_offset("pt_regs", name).ok();
+                let [arg0, arg1, arg2] = args.map(|(name, into)| Some(register(name)? + into));
                 Some((
-                    resolver.member_offset("pt_regs", nr).ok()?,
-                    resolver.member_offset("pt_regs", arg0).ok()?,
+                    register(nr)?,
+                    [arg0?, arg1?, arg2?],
                     resolver.member_offset("file", "private_data").ok()?,
                     resolver.member_offset("tty_file_private", "tty").ok()?,
                     calls,
                 ))
             });
-        if let Some((nr, arg0, private, tty, [write, writev, pwritev2])) = &frame {
+        if let Some((nr, [arg0, arg1, arg2], private, tty, [write, writev, pwritev2])) = &frame {
             loader.override_global("OFF_REGS_NR", nr, true);
             loader.override_global("OFF_REGS_ARG0", arg0, true);
+            loader.override_global("OFF_REGS_ARG1", arg1, true);
+            loader.override_global("OFF_REGS_ARG2", arg2, true);
             loader.override_global("OFF_FILE_PRIVATE", private, true);
             loader.override_global("OFF_TFP_TTY", tty, true);
             loader.override_global("NR_WRITE", write, true);
@@ -706,6 +755,7 @@ impl Loaded {
             reads_files,
             owner: owner_offsets.into_iter().all(|off| off.is_ok()),
             splice: splice.is_some(),
+            writes_again: frame.is_some() && writes_at != 0,
         })
     }
 }
@@ -748,6 +798,7 @@ impl Capture {
             reads_files,
             owner,
             splice,
+            writes_again,
         } = loaded;
         let mut settings: Array<MapData, u64> = Array::try_from(take_map(&mut ebpf, SETTINGS_MAP)?)
             .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;
@@ -789,6 +840,15 @@ impl Capture {
         }
         for hook in FEXITS {
             links.load_exit(&mut ebpf, &kbtf, hook)?;
+        }
+        // A set with stable entry points goes without: its tables have the pins' names.
+        if dispatcher.is_none() {
+            for hook in LIFETIMES_AGAIN {
+                links.load_tracepoint(&mut ebpf, &kbtf, hook)?;
+            }
+            if writes_again {
+                links.load_writes_again(&mut ebpf);
+            }
         }
         let mut spliced = Vec::new();
         if splice {
@@ -1200,6 +1260,9 @@ impl Capture {
             && link_pin(pins, OUTPUT_AGAIN.0).exists()
             && link_pin(pins, EXEC_MARKS.0).exists()
             && TASK_HOOKS.iter().all(|(p, _)| link_pin(pins, p).exists())
+            && LIFETIMES_AGAIN
+                .iter()
+                .all(|(p, _)| link_pin(pins, p).exists())
             && SPLICE_HOOKS.iter().all(|(entry, exit, _)| {
                 link_pin(pins, entry).exists() == link_pin(pins, exit).exists()
             })
@@ -1313,7 +1376,7 @@ impl Capture {
     /// What the attached hooks leave out, for whoever reports it.
     pub fn coverage(&self) -> Result<Coverage, LoadError> {
         match (&self._ebpf, self.links.pins()) {
-            (Some(ebpf), _) => Coverage::loaded(ebpf, &self.spliced),
+            (Some(ebpf), _) => Coverage::loaded(ebpf, &self.spliced, self.links.pins()),
             (None, Some(dir)) => Coverage::pinned(dir),
             (None, None) => Err(LoadError::Live("no capture programs are attached")),
         }
@@ -1517,6 +1580,7 @@ fn unload(ebpf: &mut Ebpf, name: &'static str) -> Result<(), LoadError> {
         Some(Program::TracePoint(p)) => p.unload(),
         Some(Program::FEntry(p)) => p.unload(),
         Some(Program::FExit(p)) => p.unload(),
+        Some(Program::KProbe(p)) => p.unload(),
         _ => return Err(LoadError::MissingProgram(name)),
     };
     unloaded.map_err(|e| LoadError::Program(name, e))
@@ -1883,8 +1947,13 @@ mod tests {
             fs::write(hook, b"").expect("task hook");
         }
         // An earlier build's write-entry stash goes with its set.
-        let retired =
-            [OUTPUT_AGAIN, NEW_TASK_AGAIN, EXEC_MARKS].map(|(hook, _)| link_pin(dir.path(), hook));
+        let retired: Vec<_> = [OUTPUT_AGAIN, NEW_TASK_AGAIN, EXEC_MARKS]
+            .iter()
+            .chain(&LIFETIMES_AGAIN)
+            .chain(&WRITES_AGAIN)
+            .map(|(hook, _)| link_pin(dir.path(), hook))
+            .chain(WRITES_AGAIN.map(|(hook, _)| write_program(dir.path(), hook)))
+            .collect();
         for pin in &retired {
             fs::write(pin, b"").expect("retired pin");
         }
@@ -1906,13 +1975,57 @@ mod tests {
     #[test]
     fn a_build_put_back_finds_every_hook_added_since_under_a_name_it_removes() {
         // What the releases before each hook remove: their list, not this build's.
-        let removed = ["link-on_ksys_write", "link-on_do_writev", "FDS"];
-        let mut pins = [OUTPUT_AGAIN, NEW_TASK_AGAIN, EXEC_MARKS]
-            .map(|(hook, _)| link_pin(Path::new(""), hook));
+        let removed = [
+            "FDS",
+            "link-on_do_writev",
+            "link-on_ksys_write",
+            "targets-on_do_writev_ret",
+            "targets-on_exit",
+            "targets-on_jobctrl",
+            "targets-on_ksys_write_ret",
+            "targets-on_pty_output",
+            "targets-on_pty_write",
+        ];
+        let dir = Path::new("");
+        let mut pins: Vec<_> = [OUTPUT_AGAIN, NEW_TASK_AGAIN, EXEC_MARKS]
+            .iter()
+            .chain(&LIFETIMES_AGAIN)
+            .chain(&WRITES_AGAIN)
+            .map(|(hook, _)| link_pin(dir, hook))
+            .chain(WRITES_AGAIN.map(|(hook, _)| write_program(dir, hook)))
+            .collect();
         pins.sort();
-        let mut removed = removed.map(PathBuf::from);
-        removed.sort();
-        assert_eq!(pins, removed);
+        assert_eq!(pins, removed.map(PathBuf::from));
+
+        // Those releases, and this one, open the tables of these hooks before removing them.
+        for hook in ["on_exec", EXEC_MARKS.0, "on_ctty", "on_release"]
+            .into_iter()
+            .chain(TASK_HOOKS.map(|(hook, _)| hook))
+        {
+            assert!(!pins.contains(&live::table(dir, hook)), "{hook}");
+        }
+    }
+
+    #[test]
+    fn a_set_with_stable_entry_points_has_no_second_write_hooks_to_remove() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("ACTIVE"), b"").expect("selector");
+        for (hook, _) in WRITES_AGAIN {
+            fs::write(link_pin(dir.path(), hook), b"").expect("table");
+        }
+        hooks::Links::new(Some(dir.path()))
+            .writes(None, false, Instant::now())
+            .expect("detach the write hooks");
+        for (hook, _) in WRITES_AGAIN {
+            assert!(link_pin(dir.path(), hook).exists(), "{hook}");
+        }
+        fs::remove_file(dir.path().join("ACTIVE")).expect("no selector");
+        hooks::Links::new(Some(dir.path()))
+            .writes(None, false, Instant::now())
+            .expect("detach the write hooks");
+        for (hook, _) in WRITES_AGAIN {
+            assert!(!link_pin(dir.path(), hook).exists(), "{hook}");
+        }
     }
 
     #[test]
@@ -1950,6 +2063,11 @@ mod tests {
         assert!(!Capture::current_pins(dir.path()));
         for (hook, _) in TASK_HOOKS {
             fs::write(link_pin(dir.path(), hook), b"").expect("task hook");
+        }
+        // Nor one from before each exec and exit had a second program.
+        assert!(!Capture::current_pins(dir.path()));
+        for (hook, _) in LIFETIMES_AGAIN {
+            fs::write(link_pin(dir.path(), hook), b"").expect("lifetime hook");
         }
         // Nor one from before commands' output was followed.
         assert!(!Capture::current_pins(dir.path()));
@@ -1998,6 +2116,7 @@ mod tests {
         .into_iter()
         .chain([OUTPUT_HOOK, OUTPUT_AGAIN, EXEC_MARKS].map(|(hook, _)| link_pin(dir.path(), hook)))
         .chain(TASK_HOOKS.map(|(hook, _)| link_pin(dir.path(), hook)))
+        .chain(LIFETIMES_AGAIN.map(|(hook, _)| link_pin(dir.path(), hook)))
         {
             fs::remove_file(&path).expect("remove a current pin");
             assert!(!Capture::current_pins(dir.path()), "missing {path:?}");

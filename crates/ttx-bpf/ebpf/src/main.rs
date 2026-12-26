@@ -7,10 +7,11 @@
 //!   - fexit `tty_jobctrl_ioctl`     foreground handoff, TIOCSPGRP (E8)
 //!   - fentry `release_tty`          tty object freed; ends a terminal
 //!   - fentry `__proc_set_tty`       controlling tty acquired
-//!   - tracepoint sched exec/exit    process lifetime (E3)
+//!   - tracepoint sched exec/exit    process lifetime (E3); each has a second program (tp_btf)
 //!   - fexit `ksys_write`,
 //!     `do_writev`                   what a recorded command writes to the standard output
-//!                                    and error it was started with
+//!                                    and error it was started with; each has a second program
+//!                                    (kretprobe)
 //!
 //! Struct field offsets are resolved from the running kernel's BTF by
 //! userspace and patched into the globals below; Rust BPF objects carry no
@@ -21,6 +22,7 @@ use core::arch::asm;
 use core::ptr::read_volatile;
 
 use aya_ebpf::{
+    EbpfContext as _,
     bindings::{
         BPF_F_NO_PREALLOC, BPF_LOCAL_STORAGE_GET_F_CREATE, BPF_NOEXIST, BPF_RB_AVAIL_DATA,
         BPF_RB_NO_WAKEUP,
@@ -29,9 +31,11 @@ use aya_ebpf::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel,
         bpf_probe_read_kernel_buf, bpf_probe_read_user, generated,
     },
-    macros::{fentry, fexit, map, tracepoint},
+    macros::{btf_tracepoint, fentry, fexit, kretprobe, map, tracepoint},
     maps::{Array, HashMap, PerCpuArray, RingBuf},
-    programs::{FEntryContext, FExitContext, TracePointContext},
+    programs::{
+        BtfTracePointContext, FEntryContext, FExitContext, RetProbeContext, TracePointContext,
+    },
 };
 use ttx_bpf_event::{
     ARGS_LARGE, ARGS_VERSION, ArgsEvent, ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY,
@@ -185,6 +189,9 @@ static OFF_UPID_NR: u32 = 0;
 /// not count them.
 #[unsafe(no_mangle)]
 static OFF_TASK_WRITES: u32 = 0;
+/// `task_struct.self_exec_id`, raised by each exec before its tracepoint.
+#[unsafe(no_mangle)]
+static OFF_TASK_EXEC_ID: u32 = 0;
 
 /// Index into `signal_struct.pids[]` (enum pid_type).
 const PIDTYPE_PGID: usize = 2;
@@ -265,12 +272,16 @@ static VMEMMAP_BASE_AT: u64 = 0;
 static OFF_INODE_UID: u32 = 0;
 
 // The writer's system call, from its saved registers (`struct pt_regs`): the number and the
-// first argument (x86-64 `orig_ax` and `di`, arm64 `syscallno` and `orig_x0`). With the number
-// offset left at 0 (another architecture) no descriptor is known.
+// first three arguments (x86-64 `orig_ax`, `di`, `si` and `dx`, arm64 `syscallno`, `orig_x0` and
+// `regs`). With the number offset left at 0 (another architecture) no descriptor is known.
 #[unsafe(no_mangle)]
 static OFF_REGS_NR: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_REGS_ARG0: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_REGS_ARG1: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_REGS_ARG2: u32 = 0;
 /// `tty_file_private.tty`, what an open tty file's `private_data` leads to, and
 /// `task_struct.flags`.
 #[unsafe(no_mangle)]
@@ -709,13 +720,66 @@ fn syscall_fd(tty: *const u8, slot: *mut OutputWrite) -> u32 {
 }
 
 // ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count)
+//
+// The kernel skips a tracing program on a CPU where a preempted task is still inside it, and on
+// a busy one that is several writes in a hundred. So a second program runs at each write, of a
+// kind skipped for other reasons (while a program that holds `bpf_prog_active` runs, or with no
+// return probe instance free), and the first of the two to run takes the write ([`take_write`]).
+// A second tracing program was not enough: two CPUs under load still lost up to 2 writes in 100.
 #[fexit(function = "ksys_write")]
 pub fn on_ksys_write_ret(ctx: FExitContext) -> u32 {
-    let ret: i64 = ctx.arg(3);
+    write_done(ctx.arg(0), ctx.arg(1), ctx.arg(3), Program::First)
+}
+
+// ssize_t vfs_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
+//
+// The second program at a write: see [`on_ksys_write_ret`]. Not on `ksys_write` itself, where a
+// return probe beside the exit program costs every write on the host more.
+#[kretprobe]
+pub fn on_write_again(ctx: RetProbeContext) -> u32 {
+    let ret: i64 = ctx.ret();
     if ret > 0
-        && let Some(out) = followed(ctx.arg(0), ret as u64, SCALAR_CAP)
+        && !none_followed()
+        && let Some([fd, buf, _]) = write_call([&NR_WRITE, &NR_WRITE])
     {
-        let buf: *const u8 = ctx.arg(1);
+        write_done(fd as u32, buf as usize as *const u8, ret, Program::Second);
+    }
+    0
+}
+
+/// Which of the two programs that run at one event.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Program {
+    First,
+
+    Second,
+}
+
+/// The first three arguments of the system call the current task is in, if it is one of `calls`:
+/// a return probe is not given its function's. A 32-bit or x32 caller's number is another call's,
+/// and is left to the first program.
+#[inline(always)]
+fn write_call(calls: [&u32; 2]) -> Option<[u64; 3]> {
+    let nr_at = off(&OFF_REGS_NR);
+    if nr_at == 0 {
+        return None;
+    }
+    // SAFETY: helpers for tracing programs; the registers are read with the probe helper.
+    let regs = unsafe { generated::bpf_task_pt_regs(generated::bpf_get_current_task_btf()) }
+        as usize as *const u8;
+    let nr: u32 = kread(regs, nr_at, u32::MAX);
+    // SAFETY: globals set before the load.
+    let named = unsafe { nr == read_volatile(calls[0]) || nr == read_volatile(calls[1]) };
+    named.then(|| {
+        [&OFF_REGS_ARG0, &OFF_REGS_ARG1, &OFF_REGS_ARG2].map(|arg| kread(regs, off(arg), 0u64))
+    })
+}
+
+#[inline(always)]
+fn write_done(fd: u32, buf: *const u8, ret: i64, program: Program) -> u32 {
+    if ret > 0
+        && let Some(out) = followed(fd, ret as u64, SCALAR_CAP, program)
+    {
         send_out(&out, buf);
     }
     0
@@ -725,13 +789,28 @@ pub fn on_ksys_write_ret(ctx: FExitContext) -> u32 {
 //                   rwf_t flags)
 #[fexit(function = "do_writev")]
 pub fn on_do_writev_ret(ctx: FExitContext) -> u32 {
-    let ret: i64 = ctx.arg(4);
     let fd: u64 = ctx.arg(0);
+    writev_done([fd, ctx.arg(1), ctx.arg(2)], ctx.arg(4), Program::First)
+}
+
+/// The second program at a writev: see [`on_ksys_write_ret`].
+#[kretprobe]
+pub fn on_writev_again(ctx: RetProbeContext) -> u32 {
+    let ret: i64 = ctx.ret();
     if ret > 0
-        && let Some(out) = followed(fd as u32, ret as u64, SCATTERED_CAP)
+        && !none_followed()
+        && let Some(args) = write_call([&NR_WRITEV, &NR_PWRITEV2])
     {
-        let vec: u64 = ctx.arg(1);
-        let vlen: u64 = ctx.arg(2);
+        writev_done(args, ret, Program::Second);
+    }
+    0
+}
+
+#[inline(always)]
+fn writev_done([fd, vec, vlen]: [u64; 3], ret: i64, program: Program) -> u32 {
+    if ret > 0
+        && let Some(out) = followed(fd as u32, ret as u64, SCATTERED_CAP, program)
+    {
         // The lengths read, as the 16-byte entries this assumes, add up to at least what was
         // written, or nothing of the write is taken for its output. A length that cannot be
         // read counts as enough, and past `OUT_IOVECS` buffers the sum is not asked.
@@ -798,7 +877,7 @@ struct Out {
 /// the descriptor now, so a `2>&1` or a descriptor it was copied to is the same, and a file
 /// opened since is not. Charges the write to that destination's budget.
 #[inline(always)]
-fn followed(fd: u32, ret: u64, cap: u64) -> Option<Out> {
+fn followed(fd: u32, ret: u64, cap: u64, program: Program) -> Option<Out> {
     // Below `ptys` nothing is followed (programs taken over cannot be detached); between it
     // and `pipes`, what was followed already is, to its end. With no budget live, nothing is.
     if none_followed() || level() < LEVEL_PTYS {
@@ -806,6 +885,9 @@ fn followed(fd: u32, ret: u64, cap: u64) -> Option<Out> {
     }
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
     let cmd = unsafe { CMD_OF.get(&tgid) }.copied()?;
+    if !take_write(program) {
+        return None;
+    }
     let task = current_task();
     let files: *const u8 = kptr(task, &OFF_TASK_FILES);
     let fdt: *const u8 = kptr(files, &OFF_FILES_FDT);
@@ -815,6 +897,70 @@ fn followed(fd: u32, ret: u64, cap: u64) -> Option<Out> {
     let table: *const u8 = kptr(fdt, &OFF_FDT_FD);
     let file: u64 = kread(table, fd as usize * 8, 0u64);
     followed_file(tgid, &cmd, file, ret, cap)
+}
+
+/// What of the current task one of two programs has taken: the kernel skips either now and then,
+/// so both run at the event, and the first does the work.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Taken {
+    /// [`calls_finished`] at the last write taken.
+    write: u64,
+
+    /// `self_exec_id` of the last exec taken.
+    exec: u32,
+
+    /// 1 once its exit is.
+    exit: u32,
+}
+
+/// Filled where a followed command writes, and at every exec and process exit.
+#[unsafe(link_section = ".maps")]
+#[unsafe(no_mangle)]
+static TAKEN: TaskStorage<Taken> = TaskStorage::new();
+
+/// The current task's [`TAKEN`]. None if it could not be made: the kernel is out of memory, or a
+/// preempted program on this CPU holds the storage's lock.
+#[inline(always)]
+fn taken() -> Option<&'static mut Taken> {
+    // SAFETY: the task's storage, or null; each program holds one reference to it, and the two
+    // run one after the other in the task.
+    unsafe { TAKEN.current(true).as_mut() }
+}
+
+/// Whether this program is to handle the write call that is ending. Where the two cannot tell
+/// what the other did, the first does.
+#[inline(always)]
+fn take_write(program: Program) -> bool {
+    let calls = calls_finished();
+    if calls == 0 {
+        return program == Program::First;
+    }
+    match taken() {
+        Some(taken) => core::mem::replace(&mut taken.write, calls) != calls,
+        None => program == Program::First,
+    }
+}
+
+/// Whether this program is to handle the exec that is ending. Where the two cannot tell what the
+/// other did, both do: the daemon takes the second for an exec in place.
+#[inline(always)]
+fn take_exec() -> bool {
+    let exec: u32 = kread(current_task(), off(&OFF_TASK_EXEC_ID), 0);
+    match taken() {
+        Some(taken) => core::mem::replace(&mut taken.exec, exec) != exec,
+        None => true,
+    }
+}
+
+/// Whether this program is to handle the exit of the current thread, its group's last. Where the
+/// two cannot tell what the other did, both do: an exit told twice is one to the daemon.
+#[inline(always)]
+fn take_exit() -> bool {
+    match taken() {
+        Some(taken) => core::mem::replace(&mut taken.exit, 1) == 0,
+        None => true,
+    }
 }
 
 /// [`followed`], for the open file written.
@@ -1888,6 +2034,21 @@ fn resuming_rule(rules: u32) -> bool {
 
 #[tracepoint(category = "sched", name = "sched_process_exec")]
 pub fn on_exec(_ctx: TracePointContext) -> u32 {
+    execed()
+}
+
+/// The second program at an exec. The kernel skips a tracepoint program on a CPU where a program
+/// that holds `bpf_prog_active` was preempted, and this kind only where this program itself was.
+#[btf_tracepoint(function = "sched_process_exec")]
+pub fn on_exec_again(_ctx: BtfTracePointContext) -> u32 {
+    execed()
+}
+
+#[inline(always)]
+fn execed() -> u32 {
+    if !take_exec() {
+        return 0;
+    }
     // Track privacy even if recording is disabled or the metadata ring is full.
     mark_at_exec();
     let rules = rules_at_exec();
@@ -2215,6 +2376,29 @@ fn emit_args<const N: usize>(m: &ArgsMeta, src: *const u8, len: u32) -> bool {
 
 #[tracepoint(category = "sched", name = "sched_process_exit")]
 pub fn on_exit(ctx: TracePointContext) -> u32 {
+    let flag = match off(&OFF_EXIT_GROUP_DEAD) {
+        0 => None,
+        // SAFETY: userspace resolved the flag's byte offset in this tracepoint's BTF.
+        offset => Some(unsafe { ctx.read_at::<u8>(offset) }.is_ok_and(|value| value != 0)),
+    };
+    exited(flag)
+}
+
+// sched_process_exit(struct task_struct *p, bool group_dead)
+//
+// The second program at an exit: see [`on_exec_again`]. The kernels with the flag in the
+// tracepoint's record pass it as this argument, which is read as memory: a verifier refuses a
+// program that names an argument the tracepoint lacks.
+#[btf_tracepoint(function = "sched_process_exit")]
+pub fn on_exit_again(ctx: BtfTracePointContext) -> u32 {
+    let flag = (off(&OFF_EXIT_GROUP_DEAD) != 0)
+        .then(|| kread(ctx.as_ptr().cast_const().cast::<u8>(), 8, 0u8) != 0);
+    exited(flag)
+}
+
+/// `last`: whether this thread is its group's last, where the kernel says.
+#[inline(always)]
+fn exited(last: Option<bool>) -> u32 {
     // A thread's last write has no later one to count it.
     // SAFETY: the task's storage, or null; no other reference to it is live.
     if let Some(slot) = unsafe { OUTPUT_WRITE.current(false).as_mut() } {
@@ -2223,7 +2407,7 @@ pub fn on_exit(ctx: TracePointContext) -> u32 {
     let pid_tgid = bpf_get_current_pid_tgid();
     let tgid = (pid_tgid >> 32) as u32;
     let leader_exiting = pid_tgid as u32 == tgid;
-    if !group_exited(&ctx, tgid) {
+    if !group_exited(last, tgid) {
         return 0;
     }
     end_out(tgid, 0);
@@ -2286,13 +2470,12 @@ unsafe fn fill_group_exit(slot: *mut MetaEvent, tgid: u32, leader_exiting: bool)
     }
 }
 
-/// Determine group completion once, even if old kernels expose only a per-thread event.
+/// Determine group completion once, for the first of the two programs, even if old kernels expose
+/// only a per-thread event.
 #[inline(always)]
-fn group_exited(ctx: &TracePointContext, tgid: u32) -> bool {
-    let group_dead = off(&OFF_EXIT_GROUP_DEAD);
-    if group_dead != 0 {
-        // SAFETY: userspace resolved the flag's byte offset in this tracepoint's BTF.
-        return unsafe { ctx.read_at::<u8>(group_dead) }.is_ok_and(|value| value != 0);
+fn group_exited(last: Option<bool>, tgid: u32) -> bool {
+    if let Some(last) = last {
+        return last && take_exit();
     }
     // do_exit decrements signal.live before emitting sched_process_exit. More than
     // one departing thread can observe zero, but only one can insert the witness.
