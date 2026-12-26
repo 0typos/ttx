@@ -87,6 +87,7 @@ ttx had to infer is marked so. [The parts in detail](docs/architecture.md).
 | [What is recorded](docs/guide/capture.md) | How do I record less, pause, or delete? |
 | [Dashboard](docs/guide/dashboard.md) | How do I sign in, and what may a browser do? |
 | [Agents](docs/guide/agents.md) | How do I let an agent use my terminal safely? |
+| [Guarantees](docs/guide/guarantees.md) | What does it promise never to lose, and is that met? |
 | [Limits](docs/guide/limits.md) | What can it miss or get wrong? |
 
 Reference: [operator manual](docs/operator.md) · [API and `--json`](docs/api.md) ·
