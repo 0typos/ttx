@@ -45,19 +45,31 @@ overflowed.
 
 | | Rule | Met? |
 |---|---|---|
-| 6 | **Each kind of data has a promised age. A size cap is only a safety limit,** set well above what that age needs. A cap that acts sooner is a breach, and you are told how far back the data now reaches. | No. Caps act without saying which age they broke |
+| 6 | **Each kind of data has a promised age. A size cap is only a safety limit,** set well above what that age needs. A cap that acts sooner is a breach, and you are told how far back the data now reaches. | Yes. `ttx status` says how far back each kind reaches where a cap took what was promised, and a `retention-reach` notice says it once a day |
 | 7 | **Nothing expires before it can be searched.** Where a hard limit forces it, it is counted. | Yes. `retention-unindexed` counts it |
 | 8 | **Who owns a recording, where something was lost and what was deleted is never expired.** | Yes |
 
 ## Set the age you need
 
-An age holds only while its cap has room. Measure a normal week, then give the cap about twice
-what the age needs:
+`promised_age` is one age for everything, 7 days unless you change it. It removes nothing: it
+is what the caps are held against. A kind with a maximum age of its own is promised no more than
+that. An age holds only while its cap has room, so measure a normal week, then give the cap about
+twice what the age needs:
 
 ```toml
 [retention]
-output_max_age = "30d"   # the promise
+promised_age = "30d"     # what everything is held against
+output_max_age = "30d"   # when output goes, however much room is left: 7 days by default
 output_cap = "40G"       # the safety limit
 ```
+
+`ttx status` then says whether it holds:
+
+```text
+kept      no size limit took anything of the last 30d, as promised
+kept      command output reaches back 6d 0h of 30d: retention.output_cap took what is older
+```
+
+Until it has counted for as long as the promise, it says when counting began instead.
 
 [Choose a storage budget](../operator.md#choose-a-storage-budget) lists every limit.

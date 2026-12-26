@@ -34,6 +34,7 @@ mod pauses;
 mod piped;
 mod program;
 mod proxyctl;
+mod reach;
 mod rebuild;
 mod receipts;
 mod relay_input;
@@ -751,6 +752,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         &STOP,
         retention::AtStart {
             output_max_age: opts.output_max_age,
+            promised_age: opts.promised_age,
             runs_cap: opts.runs_cap,
             min_free: opts.min_free,
             host_log_cap: opts.host_log_cap,

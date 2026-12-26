@@ -11,6 +11,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::{ReadError, Reader, Sealing};
@@ -70,6 +71,9 @@ pub(super) struct Thinning {
 
     /// Blocks its place gives back.
     freed: u64,
+
+    /// When the last of them was.
+    youngest: Option<SystemTime>,
 }
 
 /// What one pass put in place.
@@ -78,6 +82,9 @@ pub(super) struct Thinned {
     pub segments: usize,
     pub removed: u64,
     pub freed: u64,
+
+    /// When the last of what was removed was.
+    pub youngest: Option<SystemTime>,
 }
 
 impl Thinned {
@@ -309,6 +316,9 @@ impl Thinner {
             rewritten,
             removed: kept.removed,
             freed,
+            youngest: kept
+                .span
+                .map(|(_, last)| SystemTime::UNIX_EPOCH + Duration::from_nanos(last.unix_ns)),
         }))
     }
 
@@ -331,6 +341,7 @@ impl Thinner {
             thinned.segments += 1;
             thinned.removed += thinning.removed;
             thinned.freed += thinning.freed;
+            thinned.youngest = thinned.youngest.max(thinning.youngest);
             for ext in BESIDE {
                 let beside = segment.with_extension(ext);
                 if let Err(e) = fs::remove_file(&beside)
@@ -527,6 +538,8 @@ mod tests {
             (thinned.segments, thinned.removed),
             (3, 3 * 2 * u64::from(PROCESSES))
         );
+        let last = Duration::from_nanos(100 + u64::from(PROCESSES) - 1);
+        assert_eq!(thinned.youngest, Some(SystemTime::UNIX_EPOCH + last));
         for path in [&sealed, &plain, &finished] {
             let left = payloads(path);
             let (marker, rest) = left.split_last().expect("frames");

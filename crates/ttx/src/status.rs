@@ -277,6 +277,7 @@ impl Report {
             let mut lines = vec![("ttxd", self.daemon())];
             lines.extend(self.capture());
             lines.extend(self.lost());
+            lines.extend(self.kept());
             lines.push(("indexer", self.indexer()));
             lines.extend(self.here());
             lines.extend(self.notices());
@@ -366,6 +367,48 @@ impl Report {
             )
         }));
         lines
+    }
+
+    /// What reaches back less far than it is promised to, a line for each.
+    fn kept(&self) -> Vec<(&'static str, String)> {
+        let Ok(l) = &self.level else {
+            return Vec::new();
+        };
+        let promised = match l.promised_secs {
+            None => return Vec::new(),
+            Some(0) => return vec![("kept", "no age is promised".to_owned())],
+            Some(secs) => days(secs),
+        };
+        let since_ns = l.reaches_since_ms * 1_000_000;
+        let counted = self.now_unix_ns.saturating_sub(since_ns) / 1_000_000_000;
+        if l.short_reaches.is_empty() && counted < l.promised_secs.unwrap_or(0) {
+            return vec![(
+                "kept",
+                format!(
+                    "no size limit took anything promised for {promised} since counting began {} ago",
+                    self.ago(since_ns)
+                ),
+            )];
+        }
+        if l.short_reaches.is_empty() {
+            return vec![(
+                "kept",
+                format!("no size limit took anything of the last {promised}, as promised"),
+            )];
+        }
+        let short = l.short_reaches.iter().map(|short| {
+            format!(
+                "{} reaches back {} of {}: {} took what is older",
+                kept_what(&short.what),
+                self.ago(short.since_ms * 1_000_000),
+                days(short.promised_secs),
+                clean(&short.limit)
+            )
+        });
+        let mut label = "kept";
+        short
+            .map(|line| (std::mem::take(&mut label), line))
+            .collect()
     }
 
     fn daemon(&self) -> String {
@@ -610,6 +653,21 @@ impl Report {
                             }))
                             .collect::<Vec<_>>()
                     }),
+                    "promised_secs": level.and_then(|l| l.promised_secs),
+                    "reaches_since": level.filter(|l| l.promised_secs.is_some())
+                        .map(|l| crate::json::time(l.reaches_since_ms * 1_000_000)),
+                    // Null where nothing is known: an empty list says that every promise holds.
+                    "short_reaches": level.filter(|l| l.promised_secs.is_some()).map(|l| {
+                        l.short_reaches
+                            .iter()
+                            .map(|short| json!({
+                                "what": short.what,
+                                "since": crate::json::time(short.since_ms * 1_000_000),
+                                "promised_secs": short.promised_secs,
+                                "limit": short.limit,
+                            }))
+                            .collect::<Vec<_>>()
+                    }),
                     "error": error(self.level.as_ref().map(|_| ())),
                 },
                 "terminal": {
@@ -668,6 +726,29 @@ fn lost_what(cause: &str) -> String {
         other => return clean(other),
     };
     what.to_owned()
+}
+
+/// What `what` of a [`ttx_api::v1::ShortReach`] is.
+fn kept_what(what: &str) -> String {
+    let known = match what {
+        "pipes" => "the record of commands",
+        "ptys" => "replay of observed terminals",
+        "shells" => "replay of ttx shells",
+        "output" => "command output",
+        "text" => "searchable text",
+        "host-log" => "the log of processes without a terminal",
+        other => return clean(other),
+    };
+    known.to_owned()
+}
+
+/// An age as it is set: `30d`, not `30d 0h`.
+fn days(secs: u64) -> String {
+    if secs > 0 && secs.is_multiple_of(86_400) {
+        format!("{}d", secs / 86_400)
+    } else {
+        span(secs)
+    }
 }
 
 /// Labelled lines, the labels in a column.
@@ -838,6 +919,50 @@ mod tests {
     }
 
     #[test]
+    fn what_a_size_limit_took_too_soon_is_said_until_the_promise_holds_again() {
+        use ttx_api::v1::ShortReach;
+        let mut report = healthy();
+        // An older daemon, or one that has not looked yet.
+        assert!(!report.text().contains("promised"));
+        assert!(report.json()["capture"]["short_reaches"].is_null());
+
+        let level = report.level.as_mut().unwrap();
+        level.promised_secs = Some(30 * 86_400);
+        level.reaches_since_ms = (NOW - 2 * 86_400 * SEC) / 1_000_000;
+        assert!(
+            report
+                .text()
+                .contains("took anything promised for 30d since counting began 2d 0h ago")
+        );
+        // Said of the whole age only once it was watched for as long.
+        let level = report.level.as_mut().unwrap();
+        level.reaches_since_ms = (NOW - 30 * 86_400 * SEC) / 1_000_000;
+        assert!(
+            report
+                .text()
+                .contains("kept      no size limit took anything of the last 30d")
+        );
+        assert_eq!(report.json()["capture"]["short_reaches"], json!([]));
+
+        let short = |what: &str, days: u64| ShortReach {
+            what: what.into(),
+            since_ms: (NOW - days * 86_400 * SEC) / 1_000_000,
+            promised_secs: 30 * 86_400,
+            limit: "retention.output_cap".into(),
+        };
+        let level = report.level.as_mut().unwrap();
+        level.short_reaches = vec![short("output", 6), short("a\x1b[2Jnew", 2)];
+        let text = report.text();
+        assert!(text.contains(
+            "kept      command output reaches back 6d 0h of 30d: retention.output_cap took what is older\n"
+        ));
+        assert!(!text.contains('\x1b') && !text.contains("no size limit"));
+        let json = report.json();
+        crate::contract::assert_documented(&json);
+        assert_eq!(json["capture"]["short_reaches"][0]["what"], "output");
+    }
+
+    #[test]
     fn status_explains_a_pause_even_before_the_first_recorded_byte() {
         let mut report = healthy();
         let t = report.terminal.as_mut().unwrap().as_mut().unwrap();
@@ -972,6 +1097,9 @@ mod tests {
                 "splices": null,
                 "losses_since": crate::json::rfc3339(NOW - 50 * 3600 * SEC),
                 "losses": [],
+                "promised_secs": null,
+                "reaches_since": null,
+                "short_reaches": null,
                 "error": null,
             })
         );

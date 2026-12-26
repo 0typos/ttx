@@ -57,6 +57,9 @@ mod program;
 #[path = "../proxyctl.rs"]
 mod proxyctl;
 #[allow(dead_code)]
+#[path = "../reach.rs"]
+mod reach;
+#[allow(dead_code)]
 #[path = "../rebuild.rs"]
 mod rebuild;
 #[allow(dead_code)]

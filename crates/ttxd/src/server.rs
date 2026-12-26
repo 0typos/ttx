@@ -286,6 +286,8 @@ const PRIVATE_COMMITS: usize = 4;
 const WATCH_PAGE: u32 = 50;
 /// The length of a command journal cursor.
 const CURSOR_LEN: usize = 48;
+
+const HOUR_MS: u64 = 3_600_000;
 /// The length of a command id in a journal notice.
 const COMMAND_ID_LEN: usize = 16;
 
@@ -3146,6 +3148,8 @@ impl Ttxd for Service {
         let coverage = tracking.coverage.as_ref();
         let read = || -> Result<ttx_api::v1::LevelReply, Status> {
             let lost = tracking.health.losses.totals();
+            let promised = tracking.health.losses.promised();
+            let now_ms = crate::health::unix_ns() / 1_000_000;
             let s = settings
                 .lock()
                 .map_err(|_| Status::internal("settings poisoned"))?;
@@ -3167,6 +3171,23 @@ impl Ttxd for Service {
                         count: total.count,
                         bytes: (uid == 0).then_some(total.bytes),
                         last_ms: total.last_ms,
+                    })
+                    .collect(),
+                promised_secs: promised.as_ref().map(|p| p.secs),
+                reaches_since_ms: promised.as_ref().map_or(0, |p| p.since_ms),
+                short_reaches: promised
+                    .into_iter()
+                    .flat_map(|p| p.broken)
+                    .map(|broken| ttx_api::v1::ShortReach {
+                        what: broken.what.to_owned(),
+                        // To root alone when, to the millisecond, someone's command last wrote.
+                        since_ms: if uid == 0 {
+                            broken.since_ms
+                        } else {
+                            broken.since_ms.next_multiple_of(HOUR_MS).min(now_ms)
+                        },
+                        promised_secs: broken.promised_secs,
+                        limit: broken.limit,
                     })
                     .collect(),
             })
@@ -3237,6 +3258,9 @@ impl Ttxd for Service {
             splices: None,
             losses: Vec::new(),
             losses_since_ms: 0,
+            promised_secs: None,
+            reaches_since_ms: 0,
+            short_reaches: Vec::new(),
         }))
         })
         .await

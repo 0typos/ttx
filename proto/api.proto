@@ -1230,6 +1230,24 @@ message LevelReply {
   repeated LossTotal losses = 9;
   // When counting began. Zero from a daemon that keeps no such totals.
   uint64 losses_since_ms = 10;
+  // How long everything is meant to be kept (`retention.promised_age`); zero promises nothing.
+  // Absent before the first retention pass, and from a daemon that makes no such promise.
+  optional uint64 promised_secs = 11;
+  // What reaches back less far than that now, because a limit on size took it sooner.
+  repeated ShortReach short_reaches = 12;
+  // When what limits took was first noted: an empty `short_reaches` says nothing of before.
+  uint64 reaches_since_ms = 13;
+}
+
+message ShortReach {
+  // docs/operator.md lists them. A new one may be added.
+  string what = 1;
+  // All that was written since is still held. Only root is given it to the millisecond.
+  uint64 since_ms = 2;
+  // As above, or the kind's own maximum age where that is less.
+  uint64 promised_secs = 3;
+  // The setting whose limit took what is older, or in words what else did.
+  string limit = 4;
 }
 
 message LossTotal {

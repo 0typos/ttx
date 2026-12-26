@@ -476,6 +476,9 @@ const noticeKinds = {
   "retention-text-protected": { title: "Searchable text exceeded its limit", target: "usage",
     means: "Cleanup kept text for recordings that are still active or lack proof of closure.",
     act: "Compare searchable text usage with its limit. If the excess persists, check which sessions are still open." },
+  "retention-reach": { title: "A size limit removed data sooner than promised", target: "config",
+    means: "Something younger than retention.promised_age was removed to stay within a size limit. The report says how far back that data now reaches, and which limit it was.",
+    act: "Raise the setting the report names, if it names one, or lower retention.promised_age." },
   "retention-unindexed": { title: "Recordings expired before indexing", target: "usage",
     means: "The hard storage limit, or a user's cap for run records, forced cleanup before the indexer could read these segments. Their contents are missing from search.",
     act: "Check that the history indexer is enabled below. Review recording limits if indexing regularly falls behind." },
@@ -613,7 +616,7 @@ function issueRow(items, expanded) {
   row.querySelector("h3").textContent = recovery ? `${title} · ${recovery.duration}` : title;
   row.querySelector(".notice-impact").textContent = known.means ?? message;
   row.querySelector(".notice-action").textContent = known.act;
-  if (["indexer", "storage-recovered", "rules", "retention-failed", "private-quota", "lost"].includes(kind)) {
+  if (["indexer", "storage-recovered", "rules", "retention-failed", "retention-reach", "private-quota", "lost"].includes(kind)) {
     const specific = items.find(item => !/^\d+ more of the above/.test(item.message));
     if (specific) row.querySelector(".notice-impact").after(Object.assign(document.createElement("code"), { textContent: specific.message }));
   }

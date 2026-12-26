@@ -119,10 +119,18 @@ min_free = "1G"
 # Flag: --host-log-cap.
 host_log_cap = "4G"
 
+# How long everything is meant to be kept. It removes nothing: the caps are safety limits,
+# and where one takes data younger than this, or than that kind's own maximum age if less,
+# `ttx status` and a notice say how far back the kind now reaches.
+# Takes an age: a string with a unit ("30d", "12h", "90m", "45s") or whole seconds; zero
+# promises nothing.
+# Flag: --promised-age.
+promised_age = "7d"
+
 # Kept output one user's runs may hold.
 # Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
 # Flag: --output-cap.
-output_cap = "4G"
+output_cap = "10G"
 
 # How long after it ended a run's kept output is kept, whatever room the cap has left: the
 # two are checked apart, and either takes it.

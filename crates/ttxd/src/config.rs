@@ -117,7 +117,10 @@ struct Cli {
     /// Bytes of the host log: past it the oldest forget processes with no terminal [default: 4G]
     #[arg(long, value_name = "SIZE", value_parser = size, help_heading = "Storage and retention")]
     host_log_cap: Option<u64>,
-    /// Kept output one user's runs may hold [default: 4G]
+    /// How long everything is meant to be kept: say when a cap takes it sooner [default: 7d]
+    #[arg(long, value_name = "AGE", value_parser = age, help_heading = "Storage and retention")]
+    promised_age: Option<u64>,
+    /// Kept output one user's runs may hold [default: 10G]
     #[arg(long, value_name = "SIZE", value_parser = size, help_heading = "Storage and retention")]
     output_cap: Option<u64>,
     /// How long after it ended a run's kept output is kept [default: 7d]
@@ -239,6 +242,8 @@ struct RetentionFile {
     min_free: Option<u64>,
     #[serde(default, deserialize_with = "size_key")]
     host_log_cap: Option<u64>,
+    #[serde(default, deserialize_with = "age_key")]
+    promised_age: Option<u64>,
     #[serde(default, deserialize_with = "size_key")]
     output_cap: Option<u64>,
     #[serde(default, deserialize_with = "size_key")]
@@ -347,6 +352,9 @@ pub struct Options {
     /// Bytes of disk the host log may take before its oldest segments lose the starts and
     /// ends of processes with no terminal (P113); zero is no cap.
     pub host_log_cap: u64,
+    /// Seconds everything is meant to be kept (P144): it removes nothing, and says when a limit
+    /// on size did sooner; zero promises nothing.
+    pub promised_age: u64,
     /// Bytes of kept output one user's runs may hold.
     pub output_cap: u64,
     /// Seconds after it ended that kept output is kept; zero is no limit.
@@ -717,10 +725,17 @@ impl Options {
                 r.host_log_cap,
                 cli.host_log_cap,
             ),
+            promised_age: pick(
+                s,
+                "retention.promised_age",
+                7 * 86400,
+                r.promised_age,
+                cli.promised_age,
+            ),
             output_cap: pick(
                 s,
                 "retention.output_cap",
-                4 << 30,
+                10 << 30,
                 r.output_cap,
                 cli.output_cap,
             ),
@@ -1019,6 +1034,9 @@ const SIZE: &str = "a size: a string with a binary unit (\"20G\", \"512M\", \"4K
 const AGE: &str = "an age: a string with a unit (\"30d\", \"12h\", \"90m\", \"45s\") or whole \
                    seconds; zero is no limit";
 
+const PROMISE: &str = "an age: a string with a unit (\"30d\", \"12h\", \"90m\", \"45s\") or \
+                       whole seconds; zero promises nothing";
+
 /// Every key of the file. A test holds this to the file's parser, and to the flags.
 pub(crate) const SETTINGS: &[Setting] = &[
     Setting {
@@ -1156,6 +1174,16 @@ pub(crate) const SETTINGS: &[Setting] = &[
               recording is. Past it the oldest starts and ends of processes with no terminal \
               are removed for good, and nothing else, so it can stay over a very small cap. \
               Zero is no cap.",
+        example: None,
+    },
+    Setting {
+        key: "retention.promised_age",
+        takes: PROMISE,
+        flag: "--promised-age",
+        doc: "How long everything is meant to be kept. It removes nothing: the caps are safety \
+              limits, and where one takes data younger than this, or than that kind's own \
+              maximum age if less, `ttx status` and a notice say how far back the kind now \
+              reaches.",
         example: None,
     },
     Setting {
@@ -1469,6 +1497,11 @@ impl Options {
             "retention.host_log_cap",
             "retention.host_log_cap",
             show_size(self.host_log_cap),
+        );
+        row(
+            "retention.promised_age",
+            "retention.promised_age",
+            show_age(self.promised_age),
         );
         row(
             "retention.output_cap",
@@ -1804,6 +1837,7 @@ mod tests {
                 example.runs_cap,
                 example.min_free,
                 example.host_log_cap,
+                example.promised_age,
                 example.output_cap,
                 example.output_max,
                 example.output_max_age
@@ -1812,6 +1846,7 @@ mod tests {
                 defaults.runs_cap,
                 defaults.min_free,
                 defaults.host_log_cap,
+                defaults.promised_age,
                 defaults.output_cap,
                 defaults.output_max,
                 defaults.output_max_age
@@ -1869,7 +1904,7 @@ mod tests {
             let (table, name) = split(setting.key);
             let value = setting.example.unwrap_or(match setting.takes {
                 SIZE => "\"1G\"",
-                AGE => "\"1d\"",
+                AGE | PROMISE => "\"1d\"",
                 _ => "",
             });
             let value = match (setting.key, value) {

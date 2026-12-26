@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use ttx_bpf_event as k;
 
 use crate::health::{Health, unix_ns};
+use crate::reach::{Broken, Capped, Promise, Reaches};
 
 /// Its name in the data directory.
 const FILE: &str = "losses.json";
@@ -149,6 +150,10 @@ pub(crate) struct Tally {
     /// The kernel's counters as last added. None until the first reading, which only says where
     /// counting starts.
     kernel: Option<Seen>,
+
+    /// How far back what is kept reaches, which limits on size decide.
+    #[serde(default)]
+    reaches: Reaches,
 }
 
 impl Tally {
@@ -195,6 +200,18 @@ impl Tally {
     }
 }
 
+/// How the ages promised hold.
+pub(crate) struct Promised {
+    /// Zero promises nothing.
+    pub(crate) secs: u64,
+
+    /// When what limits on size took was first noted.
+    pub(crate) since_ms: u64,
+
+    /// What does not hold.
+    pub(crate) broken: Vec<Broken>,
+}
+
 /// The totals as every thread adds to them. Its lock is never held over a file.
 pub(crate) struct Losses {
     tally: Mutex<Tally>,
@@ -204,6 +221,9 @@ pub(crate) struct Losses {
 
     /// This boot's id: a map's number means nothing past it.
     boot: Mutex<String>,
+
+    /// The ages promised as of retention's last pass. None before the first.
+    promise: Mutex<Option<Promise>>,
 }
 
 impl Default for Losses {
@@ -212,6 +232,7 @@ impl Default for Losses {
             tally: Mutex::new(Tally::new(now_ms())),
             saved: Mutex::default(),
             boot: Mutex::default(),
+            promise: Mutex::default(),
         }
     }
 }
@@ -264,6 +285,25 @@ impl Losses {
         if let Err(e) = self.save() {
             eprintln!("ttxd: save what was lost: {e}");
         }
+    }
+
+    /// Take in what limits on size took in one pass of retention. What to say of the promises
+    /// that broke, if anything.
+    pub(crate) fn capped(&self, capped: &Capped, promise: Promise) -> Option<String> {
+        let said = lock(&self.tally).reaches.pass(capped, &promise, now_ms());
+        *lock(&self.promise) = Some(promise);
+        said
+    }
+
+    /// How the ages promised hold now. None before retention's first pass.
+    pub(crate) fn promised(&self) -> Option<Promised> {
+        let promise = (*lock(&self.promise))?;
+        let tally = lock(&self.tally);
+        Some(Promised {
+            secs: promise.age,
+            since_ms: tally.reaches.since_ms(),
+            broken: tally.reaches.broken(&promise, now_ms()),
+        })
     }
 
     pub(crate) fn totals(&self) -> Tally {
@@ -331,7 +371,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
+    use crate::reach::What;
 
     fn count(tally: &Tally, cause: Cause) -> (u64, u64, u64) {
         tally
@@ -391,6 +434,32 @@ mod tests {
         let read: Tally =
             serde_json::from_slice(&fs::read(data.path().join(FILE)).expect("file")).expect("json");
         assert_eq!(read, third.totals());
+    }
+
+    #[test]
+    fn a_broken_promise_is_known_after_a_restart_and_not_said_again() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let promise = Promise {
+            age: 86_400,
+            max_ages: [0; 3],
+            output_max_age: 0,
+        };
+        let mut capped = Capped::default();
+        capped.took(What::Output, SystemTime::now(), "a cap");
+        let first = Losses::default();
+        first.open(data.path(), "boot");
+        assert!(first.promised().is_none());
+        assert!(first.capped(&capped, promise).is_some());
+        let before = first.promised().expect("a pass was made");
+        first.save().expect("save");
+
+        let second = Losses::default();
+        second.open(data.path(), "boot");
+        assert_eq!(second.capped(&capped, promise), None);
+        let after = second.promised().expect("a pass was made");
+        assert_eq!(after.since_ms, before.since_ms);
+        assert_eq!(after.broken, before.broken);
+        assert_eq!(after.broken.len(), 1);
     }
 
     #[test]

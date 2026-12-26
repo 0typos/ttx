@@ -381,6 +381,17 @@ nothing was lost, null that the daemon is too old to count. Only root is
 given `bytes`. [What was lost](operator.md#see-what-was-lost) lists the
 causes; more may be added.
 
+`capture.promised_secs` is how long everything is meant to be kept
+(`retention.promised_age`, 0 for no promise). `capture.short_reaches` has
+one entry for each kind of data that a size limit took sooner: all that was
+written after `since` is held, `promised_secs` is what holds for that kind,
+and `limit` names the setting, or says in words what took the rest where no
+setting did. `since` is rounded up to the hour for anyone but root. `what` is
+`pipes`, `ptys`, `shells`, `output`, `text` or `host-log`; more may be added.
+`capture.reaches_since` is when this was first counted: an empty
+`short_reaches` says nothing of what went before. All three are null where the
+daemon is too old to tell, and until its first retention pass.
+
 ```json
 {
   "schema": "ttx.status/1",
@@ -394,6 +405,9 @@ causes; more may be added.
   "capture": { "level": "ptys", "input": false, "detached": false, "skipped_hooks": 0, "splices": true,
     "losses_since": "2026-11-20T08:00:00.000000000Z",
     "losses": [ { "cause": "output-cut-short", "count": 2, "bytes": null, "last": "2026-11-24T10:02:07.000000000Z" } ],
+    "promised_secs": 2592000,
+    "reaches_since": "2026-11-20T08:00:00.000000000Z",
+    "short_reaches": [ { "what": "output", "since": "2026-11-19T22:30:00.000000000Z", "promised_secs": 2592000, "limit": "retention.output_cap" } ],
     "error": null },
   "terminal": {
     "tty": "pts4",

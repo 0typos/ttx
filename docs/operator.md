@@ -605,6 +605,35 @@ purpose and not counted, whether the recorder or the kernel left it out. Nor is 
 kernel skipped have a line of their own, because what each one lost is not
 known.
 
+### When a limit takes what was promised
+
+`retention.promised_age` says how long everything is meant to be kept. A cap
+is only a safety limit, so what it takes past that age is not worth a word.
+Where it takes younger data, `ttx status` says how far back that kind now
+reaches, of how long, and which setting took the rest:
+
+```text
+kept      command output reaches back 6d 0h of 30d: retention.output_cap took what is older
+```
+
+A `retention-reach` notice says the same, at most once a day for each kind,
+and the daemon's journal has it too. The line goes once everything younger
+than the promise is held again. Raise the setting named, or promise less.
+
+`output_cap` and `runs_cap` hold for each user, and there is one line for the
+host: it speaks of the user whose data reaches back least. What limits took is
+known only since the daemon began to count it, and until that is as long ago
+as the promise the line says when that was. *A user's room for uploads* is a
+fixed 8G for each user's saved `ttx shell` recordings, and no setting.
+
+The kinds are raw recordings (`pipes`, `ptys`, `shells`), command output,
+searchable text and the host log. A command's text goes with its record, so a
+limit that takes the record too soon is said of both. A kind with a maximum age of its own is
+promised no more than that; kept output also no more than
+`retention.output_max_age`. A copy of a terminal that its `ttx shell`
+recording still holds is no loss when it goes, and is not counted. What you
+delete is not either.
+
 ### Diagnose missing command output
 
 Open **Storage → Health → Capture evidence**. Terminal loss covers PTY
@@ -737,6 +766,7 @@ value.
 | `--data-dir DIR` | `data_dir` | `/var/lib/ttx` | Root-only recording store and index location |
 | `--raw-cap SIZE` | `retention.raw_cap` | `20G` | Recorded terminal bytes and their segment indexes |
 | `--text-cap SIZE` | `retention.text_cap` | Four times the raw cap | Derived-text archive and its segment indexes (a run's text goes with its record first) |
+| `--promised-age AGE` | `retention.promised_age` | `7d` | How long everything is meant to be kept. It removes nothing: a cap that takes younger data [is told of](#when-a-limit-takes-what-was-promised) |
 | `--shells-cap`, `--ptys-cap`, `--pipes-cap SIZE` | `cap` in `[retention.shells]`, `.ptys`, `.pipes` | None | Each kind's share of the raw cap |
 | `--shells-max-age`, `--ptys-max-age`, `--pipes-max-age AGE` | `max_age` in the same tables | None | How long after its last write a segment of that kind is kept |
 | `--pin-dir DIR` / `--no-pin` | `pin_dir` / `pin = false` | `/sys/fs/bpf/ttx` | Kernel capture continuity across daemon restarts |
@@ -1249,7 +1279,7 @@ daemon over could still open it through another process's root.
 Hooks loaded under a unit without it stay as they are until they are loaded anew, as at
 the next boot. Kept output expires by two checks, each on its own: what ended longer ago than
 `--output-max-age` (default 7d), whatever room is left, and each user's oldest past
-`--output-cap` (default 4G, about a week of a busy host's output with room to spare).
+`--output-cap` (default 10G, over twice what a busy host's output takes in a week).
 Either takes it, and the command says it expired. A run's packed output goes together,
 by when the last of it ended, so the age can run up to a day over, never under. The
 first pass after an age is set or shortened takes everything past it at once. An
