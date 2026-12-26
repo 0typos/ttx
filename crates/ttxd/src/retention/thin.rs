@@ -349,7 +349,7 @@ impl Thinner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delete::owners;
+    use crate::server::try_owners_cached;
     use crate::store::binds;
     use std::os::unix::fs::MetadataExt;
     use ttx_id::Id;
@@ -501,7 +501,7 @@ mod tests {
         let aside = tempfile::tempdir_in(data).expect("scratch");
         let sealing = Sealing::prepare(&sealed, aside.path()).expect("prepare");
         assert!(sealing.expect("smaller").commit().expect("commit"));
-        let whose = owners(data);
+        let whose = try_owners_cached(data).expect("owners");
         assert!(!whose.is_empty());
         let (untouched, modified) = (inode(&growing), fs::metadata(&plain).unwrap().modified());
 
@@ -546,7 +546,7 @@ mod tests {
             assert!(!BESIDE.iter().any(|ext| path.with_extension(ext).exists()));
         }
         assert_eq!(inode(&growing), untouched, "it may still grow");
-        assert_eq!(owners(data), whose);
+        assert_eq!(try_owners_cached(data).expect("owners"), whose);
         assert_eq!(fs::metadata(&plain).unwrap().modified().ok(), modified.ok());
 
         // It stays in the form it had: an unsealed store is for a daemon that reads no other.

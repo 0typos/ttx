@@ -28,6 +28,8 @@ use ttx_log::piped;
 use ttx_log::removals::{self, Removal};
 use ttx_log::tombstone;
 
+use crate::server::try_owners_cached;
+
 pub struct Deleter {
     data: PathBuf,
     /// Held by each mirror pass.
@@ -77,7 +79,15 @@ impl Deleter {
             if is_live(id) {
                 return Err(format!("{id} is still open: delete it once it ends"));
             }
-            let records = owners(&self.data);
+            // Whose it was matters only to a user, and only while it is not deleted yet.
+            let records = if owner.is_none() || tombstone::is_tombstoned(&observed) {
+                Arc::default()
+            } else {
+                try_owners_cached(&self.data).map_err(|e| {
+                    eprintln!("ttxd: delete {id}: read the owner records: {e}");
+                    format!("cannot verify whose {id} is: root may delete it")
+                })?
+            };
             return self.delete_observed(id, &observed, owner, by, now_ns, is_live, &records, None);
         }
         // A run: its login user's, by where the daemon filed it, or root's to delete. Open or
@@ -125,8 +135,13 @@ impl Deleter {
         if !dir.is_dir() {
             return Err(missing());
         }
-        // Read before the lock: the host segments only grow.
-        let records = owners(&self.data);
+        // Read before the lock, which capture's mirror waits on too. Its owner may delete it
+        // whatever the host log is like: with no records only its pty's recording stays, as
+        // one not recorded yet does, and asking again looks for it again.
+        let records = try_owners_cached(&self.data).unwrap_or_else(|e| {
+            eprintln!("ttxd: delete {id}: its pty's recording is not looked for: {e}");
+            Arc::default()
+        });
         self.delete_owned(&dir, uid, id, by, now_ns, is_live, &records, None)
     }
 
@@ -650,23 +665,6 @@ pub(crate) type Owners = std::collections::HashMap<String, Vec<ttx_frame::v1::Ow
 /// One owner record with the canonical id of its recording.
 pub(crate) type OwnerRecord = (String, ttx_frame::v1::Owner);
 
-/// The entire log must be readable to establish sole ownership.
-pub(crate) fn owners(data: &Path) -> Owners {
-    let mut out = Owners::default();
-    let Ok(segments) = host_segments(data) else {
-        return out;
-    };
-    for seg in segments {
-        let Ok((records, _)) = owners_from(&seg, 0) else {
-            return Owners::default();
-        };
-        for (id, owner) in records {
-            out.entry(id).or_default().push(owner);
-        }
-    }
-    out
-}
-
 /// Enumerate host segments in order. A missing host log is an empty store,
 /// but a partial listing could omit a conflicting owner.
 pub(crate) fn host_segments(data: &Path) -> io::Result<Vec<PathBuf>> {
@@ -1165,10 +1163,10 @@ mod tests {
             fs::metadata(&path).unwrap().len(),
             fs::metadata(&replacement).unwrap().len()
         );
-        let first = crate::server::try_owners_cached(data.path()).unwrap();
+        let first = try_owners_cached(data.path()).unwrap();
         assert_eq!(first[&id][0].uids, [1000]);
         fs::rename(replacement, path).unwrap();
-        let second = crate::server::try_owners_cached(data.path()).unwrap();
+        let second = try_owners_cached(data.path()).unwrap();
         assert_eq!(second[&id].len(), 1);
         assert_eq!(second[&id][0].uids, [1001]);
         assert_eq!(first[&id][0].uids, [1000]);
@@ -1270,6 +1268,66 @@ mod tests {
                 .join("a.seg")
                 .exists()
         );
+    }
+
+    #[test]
+    fn a_deletion_goes_by_owner_records_written_since_the_last_look() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let d = Deleter::new(data.path().to_owned());
+        let (id, late) = (observed(data.path()), observed(data.path()));
+        owned_by(data.path(), &[(&id, &[1000], 0, "b1")]);
+        let seen = try_owners_cached(data.path()).expect("records");
+        assert!(seen.contains_key(&id) && !seen.contains_key(&late));
+        // One that takes the right away, and one that gives it.
+        owned_by(
+            data.path(),
+            &[(&id, &[1001], 0, "b1"), (&late, &[1000], 0, "b1")],
+        );
+        d.delete(&id, Some(1000), 1000, 7, &|_| false)
+            .expect_err("no longer theirs alone");
+        assert_eq!(
+            d.delete(&late, Some(1000), 1000, 7, &|_| false),
+            Ok(vec![late.clone()])
+        );
+    }
+
+    #[test]
+    fn an_unreadable_host_log_stops_a_users_deletion_of_a_terminal_and_no_other() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let d = Deleter::new(data.path().to_owned());
+        let (id, other) = (observed(data.path()), observed(data.path()));
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot");
+        let managed = recording(data.path(), 1000, u32::MAX - 1);
+        let twin = observed(data.path());
+        owned_by(
+            data.path(),
+            &[
+                (&id, &[1000], 0, "b1"),
+                (&other, &[1000], 0, "b1"),
+                (&twin, &[1000], u32::MAX - 1, boot.trim()),
+            ],
+        );
+        try_owners_cached(data.path()).expect("records");
+        let damaged = data.path().join("host/b1/damaged.seg");
+        fs::write(&damaged, b"not a segment, though as long as a header is").expect("write");
+        let mine = |id: &str| d.delete(id, Some(1000), 1000, 7, &|_| false);
+
+        // Not even by the records read before, which the damaged segment may contradict.
+        let said = mine(&id).expect_err("cannot tell whose");
+        assert!(said.contains("cannot verify"), "{said}");
+        assert!(data.path().join("terminals").join(&id).is_dir());
+        assert_eq!(mine(&managed), Ok(vec![managed.clone()]));
+        assert!(data.path().join("terminals").join(&twin).is_dir());
+        assert_eq!(
+            d.delete(&other, None, 0, 7, &|_| false),
+            Ok(vec![other.clone()])
+        );
+        assert_eq!(mine(&other), Ok(vec![]), "deleted already");
+
+        fs::remove_file(&damaged).expect("remove");
+        assert_eq!(mine(&id), Ok(vec![id.clone()]));
+        assert_eq!(mine(&managed), Ok(vec![managed.clone(), twin.clone()]));
+        assert!(!data.path().join("terminals").join(&twin).exists());
     }
 
     #[test]
