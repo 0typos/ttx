@@ -2270,7 +2270,13 @@ The first scan can take minutes on a large store. After startup the indexer
 checks for changes after 100 ms. A watched store normally gets a full scan
 every minute. A slow scheduled scan delays the next full scan while changed
 recordings can still be indexed. To limit CPU use, event-driven passes pause
-for ten times their duration, up to one minute. After an event-driven
+for ten times their duration, up to one minute. During a longer pause, a
+recording that has not been written to for 3 seconds is indexed once the
+pause has lasted as long as the pass before it, or 3 seconds if that is
+less. If it is written to again, it must be quiet for twice as long the
+next time in that pause. One that is written to all the time (a spinner,
+`top`) waits for the end of the pause, and so does everything after a pass
+that replayed a replaced host segment. After an event-driven
 pass whose pause would be a second or more (a burst of closed terminals,
 say), or one that replayed a replaced host segment, the indexer checks
 for queued recordings after 100 ms instead. Further such passes keep

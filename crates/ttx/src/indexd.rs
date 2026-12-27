@@ -16,7 +16,9 @@
 //! what leaves no bytes behind (assertions, releases, expiry of derived
 //! text). A waiting indexer does no work, and a pass the kernel brought
 //! on visits only the recordings it named. A burst is one larger pass, and
-//! repeated work is paced separately from the one-time startup scan.
+//! repeated work is paced separately from the one-time startup scan: a long
+//! pass is followed by a longer rest, during which only a recording that has
+//! gone quiet is visited ([`Rest`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
@@ -48,8 +50,12 @@ const SOONEST: Duration = Duration::from_millis(100);
 /// The rest from which a pass counts as long, a pass of 100 ms or more: what a
 /// person searching for text they have just seen would notice.
 const PROMPT_AFTER: Duration = Duration::from_secs(1);
-/// How often a waiting indexer looks for growth when the kernel cannot tell it.
+/// How often a waiting indexer looks for growth when the kernel cannot tell it, and a
+/// resting one for recordings that have gone quiet.
 const LOOK: Duration = Duration::from_secs(1);
+/// A recording not written to for this long is visited during a long rest (P152): the
+/// rest saves work only on what is still growing.
+const QUIET: Duration = Duration::from_secs(3);
 /// Raw bytes one slice of a live terminal's backlog renders and commits: the index
 /// transaction, its write-ahead log and the copy of the new text stay near this size
 /// however much the terminal wrote since the last pass.
@@ -278,6 +284,123 @@ fn after_named(
     if quiet { SOONEST } else { rest }
 }
 
+/// The rest after a pass, and what the kernel named while it lasts (P152). A long rest
+/// lets a growing recording gather more for one visit. One that has gone quiet, and stays
+/// so, costs the same now as later: it is visited once the rest has been as long as the
+/// pass before it, or [`QUIET`] if that is less. After each such visit in one rest it has to
+/// be quiet for twice as long, as one that speaks again every few seconds would be visited
+/// each time it paused. What still grows waits for the end of the rest.
+struct Rest {
+    /// From when the quiet ones may be visited.
+    early: Instant,
+
+    /// When everything named is visited.
+    until: Instant,
+
+    /// The recordings not visited since they were named, and when each last was.
+    named: HashMap<PathBuf, Instant>,
+
+    /// How long those that had an early visit in this rest must be quiet for another.
+    patience: HashMap<PathBuf, Duration>,
+
+    /// Something changed, if only the host's facts, which name no recording here.
+    heard: bool,
+
+    /// The last turn was an early one.
+    was_early: bool,
+}
+
+/// Whose turn it is to be visited.
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    /// The recordings that went quiet during the rest.
+    Quiet(HashSet<PathBuf>),
+
+    /// The rest is over: everything named, or `None` if nothing changed.
+    Everything(Option<HashSet<PathBuf>>),
+}
+
+impl Rest {
+    fn new(now: Instant) -> Rest {
+        Rest {
+            early: now,
+            until: now,
+            named: HashMap::new(),
+            patience: HashMap::new(),
+            heard: false,
+            was_early: false,
+        }
+    }
+
+    /// A pass of `elapsed` ended at `finished` and asks for `rest`. An early pass leaves
+    /// the end of the rest where it was, so that a run of them cannot keep a growing
+    /// recording, or the next sweep, waiting for ever. One that `replayed` the host log
+    /// may have read all of it: nothing is visited before its whole rest is over.
+    fn begin(&mut self, finished: Instant, elapsed: Duration, rest: Duration, replayed: bool) {
+        let was_early = std::mem::take(&mut self.was_early);
+        self.early = finished + elapsed.min(QUIET);
+        if replayed {
+            self.until = finished + rest;
+            self.early = self.until;
+        } else if was_early {
+            self.until = self.until.max(self.early);
+        } else {
+            self.until = finished + rest;
+        }
+    }
+
+    /// The kernel named `dirs` as changed by `now`.
+    fn name(&mut self, dirs: HashSet<PathBuf>, now: Instant) {
+        self.heard = true;
+        self.named.extend(dirs.into_iter().map(|dir| (dir, now)));
+    }
+
+    /// How long to sleep before asking for the next [`Turn`].
+    fn next_look(&self, now: Instant) -> Duration {
+        self.until.saturating_duration_since(now).min(LOOK)
+    }
+
+    /// Whose turn it is by `now`, if anybody's.
+    fn turn(&mut self, now: Instant) -> Option<Turn> {
+        if now >= self.until {
+            self.patience.clear();
+            let named = self.named.drain().map(|(dir, _)| dir).collect();
+            let heard = std::mem::take(&mut self.heard);
+            return Some(Turn::Everything(heard.then_some(named)));
+        }
+        if now < self.early {
+            return None;
+        }
+        let quiet: HashSet<PathBuf> = self
+            .named
+            .extract_if(|dir, last| {
+                let enough = self.patience.get(dir).copied().unwrap_or(QUIET);
+                now.saturating_duration_since(*last) >= enough
+            })
+            .map(|(dir, _)| dir)
+            .collect();
+        for dir in &quiet {
+            let patience = self.patience.entry(dir.clone()).or_insert(QUIET);
+            *patience *= 2;
+        }
+        self.was_early = !quiet.is_empty();
+        self.was_early.then_some(Turn::Quiet(quiet))
+    }
+
+    /// Sleep until it is somebody's turn, taking down what `watch` names meanwhile.
+    fn sleep(&mut self, watch: &mut Watch, data: &Path) -> Turn {
+        loop {
+            std::thread::sleep(self.next_look(Instant::now()));
+            if let Some(dirs) = watch.changes(data) {
+                self.name(dirs, Instant::now());
+            }
+            if let Some(turn) = self.turn(Instant::now()) {
+                return turn;
+            }
+        }
+    }
+}
+
 /// How often a running indexer looks its index over for damage (P98).
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -328,6 +451,7 @@ fn serve(args: &[String]) -> anyhow::Result<()> {
     let mut dirty: Option<HashSet<PathBuf>> = None;
     let mut next_sweep = Instant::now();
     let mut allow_catch_up = next_sweep;
+    let mut resting = Rest::new(next_sweep);
     let mut startup = true;
     let mut recovery = false;
 
@@ -386,6 +510,9 @@ fn serve(args: &[String]) -> anyhow::Result<()> {
             &mut visited,
             &mut host,
             match (dirty.as_ref(), watch.as_mut()) {
+                (Some(dirs), Some(watch)) if resting.was_early => {
+                    Visit::Quiet(dirs, &mut resting.named, watch)
+                }
                 (Some(dirs), watch) => Visit::Only(dirs, watch),
                 (None, Some(watch)) if covered => Visit::Watched(watch, &mut head),
                 _ => Visit::All,
@@ -410,10 +537,10 @@ fn serve(args: &[String]) -> anyhow::Result<()> {
         let waiting = Instant::now();
         let elapsed = waiting.duration_since(started);
         let (mut rest, delay) = pauses(elapsed, startup, dirty.is_none() && covered);
+        let replayed = dirty.is_some() && host.rebuilds != rebuilds;
         if dirty.is_none() {
             next_sweep = waiting + delay;
-        } else {
-            let replayed = host.rebuilds != rebuilds;
+        } else if replayed || !resting.was_early {
             rest = after_named(started, waiting, rest, replayed, &mut allow_catch_up);
         }
         if recovery && let Some(watch) = &mut watch {
@@ -422,14 +549,20 @@ fn serve(args: &[String]) -> anyhow::Result<()> {
         }
         startup = false;
         recovery = false;
-        std::thread::sleep(rest);
+        resting.begin(waiting, elapsed, rest, replayed);
         dirty = None;
         match &mut watch {
             Some(watch) if covered => {
-                // What leaves no bytes in a recording is found by visiting them all,
-                // even when a steady stream of changes keeps us busy.
-                let wait = next_sweep.saturating_duration_since(Instant::now());
-                match watch.wait(wait) {
+                let changed = match resting.sleep(watch, &data) {
+                    Turn::Quiet(dirs) => {
+                        dirty = Some(dirs);
+                        continue;
+                    }
+                    // What leaves no bytes in a recording is found by visiting them all,
+                    // even when a steady stream of changes keeps us busy.
+                    Turn::Everything(named) => watch.after_rest(named, next_sweep),
+                };
+                match changed {
                     Some(Changed::Some(dirs)) => {
                         // An event is a change, whatever the directory's stamp says.
                         for dir in &dirs {
@@ -449,6 +582,8 @@ fn serve(args: &[String]) -> anyhow::Result<()> {
                 }
             }
             _ => {
+                std::thread::sleep(rest);
+                resting.named.clear();
                 while waiting.elapsed() < EVERY && Some(written(&data)) == seen {
                     std::thread::sleep(LOOK);
                 }
@@ -710,6 +845,25 @@ impl Watch {
             *seen = None;
         }
         self.watched.retain(|_, (_, kind)| *kind != Kind::Leaving);
+    }
+
+    /// What to visit after a rest in which `named` changed: everything if a recovery is
+    /// owed and its time has come. If nothing changed, wait for it until `next_sweep`.
+    fn after_rest(
+        &mut self,
+        named: Option<HashSet<PathBuf>>,
+        next_sweep: Instant,
+    ) -> Option<Changed> {
+        let now = Instant::now();
+        let Some(named) = named else {
+            return self.wait(next_sweep.saturating_duration_since(now));
+        };
+        if self.rescan && now >= self.recover_after {
+            self.rescan = false;
+            Some(Changed::All)
+        } else {
+            Some(Changed::Some(named))
+        }
     }
 
     /// Coalesce repeated losses without blocking named changes or sleeping
@@ -1170,6 +1324,17 @@ enum Visit<'a> {
     /// These, and the terminals the host's facts speak of. The watch, where the store has
     /// one, is for a terminal among them that is bound again.
     Only(&'a HashSet<PathBuf>, Option<&'a mut Watch>),
+
+    /// These, gone quiet in a rest that goes on, and no others: another terminal the host's
+    /// facts speak of is busy, and is named now in the second ([`Rest::named`]). The facts
+    /// are kept, and it is visited with them in its turn. An index scrub that is owed waits
+    /// for the end of the rest, so that deletions one after another cost one scrub. The
+    /// watch is as for `Only`.
+    Quiet(
+        &'a HashSet<PathBuf>,
+        &'a mut HashMap<PathBuf, Instant>,
+        &'a mut Watch,
+    ),
 }
 
 /// Include terminals named by process events even when no byte followed.
@@ -1220,10 +1385,11 @@ fn pass(
     visit: Visit<'_>,
 ) -> anyhow::Result<bool> {
     // With a head to publish, live changes are taken on the way.
-    let (only, mut watch, mut head) = match visit {
-        Visit::All => (None, None, None),
-        Visit::Watched(watch, head) => (None, Some(watch), Some(head)),
-        Visit::Only(dirs, watch) => (Some(dirs), watch, None),
+    let (only, mut waiting, mut watch, mut head) = match visit {
+        Visit::All => (None, None, None, None),
+        Visit::Watched(watch, head) => (None, None, Some(watch), Some(head)),
+        Visit::Only(dirs, watch) => (Some(dirs), None, watch, None),
+        Visit::Quiet(dirs, waiting, watch) => (Some(dirs), Some(waiting), Some(watch), None),
     };
     let mut next = Instant::now();
     let mut pending = HashSet::new();
@@ -1297,8 +1463,13 @@ fn pass(
     }
     let (dirs, mut complete) = match only {
         Some(only) => {
-            pending.extend(only.iter().cloned());
             include_spoken(data, &mut pending, spoken);
+            if let Some(waiting) = &mut waiting {
+                let now = Instant::now();
+                let busy = pending.drain().filter(|dir| !only.contains(dir));
+                waiting.extend(busy.map(|dir| (dir, now)));
+            }
+            pending.extend(only.iter().cloned());
             (Vec::new(), true)
         }
         None => {
@@ -1428,7 +1599,9 @@ fn pass(
 
     // A visit takes a run out of the queue, so a pass with none to visit settles here.
     visited.unsettled.settle(data, Instant::now());
-    finish_pass(open, idx, &owed, Instant::now())?;
+    if waiting.is_none() {
+        finish_pass(open, idx, &owed, Instant::now())?;
+    }
     Ok(complete)
 }
 
@@ -3969,6 +4142,32 @@ mod tests {
     }
 
     #[test]
+    fn a_recovery_owed_during_a_rest_waits_for_its_own_time() {
+        let root = tempfile::tempdir().unwrap();
+        let terminals = root.path().join("terminals");
+        fs::create_dir(&terminals).unwrap();
+        let mut watch = Watch::new().unwrap();
+        assert!(watch.cover(root.path(), &HashSet::new()));
+        watch.recover_after = Instant::now() + EVERY;
+
+        // One change that asks for a full pass, and one that names its recording.
+        fs::create_dir(root.path().join("owned")).unwrap();
+        let dir = terminals.join(Id::now().to_string());
+        fs::create_dir(&dir).unwrap();
+        let mut rest = Rest::new(Instant::now());
+        assert_eq!(
+            rest.sleep(&mut watch, root.path()),
+            Turn::Everything(Some(HashSet::from([dir])))
+        );
+        let after = |watch: &mut Watch| watch.after_rest(Some(HashSet::new()), Instant::now());
+        let named = Some(Changed::Some(HashSet::new()));
+        assert_eq!(after(&mut watch), named, "not before its time");
+        watch.recover_after = Instant::now();
+        assert_eq!(after(&mut watch), Some(Changed::All), "still owed");
+        assert_eq!(after(&mut watch), named, "and made once");
+    }
+
+    #[test]
     fn cold_and_watched_scans_do_not_put_new_recordings_to_sleep() {
         let cold = Duration::from_secs(67);
         assert_eq!(pauses(cold, true, false), (SOONEST, EVERY));
@@ -4026,6 +4225,136 @@ mod tests {
                 "{row}: quiet for twice the rest earns the next prompt turn"
             );
         }
+    }
+
+    fn named(dirs: &[&str]) -> HashSet<PathBuf> {
+        dirs.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_long_rest_is_cut_short_only_for_what_has_gone_quiet() {
+        let second = Duration::from_secs(1);
+        let start = Instant::now();
+        let at = |seconds: u32| start + second * seconds;
+        let mut rest = Rest::new(start);
+
+        // A pass of 4 s asks for 40 s.
+        rest.begin(start, 4 * second, 40 * second, false);
+        assert_eq!(rest.next_look(start), LOOK);
+        rest.name(named(&["ended", "ended later", "growing"]), start);
+        rest.name(named(&["ended later", "growing"]), at(2));
+        assert_eq!(rest.turn(at(2)), None, "not quiet for long enough");
+        assert_eq!(rest.turn(at(3)), Some(Turn::Quiet(named(&["ended"]))));
+
+        // That visit took 2 s. What it left keeps the end of its rest.
+        rest.begin(at(5), 2 * second, 20 * second, false);
+        rest.name(named(&["growing"]), at(5));
+        assert_eq!(rest.turn(at(6)), None, "no sooner than the visit took");
+        assert_eq!(rest.turn(at(7)), Some(Turn::Quiet(named(&["ended later"]))));
+        rest.begin(at(8), second, 10 * second, false);
+        for now in 9..40 {
+            rest.name(named(&["growing"]), at(now));
+            assert_eq!(rest.turn(at(now)), None, "still growing at {now} s");
+        }
+        assert_eq!(
+            rest.turn(at(40)),
+            Some(Turn::Everything(Some(named(&["growing"]))))
+        );
+        assert_eq!(rest.turn(at(40)), Some(Turn::Everything(None)), "all taken");
+    }
+
+    #[test]
+    fn early_visits_do_not_put_off_the_end_of_a_rest() {
+        let second = Duration::from_secs(1);
+        let start = Instant::now();
+        let mut rest = Rest::new(start);
+        let end = start + 40 * second;
+        rest.begin(start, 4 * second, 40 * second, false);
+
+        // One recording after another ends, each worth a visit of a second.
+        let mut now = start;
+        let mut visits = 0;
+        loop {
+            now += second;
+            assert!(now <= end + 2 * second, "a visit and its length at most");
+            rest.name(named(&["growing"]), now);
+            match rest.turn(now) {
+                None => rest.name(named(&[&format!("ended {visits}")]), now - QUIET),
+                Some(Turn::Quiet(dirs)) => {
+                    assert!(!dirs.contains(Path::new("growing")));
+                    visits += 1;
+                    now += second;
+                    rest.begin(now, second, 10 * second, false);
+                }
+                Some(Turn::Everything(dirs)) => {
+                    assert!(dirs.is_some_and(|dirs| dirs.contains(Path::new("growing"))));
+                    break;
+                }
+            }
+        }
+        assert!(visits > 5, "{visits}");
+    }
+
+    /// When a recording that writes every `every` seconds is visited, in two rests of 40 s.
+    fn visits_of_one_that_pauses(every: u32) -> Vec<u32> {
+        let second = Duration::from_secs(1);
+        let start = Instant::now();
+        let mut rest = Rest::new(start);
+        rest.begin(start, second, 40 * second, false);
+        let pauses = named(&["pauses"]);
+        let mut visits = Vec::new();
+        for at in 0..=80 {
+            let now = start + at * second;
+            if at % every == 0 {
+                rest.name(pauses.clone(), now);
+            }
+            let asked = match rest.turn(now) {
+                None => continue,
+                Some(Turn::Quiet(dirs)) => {
+                    assert_eq!(dirs, pauses);
+                    10
+                }
+                Some(Turn::Everything(dirs)) => {
+                    assert_eq!(dirs, Some(pauses.clone()), "at {at}");
+                    40
+                }
+            };
+            visits.push(at);
+            rest.begin(now, second, asked * second, false);
+        }
+        visits
+    }
+
+    #[test]
+    fn each_early_visit_in_a_rest_asks_for_twice_the_quiet() {
+        // The rests end at 40 and at 80, and take what is written then.
+        assert_eq!(visits_of_one_that_pauses(5), [3, 40, 48, 80]);
+        assert_eq!(visits_of_one_that_pauses(10), [3, 16, 40, 53, 66, 80]);
+        assert_eq!(visits_of_one_that_pauses(20), [3, 26, 40, 63, 80]);
+    }
+
+    #[test]
+    fn a_replay_is_paid_for_whole_before_any_visit() {
+        let second = Duration::from_secs(1);
+        let start = Instant::now();
+        let mut rest = Rest::new(start);
+        rest.begin(start, 4 * second, 40 * second, true);
+        rest.name(named(&["ended"]), start);
+        assert_eq!(rest.turn(start + 39 * second), None);
+
+        // The host's facts alone are something changed, and name nobody.
+        let end = start + 40 * second;
+        assert_eq!(
+            rest.turn(end),
+            Some(Turn::Everything(Some(named(&["ended"]))))
+        );
+        rest.begin(end, second, 10 * second, false);
+        rest.name(HashSet::new(), end);
+        assert_eq!(rest.turn(end + 9 * second), None);
+        assert_eq!(
+            rest.turn(end + 10 * second),
+            Some(Turn::Everything(Some(HashSet::new())))
+        );
     }
 
     #[test]
@@ -4903,6 +5232,40 @@ mod tests {
         assert_eq!(watch.wait(Duration::ZERO), Some(Changed::Some(only)));
         assert!(watch.cover(data.path(), &reader.host.released));
         assert_eq!(watches(&watch), held, "and the next sweep keeps it");
+    }
+
+    #[test]
+    fn an_early_visit_leaves_another_terminal_the_host_speaks_of_to_its_own_turn() {
+        let data = tempfile::tempdir().expect("store");
+        let (dir, _host, _) = observed(data.path());
+        segment(&dir, 2, "growingword");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        let mut reader = ingest::HostReader::default();
+        let mut watch = Watch::new().expect("inotify");
+        let mut visit = |idx: &mut Index, visit: Visit<'_>| {
+            super::pass(
+                data.path(),
+                &db,
+                idx,
+                &mut open,
+                &mut Visited::default(),
+                &mut reader,
+                visit,
+            )
+            .expect("pass");
+        };
+
+        // This pass reads the terminal's binding, which is said once.
+        let quiet = HashSet::new();
+        let mut waiting = HashMap::new();
+        visit(&mut idx, Visit::Quiet(&quiet, &mut waiting, &mut watch));
+        assert_eq!(hits(&idx, "growingword"), 0);
+        assert!(waiting.contains_key(&dir), "it would not be visited again");
+
+        visit(&mut idx, Visit::Only(&HashSet::from([dir]), None));
+        assert_ne!(hits(&idx, "growingword"), 0);
     }
 
     #[test]

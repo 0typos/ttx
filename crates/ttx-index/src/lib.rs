@@ -116,14 +116,17 @@ pub const SCHEMA_VERSION: i64 = 12;
 
 /// What the write-ahead log is cut back to when the next write starts it again
 /// after a checkpoint. One large indexing pass grows the log to the size of its
-/// transaction, and without a limit the file stays that large.
+/// transaction, and without a limit the file stays that large. An ordinary cycle passes
+/// this too ([`LOG_PAGES`]) and is cut back each time, which P152's
+/// measurements include: keeping all of it would cost every host 128 MB for good.
 const WAL_KEPT: i64 = 64 << 20;
 
-/// Pages the write-ahead log takes before they are copied into the database (P109). A page
-/// written again before then is copied once, and an open recording's are written again at
-/// nearly every pass: against SQLite's 1000, this halves what is copied. 32 MB, half of
-/// [`WAL_KEPT`], so an ordinary log is never cut back only to grow again.
-const LOG_PAGES: i64 = 8000;
+/// Pages the write-ahead log takes before they are copied into the database (P109, P152):
+/// 128 MB. A page written again before then is copied once, and an open recording's are
+/// written again at nearly every pass. A copy syncs the log and then pages all over the
+/// database. On a disk of 200 writes a second, copies at 32 MB took most of the time spent
+/// on a terminal's backlog.
+const LOG_PAGES: i64 = 32_000;
 
 /// A chunk's text, held once: a zstd frame with a checksum, or the bytes themselves where
 /// that would not be smaller, which is exactly when `z` is `len` bytes long.

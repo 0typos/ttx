@@ -26,9 +26,6 @@ LIMITS = [
     ("takeover ms", ("restart",), {"fast": 1000, "slow": 2000}),
 ]
 
-# Goals the recorder does not reach yet: said, and no failure.
-NOT_MET = {("slow", "catchup ms")}
-
 
 def broken_limits(rows, disk):
     """The lines to print for a run, and whether it fails."""
@@ -40,9 +37,8 @@ def broken_limits(rows, disk):
                 lines.append(f"FAIL {load}: {what} was not measured")
                 failed = True
             elif (value := statistics.median(seen)) > limit:
-                known = (disk, what) in NOT_MET
-                lines.append(f"{'NOT MET' if known else 'FAIL'} {load}: {what} {value:.1f}, limit {limit}")
-                failed = failed or not known
+                lines.append(f"FAIL {load}: {what} {value:.1f}, limit {limit}")
+                failed = True
     # A loss is no matter of medians: one answer in one rep is enough.
     for load in ("quiet", *LOADED):
         cell = rows[load, "on"]
