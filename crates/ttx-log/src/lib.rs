@@ -87,6 +87,20 @@ impl Write for Gated {
     }
 }
 
+/// Another handle on a flushed `file`, for a sync elsewhere, if it has anything `unsynced`.
+fn hand_over(file: &File, unsynced: &mut bool) -> io::Result<Option<File>> {
+    if !*unsynced {
+        return Ok(None);
+    }
+    let handle = file.try_clone().ok();
+    // Without a handle to spare it is synced here.
+    if handle.is_none() {
+        file.sync_data()?;
+    }
+    *unsynced = false;
+    Ok(handle)
+}
+
 pub struct Writer {
     file: BufWriter<Gated>,
     position: u64,
@@ -178,6 +192,13 @@ impl Writer {
     /// Publish buffered frames to the kernel without a disk sync.
     pub fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
+    }
+
+    /// Flush, and leave the sync to the caller: the file, if it has anything to put on disk.
+    /// Whoever syncs it is told of a failed write, and nobody after.
+    pub fn hand_over(&mut self) -> io::Result<Option<File>> {
+        self.flush()?;
+        hand_over(&self.file.get_ref().file, &mut self.unsynced)
     }
 }
 

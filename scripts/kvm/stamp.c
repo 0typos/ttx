@@ -108,12 +108,14 @@ static int ended(const char *bytes, size_t len) {
 /* The line of the run's ends that each command's empty standard error should have. */
 static int quiet(uint64_t cut, char **paths, int count) {
     int missing = 0, looked = 0;
+    long before = 0;
     for (int i = 0; i < count; i++) {
         size_t len, lines;
         char *slash = strrchr(paths[i], '/'), dir[4096], *bytes = load(paths[i], &len);
+        uint64_t began = bytes && len >= 24 ? word(bytes) / 1000000 : 0;
         uint64_t cid = slash ? strtoull(slash + 1, NULL, 10) : 0;
         /* The first record's time, in nanoseconds. */
-        if (!bytes || len < 24 || !slash || !strstr(slash, "-0.out") || word(bytes) / 1000000 + 2000 > cut
+        if (!began || !slash || !strstr(slash, "-0.out") || began + 2000 > cut
             || !ended(bytes, len)) {
             free(bytes);
             continue;
@@ -127,8 +129,9 @@ static int quiet(uint64_t cut, char **paths, int count) {
         free(ends);
         looked++;
         missing += !found;
+        if (!found) before = cut - began;
     }
-    printf("looked=%d missing=%d\n", looked, missing);
+    printf("looked=%d before_ms=%ld missing=%d\n", looked, before, missing);
     return 0;
 }
 

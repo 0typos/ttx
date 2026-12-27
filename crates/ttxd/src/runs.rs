@@ -33,6 +33,7 @@ use ttx_log::tombstone::RUN_LAUNCHER as LAUNCHER;
 use ttx_log::{Rotating, tombstone};
 
 use crate::aside::Shortly;
+use crate::disk::{self, Seal};
 use crate::live::Image;
 use crate::outputs::{self, Named, Started};
 use crate::server::run_activity::{Activity, Member, RunKey, Shared};
@@ -50,8 +51,7 @@ const RUN_COMMANDS: usize = 2000;
 /// Leave at least 1% for execs in place, even for a serial launcher.
 const ROTATE_AT: usize = RUN_COMMANDS - RUN_COMMANDS / 100;
 /// New runs a user may have opened between two syncs: each costs a directory and, sealed,
-/// four waits on the disk, on the thread that drains every terminal. Past it, a new launcher
-/// uses the catch-all until the next sync.
+/// four waits on the disk. Past it, a new launcher uses the catch-all until the next sync.
 const OPENED_PER_SYNC: usize = 8;
 /// Launchers with an open run, per user: past it, commands go to the user's catch-all run.
 const RUNS_PER_UID: usize = 64;
@@ -109,11 +109,17 @@ struct Run {
 }
 
 impl Run {
-    fn sync(&mut self) -> io::Result<()> {
+    /// Flush its segment, and add to `files` what is to be put on disk of it.
+    fn hand_over(&mut self, files: &mut Vec<fs::File>) -> io::Result<()> {
         if let Some(segment) = &mut self.segment {
-            segment.sync()?;
+            segment.hand_over(files)?;
         }
         Ok(())
+    }
+
+    /// Let readers see all of its segment.
+    fn flush(&mut self) -> io::Result<()> {
+        self.segment.as_mut().map_or(Ok(()), Rotating::flush)
     }
 
     fn full(&self) -> bool {
@@ -132,13 +138,20 @@ pub(crate) struct Runs {
     commands: Commands,
     /// The run each launcher last had sealed under it and when, for its next to name.
     last: HashMap<Key, (Id, Instant)>,
-    /// Runs opened by each user since the last sync.
+    /// Runs opened by each user since the last pass.
     opened: HashMap<u32, usize>,
     /// Process events were lost: an exit may have been, and a number may be another
     /// process's by now. Before anything more is written, every open run is sealed.
     interrupted: bool,
-    /// Run directories whose seal failed on the disk: owed their marker at the next sync.
-    owed: Vec<PathBuf>,
+
+    /// What is to be put on disk of what was written here, with the markers of the runs that
+    /// were sealed.
+    pub(crate) round: disk::Round,
+
+    /// The store takes the round and puts it on disk. Otherwise it is done here, at once for a
+    /// marker.
+    pub(crate) deferred: bool,
+
     /// Where login users' session cgroups are, and the users found there by cgroup id.
     slices_root: PathBuf,
     slices: HashMap<u64, u32>,
@@ -159,8 +172,6 @@ pub(crate) struct Runs {
     pub(crate) mutes: Option<std::sync::Arc<std::sync::Mutex<crate::mute::Mutes>>>,
     /// Names the daemon's own `ttx`: asked at each use, since the store opens before it is set.
     ttx: fn() -> Option<&'static Path>,
-    /// Runs whose note of unsearchable commands has lines not yet synced.
-    noted: std::collections::HashSet<PathBuf>,
 }
 
 /// A command's first argument frame: its kernel id, where it is, and in which run.
@@ -344,7 +355,8 @@ impl Runs {
             last: HashMap::new(),
             opened: HashMap::new(),
             interrupted: false,
-            owed: Vec::new(),
+            round: disk::Round::default(),
+            deferred: false,
             slices_root: PathBuf::from("/sys/fs/cgroup/user.slice"),
             slices: HashMap::new(),
             piped: None,
@@ -354,7 +366,6 @@ impl Runs {
             users: HashMap::new(),
             mutes: None,
             ttx: crate::program::ttx,
-            noted: std::collections::HashSet::new(),
         }
     }
 
@@ -604,7 +615,7 @@ impl Runs {
             if cid != h.cid {
                 ttx_log::unsearchable::command(&start_dir, cid, start)?;
             }
-            self.noted.insert(start_dir);
+            self.round.notes.insert(start_dir);
         }
         packed?;
         Ok(frames + 1)
@@ -643,7 +654,7 @@ impl Runs {
         }
         if h.rules & RULE_NOT_SEARCHABLE != 0 {
             ttx_log::unsearchable::command(dir, *cid, *start)?;
-            self.noted.insert(dir.clone());
+            self.round.notes.insert(dir.clone());
         }
         packed
     }
@@ -664,7 +675,7 @@ impl Runs {
         *self.opened.entry(uid).or_default() += 1;
         // From here the directory exists: if its first frame cannot be written, it is
         // owed the marker that says nothing more will be.
-        self.owed.push(dir.clone());
+        self.round.seals.push(Seal::now(dir.clone()));
         let mut run = Run {
             id,
             dir: dir.clone(),
@@ -725,7 +736,7 @@ impl Runs {
             dir.join(LAUNCHER),
             format!("{launcher}\n{on}\n{exe}\n{} {}\n", self.boot_id, key.2),
         )?;
-        self.owed.pop();
+        self.round.seals.pop();
         self.commands.shared().open.insert(
             RunKey {
                 uid: key.0,
@@ -867,7 +878,7 @@ impl Runs {
         self.interrupted = true;
     }
 
-    /// Seal every open run after an interruption, and give owed directories their marker.
+    /// Seal every open run after an interruption, and give the runs owed a marker theirs.
     fn settle(&mut self) -> io::Result<()> {
         if std::mem::take(&mut self.interrupted) {
             let open: Vec<Key> = self.open.keys().copied().collect();
@@ -878,13 +889,16 @@ impl Runs {
                 }
             }
         }
-        let owed = std::mem::take(&mut self.owed);
-        for dir in owed {
-            if !tombstone::is_tombstoned(&dir) && dir.is_dir() && close(&dir).is_err() {
-                self.owed.push(dir);
-            }
+        self.settle_round()
+    }
+
+    /// Put the round on disk here, unless the store does.
+    fn settle_round(&mut self) -> io::Result<()> {
+        if self.deferred {
+            Ok(())
+        } else {
+            self.round.run(None, None)
         }
-        Ok(())
     }
 
     fn still_writing(&self, uid: u32, id: Id) -> bool {
@@ -922,16 +936,16 @@ impl Runs {
         if tombstone::is_tombstoned(&dir) || !dir.is_dir() {
             return Ok(());
         }
-        // Forgotten here whatever the disk says: a seal that fails is owed its marker.
-        let sealed = run.sync().and_then(|()| close(&dir));
-        if sealed.is_err() {
-            self.owed.push(dir);
-        }
-        sealed
+        // Forgotten here whatever the disk says: it is owed its marker.
+        let handed = run.hand_over(&mut self.round.files);
+        self.round.seals.push(Seal::now(dir));
+        handed?;
+        self.settle_round()
     }
 
-    /// Put what is written on disk, and seal the runs that have reached their age.
-    pub(crate) fn sync(&mut self) -> io::Result<()> {
+    /// Each second: give the outputs their ends that are due one, and seal the runs that nothing
+    /// more is written to or that have reached their age.
+    fn pass(&mut self) -> io::Result<()> {
         self.settle()?;
         if let Some(piped) = self.piped.as_mut() {
             let wrote = piped.sync(crate::health::unix_ns());
@@ -971,28 +985,28 @@ impl Runs {
                 self.finish_run(key, run)?;
             }
         }
-        // Notes before the segments. Writeback may still make a frame durable before its note:
-        // the frame says it is unsearchable itself, except an exec in place's first, whose
-        // command only the note hides until the frame that marks it is read. One that fails is
-        // tried again at the next sync.
-        let mut failed = None;
-        for dir in std::mem::take(&mut self.noted) {
-            if let Err(e) = ttx_log::unsearchable::sync(&dir) {
-                self.noted.insert(dir);
-                failed.get_or_insert(e);
-            }
-        }
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        for run in self
-            .open
-            .values_mut()
-            .chain(self.draining.values_mut().map(|(_, run)| run))
-        {
-            run.sync()?;
-        }
         Ok(())
+    }
+
+    /// The second's work, and put what is written on disk, or in the round for the store to.
+    pub(crate) fn sync(&mut self) -> io::Result<()> {
+        self.pass()?;
+        let draining = self.draining.values_mut().map(|(_, run)| run);
+        for run in self.open.values_mut().chain(draining) {
+            run.hand_over(&mut self.round.files)?;
+        }
+        self.settle_round()
+    }
+
+    /// The second's work while the disk is still at the last round: what is written waits with
+    /// the kernel, for readers to see and to outlive this process.
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        self.pass()?;
+        let draining = self.draining.values_mut().map(|(_, run)| run);
+        self.open
+            .values_mut()
+            .chain(draining)
+            .try_for_each(Run::flush)
     }
 
     fn dir(&self, uid: u32, id: Id) -> PathBuf {
@@ -1111,7 +1125,11 @@ fn append(run: &mut Run, frame: &v1::Frame) -> io::Result<ttx_log::unsearchable:
     let mut at = None;
     let segment = match &mut run.segment {
         Some(segment) => segment,
-        None => run.segment.insert(Rotating::open(&run.dir)?),
+        None => {
+            let mut segment = Rotating::open(&run.dir)?;
+            segment.leave_syncs();
+            run.segment.insert(segment)
+        }
     };
     segment.append_with(
         frame.time.map(|t| t.unix_ns / 1_000_000),
@@ -1123,18 +1141,6 @@ fn append(run: &mut Run, frame: &v1::Frame) -> io::Result<ttx_log::unsearchable:
     )?;
     run.bytes += payload.len() as u64;
     Ok(at.expect("an appended frame has a place"))
-}
-
-/// Mark a run sealed, with the marker's name on disk before anything takes it as such.
-fn close(dir: &Path) -> io::Result<()> {
-    // Not truncated: a seal tried again keeps the time of the first, which the index reads
-    // as when the run closed.
-    fs::File::options()
-        .create(true)
-        .append(true)
-        .open(dir.join(CLOSED))?
-        .sync_all()?;
-    fs::File::open(dir)?.sync_all()
 }
 
 /// List real child directories without following symbolic links.
@@ -1821,7 +1827,7 @@ mod tests {
             match reason {
                 "deleted" => tombstone::bury(&dir, "gone").unwrap(),
                 "expired" => fs::rename(&file, tombstone::expired_marker(&file)).unwrap(),
-                "closed" => close(&dir).unwrap(),
+                "closed" => Seal::now(dir.clone()).put().unwrap(),
                 "changed" => fs::write(&file, b"torn").unwrap(),
                 _ => fs::write(root.path().join("command-handoff-v1"), b"broken").unwrap(),
             }
@@ -2515,7 +2521,7 @@ mod tests {
             append(&mut run, &frame).expect("append");
         }
         assert_eq!(run.bytes, bytes);
-        run.sync().expect("sync");
+        run.hand_over(&mut Vec::new()).expect("flush");
         let index = fs::read_dir(dir.path())
             .expect("run directory")
             .flatten()
@@ -2589,21 +2595,18 @@ mod tests {
         fs::create_dir(&deleted).expect("deleted directory");
         tombstone::bury(&deleted, "deleted").expect("tombstone");
         fs::create_dir(&ready).expect("ready directory");
-        runs.owed = vec![
-            pending.clone(),
-            removed.clone(),
-            deleted.clone(),
-            ready.clone(),
-        ];
+        let owed = [&pending, &removed, &deleted, &ready];
+        runs.round.seals = owed.map(|dir| Seal::now(dir.clone())).into();
 
         runs.settle().expect("settle owed markers");
-        assert_eq!(runs.owed.as_slice(), std::slice::from_ref(&pending));
+        let left: Vec<_> = runs.round.seals.iter().map(|seal| &seal.dir).collect();
+        assert_eq!(left, [&pending]);
         assert!(!removed.exists());
         assert!(!deleted.join(CLOSED).exists());
         assert!(ready.join(CLOSED).is_file());
         fs::remove_dir(pending.join(CLOSED)).expect("unblock marker");
         runs.settle().expect("retry owed marker");
-        assert!(runs.owed.is_empty());
+        assert!(runs.round.is_empty());
         assert!(pending.join(CLOSED).is_file());
     }
 

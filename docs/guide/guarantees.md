@@ -37,8 +37,9 @@ Three buffers are shared by all commands without a terminal. What does not fit i
 
 A power cut also depends on the disk. Everything is put on it each second, so what is lost is that
 second and the time the disk takes for it: under half a second for 4,000 short commands a second
-on a disk of 200 writes a second. The disk must keep what it said is on it. Of a 17th fast output
-the last bytes before the cut can be missing.
+on a disk of 200 writes a second. While another program keeps the disk busy it can take seconds,
+and what is recorded meanwhile waits for the next turn. Recording does not wait for it. The disk
+must keep what it said is on it. Of a 17th fast output the last bytes before the cut can be missing.
 
 Some ways to write are not seen at all, and so not counted: a socket's own calls (`send`,
 `sendmsg`) and `io_uring`. What a 32-bit program writes with `writev` is counted and not kept.

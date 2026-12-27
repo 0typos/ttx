@@ -17,6 +17,7 @@ mod config;
 mod container;
 mod delete;
 mod deploy;
+mod disk;
 mod grants;
 mod health;
 mod indexer;
@@ -69,6 +70,7 @@ use ttx_bpf_event::{
 };
 
 use bell::{Nudge, Rung};
+use disk::Filesystem;
 use live::{Live, clock_ns};
 use losses::Cause;
 use pauses::{HoldStep, Pauses, TimedPause};
@@ -501,6 +503,10 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     }
     let mut recovered_kernel = None;
     if clean.is_none() && had_store {
+        // What was written last may be in memory only, and is about to be sealed.
+        if let Err(e) = Filesystem::of(&data_dir).and_then(|store| store.sync()) {
+            eprintln!("ttxd: what the last daemon wrote may not all be on disk: {e}");
+        }
         recovered_kernel =
             end_unclean_run(installed.as_mut(), &receipt_file, &data_dir, &mut store)?;
         // Its gap is on record: no later start counts it.
@@ -881,6 +887,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         })
         .inspect_err(|e| eprintln!("ttxd: recorder check-in unavailable: {e}"))
         .ok();
+    store.defer_syncs(Arc::clone(&deleter.mirror));
     let mut daemon = Daemon {
         evidence: Evidence {
             heartbeat,
@@ -1330,7 +1337,7 @@ impl Evidence {
             sample.object.clone_from(&self.object);
             sample.byte_map = run.cap.byte_map_id();
             sample.acknowledged_cursor = run.store.acknowledged();
-            sample.synced_ms = (!run.store.in_outage()).then_some(sample.to_ms);
+            sample.synced_ms = run.store.synced_ms();
             sample
         });
         self.previous = next;
@@ -1797,8 +1804,8 @@ impl Daemon {
                     Err(e) => return Err(e).context("end the storage outage"),
                 }
             } else {
-                stored(&mut self.run.store, Store::sync).context("sync segments")?;
-                // The gaps for these counts are on disk: a kill from here on does not
+                stored(&mut self.run.store, Store::pass).context("sync segments")?;
+                // The gaps for these counts are written: a kill from here on does not
                 // report them again.
                 let counts = (self.byte_drops, self.run.meta_drops, self.output_drops);
                 if !self.run.store.in_outage() && self.checkpointed != Some(counts) {

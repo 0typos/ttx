@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,15 +21,10 @@ use ttx_log::piped::{self, Kind, Record};
 use ttx_log::tombstone;
 
 use super::{Part, READBACK, gone, short_of_promise};
+use crate::disk::{self, Filesystem, Target};
 
 /// How long after it is written a byte is put on disk.
 const SYNC_AFTER: Duration = Duration::from_secs(1);
-/// Files put on disk at once: a filesystem writes its journal once for those that wait together.
-const SYNCS: usize = 16;
-/// With more files than this to put on disk, all of the filesystem is. It is one write of the
-/// journal and few of the disk, where each file's own sync is at least one: a disk of 200 writes a
-/// second takes 6 seconds for a thousand files, and a fifth of one for the filesystem.
-const MANY: usize = 32;
 /// Files that ended and wait to be put on disk. Past it they are, without waiting out the second.
 const ENDED: usize = 1024;
 /// A file is rid of its middle when it is this many times what is kept of an output.
@@ -242,9 +237,7 @@ struct Files {
     /// When the first byte came that is not on disk.
     since: Option<Instant>,
 
-    /// A directory of the store and its device, open so long that a failure of its filesystem is
-    /// heard of.
-    store: Option<(File, u64)>,
+    store: Option<Filesystem>,
     held: Arc<AtomicU64>,
     done: Sender<Done>,
 }
@@ -277,8 +270,7 @@ impl Files {
             _ => None,
         };
         if let (None, Some(spot)) = (&self.store, spot) {
-            let opened = File::open(&spot.dir).and_then(|dir| Ok((dir.metadata()?.dev(), dir)));
-            self.store = opened.ok().map(|(device, dir)| (dir, device));
+            self.store = Filesystem::of(&spot.dir).ok();
         }
         match op {
             Op::Append(spot, records, payload) => {
@@ -390,17 +382,7 @@ impl Files {
                     .filter_map(|out| out.file.as_ref().map(Target::File)),
             )
             .collect();
-        let store = self.store.as_ref().filter(|(_, device)| {
-            targets.len() > MANY && targets.iter().all(|target| target.on(*device))
-        });
-        let all = store.is_some_and(|(store, _)| rustix::fs::syncfs(store).is_ok());
-        // Where that failed, each says whether it was its own.
-        let results = if all {
-            targets.iter().map(|_| Ok(())).collect()
-        } else {
-            sync_each(&targets)
-        };
-        let mut results = results.into_iter();
+        let mut results = disk::put(&targets, self.store.as_ref()).into_iter();
         drop(targets);
         let mut refused = HashSet::new();
         for (dir, result) in ends.iter().zip(results.by_ref()) {
@@ -453,71 +435,6 @@ impl Files {
         let owing = self.open.values().any(|out| !out.owed.is_empty());
         self.since = (owing || !self.ended.is_empty()).then(Instant::now);
     }
-}
-
-/// What is put on disk.
-enum Target<'a> {
-    File(&'a File),
-
-    /// The lines of the run at this path, wherever they are by now.
-    Ends(&'a Path),
-}
-
-impl Target<'_> {
-    fn on(&self, device: u64) -> bool {
-        let meta = match self {
-            Target::File(file) => file.metadata(),
-            Target::Ends(dir) => fs::symlink_metadata(dir),
-        };
-        meta.is_ok_and(|meta| meta.dev() == device)
-    }
-
-    fn sync(&self) -> io::Result<()> {
-        let dir = match self {
-            Target::File(file) => return file.sync_data(),
-            Target::Ends(dir) => dir,
-        };
-        let lines = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join(piped::ENDS));
-        match lines {
-            // Deleted with its run.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            lines => lines?.sync_data(),
-        }
-    }
-}
-
-/// Sync each target, [`SYNCS`] at once.
-fn sync_each(targets: &[Target<'_>]) -> Vec<io::Result<()>> {
-    if let [one] = targets {
-        return vec![one.sync()];
-    }
-    let next = AtomicUsize::new(0);
-    let some = || {
-        let mut done = Vec::new();
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(target) = targets.get(i) else {
-                return done;
-            };
-            done.push((i, target.sync()));
-        }
-    };
-    let mut results: Vec<_> = thread::scope(|scope| {
-        let helpers: Vec<_> = (1..targets.len().min(SYNCS))
-            // One less where the host has no thread to give.
-            .filter_map(|_| thread::Builder::new().spawn_scoped(scope, some).ok())
-            .collect();
-        let mut results = some();
-        for helper in helpers {
-            results.extend(helper.join().expect("a sync does not panic"));
-        }
-        results
-    });
-    results.sort_unstable_by_key(|(i, _)| *i);
-    results.into_iter().map(|(_, result)| result).collect()
 }
 
 /// A destination's file.
@@ -1139,7 +1056,7 @@ mod tests {
     fn more_ends_than_are_put_on_disk_one_by_one_are_each_said_and_whole() {
         let run = tempfile::tempdir().expect("tempdir");
         let (mut files, done) = files(8);
-        let many = 2 * MANY as u64 + 2;
+        let many = 2 * disk::MANY as u64 + 2;
         for cid in 0..many {
             let spot = Spot {
                 dir: run.path().to_owned(),

@@ -18,21 +18,28 @@ allowed=2000
 # Before this cut more is written at once than the kernel's buffers hold, so lines are missing here
 # and there, and the ends of the fast ones are in memory alone. The rest still reaches the disk.
 crowded=2
+# Before this one the recorder is killed and started again. What the killed one had only given to
+# the kernel is put on disk by the next, which does not have those files open.
+killed=3
+before_cut=4000
 # Before this one a single slow command writes, and nothing else wakes the recorder.
 quiet=4
 now_ms() { echo $((${EPOCHREALTIME/./} / 1000)); }
 
 # What the disk holds of one kind, straight after the cut: nothing written before the allowed time
 # is missing, and nothing between. `$2` are the lines it is let off, for what is kept of its middle.
+# The first line held is noted, to be searched for.
+declare -A held
 kept() {
     local tag=$1 holes=$2 got; shift 2
     got=$(stamp --read "$tag" "$cut" "$@")
     echo "TTX-BENCH powercut boot=$boot fs=$fs $tag $got"
     [[ $got =~ kept=([0-9]+)\ first=([0-9]+)\ last=([0-9]+)\ holes=([0-9]+)\ lost_ms=(-?[0-9]+) ]]
-    ((BASH_REMATCH[1] > 0 && BASH_REMATCH[2] == 0)) || bad+=("$tag: not its start")
+    # With the kernel's buffers full, a line at the start is as easily missing as any other.
+    ((BASH_REMATCH[1] > 0 && (BASH_REMATCH[2] == 0 || n == crowded))) || bad+=("$tag: not its start")
     ((BASH_REMATCH[5] <= allowed)) || bad+=("$tag: the last ${BASH_REMATCH[5]} ms are lost")
     [[ $holes == any ]] || ((BASH_REMATCH[4] <= holes)) || bad+=("$tag: ${BASH_REMATCH[4]} lines missing")
-    last=${BASH_REMATCH[3]}
+    printf -v "held[$tag]" '%s %08d' "$tag" "${BASH_REMATCH[2]}"
 }
 if ((boot > 1)); then
     cut=$(<"/disk/cut-$((boot - 1))")
@@ -41,10 +48,15 @@ if ((boot > 1)); then
     outs=("$data"/runs/**/*.out)
     segs=("$data"/runs/**/*.seg)
     holes=0
-    ((n != crowded)) || holes=any
+    ((n != crowded && n != killed)) || holes=any
+    # A command that was running loses what it writes later.
+    at=$cut
+    ((n != killed)) || cut=$((cut - before_cut))
     kept "SLOW$n" "$holes" "${outs[@]}"
     if ((n != quiet)); then
-        kept "TTY$n" 0 "$data"/terminals/**/*.seg
+        # The killed one had read a few of a terminal's lines and not yet given them to the kernel.
+        # Its receipts tell of them. A tail that did not reach the disk would be a second's worth.
+        kept "TTY$n" $((n == killed ? 25 : 0)) "$data"/terminals/**/*.seg
         kept "PAST$n" "$holes" "${outs[@]}"
         # What each command was started with, and what it wrote.
         kept "EACH$n" "$holes" "${segs[@]}"
@@ -58,9 +70,10 @@ if ((boot > 1)); then
         echo "TTX-BENCH powercut boot=$boot fs=$fs REST$n $got"
         [[ $got == "kept=1024 first=0 last=1023 holes=0 "* ]] || bad+=("REST$n: not whole")
     fi
-    got=$(stamp --quiet "$cut" "${outs[@]}")
+    got=$(stamp --quiet "$at" "${outs[@]}")
     echo "TTX-BENCH powercut boot=$boot fs=$fs QUIET $got"
-    [[ $got == *" missing=0" && $got != "looked=0 "* ]] || bad+=("ends of empty outputs: $got")
+    # A command whose end the recorder was writing as it was killed may be without this line.
+    [[ $got == *" missing="[0-$((n >= killed))] && $got != "looked=0 "* ]] || bad+=("ends of empty outputs: $got")
     ((${#bad[@]} == 0)) || { printf 'TTX-BENCH lost: %s\n' "${bad[@]}"; fail "${bad[0]}"; }
 fi
 start "${options[@]}"
@@ -72,11 +85,13 @@ if ((boot > 1)); then
     tags=("SLOW$n")
     ((n == quiet)) || tags+=("PAST$n" "REST$n" "TTY$n")
     for tag in "${tags[@]}"; do
+        line=${held[$tag]:-$tag 00000000}
         for ((i=0; i<100; i++)); do
-            ! ttx search --store "$tag 00000001" 2>/dev/null | grep -q "$tag" || break
+            ! ttx search --store "$line" 2>/dev/null | grep -q "$tag" || break
             settle 0.2
         done
-        ((i < 100)) || { ttx search --store "$tag 00000001"; ttx status; fail "$tag is not found"; }
+        ((i < 100)) || { ttx search --store "$line" || :; ttx status || :; fail "$line is not found"; }
+        echo "TTX-BENCH powercut boot=$boot fs=$fs $line found at look $((i + 1))"
     done
 fi
 ((boot < boots)) || { stop; echo TTX-CONTROL-OK; exit; }
@@ -107,8 +122,17 @@ if ((boot != quiet)); then
         done
     ) &
 fi
-left=$((cut - 60 - $(now_ms)))
-sleep "$((left / 1000)).$(printf %03d $((left % 1000)))"
+until_ms() {
+    local left=$(($1 - $(now_ms)))
+    sleep "$((left / 1000)).$(printf %03d $((left % 1000)))"
+}
+if ((boot == killed)); then
+    until_ms $((cut - before_cut))
+    kill -KILL "$daemon"
+    wait "$daemon" || true
+    start "${options[@]}"
+fi
+until_ms $((cut - 60))
 echo TTX-REBOOT
 while (($(now_ms) < cut)); do :; done
 echo b >/proc/sysrq-trigger

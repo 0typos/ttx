@@ -98,6 +98,12 @@ impl IndexWriter {
         Ok(())
     }
 
+    /// Flush, and leave the sync to the caller, as [`Writer::hand_over`](crate::Writer::hand_over).
+    pub fn hand_over(&mut self) -> io::Result<Option<File>> {
+        self.file.flush()?;
+        crate::hand_over(self.file.get_ref(), &mut self.unsynced)
+    }
+
     /// Length of the index currently visible through its descriptor.
     pub(crate) fn synced_len(&self) -> io::Result<u64> {
         Ok(self.file.get_ref().metadata()?.len())

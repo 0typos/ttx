@@ -473,7 +473,7 @@ impl Store {
             Ok(())
         })?;
         if let Some(mut segment) = idle {
-            segment.sync()?;
+            segment.hand_over(&mut self.durable.round.files)?;
         }
         w.frames += 1;
         let dir = self.root.join("terminals").join(id.to_string());
@@ -484,13 +484,8 @@ impl Store {
             at.expect("an appended frame has a place"),
             time.unix_ns,
         )?;
-        // A span's opening is synced at once (they are few); its close with the segment.
-        if open {
-            unsearchable::sync(&dir)
-        } else {
-            self.noted.insert(dir);
-            Ok(())
-        }
+        self.durable.round.notes.insert(dir);
+        self.leave(Some(id))
     }
 }
 

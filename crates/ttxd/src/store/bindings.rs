@@ -83,7 +83,9 @@ impl Store {
     /// a pause or dropping search exclusions.
     fn retire_binding(&mut self, ptr: u64, index: i32, at: u64, w: &mut Written) -> io::Result<()> {
         if let Some(old) = self.terminals.get_mut(&ptr) {
-            old.segment.sync()?;
+            old.segment.hand_over(&mut self.durable.round.files)?;
+            let id = old.binding.id;
+            self.leave(Some(id))?;
         }
         self.host.append(&v1::Frame {
             time: Some(self.clock.time(at)),

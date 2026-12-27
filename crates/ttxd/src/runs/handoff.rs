@@ -6,7 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CLOSED, HashMap, Id, Instant, Key, Path, Run, Runs, close, directories, fs, io, tombstone,
+    CLOSED, HashMap, Id, Instant, Key, Path, Run, Runs, Seal, directories, fs, io, tombstone,
 };
 use crate::live::{Image, Live};
 use crate::piped::Pending;
@@ -267,7 +267,7 @@ impl Runs {
                     piped.end_left(&dir)?;
                 }
                 if !open {
-                    close(&dir)?;
+                    Seal::now(dir).put()?;
                 }
             }
         }

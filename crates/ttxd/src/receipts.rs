@@ -286,6 +286,8 @@ pub struct Receipts {
     pieces: Vec<(u64, u64)>,
     last_cursor: Option<u64>,
     window: Id,
+    /// Output bytes recorded in the window.
+    bytes: u64,
     /// A restart's duplicates ([`carry`](Self::carry)), written again into each new window
     /// until the ring has passed them.
     carried: Vec<Receipt>,
@@ -333,6 +335,7 @@ impl Receipts {
             cursor,
             last_cursor: None,
             window,
+            bytes: 0,
             carried: Vec::new(),
         })
     }
@@ -391,6 +394,7 @@ impl Receipts {
                 }));
         }
         self.last_cursor = Some(self.at);
+        self.bytes += pieces.iter().map(|(_, len)| len).sum::<u64>();
         Ok(())
     }
 
@@ -405,6 +409,12 @@ impl Receipts {
 
     pub fn window(&self) -> Id {
         self.window
+    }
+
+    /// Take the count of output bytes recorded since the window began, or since it was last
+    /// taken.
+    pub fn take_bytes(&mut self) -> u64 {
+        std::mem::take(&mut self.bytes)
     }
 
     /// Nothing recorded since the window began, no carried receipt passed by the ring, and
@@ -424,7 +434,8 @@ impl Receipts {
                 .is_none_or(|queue| !queue.torn && queue.pending.is_empty())
     }
 
-    /// Start a new window: what the file held is on disk. Receipts still queued go into it,
+    /// Start a new window: what the file held is with the kernel, and is counted by the store until
+    /// it is on disk. Receipts still queued go into it,
     /// after a restart's duplicates the ring has not passed yet. The window id is written
     /// after those: cut short, the old window holds only them, which decide what is skipped
     /// and count no loss.
@@ -441,6 +452,7 @@ impl Receipts {
             queue.file.write_all_at(&window.to_bytes(), 12)?;
         }
         self.last_cursor = None;
+        self.bytes = 0;
         self.window = window;
         journal.as_mut().map_or(Ok(()), Queue::flush)
     }

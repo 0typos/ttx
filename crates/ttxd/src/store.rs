@@ -25,6 +25,7 @@
 //! terminal, open or not; and an unreadable host segment voids the replay.
 
 mod bindings;
+mod durable;
 mod exclusions;
 mod holds;
 mod launch;
@@ -141,8 +142,10 @@ struct Segment {
 
 impl Segment {
     fn open(dir: &Path) -> io::Result<Segment> {
+        let mut inner = Rotating::open(dir)?;
+        inner.leave_syncs();
         Ok(Segment {
-            inner: Rotating::open(dir)?,
+            inner,
             last: None,
             encoded: Vec::new(),
             relays: None,
@@ -232,6 +235,12 @@ impl Segment {
     fn sync(&mut self) -> io::Result<()> {
         injected()?;
         self.inner.sync()
+    }
+
+    /// Flush it, and add to `files` what is to be put on disk of it.
+    fn hand_over(&mut self, files: &mut Vec<File>) -> io::Result<()> {
+        injected()?;
+        self.inner.hand_over(files)
     }
 }
 
@@ -380,8 +389,6 @@ pub struct Store {
     /// Processes root's terminal rules hold, by tgid: the terminal each runs on, and the
     /// recording its span was last opened in (none yet: the terminal has no recording open).
     spans: HashMap<u32, (u64, Option<Id>)>,
-    /// Recordings whose note of spans has lines not yet synced.
-    noted: HashSet<PathBuf>,
     /// Held processes whose exec was missed. A pts number from /proc
     /// may name several terminals across devpts instances. Keep every
     /// candidate covered until an exec identifies the object or the task exits.
@@ -434,6 +441,9 @@ pub struct Store {
     discard_terminals: HashSet<Id>,
     committed_discard: Option<Id>,
     legacy_metadata: bool,
+
+    durable: durable::Durable,
+
     /// Terminals first seen since the drain loop last asked.
     fresh: Vec<u64>,
 }
@@ -573,6 +583,7 @@ impl Store {
         let known = bindings(&host_dir, &boot_id);
         let host = Segment::open(&host_dir)?;
         let runs = crate::runs::Runs::new(root, boot_id.clone());
+        let durable = durable::Durable::since(clock.current());
         Ok(Store {
             runs,
             record_commands: false,
@@ -596,7 +607,6 @@ impl Store {
             pending_gap: None,
             private: HashSet::new(),
             spans: HashMap::new(),
-            noted: HashSet::new(),
             spans_by_index: HashMap::new(),
             tentative: HashMap::new(),
             missing_exits: None,
@@ -629,6 +639,7 @@ impl Store {
             discard_terminals: HashSet::new(),
             committed_discard: None,
             legacy_metadata: false,
+            durable,
             fresh: Vec::new(),
             known,
         })
@@ -693,15 +704,19 @@ impl Store {
             self.interrupted.extend(self.known.values().map(|k| k.id));
             for (_, mut t) in self.terminals.drain() {
                 self.interrupted.insert(t.binding.id);
-                let _ = t.segment.sync();
+                let _ = t.segment.hand_over(&mut self.durable.round.files);
             }
+            let failed = self.end_rounds();
             self.known.clear();
             self.open_dirty = true;
             self.owners.clear();
             self.ownerless.clear();
             self.tentative.clear();
-            self.outage = Some((self.clock.current(), 0, 0));
+            let (since, unsynced) = failed.unwrap_or((self.clock.current(), 0));
+            self.outage = Some((since, 0, 0));
             self.storage_boundary_written = false;
+            // No receipt tells of what a round held any more: all of it counts.
+            self.lost_output(usize::try_from(unsynced).unwrap_or(usize::MAX));
             // Receipts the syncs above could not write: their output waited behind them.
             let unwritten = self.journal.discard_pending();
             self.lost_output(usize::try_from(unwritten).unwrap_or(usize::MAX));
@@ -759,7 +774,7 @@ impl Store {
                 || replay(&host, &self.boot_id, false, Some(&window), None)
                     .is_some_and(|scan| scan.discard_committed);
             if reported {
-                // Their own gap got to disk, though the sync that wrote it failed after.
+                // Their own gap can be read back, though something after it failed.
                 self.count_discards();
                 receipts::Loss::default()
             } else {
@@ -823,6 +838,7 @@ impl Store {
         if let Some(receipts) = self.receipts.as_mut() {
             receipts.checkpoint()?;
         }
+        self.begin_window();
         self.outage = None;
         Ok(Some(lost))
     }
@@ -1108,13 +1124,29 @@ impl Store {
         }
     }
 
-    /// Append a discontinuity in its own segment without reopening the capture.
-    fn record_boundary(&self, id: Id, frame: &v1::Frame) -> io::Result<()> {
+    /// Append a discontinuity in its own segment without reopening the capture. None where the
+    /// recording is gone.
+    fn boundary(&self, id: Id, frame: &v1::Frame) -> io::Result<Option<Segment>> {
         let dir = self.root.join("terminals").join(id.to_string());
-        if dir.is_dir() && !ttx_log::tombstone::is_tombstoned(&dir) {
-            let mut segment = Segment::of_terminal(&dir, self.relays.as_ref())?;
-            segment.append(frame)?;
-            segment.sync()?;
+        if !dir.is_dir() || ttx_log::tombstone::is_tombstoned(&dir) {
+            return Ok(None);
+        }
+        let mut segment = Segment::of_terminal(&dir, self.relays.as_ref())?;
+        segment.append(frame)?;
+        Ok(Some(segment))
+    }
+
+    /// Append a discontinuity that ends an outage or a crash, on disk when this returns.
+    fn record_boundary(&self, id: Id, frame: &v1::Frame) -> io::Result<()> {
+        self.boundary(id, frame)?
+            .map_or(Ok(()), |mut segment| segment.sync())
+    }
+
+    /// Append a discontinuity, on disk with the next round.
+    fn leave_boundary(&mut self, id: Id, frame: &v1::Frame) -> io::Result<()> {
+        if let Some(mut segment) = self.boundary(id, frame)? {
+            segment.hand_over(&mut self.durable.round.files)?;
+            self.leave(Some(id))?;
         }
         Ok(())
     }
@@ -1141,10 +1173,14 @@ impl Store {
         self.tentative.clear();
         self.known.clear();
         self.open_dirty = true;
+        let mut ended = Vec::new();
+        let mut handed = Ok(());
         for (_, mut terminal) in self.terminals.drain() {
-            terminal.segment.sync()?;
+            ended.push(terminal.binding.id);
+            let this = terminal.segment.hand_over(&mut self.durable.round.files);
+            handed = handed.and(this);
         }
-        Ok(())
+        self.leave(ended).and(handed)
     }
 
     /// Project a kernel monotonic stamp onto both clocks.
@@ -1627,7 +1663,9 @@ impl Store {
                         .binding(ev.tty_ptr)
                         .is_some_and(|(i, _)| i >= 0 && i != ev.tty_index);
                 if let Some(old) = self.terminals.get_mut(&ev.tty_ptr) {
-                    old.segment.sync()?;
+                    old.segment.hand_over(&mut self.durable.round.files)?;
+                    let id = old.binding.id;
+                    self.leave(Some(id))?;
                 }
                 let known = self.known.remove(&ev.tty_ptr).map(|k| k.id);
                 let id = self
@@ -1755,8 +1793,9 @@ impl Store {
             }
             w.frames += 1;
         }
-        for known in self.known.values() {
-            self.record_boundary(known.id, &gap(None))?;
+        let known: Vec<_> = self.known.values().map(|known| known.id).collect();
+        for id in known {
+            self.leave_boundary(id, &gap(None))?;
             w.frames += 1;
         }
         let last = self.host.last;
@@ -1812,8 +1851,6 @@ impl Store {
         Ok(())
     }
 
-    /// Flush buffered frames and indexes to disk, and close terminals idle
-    /// past [`IDLE_CLOSE`].
     /// The recordings that may still be written, shared.
     pub fn open_ids(&self) -> std::sync::Arc<std::sync::Mutex<HashSet<Id>>> {
         std::sync::Arc::clone(&self.open_ids)
@@ -1911,85 +1948,8 @@ impl Store {
         self.host.inner.flush()
     }
 
-    pub fn sync(&mut self) -> io::Result<()> {
-        self.host.sync()?;
-        let mut failed = None;
-        for dir in std::mem::take(&mut self.noted) {
-            if let Err(e) = ttx_log::unsearchable::sync(&dir) {
-                self.noted.insert(dir);
-                failed.get_or_insert(e);
-            }
-        }
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        self.observed.retain(|_, fanout| fanout.has_viewers());
-        // A recording deleted while open is not written to again: its tty's
-        // next bytes start another.
-        let dir = |id: Id| self.root.join("terminals").join(id.to_string());
-        let gone: Vec<u64> = self
-            .terminals
-            .iter()
-            .filter(|(_, t)| ttx_log::tombstone::is_tombstoned(&dir(t.binding.id)))
-            .map(|(p, _)| *p)
-            .collect();
-        for p in gone {
-            if let Some(t) = self.terminals.remove(&p) {
-                self.open_dirty = true;
-                if let Some(viewers) = self.observed.remove(&t.binding.id) {
-                    viewers.stop(Status::not_found("the recording was deleted"));
-                }
-            }
-            self.ownerless.insert(p);
-        }
-        let open_dirty = &mut self.open_dirty;
-        self.known.retain(|ptr, k| {
-            if !ttx_log::tombstone::is_tombstoned(&dir(k.id)) {
-                return true;
-            }
-            *open_dirty = true;
-            self.ownerless.insert(*ptr);
-            if let Some(viewers) = self.observed.remove(&k.id) {
-                viewers.stop(Status::not_found("the recording was deleted"));
-            }
-            false
-        });
-        let now = Instant::now();
-        let mut idle = Vec::new();
-        for (ptr, terminal) in &mut self.terminals {
-            terminal.segment.sync()?;
-            // A close marker must go into this same recording even if
-            // the held program has been quiet for the entire idle interval.
-            if now.duration_since(terminal.last_seen) >= IDLE_CLOSE
-                && !self
-                    .spans
-                    .values()
-                    .any(|(_, id)| *id == Some(terminal.binding.id))
-                && !self.tentative.values().any(|id| *id == terminal.binding.id)
-            {
-                idle.push(*ptr);
-            }
-        }
-        for ptr in idle {
-            if let Some(t) = self.terminals.remove(&ptr) {
-                self.known.insert(ptr, t.binding);
-            }
-        }
-        let discarded = self.persist_discards()?;
-        // An idle store writes nothing: a window advances only past receipts it holds, or
-        // past a discard gap, which names it as reported.
-        if let Some(receipts) = self.receipts.as_mut()
-            && (discarded || !receipts.is_settled())
-        {
-            receipts.checkpoint()?;
-        }
-        // Terminal evidence and its replay checkpoint are durable before
-        // flushing run metadata and pipe output.
-        self.runs.sync()
-    }
-
-    /// Record the output discarded since the last sync as one gap naming the receipt window,
-    /// if there was any: whether a gap was written.
+    /// Record the output discarded since the last round as one gap naming the receipt window,
+    /// if there was any: whether a gap was written. It counts once that is on disk.
     fn persist_discards(&mut self) -> io::Result<bool> {
         if self.discarded_output == 0 {
             return Ok(false);
@@ -2007,21 +1967,17 @@ impl Store {
                 gap.crash_window = window.to_vec();
             }
         }
-        for &id in &self.discard_terminals {
+        for id in self.discard_terminals.clone() {
             let dir = self.root.join("terminals").join(id.to_string());
             if !window.is_some_and(|key| newest_has_crash_boundary(&dir, &key)) {
-                self.record_boundary(id, &frame)?;
+                self.leave_boundary(id, &frame)?;
             }
         }
         self.host.append(&frame)?;
-        self.host.sync()?;
-        self.committed_discard = self.receipts.as_ref().map(Receipts::window);
-        self.count_discards();
-        self.discard_terminals.clear();
         Ok(true)
     }
 
-    /// The gap that tells of the output discarded so far is on disk.
+    /// The gap that tells of the output discarded so far can be read back.
     fn count_discards(&mut self) {
         self.missed.uncertain.0 += std::mem::take(&mut self.discarded_writes);
         self.missed.uncertain.1 += std::mem::take(&mut self.discarded_output);
@@ -2509,6 +2465,7 @@ fn set_comm(name: &mut String, raw: &[u8; 16]) {
 #[cfg(test)]
 mod tests {
     mod bindings;
+    mod durable;
     mod exclusions;
     mod launch;
     mod scripts;

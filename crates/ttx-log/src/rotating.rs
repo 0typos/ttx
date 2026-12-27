@@ -7,7 +7,7 @@
 //! still buffered when the write failed are lost with the torn one; the
 //! caller learns only of the append that failed.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::ops::RangeInclusive;
 use std::panic::{RefUnwindSafe, UnwindSafe};
@@ -135,6 +135,10 @@ pub struct Rotating {
     /// Highest checkpoint key so far; keys must not regress for the seek
     /// index's binary search, and callers' clocks can.
     last_key: u64,
+
+    /// Files of full segments that wait for [`hand_over`](Self::hand_over), where the caller
+    /// syncs. `None` syncs a segment as it fills.
+    full: Option<Vec<File>>,
 }
 
 impl Rotating {
@@ -183,6 +187,7 @@ impl Rotating {
             last_id,
             last_checkpoint: 0,
             last_key: 0,
+            full: None,
         };
         r.start()?;
         Ok(r)
@@ -202,6 +207,12 @@ impl Rotating {
             writer.set_gate(Arc::clone(&gate));
         }
         self.gate = Some(gate);
+    }
+
+    /// Never sync on its own: the caller takes what is to be synced, full segments too, with
+    /// [`hand_over`](Self::hand_over).
+    pub fn leave_syncs(&mut self) {
+        self.full.get_or_insert_default();
     }
 
     fn start(&mut self) -> io::Result<()> {
@@ -258,9 +269,15 @@ impl Rotating {
             .as_ref()
             .is_some_and(|(w, _)| w.position() >= SEGMENT_BYTES);
         if full {
-            self.sync()?;
+            if let Some(mut files) = self.full.take() {
+                let handed = self.hand_over_open(&mut files);
+                self.full = Some(files);
+                handed?;
+            } else {
+                self.sync()?;
+            }
             self.open = None;
-            // The payload is durable; the next append can retry the open.
+            // The payload is kept; the next append can retry the open.
             let _ = self.start();
         }
         Ok(())
@@ -289,6 +306,14 @@ impl Rotating {
     }
 
     pub fn sync(&mut self) -> io::Result<()> {
+        let mut waiting = Ok(());
+        for full in self.full.iter_mut().flat_map(std::mem::take) {
+            waiting = waiting.and(full.sync_data());
+        }
+        if waiting.is_err() {
+            self.open = None;
+            return waiting;
+        }
         let Some((writer, index)) = self.open.as_mut() else {
             return Ok(());
         };
@@ -315,6 +340,37 @@ impl Rotating {
             self.open = None;
         }
         result
+    }
+
+    /// Flush the segment and its seek index, and add to `files` each file that has something to
+    /// put on disk. The caller syncs them, and [`abandon`](Self::abandon)s the segment if that
+    /// fails.
+    pub fn hand_over(&mut self, files: &mut Vec<File>) -> io::Result<()> {
+        if let Some(full) = &mut self.full {
+            files.append(full);
+        }
+        self.hand_over_open(files)
+    }
+
+    fn hand_over_open(&mut self, files: &mut Vec<File>) -> io::Result<()> {
+        let Some((writer, index)) = self.open.as_mut() else {
+            return Ok(());
+        };
+        let result = writer.hand_over().and_then(|segment| {
+            files.extend(segment);
+            files.extend(index.hand_over()?);
+            Ok(())
+        });
+        if result.is_err() {
+            self.open = None;
+        }
+        result
+    }
+
+    /// Append no more to this segment, whose end the disk may not hold: the next append starts
+    /// another.
+    pub fn abandon(&mut self) {
+        self.open = None;
     }
 
     /// Close this segment and start the next.
@@ -485,6 +541,73 @@ mod tests {
         log.rotate().expect("rotate");
         assert_eq!(*reports.lock().expect("reports"), [first]);
         assert!(log.is_fresh());
+    }
+
+    #[test]
+    fn a_handed_over_segment_is_whole_and_handed_over_once() {
+        let dir = tempfile::tempdir().expect("segment directory");
+        let mut log = Rotating::open(dir.path()).expect("open");
+        let segment = log.last_id.expect("open segment");
+        log.append(Some(1), b"payload").expect("append");
+        let mut files = Vec::new();
+        log.hand_over(&mut files).expect("hand over");
+        assert_eq!(files.len(), 2, "the segment and its seek index");
+        let index = crate::Index::open(&dir.path().join(format!("{segment}.idx"))).expect("index");
+        assert_eq!(index.len(), 1, "the seek index was flushed");
+        log.hand_over(&mut files).expect("nothing new");
+        assert_eq!(files.len(), 2);
+        // No checkpoint is due: the seek index has nothing new.
+        log.append(Some(2), b"more").expect("append");
+        log.hand_over(&mut files).expect("hand over");
+        assert_eq!(files.len(), 3);
+    }
+
+    #[test]
+    fn a_full_segment_waits_for_the_caller_who_syncs() {
+        let dir = tempfile::tempdir().expect("segment directory");
+        let mut log = Rotating::open(dir.path()).expect("open");
+        log.leave_syncs();
+        let first = log.last_id.expect("first segment");
+        let frame = vec![0; crate::MAX_FRAME_LEN as usize];
+        while log.last_id == Some(first) {
+            log.append(Some(1), &frame).expect("append");
+        }
+        let raw = fs::metadata(dir.path().join(format!("{first}.seg"))).expect("full segment");
+        assert!(raw.len() >= SEGMENT_BYTES, "flushed before it was left");
+        let mut files = Vec::new();
+        log.hand_over(&mut files).expect("hand over");
+        assert_eq!(files.len(), 4, "both segments and their seek indexes");
+        files.clear();
+        log.hand_over(&mut files).expect("nothing new");
+        assert!(files.is_empty());
+
+        let second = log.last_id;
+        while log.last_id == second {
+            log.append(Some(1), &frame).expect("append");
+        }
+        log.sync().expect("sync");
+        log.hand_over(&mut files).expect("nothing new");
+        assert!(
+            files.is_empty(),
+            "the caller's own sync takes a full one too"
+        );
+    }
+
+    #[test]
+    fn an_abandoned_segment_is_not_appended_to() {
+        let dir = tempfile::tempdir().expect("segment directory");
+        let mut log = Rotating::open(dir.path()).expect("open");
+        let first = log.last_id.expect("first segment");
+        log.append(Some(1), b"kept").expect("append");
+        log.flush().expect("flush");
+        log.abandon();
+        log.append(Some(2), b"next").expect("append");
+        assert_ne!(log.last_id, Some(first));
+        let frames = crate::Reader::open(&dir.path().join(format!("{first}.seg")))
+            .expect("segment")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("frames");
+        assert_eq!(frames, [b"kept"]);
     }
 
     #[test]

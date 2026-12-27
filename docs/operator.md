@@ -1248,8 +1248,8 @@ daemon does not answer within a second, one line on stderr says the command
 is not recorded, and it runs anyway. It is not recorded either, with no
 line said, where any run would not be: outside `user.slice`, under a muted
 launcher, or when the terminal `ttx exec` was started from is paused,
-untracked or private. Past eight new runs a user opens between two of the
-daemon's syncs, the command goes to that user's catch-all run; and when `ttx
+untracked or private. Past eight new runs a user opens within about a
+second, the command goes to that user's catch-all run; and when `ttx
 exec` is itself a recorded command (an agent ran it), the command joins the
 agent's run. `--pty` and `--no-pty` choose the mode instead; `--no-pty` at a
 terminal leaves what the command prints on the terminal's own recording,
