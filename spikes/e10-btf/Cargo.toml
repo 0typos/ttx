@@ -9,10 +9,9 @@ publish = false
 description = "Spike E10: resolve ttx's five fixed BTF tables offline"
 
 [dependencies]
-btf = { git = "https://github.com/RawSocketLabs/rsl.git", rev = "01082770198db5e9a6c636c17a0b2fd521127631" }
+rsl-ebpf = { git = "https://github.com/RawSocketLabs/rsl.git", rev = "289838df15d25b3082010583336bec08e49a55b2", features = ["btf"] }
 
 [dev-dependencies]
 allocation-counter = "0.8"
-rsl-ebpf = { path = "../../crates/rsl-ebpf", features = ["btf"] }
 tempfile = "3"
 ttx-bpf = { path = "../../crates/ttx-bpf" }

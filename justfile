@@ -48,7 +48,6 @@ check-ebpf-repro:
         root="$work/$tree"
         mkdir -p "$root"
         cp -a --parents Cargo.toml Cargo.lock rust-toolchain.toml \
-            crates/rsl-ebpf/{Cargo.toml,src,examples} \
             crates/ttx-bpf{,-object,-event}/{Cargo.toml,src} crates/ttx-bpf-object/build.rs \
             crates/ttx-bpf/ebpf/{.cargo,Cargo.lock,Cargo.toml,src,ttx-bpf-event} "$root/"
         (
@@ -96,7 +95,7 @@ kvm-acceptance *scenarios:
 
 # Independent synthetic observer. No installed daemon or host BPF privileges.
 kvm-toolkit:
-    cargo build --release --locked -p rsl-ebpf --features aya,btf --example pulse
+    cargo build --release --locked -p ttx-bpf --example pulse
     TTX_KVM_BIN="{{bin}}" scripts/kvm/run.sh toolkit
 
 # Build the privileged loader tests here and run them only in a fresh guest.
@@ -120,7 +119,7 @@ kvm-upgrade:
     set -euo pipefail
     work=$(mktemp -d "${TMPDIR:-/tmp}/ttx-variants.XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
-    cargo build --release --locked -p rsl-ebpf --features aya --example link-stats
+    cargo build --release --locked -p ttx-bpf --example link-stats
     cp "{{bin}}/examples/link-stats" "$work/"
     if [[ -n ${TTX_KVM_PREVIOUS:-} ]]; then
         [[ -f $TTX_KVM_PREVIOUS && -x $TTX_KVM_PREVIOUS ]] ||

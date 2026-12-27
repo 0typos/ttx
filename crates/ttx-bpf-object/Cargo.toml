@@ -13,5 +13,5 @@ aya = "0.14"
 aya-build = "0.2"
 
 [dev-dependencies]
-rsl-ebpf = { path = "../rsl-ebpf", features = ["aya", "btf"] }
+rsl-ebpf = { workspace = true, features = ["aya", "btf"] }
 ttx-bpf = { path = "../ttx-bpf" }

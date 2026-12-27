@@ -9,7 +9,7 @@ rust-version.workspace = true
 [dependencies]
 ttx-api = { path = "../ttx-api" }
 ttx-bpf = { path = "../ttx-bpf" }
-rsl-ebpf = { path = "../rsl-ebpf", features = ["linux"] }
+rsl-ebpf = { workspace = true, features = ["linux"] }
 ttx-bpf-event = { path = "../ttx-bpf-event" }
 ttx-bpf-object = { path = "../ttx-bpf-object" }
 ttx-frame = { path = "../ttx-frame" }

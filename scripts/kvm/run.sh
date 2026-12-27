@@ -57,7 +57,7 @@ if [[ ${scenarios[*]} == loader ]]; then
     cp "$bin/ttx-bpf-ebpf" "$bin/ttx-dispatch" "$root/bin/"
 fi
 if [[ " ${scenarios[*]} " == *" toolkit "* ]]; then
-    clang -target bpfel -O2 -g -Wall -Werror -c "$repo/crates/rsl-ebpf/examples/pulse.bpf.c" -o "$root/bin/pulse.o"
+    clang -target bpfel -O2 -g -Wall -Werror -c "$repo/crates/ttx-bpf/examples/pulse.bpf.c" -o "$root/bin/pulse.o"
 fi
 if [[ " ${scenarios[*]} " =~ " "(restart|modes|upgrade|control|devpts|privacy|containers|rules|spliced|loss|outage|short|whole|ends|promise|powercut|bench-output)" " ]]; then
     install_program "$(system_tool jq)"

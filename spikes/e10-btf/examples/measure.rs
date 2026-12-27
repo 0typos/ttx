@@ -1,8 +1,8 @@
 //! Time metadata only on a trusted, complete little-endian BTF snapshot.
 #![forbid(unsafe_code)]
 
-use btf::{Btf, PointerSize};
 use e10_btf::TtxLayout;
+use rsl_ebpf::btf::{Btf, PointerSize};
 use std::{env, fs, hint::black_box, time::Instant};
 use ttx_bpf::Btf as Current;
 

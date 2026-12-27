@@ -283,7 +283,7 @@ dependencies = [
 [[package]]
 name = "btf"
 version = "0.1.0"
-source = "git+https://github.com/RawSocketLabs/rsl.git?rev=01082770198db5e9a6c636c17a0b2fd521127631#01082770198db5e9a6c636c17a0b2fd521127631"
+source = "git+https://github.com/RawSocketLabs/rsl.git?rev=289838df15d25b3082010583336bec08e49a55b2#289838df15d25b3082010583336bec08e49a55b2"
 
 [[package]]
 name = "bytes"
@@ -1342,13 +1342,13 @@ dependencies = [
 [[package]]
 name = "rsl-ebpf"
 version = "0.1.0"
+source = "git+https://github.com/RawSocketLabs/rsl.git?rev=289838df15d25b3082010583336bec08e49a55b2#289838df15d25b3082010583336bec08e49a55b2"
 dependencies = [
  "aya",
  "aya-obj",
  "btf",
  "libc",
  "object",
- "tempfile",
  "thiserror",
 ]
 

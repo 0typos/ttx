@@ -2,12 +2,12 @@
 
 Resolve the [loader's five fixed tables](../../crates/ttx-bpf/src/loader.rs) once,
 keep the fields and drop the reader. This standalone experiment uses the
-[RSL reader](https://github.com/RawSocketLabs/rsl/tree/01082770198db5e9a6c636c17a0b2fd521127631/codecs/btf).
+[RSL reader](https://github.com/RawSocketLabs/rsl/tree/289838df15d25b3082010583336bec08e49a55b2/codecs/btf).
 It reads raw BTF offline. It never loads an object, attaches a probe or
 accesses memory through a pointer.
 
 ```rust
-use btf::{Btf, PointerSize};
+use rsl_ebpf::btf::{Btf, PointerSize};
 use e10_btf::TtxLayout;
 
 fn inspect(bytes: &[u8]) -> Result<u32, Box<dyn std::error::Error>> {
@@ -67,7 +67,7 @@ Passing this check does not establish runtime compatibility. It excludes
 dynamic register and exit fallbacks, write accounting, enum constants,
 splice sizes and kernel symbols, and the meaning of signed values after
 conversion. The [production loader](../../crates/ttx-bpf/src/loader/layout.rs)
-uses the [eBPF toolkit](../../crates/rsl-ebpf/README.md) to check the
+uses the [RSL toolkit](../../crates/ttx-bpf/README.md) to check the
 representations of all 56 fields and derives PTY constants from the driver
 members. Required fields must validate. Each optional group succeeds or
 fails as a unit. File rules also require the descriptor group on both

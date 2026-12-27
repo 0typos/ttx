@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 ttx-bpf = { path = "../ttx-bpf" }
-rsl-ebpf = { path = "../rsl-ebpf", features = ["linux"] }
+rsl-ebpf = { workspace = true, features = ["linux"] }
 ttx-bpf-event = { path = "../ttx-bpf-event" }
 ttx-bpf-object = { path = "../ttx-bpf-object" }
 anyhow = "1"

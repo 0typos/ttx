@@ -15,7 +15,7 @@ tempfile = "3"
 
 [dependencies]
 thiserror.workspace = true
-rsl-ebpf = { path = "../rsl-ebpf", features = ["aya", "btf"] }
+rsl-ebpf = { workspace = true, features = ["aya", "btf"] }
 ttx-bpf-event = { path = "../ttx-bpf-event" }
 aya = "0.14"
 aya-obj = "0.3"

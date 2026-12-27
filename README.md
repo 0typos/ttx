@@ -92,7 +92,7 @@ ttx had to infer is marked so. [The parts in detail](docs/architecture.md).
 
 Reference: [operator manual](docs/operator.md) · [API and `--json`](docs/api.md) ·
 [design decisions](DISCOVERY.md) · [implementation status](IMPLEMENTATION.md) ·
-[eBPF toolkit](crates/rsl-ebpf/README.md)
+[eBPF integration](crates/ttx-bpf/README.md)
 
 ## Roadmap
 

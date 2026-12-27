@@ -1,7 +1,7 @@
 //! Independent declarations, encoded by Clang. No installed kernel BTF is needed.
 
-use btf::{Btf, Error, PointerSize};
 use e10_btf::{Issue, Problem, TtxLayout};
+use rsl_ebpf::btf::{Btf, Error, PointerSize};
 use rsl_ebpf::layout::Resolver;
 use std::{fs, process::Command};
 use ttx_bpf::loader::CaptureLayout;

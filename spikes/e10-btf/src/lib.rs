@@ -3,7 +3,7 @@
 
 mod shape;
 
-use btf::{Aggregate, Btf, Error, Field, PointerSize};
+use rsl_ebpf::btf::{Aggregate, Btf, Error, Field, PointerSize};
 pub use shape::{Array, Driver, ExecId, Pointer, Termios, Window};
 use shape::{
     comm, driver as driver_field, exec_counter, file_table, id, integer, numbers, opaque, pids,

@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 
 use allocation_counter::measure;
-use btf::{Btf, PointerSize};
 use e10_btf::TtxLayout;
+use rsl_ebpf::btf::{Btf, PointerSize};
 use std::{env, fs, hint::black_box};
 
 fn main() {

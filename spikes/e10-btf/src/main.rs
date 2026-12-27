@@ -1,8 +1,8 @@
 //! Inspect a standalone BTF file. TSV rows go to stdout and diagnostics to stderr.
 #![forbid(unsafe_code)]
 
-use btf::{Btf, PointerSize};
 use e10_btf::{Issue, TtxLayout};
+use rsl_ebpf::btf::{Btf, PointerSize};
 use std::error::Error;
 use std::io::{self, Read, Write};
 use std::{env, fs::File, process::ExitCode};

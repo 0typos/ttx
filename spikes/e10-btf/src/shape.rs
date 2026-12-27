@@ -1,6 +1,6 @@
 //! The declarations the fixed reads can encounter. These are positions, never addresses.
 
-use btf::{Aggregate, Error, Field, Integer, Member, Type};
+use rsl_ebpf::btf::{Aggregate, Error, Field, Integer, Member, Type};
 
 use super::Problem::{self, Expected};
 

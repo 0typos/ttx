@@ -8,4 +8,5 @@ license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
+rsl-ebpf = { git = "https://github.com/RawSocketLabs/rsl.git", rev = "289838df15d25b3082010583336bec08e49a55b2" }
 thiserror = "2"
