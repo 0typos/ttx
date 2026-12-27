@@ -761,10 +761,14 @@ fn history_child<T: Message + Default>(
                 .stdout
                 .take()
                 .ok_or_else(|| Status::internal("history query has no output pipe"))?;
+            // A worker that ended before it had read the question says why by its status.
             let send = async {
-                stdin.write_all(&encoded).await?;
+                let sent = stdin.write_all(&encoded).await;
                 drop(stdin);
-                Ok::<_, std::io::Error>(())
+                match sent {
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+                    sent => sent.map(|()| true),
+                }
             };
             let receive = async {
                 let mut bytes = Vec::new();
@@ -774,7 +778,7 @@ fn history_child<T: Message + Default>(
                     .await?;
                 Ok::<_, std::io::Error>(bytes)
             };
-            let (_, out) = tokio::try_join!(send, receive)
+            let (read, out) = tokio::try_join!(send, receive)
                 .map_err(|e| Status::unavailable(format!("history query: {e}")))?;
             if out.len() > HISTORY_OUTPUT {
                 return Err(Status::resource_exhausted("history reply is too large"));
@@ -786,7 +790,7 @@ fn history_child<T: Message + Default>(
             if let Some(refusal) = index_refusal(status) {
                 return Err(refusal);
             }
-            if !status.success() {
+            if !status.success() || !read {
                 return Err(Status::unavailable("the history query failed"));
             }
             T::decode(out.as_slice())
@@ -1041,9 +1045,9 @@ fn start_export(
         .map_err(|e| Status::unavailable(format!("start export: {e}")))
 }
 
-/// What a question of the index is answered where its worker's status says that the index
-/// itself is why there is no answer: the indexer is still carrying it over from an earlier
-/// release's format, or it is damaged.
+/// What a question of the index is answered where its worker's status says that the question
+/// is not why there is no answer: the indexer is still carrying the index over from an earlier
+/// release's format, the index is damaged, or the worker was never started.
 fn index_refusal(status: std::process::ExitStatus) -> Option<Status> {
     let why = match status.code()? {
         index_notice::EXIT_INDEX_OLDER => {
@@ -1051,6 +1055,12 @@ fn index_refusal(status: std::process::ExitStatus) -> Option<Status> {
         }
         index_notice::EXIT_INDEX_DAMAGED => {
             "the search index is damaged, so this cannot be answered; the recordings are not affected. An administrator checks the disk, then rebuilds the index with `ttx store rebuild-index`"
+        }
+        index_notice::EXIT_NOT_SANDBOXED => {
+            "ttxd could not enter the sandbox in which this is answered (is it running without root's capabilities, or under a stricter unit?)"
+        }
+        index_notice::EXIT_NOT_RUN => {
+            "ttxd could not run the `ttx` program that answers this: check that it is installed beside ttxd"
         }
         _ => return None,
     };
@@ -5991,6 +6001,10 @@ mod tests {
         assert!(damaged.message().contains("ttx store rebuild-index"));
         let older = refused(index_notice::EXIT_INDEX_OLDER).expect("a refusal");
         assert!(!older.message().contains("rebuild-index"));
+        let unstarted = refused(index_notice::EXIT_NOT_SANDBOXED).expect("a refusal");
+        assert!(unstarted.message().contains("sandbox"));
+        let missing = refused(index_notice::EXIT_NOT_RUN).expect("a refusal");
+        assert!(missing.message().contains("installed beside ttxd"));
         assert!(refused(0).is_none() && refused(1).is_none());
     }
 

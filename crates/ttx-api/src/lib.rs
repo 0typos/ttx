@@ -53,6 +53,12 @@ pub mod index_notice {
     /// A history worker's exit status when the index is still of an earlier release's
     /// format, which the indexer is carrying over (P111).
     pub const EXIT_INDEX_OLDER: i32 = 88;
+
+    /// The exit status in place of a worker's whose sandbox could not be entered (P154).
+    pub const EXIT_NOT_SANDBOXED: i32 = 89;
+
+    /// The exit status in place of a worker's whose program could not be run (P154).
+    pub const EXIT_NOT_RUN: i32 = 90;
 }
 
 /// The private exit protocol between the sandboxed exporter and ttxd.

@@ -1922,6 +1922,28 @@ exec /bin/cat "$index/reply-next"
 
     #[test]
     #[ignore = "runs the production history sandbox inside a disposable user namespace"]
+    fn sandboxed_worker_that_never_read_its_question_still_says_why() {
+        with_history_runtime(|| {
+            let store = tempfile::tempdir().unwrap();
+            let larger_than_a_pipe = SearchChildRequest {
+                query: "x".repeat(1 << 20),
+                ..Default::default()
+            };
+            let missing = store.path().join("missing");
+            let refused = history_child::<SearchStoreReply>(
+                &missing,
+                store.path(),
+                "__search",
+                &larger_than_a_pipe,
+                None,
+            );
+            let why = refused.unwrap_err();
+            assert!(why.message().contains("installed beside ttxd"), "{why}");
+        });
+    }
+
+    #[test]
+    #[ignore = "runs the production history sandbox inside a disposable user namespace"]
     fn sandboxed_owner_search_refills_without_losing_its_scope() {
         with_history_runtime(|| {
             let store = tempfile::tempdir().unwrap();

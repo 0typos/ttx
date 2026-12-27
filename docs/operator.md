@@ -21,6 +21,7 @@ using the new shared library.
 ```sh
 just ghostty        # once, and again after ghostty.rev changes
 just check          # workspace formatting, lint, tests, and eBPF formatting
+just check-sandbox  # the workers' sandbox, in a user namespace
 just check-spikes   # detached spike workspaces, also required by repo-guard
 ```
 

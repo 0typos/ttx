@@ -14,11 +14,12 @@
 //! filter or a PID namespace is the upgrade), and read what root's
 //! permission bits allow.
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -158,24 +159,69 @@ fn notice(storage: &Mutex<StorageStatus>, event: u8, now: u64) {
     }
 }
 
+/// The first argument of a `ttxd` that is only to enter the sandbox and become a worker.
+const ENTER: &str = "__sandbox";
+
 /// `binary` to run in the indexer's sandbox: writable only `<data>/index/`,
 /// and `<data>/text/` when `text` (the search child reads it, no more).
-pub fn sandboxed(binary: &Path, data: &Path, text: bool) -> std::io::Result<std::process::Command> {
+///
+/// What starts is this program again, which enters the sandbox and becomes `binary`
+/// ([`enter`]). To enter it between fork and exec would copy the daemon's page tables for
+/// every query, 13 ms with the mapped rings; a start with nothing in between copies none.
+/// A sandbox that cannot be entered is told by the exit status, not by the spawn.
+pub fn sandboxed(binary: &Path, data: &Path, text: bool) -> std::io::Result<Command> {
     let (text_dir, index) = (data.join("text"), data.join("index"));
     std::fs::create_dir_all(&text_dir)?;
     std::fs::create_dir_all(&index)?;
-    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
-    let text_dir = if text { Some(c(&text_dir)?) } else { None };
-    let index = c(&index)?;
-    let mut cmd = std::process::Command::new(binary);
-    cmd.env_clear().env("SQLITE_TMPDIR", data.join("index"));
-    // SAFETY: only async-signal-safe calls (prctl, unshare, mount, the
-    // capability and descriptor syscalls) between fork and exec, on data
-    // allocated before the fork.
-    unsafe {
-        cmd.pre_exec(move || sandbox(text_dir.as_deref(), &index));
-    }
+
+    // The image that runs, also where an upgrade has replaced its file.
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg0("ttxd")
+        .arg(ENTER)
+        .arg(std::process::id().to_string())
+        .arg(if text {
+            text_dir.as_os_str()
+        } else {
+            OsStr::new("")
+        })
+        .arg(&index)
+        .arg(binary)
+        .env_clear()
+        .env("SQLITE_TMPDIR", &index);
     Ok(cmd)
+}
+
+/// Where this process was started by [`sandboxed`], enter the sandbox and become the worker.
+/// To be called before anything else in `main`: the process has one thread and has read
+/// nothing yet. Returns only where it was started for something else.
+pub fn enter() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|first| first == ENTER) {
+        let (status, why) = match enter_sandbox(&mut args) {
+            Ok(mut worker) => (index_notice::EXIT_NOT_RUN, worker.args(args).exec()),
+            Err(e) => (index_notice::EXIT_NOT_SANDBOXED, e),
+        };
+        eprintln!("ttxd: could not start a sandboxed worker: {why}");
+        std::process::exit(status);
+    }
+}
+
+/// Enter the sandbox that [`sandboxed`]'s arguments describe, and name the worker to become.
+/// What is left of `args` is the worker's own.
+fn enter_sandbox(args: &mut impl Iterator<Item = OsString>) -> std::io::Result<Command> {
+    let mut next = || {
+        args.next()
+            .ok_or_else(|| std::io::Error::other("an argument is missing"))
+    };
+    let daemon = next()?.to_str().and_then(|pid| pid.parse().ok());
+    let daemon = daemon.ok_or_else(|| std::io::Error::other("the daemon is not named"))?;
+    let text = CString::new(next()?.into_vec())?;
+    let index = CString::new(next()?.into_vec())?;
+    let worker = Command::new(next()?);
+
+    let text = Some(text.as_c_str()).filter(|path| !path.is_empty());
+    sandbox(daemon, text, &index)?;
+    Ok(worker)
 }
 
 fn check(r: libc::c_long) -> std::io::Result<()> {
@@ -218,16 +264,18 @@ struct CapData {
     inheritable: u32,
 }
 
-/// In the child, before exec. Any step failing fails the spawn: the
-/// indexer never runs outside its sandbox.
-///
-/// # Safety
-/// Async-signal-safe calls only.
-unsafe fn sandbox(text: Option<&CStr>, index: &CStr) -> std::io::Result<()> {
+/// Put this process, a child of `daemon`, in the sandbox, before it becomes the worker. Any
+/// step failing leaves it unstarted: the indexer never runs outside its sandbox.
+fn sandbox(daemon: libc::pid_t, text: Option<&CStr>, index: &CStr) -> std::io::Result<()> {
     // SAFETY (whole body): system calls on valid, NUL-terminated paths and
-    // properly sized structs; nothing allocates.
+    // properly sized structs.
     unsafe {
         check(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0).into())?;
+
+        // A daemon that died before this was asked sends no signal.
+        if libc::getppid() != daemon {
+            return Err(std::io::Error::other("the daemon is gone"));
+        }
         check(libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET | libc::CLONE_NEWIPC).into())?;
         let root = c"/";
         check(
@@ -358,6 +406,88 @@ unsafe fn sandbox(text: Option<&CStr>, index: &CStr) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker's start runs this program, which under test is the test harness: it enters
+    /// the sandbox as `main` does, before the harness reads its arguments.
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static ENTER_BEFORE_MAIN: extern "C" fn() = enter_before_main;
+
+    extern "C" fn enter_before_main() {
+        enter();
+    }
+
+    #[test]
+    fn a_worker_is_not_started_where_it_cannot_be_put_in_its_sandbox() {
+        let store = tempfile::tempdir().expect("store");
+        let ran = store.path().join("ran");
+        let index = store.path().join("index");
+        std::fs::create_dir(&index).expect("index directory");
+
+        // Its daemon died before the worker asked to die with it: nothing would end it.
+        let out = Command::new("/proc/self/exe")
+            .args([ENTER, "1", ""])
+            .args([&index, Path::new("/bin/touch"), &ran])
+            .output()
+            .expect("start");
+        assert_eq!(out.status.code(), Some(index_notice::EXIT_NOT_SANDBOXED));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("the daemon is gone"));
+        assert!(!ran.exists(), "the worker ran");
+    }
+
+    #[test]
+    #[ignore = "enters the sandbox inside a disposable user namespace"]
+    fn sandboxed_worker_is_a_child_of_the_daemon_with_nothing_of_its_own() {
+        let store = tempfile::tempdir().expect("store");
+        let data = store.path();
+        let script = r#"
+            read -r _ _ _ parent _ < /proc/self/stat; echo "$parent"
+            while read -r name value; do
+                case $name in Cap*|NoNewPrivs:) echo "$name $value" ;; esac
+            done < /proc/self/status
+            : > "$0/index/made" && echo index
+            (: > "$0/text/made") 2>/dev/null || echo "no text"
+            echo "descriptors $(ls /proc/self/fd | wc -l)"
+            echo "in run $(ls /run | wc -l)"
+            env | grep -v -e ^PWD= -e ^SHLVL= -e ^_=
+        "#;
+        // Not closed on exec, as a library may leave one.
+        // SAFETY: duplicates a descriptor this test holds for its duration.
+        let left_open = unsafe { libc::dup(1) };
+        let out = sandboxed(Path::new("/bin/bash"), data, false)
+            .expect("command")
+            .arg("-c")
+            .arg(script)
+            .arg(data)
+            .output()
+            .expect("start");
+        // SAFETY: closes the duplicate made above.
+        unsafe { libc::close(left_open) };
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stdout).expect("text");
+        let none = "0000000000000000";
+        let expected = [
+            std::process::id().to_string(),
+            format!("CapInh: {none}"),
+            format!("CapPrm: {none}"),
+            format!("CapEff: {none}"),
+            format!("CapBnd: {none}"),
+            format!("CapAmb: {none}"),
+            "NoNewPrivs: 1".into(),
+            "index".into(),
+            "no text".into(),
+            // Its three, and the one `ls` reads the directory by.
+            "descriptors 4".into(),
+            "in run 0".into(),
+            format!("SQLITE_TMPDIR={}", data.join("index").display()),
+        ];
+        assert_eq!(said.lines().collect::<Vec<_>>(), expected);
+
+        let missing = data.join("missing");
+        let mut worker = sandboxed(&missing, data, false).expect("command");
+        let status = worker.status().expect("start");
+        assert_eq!(status.code(), Some(index_notice::EXIT_NOT_RUN));
+    }
 
     #[test]
     fn only_the_indexers_own_status_says_the_index_is_damaged() {

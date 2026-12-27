@@ -123,6 +123,7 @@ const RULES_EVERY: Duration = Duration::from_secs(60);
 const RULES_SOONEST: Duration = Duration::from_millis(250);
 
 fn main() -> anyhow::Result<()> {
+    indexer::enter();
     ttx_log::return_freed_blocks();
     let opts = config::Options::from_env()?;
     for note in &opts.notes {

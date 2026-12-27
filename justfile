@@ -26,6 +26,14 @@ check:
     cargo test --all-targets
     just check-ebpf
 
+# The tests that enter the workers' sandbox, in a user namespace of their own.
+check-sandbox:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export TTX_TEST_HOST=1
+    unshare --user --map-root-user --mount \
+        cargo test -p ttxd --bin ttxd -- --ignored sandboxed_
+
 # Dashboard filter rules and history handlers, without a running server.
 check-dashboard:
     node --test crates/ttx/src/dashboard/*.test.js

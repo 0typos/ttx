@@ -84,6 +84,7 @@ mod sockets;
 use std::sync::{Arc, Mutex};
 
 fn main() -> anyhow::Result<()> {
+    indexer::enter();
     let path = std::env::args().nth(1).expect("socket path");
     let live = Arc::new(Mutex::new(live::Live::default()));
     let grants = Arc::new(Mutex::new(grants::Grants::default()));
