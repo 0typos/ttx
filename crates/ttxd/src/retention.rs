@@ -65,6 +65,9 @@ struct Candidate {
 /// What one eviction pass did, and what it left.
 #[derive(Debug, Default)]
 struct Pass {
+    /// The store.
+    data: PathBuf,
+
     /// The youngest that limits on size took, but copies of what is still held.
     capped: Capped,
     /// What the caps took, with whether its text was logged first.
@@ -1227,25 +1230,17 @@ impl Packing {
         packed: &Packed,
     ) -> (usize, Option<String>) {
         let until = std::time::Instant::now() + within;
-        let (mut moved, mut failed) = (0, None);
+        let mut packer = ttx_log::packs::Packer::new(until, owed);
         self.visit(
             data,
             || std::time::Instant::now() < until,
             |run| {
-                if packed.quiet.unchanged(run).is_some() || packed.is_aside(run) {
-                    return;
-                }
-                match ttx_log::packs::pack(run, until, owed) {
-                    Ok((n, _)) => moved += n,
-                    // A run can disappear between passes.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !run.exists() => {}
-                    Err(e) => {
-                        failed.get_or_insert_with(|| format!("pack {}: {e}", run.display()));
-                    }
+                if packed.quiet.unchanged(run).is_none() && !packed.is_aside(run) {
+                    packer.add(run);
                 }
             },
         );
-        (moved, failed)
+        packer.finish()
     }
 }
 
@@ -1829,7 +1824,10 @@ fn evict(
     owners: Option<&crate::delete::Owners>,
     packed: &mut Packed,
 ) -> Pass {
-    let mut pass = Pass::default();
+    let mut pass = Pass {
+        data: data.to_owned(),
+        ..Pass::default()
+    };
     let mut candidates = Vec::new();
     let terminals = data.join("terminals");
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
@@ -2068,8 +2066,7 @@ fn evict(
                     "retention at {now_ns}: over a user's cap for runs of {} bytes\n",
                     policy.runs_cap
                 );
-                let done = expire(&c.seg, &why);
-                if pass.tried(&c.seg, done) {
+                if pass.went(&c, &why) {
                     *bytes = bytes.saturating_sub(c.bytes + RUN_FLOOR);
                     pass.release(&c);
                     // One past its own maximum age was about to go in any case.
@@ -2203,13 +2200,29 @@ impl Pass {
 
     /// Expire `c`, saying `why`. Whether it went, as [`Pass::tried`] has it.
     fn went(&mut self, c: &Candidate, why: &str) -> bool {
-        match c.expire(why, &mut self.pack_failed) {
+        let gone_now = match self.logged_on_disk(c) {
+            Ok(true) => c.expire(why, &mut self.pack_failed),
+            kept => kept,
+        };
+        match gone_now {
             Ok(went) => went,
             Err(e) => {
                 self.fail(&c.seg, &e);
                 gone(&c.seg)
             }
         }
+    }
+
+    /// Whether a run's raw that is to go because its text was logged has that on disk too.
+    /// Anything else goes for another reason, or has its marker synced by the indexer.
+    fn logged_on_disk(&self, c: &Candidate) -> std::io::Result<bool> {
+        let on_the_markers_word = c.kind == Kind::Pipes && c.rendered && !c.output && !c.copy;
+        if !on_the_markers_word {
+            return Ok(true);
+        }
+        let rel = c.dir().strip_prefix(&self.data).unwrap_or(c.dir());
+        let text = fs::canonicalize(&self.data)?.join("text").join(rel);
+        tombstone::sync_rendered(&text)
     }
 
     /// Note that `limit`, one on size, took `c`: what its `ttx shell` still holds is not lost.
@@ -3146,6 +3159,39 @@ mod tests {
         fs::write(dir.join(expired(1)), b"retention").unwrap();
         check_rendered(root, &mut output, &HashMap::new());
         assert!(output.iter().all(|c| c.rendered));
+    }
+
+    #[test]
+    fn a_runs_raw_stays_once_its_marker_was_withdrawn_after_it_was_read() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = data.path();
+        let dir = root.join("runs/1000").join(Id::now().to_string());
+        fs::create_dir_all(&dir).expect("run");
+        let raw = dir.join(seg(1));
+        fs::write(&raw, b"raw").expect("raw");
+        logged(root, &dir, 1);
+        let mut read = [Candidate {
+            output: false,
+            ..selected_output(raw.clone(), 3, SystemTime::UNIX_EPOCH)
+        }];
+        check_rendered(root, &mut read, &HashMap::new());
+        let mut pass = Pass {
+            data: root.to_owned(),
+            ..Pass::default()
+        };
+
+        let marker = root
+            .join("text")
+            .join(dir.strip_prefix(root).expect("in the store"))
+            .join(tombstone::RENDERED);
+        let word = fs::read(&marker).expect("marker");
+        fs::remove_file(&marker).expect("withdrawn");
+        assert!(!pass.went(&read[0], "retention"));
+        assert!(raw.exists() && pass.failed.is_none());
+
+        fs::write(&marker, word).expect("indexed again");
+        assert!(pass.went(&read[0], "retention"));
+        assert!(!raw.exists());
     }
 
     #[test]

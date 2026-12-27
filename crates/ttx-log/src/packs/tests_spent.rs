@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use super::spent::{MAX_ROWS, Row, decode, encode};
-use super::tests::{records, run_at};
+use super::tests::{pack, records, run_at};
 use super::*;
 
 /// Two runs of one pack, `rows` expired commands each.
@@ -215,10 +215,7 @@ fn every_write_leaves_what_it_would_have_left_in_version_one() {
                     .unwrap();
             }
             let until = Instant::now() + Duration::from_secs(60);
-            assert_eq!(
-                pack(run, until, &mut Levelling::default()).unwrap(),
-                (3, false)
-            );
+            assert_eq!(pack(run, until, &mut Levelling::default()), (3, None));
         }),
         ("expire late output", |run| {
             let (path, id) = place(run).unwrap();
@@ -447,4 +444,29 @@ fn a_pack_of_a_later_form_is_unreadable_and_not_empty() {
     assert!(open.list().is_err() && open.may_contain(5000, 0));
     assert!(open.has_rows_now().is_err());
     assert!(writer(&path).is_err() && live(&path).is_err());
+}
+
+#[test]
+fn a_run_whose_rows_are_damaged_keeps_no_other_of_its_batch_out_of_the_pack() {
+    let data = tempfile::tempdir().unwrap();
+    let (a, b, path) = expired(data.path(), 600);
+    freeze(&path);
+    let id = place(&a).unwrap().1;
+    let db = writer(&path).unwrap();
+    db.execute("UPDATE spent SET data=x'ff' WHERE run=?", [id])
+        .unwrap();
+    drop(db);
+    let loose = [&a, &b].map(|run| piped::path(run, 4000, 0));
+    for file in &loose {
+        fs::write(file, records("late")).unwrap();
+    }
+    let mut owed = Levelling::default();
+    let mut packer = Packer::new(Instant::now() + Duration::from_secs(60), &mut owed);
+    packer.add(&a);
+    packer.add(&b);
+    let (moved, failed) = packer.finish();
+    assert_eq!(moved, 1);
+    assert!(failed.is_some_and(|said| said.contains(a.to_str().unwrap())));
+    assert!(loose[0].exists() && !loose[1].exists());
+    assert!(matches!(piped::find(&b, 4000, 0), Found::Piped(_)));
 }

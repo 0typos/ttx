@@ -27,6 +27,9 @@ pub const ALTERNATE_SCREEN: &str = "alternate-screen";
 
 const CONFIRMED: &str = "confirmed";
 
+/// The sidecar of a log that is not synced yet. Nothing reads it under this name.
+const CONFIRMING: &str = "confirming";
+
 type SyncedWriter = (Rotating, mpsc::Receiver<(Id, u64)>);
 
 pub(crate) enum ChunkMode {
@@ -45,10 +48,10 @@ pub struct TextLog {
     w: Option<SyncedWriter>,
     /// Complete logical frames, independent of compression and the rebuildable index.
     confirmed: BTreeMap<String, u64>,
-    /// Segments whose scanned length the sidecar does not confirm: an interrupted pass
-    /// wrote frames it never synced, or there is no sidecar yet. They are synced before
-    /// the sidecar counts them.
-    recovered: Vec<PathBuf>,
+    /// Segments with frames nobody synced: left by an interrupted pass or by
+    /// [`flush`](Self::flush), or from before there was a sidecar. They are synced before the
+    /// sidecar counts them.
+    unsynced: Vec<PathBuf>,
     changed: bool,
     /// The order key of the last chunk logged: chunks are final once
     /// flushed, so a replay re-renders them and only later ones are new.
@@ -113,15 +116,138 @@ fn chunk_key(seen: &Seen, previous: Option<ChunkKey>) -> ChunkKey {
     (segment, offset, ordinal)
 }
 
-/// Persist a segment this process did not write. It is opened to read only: sealing holds
-/// a read lease on a text segment, which an open for writing would break.
+/// Persist a file by its name: a segment this process did not write, or closed unsynced. It
+/// is opened to read only: sealing holds a read lease on a text segment, which an open for
+/// writing would break.
 // Direct I/O: one open and one sync, nothing to resume.
-fn sync_recovered(seg: &Path) -> io::Result<()> {
+fn sync_named(path: &Path) -> io::Result<()> {
     fs::File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(seg)?
+        .open(path)?
         .sync_data()
+}
+
+/// Persist what a segment gained since the sidecar last confirmed it, or take the gain back.
+fn sync_gain(path: &Path) -> io::Result<()> {
+    sync_named(path).inspect_err(|_| take_back(path))
+}
+
+/// Give up what a segment gained and the disk did not take, for a later pass to log again from
+/// the raw. The kernel tells of a failed write once: a second sync of the same file would end
+/// well, and vouch for bytes the disk never got.
+fn take_back(path: &Path) {
+    if let Err(e) = cut_back(path)
+        && path.exists()
+    {
+        eprintln!(
+            "ttx: cannot take back unsynced text {}: {e:#}",
+            path.display()
+        );
+    }
+}
+
+/// [`take_back`] for the segment a writer had open, by its [`position`](Rotating::position).
+fn take_back_open(dir: &Path, open: Option<(Id, u64)>) {
+    if let Some((id, _)) = open {
+        take_back(&dir.join(format!("{id}.seg")));
+    }
+}
+
+/// Cut a segment to what the sidecar confirms of it, or remove one that nobody synced. One
+/// from before there was a sidecar may be all there is of its text, and stays.
+fn cut_back(path: &Path) -> anyhow::Result<()> {
+    let confirmed = confirmed_lengths(path.parent().context("a text segment's directory")?)?;
+    let id = path.file_stem().and_then(|id| id.to_str());
+    if let Some(end) = id.and_then(|id| confirmed.get(id)) {
+        let segment = fs::File::options()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        if segment.metadata()?.len() > *end {
+            segment.set_len(*end)?;
+        }
+    } else if never_synced(path)? {
+        // Without its seek index it is still one that nobody synced.
+        match fs::remove_file(path.with_extension("idx")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => fs::remove_file(path)?,
+        }
+    }
+    Ok(())
+}
+
+/// How much of each segment the sidecar in `dir` confirms.
+fn confirmed_lengths(dir: &Path) -> anyhow::Result<BTreeMap<String, u64>> {
+    match fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(CONFIRMED))
+    {
+        Ok(file) => Ok(serde_json::from_reader(io::BufReader::new(file))?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether `seg`'s seek index says that nobody synced the segment: it is empty, or a power
+/// cut between the pair's creations left none.
+fn never_synced(seg: &Path) -> io::Result<bool> {
+    match fs::metadata(seg.with_extension("idx")) {
+        Ok(index) => Ok(index.len() == 0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a segment fails to read with `error` because bytes of it are missing or others
+/// than were written, and not for a failure to read them.
+fn not_there(error: &ReadError) -> bool {
+    match error {
+        ReadError::BadMagic
+        | ReadError::Truncated { .. }
+        | ReadError::Corrupt { .. }
+        | ReadError::Oversized { .. } => true,
+        ReadError::Io(_) | ReadError::UnsupportedVersion(_) => false,
+    }
+}
+
+/// A closed log the kernel has and the disk may not (P147). Until [`settle`](Self::settle)
+/// nothing in its directory vouches for it: a power cut may leave any part of it, and the
+/// raw it came from is still there to read again.
+#[derive(Default)]
+pub struct Unsynced {
+    dir: PathBuf,
+    segments: Vec<PathBuf>,
+
+    /// [`CONFIRMING`] holds what is to become the sidecar.
+    confirms: bool,
+}
+
+impl Unsynced {
+    /// Whether there is nothing here for the disk.
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty() && !self.confirms
+    }
+
+    /// Have the disk hold the log, then let the sidecar confirm it. The sidecar was written
+    /// beside the text, so that all of it reached the disk together; only its new name may
+    /// be lost to a power cut, which leaves a log that reads whole and is confirmed again.
+    // Direct I/O: a few syncs in a row, nothing to resume.
+    pub fn settle(&self) -> io::Result<()> {
+        for segment in &self.segments {
+            sync_gain(segment)?;
+        }
+        let confirming = self.dir.join(CONFIRMING);
+        if self.confirms {
+            sync_named(&confirming)?;
+        }
+        fs::File::open(&self.dir)?.sync_all()?;
+        if self.confirms {
+            fs::rename(&confirming, self.dir.join(CONFIRMED))?;
+        }
+        Ok(())
+    }
 }
 
 impl TextLog {
@@ -143,7 +269,7 @@ impl TextLog {
             terminal: terminal.unwrap_or_default().to_owned(),
             w: None,
             confirmed: BTreeMap::new(),
-            recovered: Vec::new(),
+            unsynced: Vec::new(),
             changed: false,
             last_chunk: None,
             seam: None,
@@ -164,15 +290,7 @@ impl TextLog {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(log),
             Err(e) => return Err(e.into()),
         };
-        let previous: BTreeMap<String, u64> = match fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join(CONFIRMED))
-        {
-            Ok(file) => serde_json::from_reader(io::BufReader::new(file))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(e.into()),
-        };
+        let previous = confirmed_lengths(dir)?;
         let mut dir_entries = Vec::new();
         let mut names = HashSet::new();
         for entry in entries {
@@ -211,13 +329,15 @@ impl TextLog {
         let mut payload = Vec::new();
         for seg in segs {
             let at = || format!("read derived text {}", seg.display());
+            let confirmed_to = seg
+                .file_stem()
+                .and_then(|id| previous.get(id.to_str()?))
+                .copied();
+            let unsynced = never_synced(&seg)?;
             let mut reader = match Reader::open(&seg) {
-                // Rotation creates the pair before flushing either header. A committed
-                // segment has its sidecar synced before the index stamp can advance.
-                Err(ReadError::BadMagic)
-                    if fs::metadata(&seg)?.len() == 0
-                        && fs::metadata(seg.with_extension("idx"))?.len() == 0 =>
-                {
+                // Rotation creates the pair before flushing either header, and a power cut
+                // can leave a file its length without its bytes.
+                Err(ref error) if unsynced && confirmed_to.is_none() && not_there(error) => {
                     continue;
                 }
                 // Retention marks a segment expired before removing it, both maybe since the
@@ -233,19 +353,21 @@ impl TextLog {
                 result => result.with_context(at)?,
             };
             let id = reader.stream().to_string();
+            let mut end = reader.offset();
             while let Some(read) = reader.next_into(&mut payload) {
-                // An unfinished append is safe only beyond the synced boundary checked below.
+                // Past what the sidecar confirms, a segment nobody synced ends where a power
+                // cut left no more of it. Zeros read as empty frames, which nobody writes.
+                let may_end = unsynced && confirmed_to.is_none_or(|confirmed| end >= confirmed);
                 match read {
+                    Ok(()) if may_end && payload.is_empty() => break,
                     Ok(()) => {}
-                    Err(ReadError::Truncated { .. })
-                        if previous.contains_key(&id)
-                            || fs::metadata(seg.with_extension("idx"))
-                                .is_ok_and(|m| m.len() == 0) =>
-                    {
-                        break;
-                    }
+                    Err(ref error) if may_end && not_there(error) => break,
+                    // An unfinished append is safe only beyond the synced boundary checked
+                    // below.
+                    Err(ReadError::Truncated { .. }) if confirmed_to.is_some() => break,
                     Err(other) => return Err(other).with_context(at),
                 }
+                end = reader.offset();
                 let frame = ttx_frame::decode(&payload).with_context(at)?;
                 let Some(terminal) = terminal else { continue };
                 match frame.body {
@@ -292,11 +414,10 @@ impl TextLog {
                     _ => {}
                 }
             }
-            let end = reader.offset();
             let unconfirmed = previous.get(&id) != Some(&end);
             log.confirmed.insert(id, end);
             if unconfirmed {
-                log.recovered.push(seg);
+                log.unsynced.push(seg);
             }
         }
         for (id, end) in &previous {
@@ -544,7 +665,10 @@ impl TextLog {
 
     pub fn sync(&mut self) -> io::Result<()> {
         if let Some((writer, synced)) = &mut self.w {
-            writer.sync()?;
+            let open = writer.position();
+            writer
+                .sync()
+                .inspect_err(|_| take_back_open(&self.dir, open))?;
 
             // A rotation may have synced more than one segment since the previous batch.
             for (id, end) in synced.try_iter() {
@@ -554,10 +678,10 @@ impl TextLog {
         if self.changed {
             // The sidecar vouches for these bytes, and so does the watermark written after
             // it, which lets the raw they came from expire.
-            for seg in &self.recovered {
-                sync_recovered(seg)?;
+            for seg in &self.unsynced {
+                sync_gain(seg)?;
             }
-            self.recovered.clear();
+            self.unsynced.clear();
             crate::indexd::write_atomic(
                 &self.dir.join(CONFIRMED),
                 &serde_json::to_vec(&self.confirmed)?,
@@ -565,6 +689,48 @@ impl TextLog {
             self.changed = false;
         }
         Ok(())
+    }
+
+    /// Make the log readable and leave its sync for later: for a pass that vouches for none
+    /// of it.
+    pub fn flush(&mut self) -> io::Result<()> {
+        let Some((writer, synced)) = &mut self.w else {
+            return Ok(());
+        };
+        writer.flush()?;
+
+        // A rotation syncs the segment it fills.
+        for (id, end) in synced.try_iter() {
+            self.changed |= self.confirmed.insert(id.to_string(), end) != Some(end);
+        }
+        if let Some((id, end)) = writer.position()
+            && self.confirmed.insert(id.to_string(), end) != Some(end)
+        {
+            self.changed = true;
+            let segment = self.dir.join(format!("{id}.seg"));
+            if !self.unsynced.contains(&segment) {
+                self.unsynced.push(segment);
+            }
+        }
+        Ok(())
+    }
+
+    /// Close the log for the kernel to write in its own time, and say what is to be synced
+    /// before anything may vouch for it.
+    pub fn leave(&mut self) -> io::Result<Unsynced> {
+        self.flush()?;
+        self.w = None;
+        if self.changed {
+            crate::indexd::write_visible(
+                &self.dir.join(CONFIRMING),
+                &serde_json::to_vec(&self.confirmed)?,
+            )?;
+        }
+        Ok(Unsynced {
+            dir: self.dir.clone(),
+            segments: std::mem::take(&mut self.unsynced),
+            confirms: std::mem::take(&mut self.changed),
+        })
     }
 
     /// The text once any raw is gone: a chunk's lines may have been printed
@@ -644,6 +810,11 @@ impl TextLog {
         let (writer, _) = match self.w {
             Some(ref mut writer) => writer,
             None => {
+                // A replay goes on from the last chunk it finds: a power cut may not keep a
+                // segment and lose one before it.
+                for segment in &self.unsynced {
+                    sync_gain(segment)?;
+                }
                 let mut writer = Rotating::open(&self.dir)?;
                 let (send, synced) = mpsc::channel();
                 writer.on_sync(move |id, end, _| {
@@ -656,7 +827,12 @@ impl TextLog {
             time: None,
             body: Some(body),
         };
-        writer.append(None, &ttx_frame::encode(&frame))
+
+        // It syncs a segment it fills.
+        let open = writer.position();
+        writer
+            .append(None, &ttx_frame::encode(&frame))
+            .inspect_err(|_| take_back_open(&self.dir, open))
     }
 }
 
@@ -1119,6 +1295,36 @@ mod tests {
         // Retention took the segment: its marker says so, and the next pass goes on.
         fs::write(seg.with_extension("expired"), []).unwrap();
         TextLog::open(dir.path(), "t").unwrap().sync().unwrap();
+    }
+
+    #[test]
+    fn text_the_disk_did_not_take_is_given_up_and_logged_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (all, before, seg) = interrupted_before_sync(dir.path());
+        let confirmed: BTreeMap<String, u64> = serde_json::from_slice(&before).unwrap();
+        let id = seg.file_stem().unwrap().to_str().unwrap();
+        take_back(&seg);
+        assert_eq!(fs::metadata(&seg).unwrap().len(), confirmed[id]);
+        let kept = TextLog::open(dir.path(), "t").unwrap().text(vec![], 0);
+        let kept = kept.unwrap();
+        assert!(!kept.is_empty() && all.starts_with(&kept) && kept.len() < all.len());
+
+        // Of a segment nobody synced nothing is kept, and the log goes on without it.
+        let dir = tempfile::tempdir().unwrap();
+        let log = |log: &mut TextLog| log.chunks(0, &all, ChunkMode::Intact);
+        let mut left = TextLog::open(dir.path(), "t").unwrap();
+        log(&mut left).unwrap();
+        let unsynced = left.leave().unwrap();
+        let [seg] = &unsynced.segments[..] else {
+            panic!("one segment")
+        };
+        take_back(seg);
+        assert!(!seg.exists() && !seg.with_extension("idx").exists());
+        let mut again = TextLog::open(dir.path(), "t").unwrap();
+        assert!(again.text(vec![], 0).unwrap().is_empty());
+        log(&mut again).unwrap();
+        again.sync().unwrap();
+        assert_eq!(again.text(vec![], 0).unwrap(), all);
     }
 
     #[test]

@@ -27,7 +27,7 @@ use std::fs::{self, File, Permissions};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use tempfile::{Builder, TempPath};
@@ -978,203 +978,331 @@ fn loose(name: &std::ffi::OsStr) -> Option<(u64, u8, bool)> {
     Some((cid.parse().ok()?, slot.parse().ok()?, marker))
 }
 
-/// Move what the commands of the run at `run` wrote, and have ended, from their files into
-/// the run's pack (P72): a row is written and synced, and then its file taken away, so a
-/// reader finds one or both and never neither. A file with no end yet stays: its command
-/// may still write, or it is damaged, and it is retention's as before.
-/// The marker of one that expired as a file goes the same way, to a row with no records,
-/// which says what the marker said (P74). Nothing of a run that was deleted, or of a command the ledger of removals names, is
-/// moved. Returns how many went, and whether it stopped at `until` with more to look at.
-/// A row that should have gone and did not (see [`take_files`]) is `owed`.
-/// The daemon's alone to call, under the lock its deletions take.
+/// Moves what commands wrote, and have ended, from their files into their runs' packs (P72).
+/// Runs of the same hour, given one after another, share its pack's transactions (P148): each
+/// costs the disk several syncs, however little is in it.
+///
+/// A row is written and synced, and then its file taken away, so a reader finds one or both
+/// and never neither. A file with no end yet stays: its command may still write, or it is
+/// damaged, and it is retention's as before. The marker of one that expired as a file goes the
+/// same way, to a row with no records, which says what the marker said (P74). Nothing of a run
+/// that was deleted, or of a command the ledger of removals names, is moved.
+///
+/// The daemon's alone, for no longer than it holds the lock its deletions take.
 // A file left without an end is never packed. The next daemon gives one to what a crash left,
 // but for a file that is damaged.
-pub fn pack(
-    run: &Path,
-    until: std::time::Instant,
-    owed: &mut Levelling,
-) -> io::Result<(usize, bool)> {
-    let Some((path, id)) = place(run) else {
-        return Ok((0, false));
-    };
-    // Deleted, by its directory or by the ledger.
-    if crate::tombstone::is_tombstoned(run) {
-        return Ok((0, false));
+pub struct Packer<'a> {
+    /// When to stop looking for more.
+    until: Instant,
+
+    /// Rows that should have gone and did not (see [`take_file`]).
+    owed: &'a mut Levelling,
+
+    open: Option<Open>,
+    moved: usize,
+
+    /// The first failure, for the daemon to say.
+    failed: Option<String>,
+}
+
+/// The pack being written, with what has been read for it and is not in it yet.
+struct Open {
+    path: PathBuf,
+    db: Connection,
+    waiting: Vec<OfRun>,
+
+    /// How many destinations and bytes wait.
+    count: usize,
+    held: usize,
+}
+
+/// What waits of one run.
+struct OfRun {
+    run: PathBuf,
+    id: [u8; 16],
+    loose: Vec<Loose>,
+}
+
+/// One destination, as it was read from the run's directory.
+struct Loose {
+    cid: u64,
+    slot: u8,
+    what: What,
+}
+
+enum What {
+    Ended(piped::EndMeta, Vec<u8>),
+
+    /// The marker of one that expired, with its length and when that was.
+    Expired(fs::Metadata),
+}
+
+impl<'a> Packer<'a> {
+    pub fn new(until: Instant, owed: &'a mut Levelling) -> Self {
+        Self {
+            until,
+            owed,
+            open: None,
+            moved: 0,
+            failed: None,
+        }
     }
-    let removed = crate::removals::removed_commands(run);
-    let (mut markers, mut files): (Vec<_>, Vec<_>) = std::fs::read_dir(run)?
-        .flatten()
-        .filter_map(|entry| loose(&entry.file_name()))
-        .filter(|(cid, ..)| !removed.contains_key(cid))
-        .partition(|&(.., marker)| marker);
-    files.sort_unstable();
-    markers.sort_unstable();
-    let (mut moved, mut db) = (0, None);
-    let (mut batch, mut held) = (Vec::new(), 0);
-    let mut write = |db: &Connection, batch: &mut Vec<(u64, u8, piped::EndMeta, Vec<u8>)>| {
-        let rows = db.unchecked_transaction().map_err(other)?;
-        // Most batches are in a current, raw-only pack. One version read
-        // per batch keeps a second primary-key lookup off that path.
-        let shared = shared::enabled(&rows)?;
-        spent::thaw(&rows, &id)?;
-        for (cid, slot, end, records) in batch.iter() {
+
+    /// Take what has ended of the run at `run`. It is in the pack, and its files gone, at the
+    /// latest once this packer has [finished](Self::finish).
+    pub fn add(&mut self, run: &Path) {
+        match self.read(run) {
+            // A run can disappear between passes.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !run.exists() => {}
+            Err(e) => self.fail(run, &e),
+            Ok(()) => {}
+        }
+    }
+
+    /// Write what still waits. How many destinations went, and the first failure.
+    pub fn finish(mut self) -> (usize, Option<String>) {
+        self.flush();
+        (self.moved, self.failed)
+    }
+
+    fn read(&mut self, run: &Path) -> io::Result<()> {
+        let Some((path, id)) = place(run) else {
+            return Ok(());
+        };
+        // Deleted, by its directory or by the ledger.
+        if crate::tombstone::is_tombstoned(run) {
+            return Ok(());
+        }
+        let removed = crate::removals::removed_commands(run);
+        let mut found: Vec<_> = fs::read_dir(run)?
+            .flatten()
+            .filter_map(|entry| loose(&entry.file_name()))
+            .filter(|(cid, ..)| !removed.contains_key(cid))
+            .collect();
+
+        // The markers last.
+        found.sort_unstable_by_key(|&(cid, slot, marker)| (marker, cid, slot));
+        for (cid, slot, marker) in found {
+            if Instant::now() >= self.until {
+                break;
+            }
+            let file = piped::path(run, cid, slot);
+            let what = if marker {
+                let marker = crate::tombstone::expired_marker(&file);
+
+                // One whose file is still there (retention was cut short between the two)
+                // waits for the file.
+                match fs::symlink_metadata(&marker) {
+                    Ok(meta) if meta.is_file() && !file.exists() => What::Expired(meta),
+                    _ => continue,
+                }
+            } else {
+                // By its last record alone: most of what is not to be packed is never read
+                // whole.
+                if !piped::may_be_finished(&file) {
+                    continue;
+                }
+
+                // Before any is read: a pack that cannot be written costs its run nothing more.
+                self.open(&path)?;
+
+                // Whole, as it was read: one with its end changes no more.
+                let Ok(records) = fs::read(&file) else {
+                    continue;
+                };
+                let Some(end) = piped::end_record(&records) else {
+                    continue;
+                };
+                What::Ended(end, records)
+            };
+            let open = self.open(&path)?;
+            open.wait(run, id, Loose { cid, slot, what });
+            if open.count >= BATCH || open.held >= BATCH_BYTES {
+                self.flush();
+            }
+        }
+        Ok(())
+    }
+
+    /// The pack at `path`, open for writing. What waited for another is written first.
+    fn open(&mut self, path: &Path) -> io::Result<&mut Open> {
+        if self.open.as_ref().is_some_and(|open| open.path != path) {
+            self.flush();
+            self.open = None;
+        }
+        match &mut self.open {
+            Some(open) => Ok(open),
+            none => Ok(none.insert(Open {
+                path: path.to_owned(),
+                db: writer(path)?,
+                waiting: Vec::new(),
+                count: 0,
+                held: 0,
+            })),
+        }
+    }
+
+    /// Write what waits, and keep the pack open for more.
+    fn flush(&mut self) {
+        if let Some(mut open) = self.open.take() {
+            (open.count, open.held) = (0, 0);
+            let waiting = std::mem::take(&mut open.waiting);
+            self.write(&open, &waiting);
+            self.open = Some(open);
+        }
+    }
+
+    /// Write `runs` in one transaction. If that fails with several in it, each is tried alone:
+    /// one whose rows are damaged keeps no other's output out of the pack.
+    fn write(&mut self, open: &Open, runs: &[OfRun]) {
+        match (commit(&open.db, runs), runs) {
+            (Ok(()), _) => self.take(&open.db, runs),
+            (Err(e), [of]) => self.fail(&of.run, &e),
+            (Err(e), several) => {
+                for of in several.chunks(1) {
+                    if Instant::now() >= self.until {
+                        return self.fail(&open.path, &e);
+                    }
+                    self.write(open, of);
+                }
+            }
+        }
+    }
+
+    /// Take away the files whose rows are written.
+    fn take(&mut self, db: &Connection, written: &[OfRun]) {
+        for of in written {
+            for loose in &of.loose {
+                match take_file(db, of, loose, self.owed) {
+                    Ok(true) => self.moved += 1,
+                    Ok(false) => {}
+                    Err(e) => self.fail(&of.run, &e),
+                }
+            }
+        }
+    }
+
+    fn fail(&mut self, at: &Path, e: &io::Error) {
+        self.failed
+            .get_or_insert_with(|| format!("pack {}: {e}", at.display()));
+    }
+}
+
+impl Open {
+    fn wait(&mut self, run: &Path, id: [u8; 16], loose: Loose) {
+        self.count += 1;
+        if let What::Ended(_, records) = &loose.what {
+            self.held += records.len();
+        }
+        match self.waiting.last_mut() {
+            Some(of) if of.id == id => of.loose.push(loose),
+            _ => self.waiting.push(OfRun {
+                run: run.to_owned(),
+                id,
+                loose: vec![loose],
+            }),
+        }
+    }
+}
+
+/// Write the rows of `runs`, all or none, and sync them.
+fn commit(db: &Connection, runs: &[OfRun]) -> io::Result<()> {
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let rows = db.unchecked_transaction().map_err(other)?;
+
+    // Most batches are in a current, raw-only pack. One version read
+    // per batch keeps a second primary-key lookup off that path.
+    let shared = shared::enabled(&rows)?;
+    for of in runs {
+        spent::thaw(&rows, &of.id)?;
+        for loose in &of.loose {
             if shared {
                 shared::release(
                     &rows,
                     "run=? AND cid=? AND slot=?",
-                    params![id, *cid as i64, *slot],
+                    params![of.id, loose.cid as i64, loose.slot],
                 )?;
             }
-            write_raw(&rows, &id, *cid, *slot, end.ts_unix_ns, Some(*end), records)?;
+            loose.write(&rows, &of.id)?;
         }
-        rows.commit().map_err(other)?;
-        let ended: Vec<(u64, u8)> = batch.drain(..).map(|(cid, slot, ..)| (cid, slot)).collect();
-        take_files(db, &id, run, &ended, owed)
+    }
+    rows.commit().map_err(other)
+}
+
+impl Loose {
+    fn write(&self, db: &Connection, run: &[u8; 16]) -> io::Result<()> {
+        match &self.what {
+            What::Ended(end, records) => {
+                let at = end.ts_unix_ns;
+                write_raw(db, run, self.cid, self.slot, at, Some(*end), records)
+            }
+            What::Expired(marker) => write_expired(db, run, self.cid, self.slot, marker),
+        }
+    }
+}
+
+/// Write the row that says what the marker of an expired destination says. A row already there,
+/// of one packed before it expired as a file, keeps its length and loses its records.
+fn write_expired(
+    db: &Connection,
+    run: &[u8; 16],
+    cid: u64,
+    slot: u8,
+    marker: &fs::Metadata,
+) -> io::Result<()> {
+    // When it expired: when it ended is not kept.
+    let at = marker
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+    db.prepare_cached(
+        "insert into output (run, cid, slot, bytes, ended_ns, crc, records)
+         values (?1, ?2, ?3, ?4, ?5, 0, null)
+         on conflict (run, cid, slot) do update set records = null",
+    )
+    .map_err(other)?
+    .execute(params![
+        run,
+        cid as i64,
+        slot,
+        marker.len() as i64,
+        at.map_or(0, |at| at.as_nanos() as i64)
+    ])
+    .map(|_| ())
+    .map_err(other)
+}
+
+/// Take away the file, or the marker, of a destination whose row is written; whether it was
+/// still there. An output already gone was taken by a rule on the capture thread, which holds
+/// no lock and may not have seen the row: the row goes too, now or, if it cannot, with what
+/// `owed` asks for again. (A removal by the deleter cannot come between: it takes the lock. A
+/// daemon that dies between the row and this leaves the row, with no line in the ledger if the
+/// rule looked before the row was there: not closed, and said in POSITIONS.)
+fn take_file(db: &Connection, of: &OfRun, loose: &Loose, owed: &mut Levelling) -> io::Result<bool> {
+    let file = piped::path(&of.run, loose.cid, loose.slot);
+    let expired = matches!(loose.what, What::Expired(_));
+    let taken = if expired {
+        fs::remove_file(crate::tombstone::expired_marker(&file))
+    } else {
+        fs::remove_file(file)
     };
-    for (cid, slot, _) in files {
-        let late = std::time::Instant::now() >= until;
-        if late || batch.len() >= BATCH || held >= BATCH_BYTES {
-            if let Some(db) = &db
-                && !batch.is_empty()
-            {
-                moved += write(db, &mut batch)?;
-                held = 0;
+    match taken {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        Err(_) if expired => Ok(true),
+        Err(_) => {
+            let row = db.execute(
+                "delete from output where run = ?1 and cid = ?2 and slot = ?3",
+                params![of.id, loose.cid as i64, loose.slot],
+            );
+            if row.is_err() {
+                owed.owed.push((of.run.clone(), Some(loose.cid)));
             }
-            if late {
-                return Ok((moved, true));
-            }
-        }
-        let file = piped::path(run, cid, slot);
-        // By its last record alone: most of what is not to be packed is never read whole.
-        if !piped::may_be_finished(&file) {
-            continue;
-        }
-        // Before any is read: a pack that cannot be written costs its run nothing more.
-        if db.is_none() {
-            db = Some(writer(&path)?);
-        }
-        // Whole, as it was read: one with its end changes no more.
-        let Ok(records) = std::fs::read(&file) else {
-            continue;
-        };
-        let Some(end) = piped::end_record(&records) else {
-            continue;
-        };
-        held += records.len();
-        batch.push((cid, slot, end, records));
-    }
-    if let Some(db) = &db
-        && !batch.is_empty()
-    {
-        moved += write(db, &mut batch)?;
-    }
-    for batch in markers.chunks(BATCH) {
-        if std::time::Instant::now() >= until {
-            return Ok((moved, true));
-        }
-        // Those to go, with their lengths and when they expired.
-        let expired: Vec<_> = batch
-            .iter()
-            .filter_map(|&(cid, slot, _)| {
-                let file = piped::path(run, cid, slot);
-                let marker = crate::tombstone::expired_marker(&file);
-                let meta = std::fs::symlink_metadata(&marker).ok()?;
-                // One whose file is still there (retention was cut short between the
-                // two) waits for the file.
-                (meta.is_file() && !file.exists()).then_some((cid, slot, marker, meta))
-            })
-            .collect();
-        if expired.is_empty() {
-            continue;
-        }
-        let db = match &db {
-            Some(db) => db,
-            None => db.insert(writer(&path)?),
-        };
-        moved += take_markers(db, &id, &expired)?;
-    }
-    Ok((moved, false))
-}
-
-/// Give the markers of `expired` destinations way to rows that say the same, each written
-/// and synced before its marker goes. A row already there, of a destination packed before
-/// it expired as a file, keeps its length and loses its records.
-fn take_markers(
-    db: &Connection,
-    id: &[u8; 16],
-    expired: &[(u64, u8, PathBuf, std::fs::Metadata)],
-) -> io::Result<usize> {
-    use std::time::UNIX_EPOCH;
-    let rows = db.unchecked_transaction().map_err(other)?;
-    let shared = shared::enabled(&rows)?;
-    spent::thaw(&rows, id)?;
-    for (cid, slot, _, meta) in expired {
-        // When it expired: when it ended is not kept.
-        let at = meta
-            .modified()
-            .ok()
-            .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
-        if shared {
-            shared::release(
-                &rows,
-                "run=? AND cid=? AND slot=?",
-                params![id, *cid as i64, slot],
-            )?;
-        }
-        rows.execute(
-            "insert into output (run, cid, slot, bytes, ended_ns, crc, records)
-             values (?1, ?2, ?3, ?4, ?5, 0, null)
-             on conflict (run, cid, slot) do update set records = null",
-            params![
-                id,
-                *cid as i64,
-                slot,
-                meta.len() as i64,
-                at.map_or(0, |at| at.as_nanos() as i64)
-            ],
-        )
-        .map_err(other)?;
-    }
-    rows.commit().map_err(other)?;
-    for (_, _, marker, _) in expired {
-        match std::fs::remove_file(marker) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+            Ok(false)
         }
     }
-    Ok(expired.len())
-}
-
-/// Take away the files of destinations whose rows are written. One already gone was taken
-/// by a rule on the capture thread, which holds no lock and may not have seen the row: the
-/// row goes too, now or, if it cannot, with what `owed` asks for again. (A removal by the
-/// deleter cannot come between: it takes the lock. A daemon that dies between the row and
-/// this leaves the row, with no line in the ledger if the rule looked before the row was
-/// there: not closed, and said in POSITIONS.)
-fn take_files(
-    db: &Connection,
-    id: &[u8; 16],
-    run: &Path,
-    ended: &[(u64, u8)],
-    owed: &mut Levelling,
-) -> io::Result<usize> {
-    let mut moved = 0;
-    for &(cid, slot) in ended {
-        match std::fs::remove_file(piped::path(run, cid, slot)) {
-            Ok(()) => moved += 1,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let taken = db.execute(
-                    "delete from output where run = ?1 and cid = ?2 and slot = ?3",
-                    params![id, cid as i64, slot],
-                );
-                if taken.is_err() {
-                    owed.owed.push((run.to_owned(), Some(cid)));
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(moved)
 }
 
 /// Put a destination's records in its run's row of the pack `db`, over any there.
@@ -1235,6 +1363,17 @@ fn write_raw(
 mod tests {
     use super::*;
     use crate::piped::{Kind, Record};
+
+    /// Pack what has ended of one run, as a pass over it alone would.
+    pub(super) fn pack(
+        run: &Path,
+        until: Instant,
+        owed: &mut Levelling,
+    ) -> (usize, Option<String>) {
+        let mut packer = Packer::new(until, owed);
+        packer.add(run);
+        packer.finish()
+    }
 
     pub(super) fn records(word: &str) -> Vec<u8> {
         [
@@ -1335,7 +1474,7 @@ mod tests {
 
         // Once the marker is folded into the pack, the row itself says expired.
         let until = std::time::Instant::now() + Duration::from_secs(10);
-        assert_eq!(pack(&run, until, &mut Levelling::default()).unwrap().0, 1);
+        assert_eq!(pack(&run, until, &mut Levelling::default()), (1, None));
         assert!(!marker.exists());
         let pack = Pack::open(&run).unwrap().unwrap();
         assert_eq!(pack.find(5, 0), Found::Expired);
@@ -1634,7 +1773,7 @@ mod tests {
         let soon = || Instant::now() + Duration::from_secs(60);
         let mut owed = Levelling::default();
         let mut pack = |run: &Path, until| pack(run, until, &mut owed);
-        assert_eq!(pack(&run, soon()).expect("nothing"), (0, false));
+        assert_eq!(pack(&run, soon()), (0, None));
         assert!(!place(&run).expect("place").0.exists());
 
         let file = |cid: u64, slot: u8| piped::path(&run, cid, slot);
@@ -1666,15 +1805,15 @@ mod tests {
         let before = piped::find(&run, 1, 0);
         assert!(matches!(before, Found::Piped(_)));
 
-        // No time: nothing moves, and it says there is more.
-        assert_eq!(pack(&run, Instant::now()).expect("late"), (0, true));
+        // No time: nothing moves.
+        assert_eq!(pack(&run, Instant::now()), (0, None));
         assert!(file(1, 0).exists());
-        assert_eq!(pack(&run, soon()).expect("pack"), (7, false));
+        assert_eq!(pack(&run, soon()), (7, None));
         assert!(!file(1, 0).exists() && !file(1, 1).exists());
         assert!(file(2, 0).exists() && file(3, 0).exists());
         assert_eq!(piped::find(&run, 1, 0), before);
         assert_eq!(rows(&run), 7);
-        assert_eq!(pack(&run, soon()).expect("again"), (0, false));
+        assert_eq!(pack(&run, soon()), (0, None));
 
         // A rule took the file after its row was written: the row goes with it.
         std::fs::write(file(4, 0), records("held")).expect("ended");
@@ -1682,10 +1821,18 @@ mod tests {
         insert(&db, &id, 4, 0, 2, &records("held")).expect("insert");
         std::fs::remove_file(file(4, 0)).expect("forget");
         let mut owed = Levelling::default();
-        assert_eq!(
-            take_files(&db, &id, &run, &[(4, 0)], &mut owed).expect("take"),
-            0
+        let what = What::Ended(
+            piped::end_record(&records("held")).expect("end"),
+            Vec::new(),
         );
+        let (cid, slot) = (4, 0);
+        let loose = Loose { cid, slot, what };
+        let of = OfRun {
+            run: run.clone(),
+            id,
+            loose: Vec::new(),
+        };
+        assert!(!take_file(&db, &of, &loose, &mut owed).expect("take"));
         assert_eq!(piped::find(&run, 4, 0), Found::None);
         assert!(owed.owed.is_empty());
         drop(db);
@@ -1701,8 +1848,8 @@ mod tests {
         // names is not moved.
         std::fs::write(marker(2), "cut short\n").expect("marker");
         std::fs::write(marker(3), "removed\n").expect("marker");
-        assert_eq!(pack(&run, Instant::now()).expect("late"), (0, true));
-        assert_eq!(pack(&run, soon()).expect("markers"), (2, false));
+        assert_eq!(pack(&run, Instant::now()), (0, None));
+        assert_eq!(pack(&run, soon()), (2, None));
         assert!(marker(2).exists() && marker(3).exists());
         assert!(!marker(6).exists() && !marker(1).exists() && segment.exists());
         assert_eq!(piped::find(&run, 6, 0), Found::Expired);
@@ -1722,8 +1869,40 @@ mod tests {
         std::fs::write(file(5, 0), records("late")).expect("ended");
         let gone = Removal::recording(name, 1000, 9);
         removals::append(run.parent().unwrap(), &[gone], true).expect("ledger");
-        assert_eq!(pack(&run, soon()).expect("deleted"), (0, false));
+        assert_eq!(pack(&run, soon()), (0, None));
         assert!(file(5, 0).exists());
+    }
+
+    #[test]
+    fn runs_of_one_hour_go_into_its_pack_together_and_another_hours_into_its_own() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let runs = [(3, 1), (3, 2), (3, 3), (3, 4), (4, 5)].map(|(h, n)| run_at(data.path(), h, n));
+        for run in &runs {
+            std::fs::write(piped::path(run, 1, 0), records("said")).expect("ended");
+            drop(writer(&place(run).expect("place").0).expect("writer"));
+        }
+        // What SQLite counts at each transaction that writes.
+        let written = |run: &Path| {
+            let header = std::fs::read(place(run).expect("place").0).expect("pack");
+            u32::from_be_bytes(header[24..28].try_into().expect("four bytes"))
+        };
+        let before = [&runs[0], &runs[4]].map(|run| written(run));
+        let mut owed = Levelling::default();
+        let mut packer = Packer::new(Instant::now() + Duration::from_secs(60), &mut owed);
+        for run in &runs {
+            packer.add(run);
+        }
+
+        // Full batches are written as they fill, the last at the end.
+        assert!(!piped::path(&runs[3], 1, 0).exists());
+        assert!(piped::path(&runs[4], 1, 0).exists());
+        assert_eq!(packer.finish(), (5, None));
+        for run in &runs {
+            assert!(!piped::path(run, 1, 0).exists());
+            assert!(matches!(piped::find(run, 1, 0), Found::Piped(_)));
+        }
+        let after = [&runs[0], &runs[4]].map(|run| written(run));
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [2, 1]);
     }
 
     #[test]

@@ -342,6 +342,12 @@ impl Rotating {
         result
     }
 
+    /// The segment being written and how long it is, with what is still buffered.
+    pub fn position(&self) -> Option<(Id, u64)> {
+        let (writer, _) = self.open.as_ref()?;
+        self.last_id.zip(Some(writer.position()))
+    }
+
     /// Flush the segment and its seek index, and add to `files` each file that has something to
     /// put on disk. The caller syncs them, and [`abandon`](Self::abandon)s the segment if that
     /// fails.

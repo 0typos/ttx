@@ -104,6 +104,24 @@ pub fn rendered(recording: &Path, text: &Path) -> Option<Id> {
     (regular(&raw) || regular(&expired_marker(&raw))).then_some(id)
 }
 
+/// Have the disk hold the watermark in `text`, before raw goes on its word: the indexer
+/// leaves a closed run's to the kernel (P147), and one lost to a power cut after its raw is
+/// never written again. By then it is long written, and this costs next to nothing.
+/// Whether there is one: the indexer may have withdrawn it since it was read.
+pub fn sync_rendered(text: &Path) -> io::Result<bool> {
+    let marker =
+        open_read_only(&text.join(RENDERED), libc::O_NONBLOCK | libc::O_NOCTTY).map(File::from);
+    match marker {
+        Ok(marker) => {
+            marker.sync_all()?;
+            File::from(open_unfollowed(text)?).sync_all()?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether no component of `path` below `data` is a symbolic link: the
 /// indexer can write `<data>/text/` and the daemon must not follow it out.
 pub fn no_links(data: &Path, path: &Path) -> bool {

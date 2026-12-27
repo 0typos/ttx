@@ -1,6 +1,6 @@
 //! Compaction must be invisible to readers, except for disk usage.
 
-use super::tests::{records, run_at};
+use super::tests::{pack, records, run_at};
 use super::*;
 
 fn fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf, Vec<u8>) {
@@ -152,10 +152,9 @@ fn removal_and_expiry_collect_only_the_last_reference() {
         match mode {
             "expire" => expire(&b).unwrap(),
             "marker" => {
-                let marker = b.join("2-1.expired");
-                fs::write(&marker, b"expired").unwrap();
-                let meta = fs::metadata(&marker).unwrap();
-                take_markers(&db, &id, &[(2, 1, marker, meta)]).unwrap();
+                fs::write(b.join("2-1.expired"), b"expired").unwrap();
+                let until = Instant::now() + Duration::from_secs(60);
+                assert_eq!(pack(&b, until, &mut Levelling::default()), (1, None));
             }
             "replace" => insert(&db, &id, 2, 1, 12, &records("later")).unwrap(),
             _ => remove(&b, None).unwrap(),

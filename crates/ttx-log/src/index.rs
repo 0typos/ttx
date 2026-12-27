@@ -14,7 +14,7 @@
 //! by the writer must be non-decreasing.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::{HEADER_LEN, ReadError, fresh_file};
@@ -39,10 +39,16 @@ fn check_header(header: &[u8]) -> Result<(), ReadError> {
     Ok(())
 }
 
-/// Appends checkpoints to a segment's sidecar index.
+/// Appends checkpoints to a segment's sidecar index. They wait in memory for the next sync:
+/// one dropped before its first leaves the file empty, which says that nobody has synced its
+/// segment.
 #[derive(Debug)]
 pub struct IndexWriter {
-    file: BufWriter<File>,
+    file: File,
+
+    /// The header or checkpoints not written yet.
+    pending: Vec<u8>,
+
     /// Written to since the last successful [`sync`](Self::sync).
     unsynced: bool,
 }
@@ -50,23 +56,34 @@ pub struct IndexWriter {
 impl IndexWriter {
     /// Creates a new index sidecar. Fails if it already exists.
     pub fn create(path: &Path) -> io::Result<IndexWriter> {
-        let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
-        file.write_all(&Self::header())?;
-        Ok(IndexWriter {
-            file,
-            unsynced: true,
-        })
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        Ok(Self::start(file))
     }
 
-    /// Write the seek-index header to a fresh, writable regular file.
+    /// Start a seek index in a fresh, writable regular file.
     /// The writer requires exclusive use of the file's write cursor.
     pub fn from_file(file: File) -> io::Result<IndexWriter> {
         let mut file = fresh_file(file)?;
-        file.write_all(&Self::header())?;
-        Ok(IndexWriter {
-            file: BufWriter::new(file),
+
+        // Nothing is written yet, and one that cannot be is refused now.
+        let _ = file.write(&[])?;
+        Ok(Self::start(file))
+    }
+
+    /// A writer at the start of `file`, whose header is still to be written.
+    fn start(file: File) -> IndexWriter {
+        IndexWriter {
+            file,
+            pending: Self::header().to_vec(),
             unsynced: true,
-        })
+        }
+    }
+
+    /// Write out what waits.
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.write_all(&self.pending)?;
+        self.pending.clear();
+        Ok(())
     }
 
     /// The header bytes shared by named and descriptor-backed indexes.
@@ -82,17 +99,17 @@ impl IndexWriter {
     /// [`position`](crate::Writer::position) taken before that frame's append.
     pub fn push(&mut self, key: u64, offset: u64) -> io::Result<()> {
         self.unsynced = true;
-        self.file.write_all(&key.to_le_bytes())?;
-        self.file.write_all(&offset.to_le_bytes())?;
+        self.pending.extend(key.to_le_bytes());
+        self.pending.extend(offset.to_le_bytes());
         Ok(())
     }
 
     /// Flushes buffered checkpoints and asks the OS to persist them, if any were written
     /// since the last sync.
     pub fn sync(&mut self) -> io::Result<()> {
-        self.file.flush()?;
+        self.flush()?;
         if self.unsynced {
-            self.file.get_ref().sync_data()?;
+            self.file.sync_data()?;
             self.unsynced = false;
         }
         Ok(())
@@ -100,13 +117,13 @@ impl IndexWriter {
 
     /// Flush, and leave the sync to the caller, as [`Writer::hand_over`](crate::Writer::hand_over).
     pub fn hand_over(&mut self) -> io::Result<Option<File>> {
-        self.file.flush()?;
-        crate::hand_over(self.file.get_ref(), &mut self.unsynced)
+        self.flush()?;
+        crate::hand_over(&self.file, &mut self.unsynced)
     }
 
     /// Length of the index currently visible through its descriptor.
     pub(crate) fn synced_len(&self) -> io::Result<u64> {
-        Ok(self.file.get_ref().metadata()?.len())
+        Ok(self.file.metadata()?.len())
     }
 }
 
@@ -212,6 +229,16 @@ mod tests {
         assert_eq!(idx.seek_offset(20), 200, "exact key picks that checkpoint");
         assert_eq!(idx.seek_offset(30), 300);
         assert_eq!(idx.seek_offset(999), 300, "past the end picks the last");
+    }
+
+    #[test]
+    fn an_index_nobody_synced_stays_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("active.idx");
+        let mut writer = IndexWriter::create(&path).expect("create index");
+        writer.push(1, 100).expect("checkpoint");
+        drop(writer);
+        assert_eq!(fs::read(&path).expect("index"), b"");
     }
 
     #[test]

@@ -881,7 +881,10 @@ at start. Retention's order applies to `ttx store prune --kind` too: a
 closed shell's observed copy is pruned with shells.
 
 The indexer records the last archived segment in a file named `rendered`
-under the recording's text directory. Retention accepts the marker only
+under the recording's text directory. A closed run is searchable at once,
+but gets this marker about 45 seconds later, once its text is on disk: until
+then its raw stays, and after a power cut it is indexed again. Retention
+accepts the marker only
 when it names a segment in that recording or its saved expiry marker.
 For the pipes cap, a closed run's kept output requires confirmation
 through its final segment, even if that segment has already expired.

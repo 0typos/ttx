@@ -83,7 +83,9 @@ if ((boot > 1)); then
         [[ ! -e $out ]] || gapcheck "$out" >/dev/null || (($? == 1)) || fail "$out is not whole"
     done
     tags=("SLOW$n")
-    ((n == quiet)) || tags+=("PAST$n" "REST$n" "TTY$n")
+    # EACH are commands that ended: the indexer had not yet put their text on disk at the cut, and
+    # logs it again from what they wrote.
+    ((n == quiet)) || tags+=("PAST$n" "REST$n" "TTY$n" "EACH$n")
     for tag in "${tags[@]}"; do
         line=${held[$tag]:-$tag 00000000}
         for ((i=0; i<100; i++)); do
