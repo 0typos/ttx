@@ -40,8 +40,13 @@ if [[ $HOSTTYPE == x86_64 ]]; then
     settle 1.5
     kept NARROW 0
     kept WRONG! 0
-    ttx status --json >/tmp/status
-    narrow=$(lost)
+    # Said once the end is on disk.
+    for ((i=0; i<50; i++)); do
+        ttx status --json >/tmp/status
+        narrow=$(lost)
+        ((narrow == 0)) || break
+        sleep 0.1
+    done
     ((narrow == 65536)) || { cat /tmp/status; fail "32-bit writev: $narrow bytes said to be lost"; }
 fi
 

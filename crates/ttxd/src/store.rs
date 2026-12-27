@@ -1905,6 +1905,9 @@ impl Store {
         for terminal in self.terminals.values_mut() {
             terminal.segment.inner.flush()?;
         }
+        if let Some(piped) = &mut self.runs.piped {
+            piped.flush();
+        }
         self.host.inner.flush()
     }
 

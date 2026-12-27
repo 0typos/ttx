@@ -577,9 +577,9 @@ impl Runs {
                 // id of its own, whose kept output goes too, as the rule says of the command.
                 piped.forget(h.cid, &dir);
                 if cid != h.cid {
-                    piped.forget(cid, &start_dir);
+                    let on_its_way = piped.forget(cid, &start_dir);
                     // Said after the notes below are written: they must not wait on it.
-                    packed = forget_packed(&start_dir, cid, start, time.unix_ns);
+                    packed = forget_packed(&start_dir, cid, start, on_its_way, time.unix_ns);
                 }
             } else {
                 piped.follow(
@@ -638,8 +638,8 @@ impl Runs {
         if h.rules & RULE_NO_OUTPUT != 0
             && let Some(piped) = &mut self.piped
         {
-            piped.forget(*cid, dir);
-            packed = forget_packed(dir, *cid, *start, now_ns);
+            let on_its_way = piped.forget(*cid, dir);
+            packed = forget_packed(dir, *cid, *start, on_its_way, now_ns);
         }
         if h.rules & RULE_NOT_SEARCHABLE != 0 {
             ttx_log::unsearchable::command(dir, *cid, *start)?;
@@ -1071,7 +1071,8 @@ fn launcher_executable(path: PathBuf) -> Option<String> {
 /// A rule drops what command `cid` of the run at `dir` wrote, and it ended at its exec,
 /// perhaps long before: its output may be in the run's pack by now, where no unlink
 /// reaches. The ledger's line for it, which every reader obeys at once and retention's
-/// next pass takes the row by. Only where the pack has it (or cannot say): the ledger is
+/// next pass takes the row by. Only where the pack has it (or cannot say), or some of it is
+/// on its way to a file still, which could be packed before that is dropped: the ledger is
 /// not written for what was only ever a file. The packer may hold the file it has read and
 /// not yet written its row: it takes its own row back when it finds the file gone before
 /// it unlinks it (P72).
@@ -1079,12 +1080,14 @@ fn forget_packed(
     dir: &Path,
     cid: u64,
     from: ttx_log::unsearchable::At,
+    on_its_way: bool,
     now_ns: u64,
 ) -> io::Result<()> {
     // Its two rows asked for, not the run's every row listed: this is the capture thread.
-    let packed = ttx_log::packs::Pack::open(dir).map_or(true, |pack| {
-        pack.is_some_and(|pack| (0..2).any(|slot| pack.may_contain(cid, slot)))
-    });
+    let packed = on_its_way
+        || ttx_log::packs::Pack::open(dir).map_or(true, |pack| {
+            pack.is_some_and(|pack| (0..2).any(|slot| pack.may_contain(cid, slot)))
+        });
     let place = dir
         .parent()
         .zip(dir.file_name().and_then(|name| name.to_str()));
@@ -1804,8 +1807,14 @@ mod tests {
 
     #[test]
     fn a_handoff_cannot_resurrect_deleted_expired_sealed_or_changed_files() {
-        use ttx_log::piped;
-        for reason in ["deleted", "expired", "closed", "changed", "corrupt"] {
+        use ttx_log::piped::{self, Kind};
+        for (reason, left) in [
+            ("deleted", None),
+            ("expired", None),
+            ("closed", None),
+            ("changed", Some(&b""[..])),
+            ("corrupt", Some(b"abcdefgh")),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let dir = paused_command(root.path());
             let file = piped::path(&dir, 89, 0);
@@ -1824,8 +1833,17 @@ mod tests {
                 0,
                 "{reason}"
             );
-            runs.piped.as_mut().unwrap().data(91, 89, 0, 8, b"ij");
-            assert_eq!(fs::read(&file).ok(), before, "{reason}");
+            let output = runs.piped.as_mut().unwrap();
+            output.data(91, 89, 0, 8, b"ij");
+            assert_eq!(output.strays, 1, "{reason}");
+            let Some(left) = left else {
+                assert_eq!(fs::read(&file).ok(), before, "{reason}");
+                continue;
+            };
+            // What nobody goes on with is given an end, and no more.
+            let p = piped::read(&file).unwrap();
+            assert_eq!(p.text(|_| panic!("unexpected gap")), left, "{reason}");
+            assert_eq!(p.end.unwrap().kind, Kind::Cut, "{reason}");
         }
     }
 
@@ -1955,11 +1973,9 @@ mod tests {
             .as_mut()
             .expect("pipe capture")
             .data(2, 89, 0, 0, b"hi\n");
+        runs.piped.as_mut().expect("pipe capture").flush();
         let [dir] = run_dirs(root.path(), 1000).try_into().expect("one run");
-        assert!(
-            dir.join("89-0.out").exists(),
-            "the head is written as it comes"
-        );
+        assert!(dir.join("89-0.out").exists(), "written as it comes");
         // The kernel ends the shell's command there, and the held program is another to it.
         runs.piped.as_mut().expect("pipe capture").end(3, 89, 0, 3);
         let held = piped_command(10, 90, RULE_NO_OUTPUT | RULE_NOT_SEARCHABLE);

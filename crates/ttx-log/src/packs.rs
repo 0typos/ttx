@@ -981,14 +981,14 @@ fn loose(name: &std::ffi::OsStr) -> Option<(u64, u8, bool)> {
 /// Move what the commands of the run at `run` wrote, and have ended, from their files into
 /// the run's pack (P72): a row is written and synced, and then its file taken away, so a
 /// reader finds one or both and never neither. A file with no end yet stays: its command
-/// may still write, or a daemon that stopped left it so, and it is retention's as before.
+/// may still write, or it is damaged, and it is retention's as before.
 /// The marker of one that expired as a file goes the same way, to a row with no records,
 /// which says what the marker said (P74). Nothing of a run that was deleted, or of a command the ledger of removals names, is
 /// moved. Returns how many went, and whether it stopped at `until` with more to look at.
 /// A row that should have gone and did not (see [`take_files`]) is `owed`.
 /// The daemon's alone to call, under the lock its deletions take.
-// shortcut: a file left without an end is never packed, and is looked at each pass; give
-// it an end at its last write if daemons that are killed leave many.
+// A file left without an end is never packed. The next daemon gives one to what a crash left,
+// but for a file that is damaged.
 pub fn pack(
     run: &Path,
     until: std::time::Instant,

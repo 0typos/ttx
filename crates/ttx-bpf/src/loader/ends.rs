@@ -6,6 +6,7 @@
 //! owner; [`Ends::take`] changes the owner, then waits until no writer is counted. So one or the
 //! other sees that it came second.
 
+use std::cell::Cell;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
@@ -25,6 +26,9 @@ const LEAVE_WAIT: Duration = Duration::from_millis(20);
 pub struct Ends {
     map: OwnedFd,
     heads: Vec<Shared>,
+
+    /// By its place, whose an end was that is closed and that a writer had not left. Zero is none.
+    leaving: [Cell<u64>; OUT_ENDS as usize],
 }
 
 /// An end some output has.
@@ -106,41 +110,54 @@ impl Ends {
                 )
             })
             .collect::<io::Result<Vec<_>>>()?;
-        let ends = Ends { map, heads };
+        let ends = Ends {
+            map,
+            heads,
+            leaving: Default::default(),
+        };
         for head in &ends.heads {
             let _ = field!(head, owner).compare_exchange(0, OUT_END_FREE, SeqCst, SeqCst);
         }
         Ok(ends)
     }
 
-    /// The ends that outputs have. Frees any whose last writer had not left when it was given up.
+    /// The ends that outputs have, those that [`Self::take`] could not wait for among them. Frees
+    /// any that an earlier process left closed, once its last writer is out.
     pub fn held(&self) -> Vec<HeldEnd> {
         let mut held = Vec::new();
-        for (index, head) in (0..).zip(&self.heads) {
+        for ((index, head), leaving) in (0..).zip(&self.heads).zip(&self.leaving) {
             let writers = field!(head, writers).load(SeqCst);
-            match field!(head, owner).load(SeqCst) {
-                0 | OUT_END_FREE => {}
-                OUT_END_CLOSED if writers == 0 => free(head),
-                OUT_END_CLOSED => {}
-                key => held.push(HeldEnd {
+            let key = match field!(head, owner).load(SeqCst) {
+                OUT_END_CLOSED => leaving.get(),
+                OUT_END_FREE => 0,
+                key => key,
+            };
+            if key != 0 {
+                held.push(HeldEnd {
                     index,
                     key,
                     bytes: field!(head, bytes).load(SeqCst),
                     through: field!(head, through).load(SeqCst),
                     writers,
-                }),
+                });
+            } else if writers == 0 && field!(head, owner).load(SeqCst) == OUT_END_CLOSED {
+                free(head);
             }
         }
         held
     }
 
     /// Take the end at `index` from the output `key`, whose later writes go elsewhere. None if it
-    /// is not that output's, or a writer stays in it: what it holds is then lost.
+    /// is not that output's, or a writer stays in it: what it holds can be taken later.
     pub fn take(&self, index: u32, key: u64) -> Option<TakenEnd<'_>> {
         let head = self.heads.get(index as usize)?;
-        field!(head, owner)
-            .compare_exchange(key, OUT_END_CLOSED, SeqCst, SeqCst)
-            .ok()?;
+        let leaving = &self.leaving[index as usize];
+        if leaving.get() != key {
+            field!(head, owner)
+                .compare_exchange(key, OUT_END_CLOSED, SeqCst, SeqCst)
+                .ok()?;
+            leaving.set(key);
+        }
         let by = Instant::now() + LEAVE_WAIT;
         while field!(head, writers).load(SeqCst) != 0 {
             if Instant::now() >= by {
@@ -148,6 +165,7 @@ impl Ends {
             }
             thread::sleep(Duration::from_micros(50));
         }
+        leaving.set(0);
         Some(TakenEnd {
             ends: self,
             index,
@@ -319,16 +337,26 @@ mod tests {
         assert!(ends.take(1, KEY + 1).is_none());
         assert!(ends.take(OUT_ENDS, KEY).is_none());
 
+        // Closed with a writer in it: still its output's, and read once that is out.
         field!(head, writers).store(1, SeqCst);
         assert!(ends.take(1, KEY).is_none());
+        let held: Vec<_> = ends.held().iter().map(|e| (e.key, e.writers)).collect();
+        assert_eq!(held, [(KEY, 1)]);
+        assert_eq!(field!(head, owner).load(SeqCst), OUT_END_CLOSED);
+        field!(head, writers).store(0, SeqCst);
+        assert_eq!(read(&ends), Some((10, [20, 0])));
+        assert_eq!(field!(head, owner).load(SeqCst), OUT_END_FREE);
+        assert_eq!(field!(head, turn).load(SeqCst), 1);
+
+        // Left closed by a process that is gone.
+        field!(head, owner).store(OUT_END_CLOSED, SeqCst);
+        field!(head, writers).store(1, SeqCst);
         assert_eq!(ends.held(), []);
         assert_eq!(field!(head, owner).load(SeqCst), OUT_END_CLOSED);
-        assert_eq!(field!(head, turn).load(SeqCst), 0);
-
         field!(head, writers).store(0, SeqCst);
         assert_eq!(ends.held(), []);
         assert_eq!(field!(head, owner).load(SeqCst), OUT_END_FREE);
-        assert_eq!(field!(head, turn).load(SeqCst), 1);
+        assert_eq!(field!(head, turn).load(SeqCst), 2);
         assert_eq!(field!(head, through).load(SeqCst), 0);
     }
 }

@@ -154,6 +154,7 @@ impl Runs {
         let Some(piped) = &mut self.piped else {
             return false;
         };
+        piped.before_pauses();
         let now = crate::monotonic_ns();
         let mut runs = HashMap::new();
         for (&tgid, &(key, id)) in &self.commands.of {
@@ -256,14 +257,18 @@ impl Runs {
                 if tombstone::is_tombstoned(&dir) || dir.join(CLOSED).try_exists()? {
                     continue;
                 }
+                let mut open = false;
                 if let Some(saved) = pending.remove(&dir) {
                     let count = self.restore_run(saved, &dir, resume.then_some(live));
-                    if count > 0 {
-                        resumed += count;
-                        continue;
-                    }
+                    resumed += count;
+                    open = count > 0;
                 }
-                close(&dir)?;
+                if let Some(piped) = &mut self.piped {
+                    piped.end_left(&dir)?;
+                }
+                if !open {
+                    close(&dir)?;
+                }
             }
         }
         Ok((resumed, offered))

@@ -8,7 +8,7 @@ repo=$(cd "$here/../.." && pwd)
 bin=${TTX_KVM_BIN:-$repo/target/release}
 kernel=${TTX_KVM_KERNEL:-/boot/vmlinuz-$(uname -r)}
 scenarios=("$@")
-[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage short whole ends promise exclusions mix muted skips beside kin held spliced rules levels hooks lowering relays slowfile stuck spools fulldelete)
+[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage short whole ends promise powercut exclusions mix muted skips beside kin held spliced rules levels hooks lowering relays slowfile stuck spools fulldelete)
 for needed in "$bin/ttxd" "$bin/ttx" "$kernel"; do
     [[ -r "$needed" ]] || { echo "missing $needed" >&2; exit 2; }
 done
@@ -37,7 +37,7 @@ done
 ln -s bash "$root/bin/sh"
 install_program "$bin/ttxd"
 install_program "$bin/ttx"
-if [[ " ${scenarios[*]} " =~ " "(restart|modes|upgrade|control|devpts|privacy|containers|rules|spliced|loss|outage|short|whole|ends|promise|bench-output)" " ]]; then
+if [[ " ${scenarios[*]} " =~ " "(restart|modes|upgrade|control|devpts|privacy|containers|rules|spliced|loss|outage|short|whole|ends|promise|powercut|bench-output)" " ]]; then
     install_program "$(system_tool jq)"
 fi
 if [[ " ${scenarios[*]} " == *" relays "* ]]; then
@@ -58,6 +58,7 @@ fi
 # The bench scenario profiles the daemon when perf is there.
 [[ -z ${TTX_KVM_PERF:-} ]] || install_program "$(system_tool perf)"
 helpers=(mix gapcheck handoffs)
+[[ " ${scenarios[*]} " != *" powercut "* ]] || { helpers+=(stamp); install_program "$(system_tool sync)"; }
 # The bench scenarios' own (bench, bench-*), which need the kernel's headers.
 [[ " ${scenarios[*]} " != *" bench"* ]] || helpers+=(bench bpfstat)
 [[ ! " ${scenarios[*]} " =~ " "(short|beside|whole|ends)" " || " ${scenarios[*]} " == *" bench"* ]] || helpers+=(bench)
@@ -120,7 +121,17 @@ for scenario in "${scenarios[@]}"; do
         cp "$here/services.sh" "$guest/init"
     else
         cat "$here/prelude.sh" "$here/$scenario.sh" >"$root/init"
-        if [[ $scenario == bench-budget ]]; then
+        if [[ $scenario == powercut ]]; then
+            # Each boot but the last is cut off: what the guest had not written to the disk is gone.
+            boots=$((${TTX_KVM_CUTS:-4} + 1))
+            truncate -s 2G "$work/store"
+            if [[ ${TTX_KVM_FS:-ext4} == btrfs ]]; then
+                mkfs.btrfs -q "$work/store"
+            else
+                mke2fs -q -t ext4 "$work/store"
+            fi
+            disk=(-drive "file=$work/store,format=raw,if=virtio,cache=unsafe")
+        elif [[ $scenario == bench-budget ]]; then
             truncate -s 16G "$work/store"
             mke2fs -q -t ext4 "$work/store"
             limits=
@@ -136,9 +147,10 @@ for scenario in "${scenarios[@]}"; do
     for ((boot=1; boot<=boots; boot++)); do
         timeout "${TTX_KVM_TIMEOUT:-120}" ${TTX_KVM_CPUS:+taskset -c "$TTX_KVM_CPUS"} qemu-system-x86_64 -enable-kvm -cpu host -m "${TTX_KVM_MEM:-1536}" -smp "${TTX_KVM_SMP:-4}" -nodefaults \
             -serial stdio -display none -nic none -no-reboot -kernel "$kernel" "${disk[@]}" \
-            -initrd "$work/initramfs.gz" -append "console=ttyS0 quiet panic=-1 ttx_boot=$boot${TTX_KVM_REPS:+ ttx_reps=$TTX_KVM_REPS}" \
+            -initrd "$work/initramfs.gz" -append "console=ttyS0 quiet panic=-1 ttx_boot=$boot ttx_boots=$boots ttx_fs=${TTX_KVM_FS:-ext4}${TTX_KVM_REPS:+ ttx_reps=$TTX_KVM_REPS}" \
             </dev/null >>"$work/$scenario.log" 2>&1 || true
-        if ((boot < boots)) && ! grep -aq 'TTX-REBOOT' "$work/$scenario.log"; then break; fi
+        # Each boot but the last has to say that it got as far as this.
+        if ((boot < boots && $(grep -ac 'TTX-REBOOT' "$work/$scenario.log") < boot)); then break; fi
     done
     grep -a '^TTX-BENCH' "$work/$scenario.log" || true
     [[ -z ${TTX_KVM_KEEP:-} ]] || cp "$work/$scenario.log" "$TTX_KVM_KEEP/"

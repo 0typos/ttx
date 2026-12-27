@@ -1379,6 +1379,8 @@ impl Daemon {
         }
         if self.run.store.piped_consumer() != piped_before || self.run.store.piped_unread() {
             self.piped_seen = Instant::now();
+            // It is to be written soon too, and wakes no one.
+            self.spoken = true;
         }
         self.pending = work == Drain::TerminalPending;
         self.paced = self.pending && self.run.totals.byte_items - before < PACE_BELOW;
@@ -1928,6 +1930,7 @@ impl Daemon {
             .pause(generation.as_ref().copied().unwrap_or(None), &self.run.live);
         if let Some(piped) = self.run.store.runs.piped.as_mut() {
             piped.stop(health::unix_ns(), true);
+            piped.settle();
         }
         let synced = stored(&mut self.run.store, Store::sync).context("final sync");
         self.save_losses();

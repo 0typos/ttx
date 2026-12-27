@@ -670,9 +670,18 @@ capture. The recorder empties it five times a second, and at once when a
 quarter of it is full. When roughly 64 KiB remains, payloads yield space to
 final offsets and privacy notices. A confirmed end can still have gaps.
 If more waits in the ring than it holds, bytes are lost at any offset.
-Up to 64 MiB of the ends of outputs are held in memory at once, for the
-whole host. Both losses count under `output-cut-short`.
+Up to 64 MiB that was read waits in memory for the disk, for the whole
+host. Both losses count under `output-cut-short`.
 Increasing disk retention cannot restore skipped bytes.
+
+While a command runs, all that is read of its output is appended to its
+file and put on disk each second. The file of a long output can so reach
+three times `retention.output_max` before its middle is dropped, and is
+no longer than that setting at its end. A command that never stops
+writing fast costs the disk about 3 MB a second. After a power cut the recorder
+ends what was left without an end where it stops, and counts each such
+output. A file damaged in its middle is left as it is, and said in the
+journal.
 
 ### Restart with active commands
 

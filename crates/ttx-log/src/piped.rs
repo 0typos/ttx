@@ -111,6 +111,57 @@ pub fn encode_into(out: &mut Vec<u8>, ts_unix_ns: u64, offset: u64, kind: Kind, 
     out.extend_from_slice(data);
 }
 
+/// Make the record that begins `record` hold `len` bytes, where more were put after it.
+pub fn set_len(record: &mut [u8], len: u32) {
+    record[16..20].copy_from_slice(&len.to_le_bytes());
+}
+
+/// Make an unfinished file whole after its writer was cut off: its last record is as long as what
+/// is there of it, and part of a header, or nothing but zeros, is no record. Returns how many
+/// bytes that leaves. None where it is damage: what follows a record is not another, or the last
+/// one has another within it, so that its length is not the one written.
+pub fn mend(bytes: &mut [u8]) -> Option<usize> {
+    let (mut at, mut last) = (0, 0);
+    let whole = loop {
+        let rest = &mut bytes[at..];
+        // A filesystem can have made the file longer before it had the bytes.
+        if rest.len() < HEADER || rest.iter().all(|b| *b == 0) {
+            break at;
+        }
+        let (len, kind) = header(rest)?;
+        if kind.ends() || len == 0 {
+            return None;
+        }
+        last = at;
+        let held = rest.len() - HEADER;
+        if len as usize >= held {
+            break at + rest.len();
+        }
+        at += HEADER + len as usize;
+    };
+    let rest = &mut bytes[last..];
+    if holds_another(rest) {
+        return None;
+    }
+    if whole > last {
+        set_len(rest, (whole - last - HEADER) as u32);
+    }
+    Some(whole)
+}
+
+/// Whether another record of the same output begins after the header of the one at the start of
+/// `record`. Their times are what tells one: an output is followed for a day at most.
+fn holds_another(record: &[u8]) -> bool {
+    const APART_NS: u64 = 2 * 24 * 60 * 60 * 1_000_000_000;
+    let time = |at: &[u8]| u64::from_le_bytes(at[..8].try_into().expect("8 bytes"));
+    let after = record.get(HEADER..).unwrap_or_default();
+    after.windows(HEADER).any(|at| {
+        header(at).is_some_and(|(len, kind)| len > 0 || kind.ends())
+            && at[21..HEADER] == [0; HEADER - 21]
+            && time(at).abs_diff(time(record)) < APART_NS
+    })
+}
+
 /// A kept record in stream order: it, its bytes not already given, and the bytes not kept
 /// before it.
 pub type Part<'a> = (&'a Record, &'a [u8], u64);
@@ -559,6 +610,58 @@ mod tests {
             .collect();
         let overlap = decode(&overlap);
         assert_eq!(overlap.text(gap), b"abcdef");
+    }
+
+    #[test]
+    fn an_unfinished_file_is_mended_with_nothing_of_it_discarded() {
+        // A time as they are: a header is told from other bytes by it.
+        let data = |offset, bytes: &[u8]| Record {
+            ts_unix_ns: 1_798_000_000_123_456_789 + offset,
+            ..data(offset, bytes)
+        };
+        let whole: Vec<u8> = [data(0, b"head"), data(4, b"tail")]
+            .iter()
+            .flat_map(Record::encode)
+            .collect();
+        let first = HEADER + 4;
+        for cut in 0..=whole.len() {
+            let mut bytes = whole[..cut].to_vec();
+            let left = mend(&mut bytes).expect("not damaged");
+            let torn = (cut % first) != 0 && (cut % first) < HEADER;
+            let expected = if torn { cut - cut % first } else { cut };
+            assert_eq!(left, expected, "cut at {cut}");
+            let text = decode(&bytes[..left]).text(|_| panic!("a gap"));
+            let headers = left.div_ceil(first) * HEADER;
+            assert_eq!(text, b"headtail"[..left - headers], "cut at {cut}");
+
+            // Longer than what was written of it.
+            bytes.truncate(left);
+            if left.is_multiple_of(first) {
+                bytes.extend([0; 3 * HEADER + 5]);
+                assert_eq!(mend(&mut bytes), Some(left), "zeros after {cut}");
+            }
+        }
+
+        // What cannot be a header where one must be, and an end that is not the last.
+        let mut damaged = whole.clone();
+        damaged[first + 20] = 9;
+        assert_eq!(mend(&mut damaged), None);
+        let end = Record {
+            kind: Kind::End,
+            data: Vec::new(),
+            ..data(4, b"")
+        };
+        let mut early = [end.encode(), whole.clone()].concat();
+        assert_eq!(mend(&mut early), None);
+
+        // A length that is not the one written, with sound records after it.
+        for bit in 0..32 {
+            let mut flipped = whole.clone();
+            flipped[16 + bit / 8] ^= 1 << (bit % 8);
+            let before = flipped.clone();
+            assert_eq!(mend(&mut flipped), None, "bit {bit}");
+            assert_eq!(flipped, before, "bit {bit}");
+        }
     }
 
     #[test]
