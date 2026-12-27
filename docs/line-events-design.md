@@ -124,6 +124,16 @@ What review and measurement changed from the plan above:
   Chunks are delivered after the pass in any case.
 - **C, pacing:** the drain's pacing counts byte items read, not frames written. Joined frames
   made every pass look small, and a watched flood then lost bytes.
+- **C, segment writes.** Two full 4 KiB joins with their headers overflowed the 8 KiB buffer.
+  An observed terminal now gets 256 extra bytes to finish a frame. A batch over 8 KiB goes
+  through the receipt gate before the append succeeds, including when a worker writes it.
+  Each ring item still gets a receipt, encoded directly into its slot in the journal buffer.
+  Against `0ad7d022`, 24 paired KVM boots writing 8 MiB of 80-byte lines used 13.5% less
+  daemon CPU and 23% fewer write calls across capture and storage (median paired changes).
+  With 4 KiB blocks the reductions were 9.6% and 21%. The capture thread alone used 10%
+  less CPU in both loads. Printing lines still cost the producing program most of the CPU.
+  Its CPU rose 1.1% and elapsed time rose 0.9% for lines. Both were flat for blocks.
+  Both builds ran the same kernel programs, with kernel runtime accounting off.
 - **B, staleness:** the snapshot is read whole again once 1 ms old, counted from the last whole
   read, so a writer that never pauses still shows a resize or an `stty` within a millisecond
   (`scripts/kvm/bench-stale.sh`).

@@ -48,7 +48,7 @@ pub fn cursor(fd: impl AsFd) -> io::Result<Cursor> {
     unsafe { Cursor::map(fd) }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Receipt {
     cursor: u64,
     terminal: Id,
@@ -79,8 +79,14 @@ impl Receipt {
         self.cursor
     }
 
+    #[cfg(test)]
     fn encode(self) -> [u8; RECORD] {
         let mut buf = [0; RECORD];
+        self.encode_into(&mut buf);
+        buf
+    }
+
+    fn encode_into(self, buf: &mut [u8; RECORD]) {
         buf[..8].copy_from_slice(&self.cursor.to_le_bytes());
         buf[8..24].copy_from_slice(&self.terminal.to_bytes());
         buf[24..40].copy_from_slice(&self.segment.to_bytes());
@@ -88,7 +94,6 @@ impl Receipt {
         buf[48..56].copy_from_slice(&self.len.to_le_bytes());
         let crc = ttx_log::crc32c(&buf[..56]);
         buf[56..].copy_from_slice(&crc.to_le_bytes());
-        buf
     }
 
     fn decode(buf: &[u8; RECORD]) -> io::Result<Self> {
@@ -240,10 +245,10 @@ impl Queue {
         if self.pending.is_empty() {
             return Ok(());
         }
-        self.buf.clear();
-        self.buf.reserve(self.pending.len() * RECORD);
-        for receipt in &self.pending {
-            self.buf.extend_from_slice(&receipt.encode());
+        self.buf.resize(self.pending.len() * RECORD, 0);
+        let (slots, _) = self.buf.as_chunks_mut::<RECORD>();
+        for (receipt, slot) in self.pending.iter().zip(slots) {
+            receipt.encode_into(slot);
         }
         let mut written = 0;
         let result = loop {
@@ -445,6 +450,20 @@ impl Receipts {
     /// taken.
     pub fn take_bytes(&mut self) -> u64 {
         std::mem::take(&mut self.bytes)
+    }
+
+    /// Count a failed round outside a pass. Queued receipts go into the next window
+    /// or are counted by `Journal::discard_pending` if the journal refuses them.
+    pub fn end_failed_round(&mut self) -> u64 {
+        let pending = self.journal.lock().as_ref().map_or(0, |queue| {
+            queue.pending.iter().map(|receipt| receipt.len).sum()
+        });
+        let written = self.bytes.saturating_sub(pending);
+
+        // The outage can run another failed round before recovery reads that window.
+        let _ = self.checkpoint();
+        self.bytes = pending;
+        written
     }
 
     /// Nothing recorded since the window began, no carried receipt passed by the ring, and
@@ -902,6 +921,41 @@ mod tests {
 
     fn positions(loss: &Loss) -> Vec<u64> {
         loss.duplicates.iter().map(Receipt::cursor).collect()
+    }
+
+    #[test]
+    fn a_short_retry_after_a_large_batch_writes_only_the_queued_receipts() {
+        let file = tempfile::NamedTempFile::new().expect("journal");
+        let receipt = |n: u64| Receipt {
+            cursor: n * 8,
+            terminal: Id::from_u128(u128::from(n) + 1),
+            segment: Id::from_u128(u128::from(n) + 2),
+            offset: n * 80,
+            len: n + 3,
+        };
+        let mut queue = Queue {
+            file: file.reopen().expect("writable journal"),
+            pending: (0..256).map(receipt).collect(),
+            buf: Vec::new(),
+            start: 0,
+            last: 0,
+            end: 0,
+        };
+        queue.flush().expect("large batch");
+        queue.pending.push(receipt(257));
+        queue.write_first(vec![receipt(256)]).expect("carry");
+        let writable = std::mem::replace(&mut queue.file, File::open(file.path()).expect("reader"));
+        assert!(queue.flush().is_err());
+        queue.file = writable;
+        queue.flush().expect("retry");
+        queue.flush().expect("empty");
+
+        let bytes = std::fs::read(file.path()).expect("read journal");
+        assert_eq!(bytes.len(), 258 * RECORD);
+        for (i, slot) in bytes.as_chunks::<RECORD>().0.iter().enumerate() {
+            let decoded = Receipt::decode(slot).expect("valid checksum");
+            assert_eq!(decoded, receipt(i as u64));
+        }
     }
 
     #[test]

@@ -46,6 +46,8 @@ const MAGIC: &[u8; 6] = b"TTXSEG";
 const VERSION: u16 = 1;
 pub(crate) const HEADER_LEN: u64 = 6 + 2 + 16;
 const FRAME_PREFIX_LEN: usize = 8;
+/// Most a rotating segment may leave buffered after a successful append.
+const BUFFER_BYTES: usize = 8 << 10;
 /// Maximum decoded size of a v1 frame. Segments normally rotate at this size.
 const MAX_FRAME_LEN: u32 = 64 << 20;
 
@@ -82,13 +84,19 @@ impl Writer {
     /// Creates a new segment for `stream`. Fails if the file already exists,
     /// because segments are never rewritten.
     pub fn create(path: &Path, stream: Id) -> io::Result<Writer> {
-        Self::create_through(None, path, stream)
+        Self::create_through(None, path, stream, 0)
     }
 
     /// [`create`](Self::create) it through `queue`, if there is one. It is refused by the queue
     /// then, later, if it exists.
-    fn create_through(queue: Option<&Arc<Queue>>, path: &Path, stream: Id) -> io::Result<Writer> {
-        let mut file = BufWriter::new(Sink::create(path, queue)?);
+    fn create_through(
+        queue: Option<&Arc<Queue>>,
+        path: &Path,
+        stream: Id,
+        frame_room: usize,
+    ) -> io::Result<Writer> {
+        let capacity = BUFFER_BYTES + frame_room.min(MAX_FRAME_LEN as usize + FRAME_PREFIX_LEN);
+        let mut file = BufWriter::with_capacity(capacity, Sink::create(path, queue)?);
         file.write_all(&Self::header(stream))?;
         Ok(Writer {
             file,

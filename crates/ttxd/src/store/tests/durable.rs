@@ -239,6 +239,78 @@ fn a_write_the_disk_refused_is_told_of_once_with_all_queued_behind_it() {
 }
 
 #[test]
+fn a_failed_write_and_a_pending_discard_each_count_once() {
+    for leave_first in [false, true] {
+        failed_write_with_discard(leave_first);
+    }
+}
+
+fn failed_write_with_discard(leave_first: bool) {
+    let root = tempfile::tempdir().expect("store");
+    let mut store = deferring(root.path());
+    let mut w = Written::default();
+    wrote_at(&mut store, 8, 1, b"safe", &mut w);
+    store.sync().expect("on disk");
+    let hooks = store.write_hooks();
+    hooks.fails.store(true, Ordering::Relaxed);
+    wrote_at(&mut store, 16, 1, b"abc", &mut w);
+    store.flush().expect("queued");
+    store.settle_writes().expect_err("write refused");
+
+    // No further terminal write flushes this receipt before the outage.
+    store.at_ring(24);
+    store.discard_uncertain_output(0, 13).expect("discard");
+    if leave_first {
+        // Enough files can force a failed round before enter_outage runs the next one.
+        store
+            .durable
+            .round
+            .files
+            .resize_with(super::super::durable::WAITING, || {
+                tempfile::tempfile().expect("file").into()
+            });
+        store.leave(None).expect_err("round refused");
+    }
+    store.enter_outage();
+    hooks.fails.store(false, Ordering::Relaxed);
+    store.try_recover(&mut w).expect("recover");
+    assert_eq!(store.missed.storage, (0, 16));
+    assert_eq!(lost_in(&all_host(root.path())), [Some(16)]);
+}
+
+#[test]
+fn a_spill_that_discovers_a_failed_write_counts_its_last_frame_once() {
+    let root = tempfile::tempdir().expect("store");
+    let mut store = deferring(root.path());
+    let mut w = Written::default();
+    wrote_at(&mut store, 8, 1, b"safe", &mut w);
+    store.sync().expect("on disk");
+
+    // Let the worker fail before the next spill tries to join the queue.
+    let hooks = store.write_hooks();
+    hooks.fails.store(true, Ordering::Relaxed);
+    wrote_at(&mut store, 16, 1, b"abc", &mut w);
+    store.flush().expect("queued");
+    store.settle_writes().expect_err("write refused");
+    let block = [0; 4096];
+    wrote_at(&mut store, 24, 1, &block, &mut w);
+    store.at_ring_run(&[(32, 2048), (40, 2048)]);
+    crate::write_byte(
+        &header(1, 1, PTY_TYPE_SLAVE, 40, 4096),
+        &block,
+        &mut store,
+        &mut crate::Live::default(),
+        &mut w,
+    )
+    .expect("outage");
+    assert!(store.in_outage());
+    hooks.fails.store(false, Ordering::Relaxed);
+    store.try_recover(&mut w).expect("recover");
+    assert_eq!(store.missed.storage, (1, 3 + 4096 + 4096));
+    assert_eq!(lost_in(&all_host(root.path())), [Some(3 + 4096 + 4096)]);
+}
+
+#[test]
 fn a_recording_that_ended_counts_as_open_until_its_last_frame_is_written() {
     let root = tempfile::tempdir().expect("store");
     let mut store = deferring(root.path());

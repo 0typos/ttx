@@ -145,14 +145,7 @@ struct Segment {
 impl Segment {
     /// A new segment in `dir`, written through `queue` if there is one.
     fn open(queue: Option<&Arc<Queue>>, dir: &Path) -> io::Result<Segment> {
-        let mut inner = Rotating::open_through(queue, dir)?;
-        inner.leave_syncs();
-        Ok(Segment {
-            inner,
-            last: None,
-            encoded: Vec::new(),
-            relays: None,
-        })
+        Ok(Self::new(Rotating::open_through(queue, dir)?, None))
     }
 
     /// A new segment of the observed terminal recorded in `dir`, stating `relays`.
@@ -161,9 +154,19 @@ impl Segment {
         dir: &Path,
         relays: Option<&v1::Relays>,
     ) -> io::Result<Segment> {
-        let mut segment = Segment::open(queue, dir)?;
-        segment.relays = relays.cloned();
-        Ok(segment)
+        // Two full 4 KiB joins fit together with their framing and writer metadata.
+        let inner = Rotating::open_with_frame_room(queue, dir, 256)?;
+        Ok(Self::new(inner, relays))
+    }
+
+    fn new(mut inner: Rotating, relays: Option<&v1::Relays>) -> Segment {
+        inner.leave_syncs();
+        Segment {
+            inner,
+            last: None,
+            encoded: Vec::new(),
+            relays: relays.cloned(),
+        }
     }
 
     /// Before a frame of time `time`: what a segment with none yet states first.
@@ -3219,6 +3222,50 @@ mod tests {
                 (&b"ok"[..], "sh", 11, 2, 1)
             ]
         );
+    }
+
+    #[test]
+    fn a_terminal_spills_two_full_joins_together_without_holding_a_third() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().expect("terminal");
+        let relays = v1::Relays {
+            commands: vec!["custom-relay".into()],
+        };
+        let mut segment = Segment::of_terminal(None, root.path(), Some(&relays)).expect("open");
+        let writes = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&writes);
+        segment.inner.set_gate(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        let mut frame = v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: 1_000_000_000,
+                unix_ns: 1_700_000_000_000_000_000,
+            }),
+            body: Some(Body::Output(v1::Output {
+                writer: Some(v1::Writer {
+                    pid: 10,
+                    tgid: 10,
+                    fd: 1,
+                    comm: "cat".into(),
+                }),
+                data: vec![b'x'; crate::JOIN_BYTES],
+                total: crate::JOIN_BYTES as u32,
+                seq: 0,
+            })),
+        };
+        for i in 1..=100 {
+            frame.time.as_mut().unwrap().mono_ns += 1;
+            segment.append(&frame).expect("output");
+            assert_eq!(writes.load(Ordering::Relaxed), i / 2);
+        }
+        let stored = all_frames(root.path());
+        assert_eq!(stored.len(), 101);
+        assert_eq!(stored[0].body, Some(Body::Relays(relays)));
+        assert_eq!(stored[100], frame);
     }
 
     #[test]

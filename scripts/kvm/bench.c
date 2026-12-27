@@ -1,4 +1,5 @@
-// Fixed loads for the bench scenario. Each prints one `wall_ns=<n> bytes=<n> calls=<n>` line.
+// Fixed loads for the bench scenario. Each prints wall_ns, bytes and calls on one line.
+// The lines and blocks loads also report the writer thread's CPU time in writer_cpu_ns.
 //   bench lines BYTES LEN   lines of LEN bytes (newline included) to stdout, 64 KiB a write
 //   bench blocks BYTES [SIZE]   newline-free writes to stdout, 64 KiB by default
 //   bench devnull N         N one-byte writes to /dev/null: the cost every write(2) pays
@@ -25,13 +26,21 @@
 #include <time.h>
 #include <unistd.h>
 
-static uint64_t ns(void) {
+static uint64_t clock_ns(clockid_t clock) {
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (clock_gettime(clock, &now)) {
+        perror("clock_gettime");
+        exit(2);
+    }
     return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
 }
 
+static uint64_t ns(void) {
+    return clock_ns(CLOCK_MONOTONIC);
+}
+
 static int stream(uint64_t bytes, const char *block, size_t size) {
+    uint64_t cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
     uint64_t done = 0, calls = 0, start = ns();
     while (done < bytes) {
         size_t n = bytes - done < size ? (size_t)(bytes - done) : size;
@@ -40,7 +49,9 @@ static int stream(uint64_t bytes, const char *block, size_t size) {
         done += (uint64_t)w;
         calls++;
     }
-    fprintf(stderr, "wall_ns=%lu bytes=%lu calls=%lu\n", ns() - start, done, calls);
+    uint64_t wall = ns() - start;
+    cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu;
+    fprintf(stderr, "wall_ns=%lu bytes=%lu calls=%lu writer_cpu_ns=%lu\n", wall, done, calls, cpu);
     return 0;
 }
 

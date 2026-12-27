@@ -2754,9 +2754,6 @@ fn write_byte(
         }
         return Ok(());
     }
-    if already_in_outage && output {
-        store.lost_output(data.len());
-    }
 
     // Only a confirmed leader on this exact terminal can supply context.
     // Share its pinned proc directory, including for programs without a shell.
@@ -2769,6 +2766,7 @@ fn write_byte(
         (store.environments.ask(dir).flatten(), container)
     };
     let (environment, container) = if opening { leader(store) } else { (None, None) };
+    let mut receipted = false;
     stored(store, |s| {
         s.bytes_from(
             h,
@@ -2777,10 +2775,12 @@ fn write_byte(
             container.as_deref(),
             totals,
         )
+        // Entering the outage can count the whole failed round and clear its receipts.
+        .inspect_err(|_| receipted = s.output_has_receipt())
         .map(|i| id = i)
     })
     .context("write byte frame")?;
-    if !already_in_outage && store.in_outage() && output && !store.output_has_receipt() {
+    if store.in_outage() && output && !receipted {
         store.lost_output(data.len());
     }
 

@@ -353,8 +353,7 @@ impl Store {
         {
             // Outside a pass their window still runs. They would find what they are of in the
             // kernel's cache, and call it kept.
-            window.output += receipts.take_bytes();
-            let _ = receipts.checkpoint();
+            window.output += receipts.end_failed_round();
         }
         self.settle_window(window, result)
     }

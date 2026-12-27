@@ -1,6 +1,6 @@
 // What the capture costs, between two moments: each loaded program's runs and time (needs
 // kernel.bpf_stats_enabled=1), the STATS counters, IRQ-work interrupts (how a ring buffer
-// wakes its reader), and a process's per-thread CPU time and context switches.
+// wakes its reader), per-thread CPU time and context switches, and capture and storage writes.
 //   bpfstat snap FILE PID                 save the counts now
 //   bpfstat diff FILE PID LABEL BYTES     print what changed since, as TTX-BENCH lines
 //   bpfstat diff-restart FILE PID LABEL BYTES   count a replacement daemon from its start
@@ -179,6 +179,22 @@ static void threads(int pid) {
         snprintf(key, sizeof key, "thr:%d:%s", tid, comm);
         if (tid == pid) leader = count;
         put(key, cpu, vol, invol);
+
+        // syscw belongs to this task only. Keep the tid in the key so a replacement
+        // worker cannot inherit a previous one's baseline. Some kernels omit io.
+        if (tid != pid && strcmp(comm, "ttxd-write")) continue;
+        snprintf(path, sizeof path, "/proc/%d/task/%d/io", pid, tid);
+        f = fopen(path, "r");
+        if (!f) continue;
+        uint64_t writes;
+        while (fgets(line, sizeof line, f)) {
+            if (sscanf(line, "syscw: %lu", &writes) == 1) {
+                snprintf(key, sizeof key, "io:%d:%s", tid, tid == pid ? "main" : "storage");
+                put(key, writes, 0, 0);
+                break;
+            }
+        }
+        fclose(f);
     }
     if (d) closedir(d);
     if (leader < 0 || leader >= count) {
@@ -258,13 +274,17 @@ int main(int argc, char **argv) {
             printf("TTX-BENCH %s out_live %lu\n", label, now[i].a);
         else if (strncmp(k, "irq:", 4) == 0)
             printf("TTX-BENCH %s irq_work_interrupts +%lu\n", label, a);
+        else if (!strncmp(k, "io:", 3) && (restart || (was && now[i].a >= was->a)))
+            printf("TTX-BENCH %s %s writes=%lu\n", label,
+                   strchr(k + 3, ':') + 1, restart ? now[i].a : a);
         else if (strncmp(k, "thr:", 4) == 0) {
             daemon_cpu += a;
             daemon_vol += b;
-            // Even a whole burst can take under 1 ms on the capture thread.
-            if (a > 1000000 || atoi(k + 4) == pid)
+            // Keep both sides of the recording queue even for sub-ms bursts.
+            const char *name = strchr(k + 4, ':') + 1;
+            if (a > 1000000 || atoi(k + 4) == pid || !strcmp(name, "ttxd-write"))
                 printf("TTX-BENCH %s thread %s cpu_ms=%.3f wakeups=%lu preempted=%lu\n", label,
-                       strchr(k + 4, ':') + 1, a / 1e6, b, c);
+                       name, a / 1e6, b, c);
         }
     }
     printf("TTX-BENCH %s daemon cpu_ms=%.1f wakeups=%lu", label, daemon_cpu / 1e6, daemon_vol);

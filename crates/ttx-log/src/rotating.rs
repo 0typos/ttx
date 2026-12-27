@@ -120,7 +120,10 @@ type SegmentOpener = Box<
 /// Where a log's segments come from.
 enum Segments {
     /// Files in this directory, which is made if needed.
-    In(PathBuf),
+    In {
+        dir: PathBuf,
+        frame_room: usize,
+    },
 
     Opened(SegmentOpener),
 }
@@ -160,6 +163,17 @@ impl Rotating {
 
     /// [`open`](Self::open) it, its segments made and written by `queue` if there is one.
     pub fn open_through(queue: Option<&Arc<Queue>>, dir: &Path) -> io::Result<Rotating> {
+        Self::open_with_frame_room(queue, dir, 0)
+    }
+
+    /// Like [`open_through`](Self::open_through), with up to `extra` bytes of room
+    /// to finish a frame before spilling. A successful append still leaves at most
+    /// 8 KiB buffered. Each segment gets the same room, capped at one maximum frame.
+    pub fn open_with_frame_room(
+        queue: Option<&Arc<Queue>>,
+        dir: &Path,
+        extra: usize,
+    ) -> io::Result<Rotating> {
         // Seeded from the segments already there, so a restart after the
         // clock stepped back still sorts after them, old-spelled ones (a directory never
         // migrated) too.
@@ -178,7 +192,11 @@ impl Rotating {
                 stem.parse::<Id>().ok().or_else(|| Id::from_legacy(stem))
             })
             .max();
-        Self::begin(Segments::In(dir.to_path_buf()), queue.cloned(), last_id)
+        let segments = Segments::In {
+            dir: dir.to_path_buf(),
+            frame_room: extra,
+        };
+        Self::begin(segments, queue.cloned(), last_id)
     }
 
     /// Start a log whose segment writers are obtained through `opener`.
@@ -272,11 +290,11 @@ impl Rotating {
         };
         self.last_id = Some(id);
         let (mut writer, index) = match &mut self.segments {
-            Segments::In(dir) => {
+            Segments::In { dir, frame_room } => {
                 fs::create_dir_all(&*dir)?;
                 let queue = self.queue.as_ref().map(|(queue, _)| queue);
                 let segment = dir.join(format!("{id}.seg"));
-                let writer = Writer::create_through(queue, &segment, id)?;
+                let writer = Writer::create_through(queue, &segment, id, *frame_room)?;
                 let index = IndexWriter::create_through(queue, &segment.with_extension("idx"))?;
                 (writer, index)
             }
@@ -318,11 +336,19 @@ impl Rotating {
             self.open = None;
             return Err(error);
         }
-        let full = self
-            .open
-            .as_ref()
-            .is_some_and(|(w, _)| w.position() >= SEGMENT_BYTES);
-        if full {
+        let (writer, _) = self.open.as_mut().expect("appended to an open segment");
+
+        // Spill the crossing frame together with the earlier ones, through the same gate.
+        if writer.file.buffer().len() > crate::BUFFER_BYTES
+            && let Err(error) = writer.flush()
+        {
+            // The whole failed frame can be in the buffer. BufWriter's drop would retry
+            // the write and could make a frame we report as failed readable after all.
+            let (writer, _) = self.open.take().expect("appended to an open segment");
+            drop(writer.file.into_parts());
+            return Err(error);
+        }
+        if writer.position() >= SEGMENT_BYTES {
             if let Some(mut files) = self.full.take() {
                 let handed = self.hand_over_open(&mut files);
                 self.full = Some(files);
@@ -551,6 +577,45 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn a_refused_spill_abandons_the_segment_and_keeps_the_gate_on_its_successor() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("segment directory");
+        let mut log = Rotating::open_with_frame_room(None, dir.path(), 256).expect("open");
+        let first = log.position().unwrap().0;
+        let path = |id: Id| dir.path().join(format!("{id}.seg"));
+        let refuse = Arc::new(AtomicBool::new(true));
+        let gate = Arc::clone(&refuse);
+        log.set_gate(Arc::new(move || {
+            // A retry by BufWriter's destructor would succeed.
+            if gate.swap(false, Ordering::Relaxed) {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        }));
+        let payload = [1; 4096];
+        log.append(Some(1), &payload).expect("buffered");
+        let error = log.append(Some(2), &payload).expect_err("spill refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::metadata(path(first)).unwrap().len(), 0);
+        assert_eq!(log.position(), None);
+
+        log.append(Some(3), &payload).expect("new segment");
+        log.append(Some(4), &payload).expect("spill both");
+        let (second, end) = log.position().unwrap();
+        assert!(second > first);
+        assert_eq!(fs::metadata(path(second)).unwrap().len(), end);
+        log.rotate().expect("rotate");
+        let third = log.position().unwrap().0;
+        refuse.store(true, Ordering::Relaxed);
+        log.append(Some(5), &payload)
+            .expect("buffered after rotation");
+        assert!(log.append(Some(6), &payload).is_err());
+        assert_eq!(fs::metadata(path(third)).unwrap().len(), 0);
     }
 
     #[test]

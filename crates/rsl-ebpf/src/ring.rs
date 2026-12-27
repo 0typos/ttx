@@ -83,6 +83,7 @@ impl Reservation {
 ///
 /// Returns `None` for empty and busy rings. The caller must skip discarded
 /// records using the same stride as visible ones.
+#[inline]
 pub fn inspect(
     capacity: usize,
     position: usize,

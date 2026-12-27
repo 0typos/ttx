@@ -657,6 +657,43 @@ mod tests {
     }
 
     #[test]
+    fn a_spill_queues_both_frames_only_after_the_gate_accepts_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let queue = Arc::new(Queue::new(1 << 20));
+        let mut log = Rotating::open_with_frame_room(Some(&queue), dir.path(), 256).expect("open");
+        work(&queue);
+        let path = segments(dir.path()).pop().unwrap();
+        let spills = AtomicUsize::new(0);
+        log.set_gate(Arc::new(move || {
+            if spills.fetch_add(1, Ordering::Relaxed) == 1 {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        }));
+
+        let made = queue.mark();
+        log.append(None, &[1; 4096]).expect("buffered");
+        assert_eq!(queue.mark(), made);
+        log.append(None, &[2; 4096]).expect("queued");
+        let both = queue.mark();
+        assert_eq!(both.upto, made.upto + 1);
+        assert!(!queue.is_past(both));
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+        // A retry on drop would be joined to the job still waiting.
+        log.append(None, &[3; 4096]).expect("buffered");
+        let error = log.append(None, &[4; 4096]).expect_err("refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(queue.mark(), both);
+        work(&queue);
+        queue.settle(both).expect("both written");
+        assert_eq!(frames(&path), [[1; 4096], [2; 4096]]);
+    }
+
+    #[test]
     fn a_successor_is_there_only_once_its_predecessor_is_whole() {
         let dir = tempfile::tempdir().expect("dir");
         let queue = Arc::new(Queue::new(256 << 20));

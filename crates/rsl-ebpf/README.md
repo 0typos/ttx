@@ -191,8 +191,21 @@ The byte comparison still fails in that case.
 For release comparisons, keep the kernel, guest CPU set (`TTX_KVM_CPUS`)
 and scenario fixed. Alternate builds across boots. Compare the medians of
 `daemon cpu_ms` and `load wall_ns` separately for `spawn`, `tty` and `pipe`.
-Use `thread ttxd cpu_ms` to isolate the capture thread from output and
-storage workers. The daemon total includes workers visible at sampling.
+For `tty`, `load writer_cpu_ns` includes the kernel work on the writer's
+thread and excludes time blocked on the terminal. The `bench` scenario
+also runs without capture. Its summary shows `base_writer_cpu_ms` beside
+`writer_cpu_ms` for line and block output.
+Use `thread ttxd cpu_ms` for capture and `thread ttxd-write cpu_ms`
+for the recording queue's worker. The daemon total already includes
+workers visible at sampling. Where the kernel exposes per-thread I/O
+counters, `main writes` and `storage writes` count their respective
+write calls over the same interval. Compare these with `stat:pty_calls`
+to see how much work is batched for the same input. The summary uses
+`n/a` for missing or partial samples, including older guests that
+only reported worker times above 1 ms. The sampler omits zero counter
+deltas. When each repetition has kernel statistics, the summary includes
+those zeros in loss medians and shows the sum in `*_total`. Check both
+before comparing CPU cost. A single lossy run can have a median of zero.
 The 8,421 expected execs include the three drivers in each repetition.
 The pipe check compares 4,096 numbered 256-byte writes per stream with
 the sink's copy and requires a clean end.
