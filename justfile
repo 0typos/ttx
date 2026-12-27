@@ -110,7 +110,7 @@ kvm-loader:
     out=$(cargo build --locked -p ttx-bpf-object --message-format=json |
         jq -er 'select(.reason == "build-script-executed" and (.package_id | contains("ttx-bpf-object"))) | .out_dir')
     cp "$tests" "$work/loader-tests"
-    cp "$out/ttx-bpf-ebpf" "$work/"
+    cp "$out/ttx-bpf-ebpf" "$out/ttx-dispatch" "$work/"
     TTX_KVM_BIN="$work" scripts/kvm/run.sh loader
 
 # Switch between this build and a previous release or a guest-only variant.
@@ -120,6 +120,8 @@ kvm-upgrade:
     set -euo pipefail
     work=$(mktemp -d "${TMPDIR:-/tmp}/ttx-variants.XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
+    cargo build --release --locked -p rsl-ebpf --features aya --example link-stats
+    cp "{{bin}}/examples/link-stats" "$work/"
     if [[ -n ${TTX_KVM_PREVIOUS:-} ]]; then
         [[ -f $TTX_KVM_PREVIOUS && -x $TTX_KVM_PREVIOUS ]] ||
             { echo "expected an executable TTX_KVM_PREVIOUS" >&2; exit 2; }

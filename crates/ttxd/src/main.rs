@@ -54,7 +54,7 @@ mod tracking;
 use std::collections::HashMap;
 use std::fs::File;
 use std::fs::{self, DirBuilder};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,13 +63,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use rsl_ebpf::ring::{self, Reader, Wakeup};
 use ttx_bpf::{Capture, Level, loader::ring_pending};
 use ttx_bpf_event::{
     ByteHeader, EVENT_VERSION, MetaEvent, RingRecord, STAT_ARGS_DROP, STAT_BYTE_DROP,
     STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL, decode,
 };
 
-use bell::{Nudge, Rung};
+use bell::Rung;
 use disk::Filesystem;
 use live::{Live, clock_ns};
 use losses::Cause;
@@ -458,13 +459,15 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
                 let cap = Capture::open(plan.dir).context("open pinned maps")?;
                 cap.configured_level()?;
                 cap.privacy_stopped()?;
-                Some(cap)
+                Some(Input::open(cap)?)
             }
             deploy::Pins::Drain(_)
                 if keep_pinned_evidence
                     || (clean.is_none() && had_store && receipt_file.try_exists()?) =>
             {
-                Some(Capture::open_for_drain(plan.dir).context("open old pinned maps")?)
+                Some(Input::open(
+                    Capture::open_for_drain(plan.dir).context("open old pinned maps")?,
+                )?)
             }
             _ => None,
         };
@@ -525,7 +528,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         rules.resolve();
         (!rules.rules.is_empty()).then(|| rules.kernel())
     };
-    let (mut cap, took_over) = capture(
+    let (mut input, took_over) = capture(
         plan,
         &data_dir,
         &mut store,
@@ -535,7 +538,8 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         rule_table.as_deref(),
         &health.losses,
     )?;
-    health.losses.kernel(&cap);
+    let cap = &mut input.cap;
+    health.losses.kernel(cap);
     if !took_over
         && let (Some(pins), Some(dir)) = (&_pins_lock, &opts.pin_dir)
         && let Some(map) = Capture::pinned_rule_map_id(dir)?
@@ -554,7 +558,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     );
     // And in a taken-over set's, before anything is drained.
     let mut rules_applied = Err("not yet given to the kernel".to_owned());
-    let rules_warnings = apply_rules(&mut cap, &rules, &mut rules_applied)?;
+    let rules_warnings = apply_rules(cap, &rules, &mut rules_applied)?;
 
     // The drain loop alone changes the untracked set, so a change is
     // ordered against the bytes around it; the server sees a mirror.
@@ -585,7 +589,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         !privacy_stopped && previous_level == Level::Shells && settings.level > previous_level;
     if resuming {
         let boundary = monotonic_ns();
-        privacy_stopped = !levels::arm_resume(&mut cap, |held| {
+        privacy_stopped = !levels::arm_resume(cap, |held| {
             store.snapshot_resume_holds(held, boundary)?;
             restore_exclusions(&mut store, held, &mut totals)
                 .context("restore terminal exclusions before startup")
@@ -638,7 +642,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         && let Some((_, meta, _)) = clean
         && cap.stat(STAT_META_DROP)? == meta
     {
-        let lost = command_counters(&cap)?;
+        let lost = command_counters(cap)?;
         store.args_lost(lost);
         Some((cap.byte_map_id(), lost[0]))
     } else {
@@ -788,38 +792,9 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
 
     let output = cap
         .out()
-        .map(|ring| Nudge::new(ring.as_raw_fd()))
+        .map(|ring| Wakeup::new(ring.as_fd()))
         .transpose()
         .context("watch the command output ring")?;
-    let fds = [
-        libc::pollfd {
-            fd: cap.bytes().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: cap.meta().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: bell.fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        // A change to the rules' directories; none watched, the kernel skips it.
-        libc::pollfd {
-            fd: rules_watch.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        // The kernel's word that much command output waits.
-        libc::pollfd {
-            fd: output.as_ref().map_or(-1, Nudge::fd),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
     let bad_version = 0u64;
     // Pinned counters outlive the daemon, so a takeover continues from what
     // the last run had accounted for (its clean stop, else its last drop
@@ -827,11 +802,12 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     // daemon was away ends the bindings before any is used.
     let checkpoint_file = data_dir.join(DROP_CHECKPOINT);
     let (mut byte_drops, meta_drops, mut output_drops) =
-        resume_drops(&cap, &checkpoint_file, clean, took_over, recovered_kernel)?;
+        resume_drops(cap, &checkpoint_file, clean, took_over, recovered_kernel)?;
     let mut receipts_ready = false;
     if opts.pin_dir.is_some() {
         stored(&mut store, |s| {
-            start_receipts(&mut cap, &receipt_file, s, output_drops).map(|()| receipts_ready = true)
+            start_receipts(&input.bytes, &receipt_file, s, output_drops)
+                .map(|()| receipts_ready = true)
         })?;
     }
     let last_sync = Instant::now();
@@ -839,7 +815,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     // What the notices have told of so far.
     let (told_bytes, told_meta) = (byte_drops, meta_drops);
     account_drops(
-        &cap,
+        cap,
         &mut store,
         &mut totals,
         &mut byte_drops,
@@ -899,11 +875,11 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
                 "{:016x}",
                 ttx_bpf::loader::object_id(ttx_bpf_object::object())
             ),
-            previous: Sample::read(&cap, &totals),
+            previous: Sample::read(cap, &totals),
             sampled: Instant::now(),
         },
         run: Loop {
-            cap,
+            input,
             store,
             live,
             totals,
@@ -922,7 +898,6 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         deleter,
         health,
         _pins_lock,
-        fds,
         output,
         bell,
         privacy_stopped,
@@ -1111,14 +1086,19 @@ fn raise_fd_limit() {
 
 /// Close recordings after a crash. Return the pinned byte map's id and the loss counted against it.
 fn end_unclean_run(
-    cap: Option<&mut Capture>,
+    input: Option<&mut Input>,
     receipt_file: &Path,
     data_dir: &Path,
     store: &mut Store,
 ) -> anyhow::Result<Option<(u32, u64)>> {
-    let mut loss = recover_receipts(cap, receipt_file, data_dir)?;
-    // Written and on record, not acknowledged: the drain passes over them.
-    store.replay(&mut loss);
+    let loss = match input {
+        Some(input) => {
+            let mut loss = recover_receipts(input, receipt_file, data_dir)?;
+            store.replay(&mut loss, &mut input.bytes)?;
+            loss
+        }
+        None => receipts::Loss::default(),
+    };
     let map_id = loss.kernel.map(|k| k.0);
     let mut counted = loss.kernel.map(|k| k.1);
     stored(store, |s| s.end_unclean(loss).map(|last| counted = last))
@@ -1180,11 +1160,8 @@ struct Daemon {
     health: Arc<health::Health>,
     /// The pin directory, held until the daemon is gone.
     _pins_lock: Option<PinsLock>,
-    /// The byte and metadata rings, the bell, the rules' watch (left out while a change
-    /// waits to be resolved) and the output ring's nudge, polled for readiness.
-    fds: [libc::pollfd; 5],
     /// Commands' output is read on a timer, and at the kernel's word when much of it waits.
-    output: Option<Nudge>,
+    output: Option<Wakeup>,
     /// Rung when the server queues work for the loop, or a stop signal comes.
     bell: bell::Bell,
     /// Host capture stopped after a privacy mark failed.
@@ -1340,14 +1317,14 @@ impl Evidence {
         {
             let _ = file.set_modified(std::time::SystemTime::now());
         }
-        let next = Sample::read(&run.cap, &run.totals);
+        let next = Sample::read(&run.input.cap, &run.totals);
         let Ok(mut storage) = self.storage.try_lock() else {
             return;
         };
         storage.capture = next.since(&self.previous).map(|mut sample| {
             sample.boot.clone_from(&self.boot);
             sample.object.clone_from(&self.object);
-            sample.byte_map = run.cap.byte_map_id();
+            sample.byte_map = run.input.cap.byte_map_id();
             sample.acknowledged_cursor = run.store.acknowledged();
             sample.synced_ms = run.store.synced_ms();
             sample
@@ -1366,6 +1343,12 @@ fn pending_tracking(
         .try_iter()
         .take(server::CONTROL_QUEUE)
         .filter(|req| !req.done.is_closed())
+}
+
+/// What the flush and rules checks still need from this pass's wait.
+struct Ready {
+    any: bool,
+    rules: bool,
 }
 
 impl Daemon {
@@ -1387,16 +1370,16 @@ impl Daemon {
 
         // Items, not frames: a writer's pieces are joined into a few.
         let before = self.run.totals.byte_items;
-        let meta_before = self.run.store.meta_consumer();
-        let piped_before = self.run.store.piped_consumer();
+        let meta_before = self.run.input.meta.published();
+        let piped_before = self.run.input.output_position();
         let work = self.run.drain()?;
 
         // A little pipe output wakes no one. Use the short process timer while a
         // known backlog remains instead of waiting out the idle interval.
-        if work == Drain::CommandsPending || self.run.store.meta_consumer() != meta_before {
+        if work == Drain::CommandsPending || self.run.input.meta.published() != meta_before {
             self.process_seen = Instant::now();
         }
-        if self.run.store.piped_consumer() != piped_before || self.run.store.piped_unread() {
+        if self.run.input.output_position() != piped_before || self.run.input.output_pending() {
             self.piped_seen = Instant::now();
             // It is to be written soon too, and wakes no one.
             self.spoken = true;
@@ -1423,39 +1406,52 @@ impl Daemon {
 
     /// Wait for a ring, the bell or the rules' watch, until [`wait_for`](Self::wait_for) says.
     /// An interrupted wait behaves like a timeout, with no ready descriptors.
-    fn wait(&mut self) -> anyhow::Result<i32> {
+    fn wait(&mut self) -> anyhow::Result<Ready> {
         if self.paced {
             std::thread::sleep(PACE);
         }
-        let wait = i32::try_from(self.wait_for().as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
-        // SAFETY: fds is a valid, initialised array for the call.
-        let ready = unsafe { libc::poll(self.fds.as_mut_ptr(), self.fds.len() as _, wait) };
-        if ready < 0 {
-            // A nonblocking read of a quiet bell would overwrite EINTR with EAGAIN.
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(err).context("poll");
-            }
-            for fd in &mut self.fds {
-                fd.revents = 0;
-            }
-            return Ok(0);
-        }
+
+        // A burst of path changes wakes the loop once. Leave the watch
+        // out until the pending change has been resolved.
+        let cap = &self.run.input.cap;
+        let sources = [
+            Some(cap.bytes().as_fd()),
+            Some(cap.meta().as_fd()),
+            Some(self.bell.as_fd()),
+            self.rules_watch
+                .as_ref()
+                .filter(|_| !self.rules_changed)
+                .map(AsFd::as_fd),
+            self.output.as_ref().map(AsFd::as_fd),
+        ];
+        let seen = match ring::wait(sources, self.wait_for()) {
+            Ok(seen) => seen,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => [false; 5],
+            Err(e) => return Err(e).context("poll"),
+        };
+        let [bytes, meta, bell, rules, wake] = seen;
 
         // Before the channels are read: a send after this rings again.
-        if self.fds[2].revents & libc::POLLIN != 0 {
+        if bell {
             self.bell.answer();
         }
-        // Before the ring is read, for the same reason.
-        if self.fds[4].revents & libc::POLLIN != 0
+
+        // Likewise for output. An interrupted acknowledgement leaves
+        // the notification pending for the next pass.
+        if wake
             && let Some(output) = &self.output
+            && let Err(e) = output.acknowledge()
+            && e.kind() != std::io::ErrorKind::Interrupted
         {
-            output.answer();
+            return Err(e).context("acknowledge command output wakeup");
         }
 
         // Only a ring's readiness says frames may be waiting.
-        self.spoken |= self.fds[..2].iter().any(|fd| fd.revents != 0);
-        Ok(ready)
+        self.spoken |= bytes || meta;
+        Ok(Ready {
+            any: seen.contains(&true),
+            rules,
+        })
     }
 
     /// How long the loop may sleep: until the next sync, or sooner while something waits that
@@ -1581,6 +1577,7 @@ impl Daemon {
         if !self.privacy_stopped
             && self
                 .run
+                .input
                 .cap
                 .privacy_stopped()
                 .context("read kernel privacy stop")?
@@ -1604,6 +1601,7 @@ impl Daemon {
         let unsure = lock(&self.run.live).map_or(true, |model| model.uncertain_through != 0);
         let typed = if self
             .run
+            .input
             .cap
             .privacy_stopped()
             .context("read kernel privacy stop")?
@@ -1681,7 +1679,7 @@ impl Daemon {
     /// Record the kernel's new drops as gaps and tell the operator of them.
     fn tell_drops(&mut self) -> anyhow::Result<()> {
         account_drops(
-            &self.run.cap,
+            &self.run.input.cap,
             &mut self.run.store,
             &mut self.run.totals,
             &mut self.byte_drops,
@@ -1723,7 +1721,7 @@ impl Daemon {
     /// Add what was lost since the last call to the totals `ttx status` shows.
     fn count_losses(&mut self) {
         let losses = &self.health.losses;
-        losses.kernel(&self.run.cap);
+        losses.kernel(&self.run.input.cap);
         let store = &mut self.run.store;
         losses.take(Cause::Storage, &mut store.missed.storage);
         losses.take(Cause::Crash, &mut store.missed.crash);
@@ -1766,15 +1764,15 @@ impl Daemon {
 
     /// Flush the segments when frames wait, and each second sync them, or try to end a
     /// storage outage.
-    fn flush_and_sync(&mut self, ready: i32) -> anyhow::Result<()> {
+    fn flush_and_sync(&mut self, ready: Ready) -> anyhow::Result<()> {
         // An outage is ended by the sync below; a flush then would only count false losses.
         if self.spoken && self.last_flush.elapsed() >= FLUSH_EVERY && !self.run.store.in_outage() {
             stored(&mut self.run.store, Store::flush).context("flush segments")?;
             self.last_flush = Instant::now();
-            self.spoken = ready > 0;
+            self.spoken = ready.any;
         }
         if self.last_sync.elapsed() >= SYNC_EVERY {
-            match self.run.cap.finish_writes() {
+            match self.run.input.cap.finish_writes() {
                 Ok(()) => self.write_cleanup_warned = false,
                 Err(error) if !self.write_cleanup_warned => {
                     eprintln!("ttxd: retire idle write hooks: {error}");
@@ -1793,7 +1791,7 @@ impl Daemon {
                         if self.pinned && !self.receipts_ready {
                             stored(&mut self.run.store, |s| {
                                 start_receipts(
-                                    &mut self.run.cap,
+                                    &self.run.input.bytes,
                                     &self.receipt_file,
                                     s,
                                     self.output_drops,
@@ -1839,11 +1837,10 @@ impl Daemon {
             self.count_losses();
             self.evidence.publish(&self.run);
         }
+
         // A directory changing as a package manager writes it is looked at no more than four
         // times a second.
-        // A change wakes the loop once; the watch is then left out of the poll set until the
-        // change is resolved, so a burst of them costs two passes.
-        if self.fds[3].revents & libc::POLLIN != 0 {
+        if ready.rules {
             self.rules_changed |= self.rules_watch.as_mut().is_some_and(changed);
         }
         let due = self.rules_resolved.elapsed();
@@ -1851,10 +1848,6 @@ impl Daemon {
             self.rules_changed = false;
             self.resolve_rules()?;
         }
-        self.fds[3].fd = match &self.rules_watch {
-            Some(watch) if !self.rules_changed => watch.as_raw_fd(),
-            _ => -1,
-        };
         Ok(())
     }
 
@@ -1862,7 +1855,11 @@ impl Daemon {
     /// told when it changes, not each minute it lasts.
     fn resolve_rules(&mut self) -> anyhow::Result<()> {
         self.rules_resolved = Instant::now();
-        let warnings = apply_rules(&mut self.run.cap, &self.rules, &mut self.rules_applied)?;
+        let warnings = apply_rules(
+            &mut self.run.input.cap,
+            &self.rules,
+            &mut self.rules_applied,
+        )?;
         self.tell_rules(warnings);
         Ok(())
     }
@@ -1899,7 +1896,7 @@ impl Daemon {
     /// writer. The level only needs to allow continuation, even at ptys.
     fn handoff_generation(&mut self, cut_short: bool) -> anyhow::Result<Option<(u32, u64)>> {
         account_drops(
-            &self.run.cap,
+            &self.run.input.cap,
             &mut self.run.store,
             &mut self.run.totals,
             &mut self.byte_drops,
@@ -1909,13 +1906,13 @@ impl Daemon {
             if self.pinned
                 && !cut_short
                 && !self.run.store.in_outage()
-                && !self.run.cap.privacy_stopped()?
-                && self.run.cap.configured_level()? != Level::Shells
+                && !self.run.input.cap.privacy_stopped()?
+                && self.run.input.cap.configured_level()? != Level::Shells
             {
                 self.run
                     .store
                     .args_dropped()
-                    .map(|dropped| (self.run.cap.byte_map_id(), dropped))
+                    .map(|dropped| (self.run.input.cap.byte_map_id(), dropped))
             } else {
                 None
             },
@@ -2016,10 +2013,56 @@ enum Drain {
     Quiet,
 }
 
-/// Service the capture rings once. Each budget is checked before
-/// taking an item, whose drop acknowledges it to the kernel.
+/// One generation of capture descriptors and their exclusive readers.
+/// Mapping a replacement never advances the previous generation.
+struct Input {
+    cap: Capture,
+    bytes: receipts::ByteRing,
+    meta: Reader,
+    args: Option<Reader>,
+    out: Option<Reader>,
+}
+
+impl Input {
+    /// Called once under the daemon's pin lock or for a fresh unpinned
+    /// object. All mappings must succeed before consuming a clean handoff.
+    fn open(cap: Capture) -> anyhow::Result<Self> {
+        // SAFETY: The daemon has exclusive consumption for this pin set
+        // or owns the only unpinned handles. Capture verified distinct IDs.
+        unsafe {
+            let bytes = cap.bytes().reader().context("mmap BYTES ring")?;
+            Ok(Self {
+                bytes: receipts::ByteRing::new(cap.byte_map_id(), bytes),
+                meta: cap.meta().reader().context("mmap META ring")?,
+                args: cap
+                    .args()
+                    .map(|m| m.reader())
+                    .transpose()
+                    .context("mmap ARGS ring")?,
+                out: cap
+                    .out()
+                    .map(|m| m.reader())
+                    .transpose()
+                    .context("mmap OUT ring")?,
+                cap,
+            })
+        }
+    }
+
+    fn output_position(&self) -> Option<u64> {
+        self.out.as_ref().map(Reader::published)
+    }
+
+    fn output_pending(&self) -> bool {
+        self.out
+            .as_ref()
+            .is_some_and(|ring| ring.published() != ring.producer())
+    }
+}
+
+/// Service each ring up to its own budget and producer snapshot.
 fn drain(
-    cap: &mut Capture,
+    input: &mut Input,
     store: &mut Store,
     live: &SharedLive,
     totals: &mut Written,
@@ -2027,7 +2070,15 @@ fn drain(
     meta_drops: &mut u64,
     untracked: Option<&ttx_bpf::Untracked>,
 ) -> anyhow::Result<Drain> {
+    let Input {
+        cap,
+        meta,
+        args,
+        out,
+        ..
+    } = input;
     let mut live = lock(live)?;
+
     // A release that preceded a byte no newer than this cutoff has already
     // reserved a metadata record or incremented the loss counter.
     let frontier = monotonic_ns();
@@ -2039,31 +2090,25 @@ fn drain(
         stored(store, |s| s.marker(&marker, totals))?;
     }
     store.args_lost(command_counters(cap)?);
-    if !hold_meta(cap, store, &mut live, totals, bad_version)? {
+    if !hold_meta(meta, store, &mut live, totals, bad_version)? {
         store.publish_open();
         return Ok(Drain::TerminalPending);
     }
-    // Where the output ring stands before the arguments are read.
-    if store.out_positions.is_none()
-        && let Some(ring) = cap.out()
-    {
-        store.out_positions = Some(receipts::ring_positions(ring)?);
-    }
-    let out_target = store
-        .out_positions
-        .as_ref()
-        .map(|positions| positions.producer.read());
+
+    // Save this boundary before reading any arguments. A discarded output
+    // cannot let a newer writer pass the arguments that describe it.
+    let out_target = out.as_ref().map(Reader::producer);
 
     // Sample after the output frontier and before the argument frontier. A dropped
     // notice can concern a writer whose descriptor this very pass will register.
     let out_lost = cap
         .stat(ttx_bpf_event::STAT_OUT_DROP)
         .context("read output drop counter")?;
-    let args_caught_up = read_args(cap, store, &mut live, totals, bad_version)?;
+    let args_caught_up = read_args(args.as_mut(), store, &mut live, totals, bad_version)?;
     if cap.supports_mutes() {
         darken_muted(cap, store)?;
     }
-    let bytes_pending = write_bytes(cap, store, &mut live, totals, bad_version, frontier)?;
+    let bytes_pending = write_bytes(input, store, &mut live, totals, bad_version, frontier)?;
     // The byte ring is empty up to the frontier: the events held are
     // before every byte still to come.
     if !bytes_pending {
@@ -2084,7 +2129,7 @@ fn drain(
         .publish_holds()
         .context("retire held terminal programs")?;
     store.publish_open();
-    deliver_observed(cap, store)?;
+    deliver_observed(&input.cap, store)?;
     let terminal_work_pending = bytes_pending || !live.held.is_empty();
     let scripts = store.scripts_noted(&live);
     // Let API readers see the completed terminal model while pipe writes run.
@@ -2095,18 +2140,18 @@ fn drain(
     // Service terminal writes before pipe output. Keep the bounded pipe pass
     // so queued end records can report their exact trailing gaps.
     // The snapshot and argument budget keep output behind its command metadata.
-    if let Some(target) = out_target
+    if let Some((ring, target)) = input.out.as_mut().zip(out_target)
         && store.prepare_pipe_output(args_caught_up, out_lost)
     {
-        write_pipe_output(cap, store, totals, bad_version, target);
+        write_pipe_output(ring, store, totals, bad_version, target)?;
     }
 
     if terminal_work_pending {
         Ok(Drain::TerminalPending)
     } else if !args_caught_up
         || out_target
-            .zip(store.piped_consumer())
-            .is_some_and(|(target, at)| at < target)
+            .zip(input.output_position())
+            .is_some_and(|(target, at)| at != target)
     {
         Ok(Drain::CommandsPending)
     } else {
@@ -2186,109 +2231,97 @@ fn account_meta_loss(
     Ok(())
 }
 
-/// Hold the metadata ring's process events, up to its producer as it stood on entry. False
-/// when a busy reservation stopped the read short of it.
+/// Hold process events up to the current producer position. A busy
+/// reservation or exhausted budget defers the byte pass.
 fn hold_meta(
-    cap: &mut Capture,
+    ring: &mut Reader,
     store: &mut Store,
     live: &mut Live,
     totals: &mut Written,
     bad_version: &mut u64,
 ) -> anyhow::Result<bool> {
-    if store.meta_positions.is_none() {
-        store.meta_positions = Some(receipts::ring_positions(cap.meta())?);
-    }
-    let meta_positions = store.meta_positions.take().expect("metadata cursors");
-    let target = meta_positions.producer.read();
-    let mut budget = DRAIN_BUDGET;
-    // Process events are held, then applied in time order with the bytes:
-    // a release applied before its terminal's last bytes would leave them
-    // to a new recording, which a reused tty would then carry on.
-    while budget > 0
-        && meta_positions.consumer.read() < target
-        && let Some(item) = cap.meta().next()
-    {
-        budget -= 1;
+    let target = ring.producer();
+    for _ in 0..DRAIN_BUDGET {
+        let Some(item) = ring.read_before(target).context("read META ring")? else {
+            break;
+        };
+
         // The version first: an older build's events are another size.
-        let version = item
+        let bytes = item.data();
+        let version = bytes
             .get(..4)
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
             .map(u32::from_ne_bytes);
         if version.is_some_and(|v| v != EVENT_VERSION) {
             *bad_version += 1;
-            continue;
-        }
-        let Some(ev) = decode::<MetaEvent>(&item) else {
-            totals.skipped += 1;
-            continue;
-        };
-        if ev.ts_ns > live.uncertain_through {
-            if let Err(error) = store.remember_held_exec(&ev) {
-                // Aya acknowledges this slot on drop. Leave it unread
-                // for the next daemon if the runtime directory failed.
-                std::mem::forget(item);
-                return Err(error).context("retain held terminal exec");
+        } else if let Some(ev) = decode::<MetaEvent>(bytes) {
+            if ev.ts_ns > live.uncertain_through {
+                // Do not acknowledge a held exec until its recovery record
+                // exists. A failed write leaves this item for the next daemon.
+                store
+                    .remember_held_exec(&ev)
+                    .context("retain held terminal exec")?;
+                live.held.push_back(ev);
             }
-            live.held.push_back(ev);
+        } else {
+            totals.skipped += 1;
         }
+        item.consume();
+        ring.publish();
     }
-    // Aya can return None at a busy reservation. Require the consumer
-    // to reach the fixed producer snapshot, regardless of newer arrivals.
-    let metadata_ready = meta_positions.consumer.read() >= target;
-    store.meta_positions = Some(meta_positions);
-    Ok(metadata_ready)
+
+    // A pass can end with discarded reservations alone.
+    ring.publish();
+    Ok(ring.published() == target)
 }
 
-/// Record what commands were started with, for their launchers' runs, in the order they came.
-/// False when a busy reservation stopped the read short of the producer.
+/// Keep the arguments in launch order. Release their space before a
+/// potentially slow store write, including on takeover.
 fn read_args(
-    cap: &mut Capture,
+    ring: Option<&mut Reader>,
     store: &mut Store,
     live: &mut Live,
     totals: &mut Written,
     bad_version: &mut u64,
 ) -> anyhow::Result<bool> {
-    if store.args_positions.is_none()
-        && let Some(ring) = cap.args()
-    {
-        store.args_positions = Some(receipts::ring_positions(ring)?);
-    }
-    let args_positions = store.args_positions.take();
-    let args_target = args_positions
-        .as_ref()
-        .map(|positions| (positions, positions.producer.read()));
+    let target = ring.as_deref().map(Reader::producer);
+
+    // The byte pass also needs this stable ordering when draining a
+    // legacy capture with no argument ring.
     let queued = store::Queued::ordered(live.held.make_contiguous());
-    let mut budget = DRAIN_BUDGET;
-    while budget > 0
-        && args_target.is_some_and(|(positions, target)| positions.consumer.read() < target)
-        && let Some(item) = cap.args().and_then(|ring| ring.next())
-    {
-        budget -= 1;
-        let Some((h, area)) = header_and_payload::<ttx_bpf_event::ArgsHeader>(
-            &item,
+    let Some((ring, target)) = ring.zip(target) else {
+        return Ok(true);
+    };
+
+    // Copy before publishing, reusing the allocation only within this pass.
+    let mut area = Vec::new();
+    for _ in 0..DRAIN_BUDGET {
+        let Some(item) = ring.read_before(target).context("read ARGS ring")? else {
+            break;
+        };
+        let header = header_and_payload::<ttx_bpf_event::ArgsHeader>(
+            item.data(),
             ttx_bpf_event::ARGS_VERSION,
             |h| (h.version, h.len),
             totals,
             bad_version,
-        ) else {
-            continue;
-        };
-        if h.ts_ns > live.uncertain_through {
-            // Copied so the item is acknowledged, freeing its ring space, before the store write.
-            let area = area.to_vec();
-            drop(item);
-            // Read on a takeover, an event is minutes old.
+        )
+        .filter(|(h, _)| h.ts_ns > live.uncertain_through)
+        .map(|(h, payload)| {
+            payload.clone_into(&mut area);
+            h
+        });
+        item.consume();
+        ring.publish();
+        if let Some(h) = header {
             let fresh = monotonic_ns().saturating_sub(h.ts_ns) < 1_000_000_000;
             stored(store, |s| {
                 s.args_with_held(&h, &area, fresh, &queued, totals)
             })?;
         }
     }
-    // A busy reservation can stop iteration before its producer frontier.
-    let args_caught_up =
-        args_target.is_none_or(|(positions, target)| positions.consumer.read() >= target);
-    store.args_positions = args_positions;
-    Ok(args_caught_up)
+    ring.publish();
+    Ok(ring.published() == target)
 }
 
 /// Muted commands, and the processes muted, marked dark: what they start is not read.
@@ -2312,18 +2345,10 @@ fn darken_muted(cap: &mut Capture, store: &Store) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn take_byte_ring(cap: &mut Capture, store: &mut Store) -> std::io::Result<receipts::ByteRing> {
-    store.take_byte_ring(cap.byte_map_id(), || {
-        // SAFETY: The daemon owns the consumer lock. The store requests
-        // this mapping only once for the life of the current ring.
-        unsafe { cap.bytes().reader() }
-    })
-}
-
 /// Write the byte ring's terminal writes older than `frontier`, with the held process events
 /// before each. Returns whether bytes remain for another pass.
 fn write_bytes(
-    cap: &mut Capture,
+    input: &mut Input,
     store: &mut Store,
     live: &mut Live,
     totals: &mut Written,
@@ -2336,9 +2361,8 @@ fn write_bytes(
     } else {
         DRAIN_BUDGET
     };
-    let mut ring = take_byte_ring(cap, store).context("map the byte ring")?;
     let result = write_items(
-        &mut ring,
+        &mut input.bytes,
         store,
         live,
         totals,
@@ -2347,11 +2371,12 @@ fn write_bytes(
         budget,
     );
     // Every exit: the receipts reach the kernel before the ring forgets their items.
-    let flushed = store.settle(&mut ring).context("write output receipts");
-    store.put_byte_ring(ring);
+    let flushed = store
+        .settle(&mut input.bytes)
+        .context("write output receipts");
     let deferred = result?;
     flushed?;
-    Ok(deferred || ring_pending(cap.bytes()).context("sample capture ring readiness")?)
+    Ok(deferred || ring_pending(input.cap.bytes()).context("sample capture ring readiness")?)
 }
 
 /// Items read between acknowledgements: each batch's receipts are written in one call.
@@ -2532,36 +2557,34 @@ fn deliver_observed(cap: &Capture, store: &mut Store) -> anyhow::Result<()> {
 /// Write the output ring's pipe output up to `target`, its producer before the arguments were read.
 /// Publish at most one activity update per command, after the pass.
 fn write_pipe_output(
-    cap: &mut Capture,
+    ring: &mut Reader,
     store: &mut Store,
     totals: &mut Written,
     bad_version: &mut u64,
     target: u64,
-) {
+) -> anyhow::Result<()> {
     let mut writes = HashMap::new();
-    let mut budget = DRAIN_BUDGET;
-    let positions = store.out_positions.take().expect("output cursors");
-    while budget > 0
-        && positions.consumer.read() < target
-        && let Some(item) = cap.out().and_then(|ring| ring.next())
-    {
-        budget -= 1;
-        let Some((h, data)) = header_and_payload::<ttx_bpf_event::OutHeader>(
-            &item,
+    for _ in 0..DRAIN_BUDGET {
+        let Some(item) = ring.read_before(target).context("read OUT ring")? else {
+            break;
+        };
+        if let Some((h, data)) = header_and_payload::<ttx_bpf_event::OutHeader>(
+            item.data(),
             ttx_bpf_event::OUT_VERSION,
             |h| (h.version, h.len),
             totals,
             bad_version,
-        ) else {
-            continue;
-        };
-        if let Some(output) = store.out(&h, data) {
+        ) && let Some(output) = store.out(&h, data)
+        {
             let latest = writes.entry(h.cid).or_insert(output);
             latest.at = latest.at.max(output.at);
         }
+        item.consume();
+        ring.publish();
     }
-    store.out_positions = Some(positions);
+    ring.publish();
     store.runs.wrote(writes);
+    Ok(())
 }
 
 /// A ring item's header and the payload after it. An item too short for either counts as
@@ -3142,7 +3165,7 @@ impl Loop {
 /// The capture loop's state: the rings, the store and live model they are read into, and
 /// the counts kept of both. One value, so a pass or a tracking change takes it whole.
 struct Loop {
-    cap: Capture,
+    input: Input,
     store: Store,
     live: SharedLive,
     totals: Written,
@@ -3158,7 +3181,7 @@ impl Loop {
     fn drain(&mut self) -> anyhow::Result<Drain> {
         let before = self.meta_drops;
         let result = drain(
-            &mut self.cap,
+            &mut self.input,
             &mut self.store,
             &self.live,
             &mut self.totals,
@@ -3183,9 +3206,9 @@ impl Loop {
         let progress = |run: &Self| {
             (
                 run.totals.byte_items,
-                run.store.meta_consumer(),
-                run.store.piped_consumer(),
-                run.store.args_positions.as_ref().map(|p| p.consumer.read()),
+                run.input.meta.published(),
+                run.input.output_position(),
+                run.input.args.as_ref().map(Reader::published),
             )
         };
         let deadline = Instant::now() + STOP_DRAIN;
@@ -3674,23 +3697,16 @@ const DROP_CHECKPOINT: &str = "drop-checkpoint";
 
 /// Reconcile the last daemon's receipts before anything drains or unloads
 /// its byte ring.
-fn recover_receipts(
-    cap: Option<&mut Capture>,
-    path: &Path,
-    data_dir: &Path,
-) -> anyhow::Result<receipts::Loss> {
-    let Some(cap) = cap else {
-        return Ok(receipts::Loss::default());
-    };
+fn recover_receipts(input: &Input, path: &Path, data_dir: &Path) -> anyhow::Result<receipts::Loss> {
     if !path.try_exists()? {
         return Ok(receipts::Loss::default());
     }
-    let cursor = receipts::cursor(cap.bytes()).context("map old byte ring cursor")?;
-    let map_id = cap.byte_map_id();
-    let mut loss = receipts::recover(path, data_dir, map_id, cursor.read())
+    let map_id = input.bytes.map_id;
+    let mut loss = receipts::recover(path, data_dir, map_id, input.bytes.published())
         .context("reconcile observed output receipts")?;
     if loss.window.is_some() {
-        loss.kernel = cap
+        loss.kernel = input
+            .cap
             .output_loss()
             .context("read pinned output loss")?
             .map(|total| (map_id, total));
@@ -3699,20 +3715,19 @@ fn recover_receipts(
 }
 
 fn start_receipts(
-    cap: &mut Capture,
+    bytes: &receipts::ByteRing,
     path: &Path,
     store: &mut Store,
     baseline: u64,
 ) -> std::io::Result<()> {
-    let map_id = cap.byte_map_id();
-    let cursor = receipts::cursor(cap.bytes())?;
-
-    // Open both mappings before replacing the previous journal. A failed
-    // mapping must leave the evidence for the next restart intact.
-    let ring = take_byte_ring(cap, store)?;
-    store.put_byte_ring(ring);
-    let journal = receipts::Receipts::start(path, map_id, cursor, baseline, store.journal())?;
-    store.set_receipts(journal, map_id)
+    let journal = receipts::Receipts::start(
+        path,
+        bytes.map_id,
+        bytes.consumer(),
+        baseline,
+        store.journal(),
+    )?;
+    store.set_receipts(journal, bytes.map_id)
 }
 
 /// Take over a complete pinned set from the same build, or replace whatever
@@ -3727,10 +3742,10 @@ fn capture(
     store: &mut Store,
     live: &SharedLive,
     receipt_file: &Path,
-    installed: Option<Capture>,
+    installed: Option<Input>,
     policy: Option<&[ttx_bpf::loader::RuleFile]>,
     losses: &losses::Losses,
-) -> anyhow::Result<(Capture, bool)> {
+) -> anyhow::Result<(Input, bool)> {
     let object = ttx_bpf_object::object();
     let Some(deploy::Plan {
         dir,
@@ -3740,16 +3755,16 @@ fn capture(
     else {
         store.forget_all().context("forget bindings")?;
         let cap = Capture::attach_with_policy(object, None, policy).context("load eBPF object")?;
-        return Ok((cap, false));
+        return Ok((Input::open(cap)?, false));
     };
     let id_file = data_dir.join(PINNED_OBJECT_ID);
     match (action, installed) {
         (deploy::Pins::KeepMode | deploy::Pins::Upgrade(_), _) | (deploy::Pins::Reuse, None) => {
             anyhow::bail!("capture startup was not prepared")
         }
-        (deploy::Pins::Reuse, Some(cap)) => {
+        (deploy::Pins::Reuse, Some(input)) => {
             eprintln!("ttxd: taking over pinned programs under {}", dir.display());
-            return Ok((cap, true));
+            return Ok((input, true));
         }
         (deploy::Pins::Drain(_), Some(mut old)) => {
             eprintln!(
@@ -3763,18 +3778,19 @@ fn capture(
                     .context("commit the old capture's recovery gap")?;
             }
             let baseline = old
+                .cap
                 .output_loss()
                 .context("read old output loss")?
                 .unwrap_or(0);
-            start_receipts(&mut old, receipt_file, store, baseline)
+            start_receipts(&old.bytes, receipt_file, store, baseline)
                 .context("track the old byte ring")?;
             let mut bad_version = 0;
             let mut meta_drops = 0;
-            let legacy_untracked = old.take_untracked();
+            let legacy_untracked = old.cap.take_untracked();
             if let Some(set) = &legacy_untracked {
                 store.reconcile_dark(set.all().context("read old untracked terminals")?);
             }
-            let held = old.rule_tasks()?;
+            let held = old.cap.rule_tasks()?;
             restore_exclusions(store, &held, &mut totals)?;
             store.set_legacy_metadata(true);
             // The old programs stay attached and may keep producing: bounded, as a stop is.
@@ -3820,7 +3836,7 @@ fn capture(
                 .sync()
                 .context("flush old rings before replacing them")?;
             // Its counters go with it, whether or not the new set loads.
-            losses.kernel(&old);
+            losses.kernel(&old.cap);
             losses.keep();
             let mut live = lock(live)?;
             live.lose_metadata(monotonic_ns());
@@ -3839,12 +3855,13 @@ fn capture(
     store.forget_all().context("forget bindings")?;
     let cap = Capture::replace_with_policy(object, dir, policy, dispatcher)
         .context("replace and pin eBPF object")?;
+    let input = Input::open(cap)?;
     let marker = match dispatcher {
         Some(front) => ttx_bpf::loader::live::fingerprint(dir, object, front)?,
         None => deploy::pin_id(ttx_bpf::loader::object_id(object)).to_string(),
     };
     std::fs::write(&id_file, marker).with_context(|| format!("write {}", id_file.display()))?;
-    Ok((cap, false))
+    Ok((input, false))
 }
 
 /// Where pin-directory locks live, whatever socket path is in use.
@@ -4748,6 +4765,27 @@ mod tests {
     }
 
     #[test]
+    fn retrying_receipts_observes_the_same_published_cursor() {
+        let mut f = Fixture::new();
+        let mut ring = receipts::ByteRing::new(7, event_reader(&[0; 16]));
+        let dir = f.root.path().join("missing");
+        let path = dir.join("receipts");
+        let err = start_receipts(&ring, &path, &mut f.store, 0).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(f.store.acknowledged(), None);
+
+        ring.next().unwrap().unwrap().consume();
+        ring.publish();
+        fs::create_dir(dir).unwrap();
+        start_receipts(&ring, &path, &mut f.store, 0).unwrap();
+        assert_eq!(f.store.acknowledged(), Some(8));
+        ring.next().unwrap().unwrap().consume();
+        assert_eq!(f.store.acknowledged(), Some(8));
+        ring.publish();
+        assert_eq!(f.store.acknowledged(), Some(16));
+    }
+
+    #[test]
     fn joined_short_payloads_survive_both_sides_of_ring_acknowledgement() {
         let mut f = Fixture::new();
         let item = |ts, len| ByteHeader {
@@ -5072,6 +5110,231 @@ mod tests {
             ret: i64::from(ttx_bpf_event::RULE_TERMINAL),
             ..event(KIND_EXEC, 7, 1, 41, "held")
         }
+    }
+
+    /// A complete prefix of reservations with no wrap, followed by empty space.
+    fn event_reader(data: &[u8]) -> Reader {
+        use std::os::unix::fs::FileExt;
+
+        // SAFETY: sysconf only queries the page size.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let capacity = data.len().max(page).next_power_of_two();
+        let file = tempfile::tempfile().unwrap();
+        file.set_len((2 * (page + capacity)) as u64).unwrap();
+        file.write_all_at(data, (2 * page) as u64).unwrap();
+        file.write_all_at(&data.len().to_ne_bytes(), page as u64)
+            .unwrap();
+
+        // SAFETY: The pages outlive the descriptor. There are no other
+        // readers or writers and each reservation fits the first view.
+        unsafe { Reader::map(&file, capacity as u32) }.unwrap()
+    }
+
+    fn reservation(stream: &mut Vec<u8>, flags: u32, payload: &[u8]) {
+        stream.extend_from_slice(&(flags | payload.len() as u32).to_ne_bytes());
+        stream.extend_from_slice(&[0; 4]);
+        stream.extend_from_slice(payload);
+        stream.resize(stream.len().next_multiple_of(8), 0);
+    }
+
+    #[test]
+    fn a_failed_hold_leaves_exactly_that_exec_pending() {
+        let mut f = Fixture::new();
+        let mut data = Vec::new();
+        reservation(&mut data, 0, b"");
+        reservation(&mut data, 0, &EVENT_VERSION.wrapping_add(1).to_ne_bytes());
+        let before_exec = data.len() as u64;
+        let ev = held_exec();
+
+        // SAFETY: MetaEvent's 88 bytes are initialized fields with no padding.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(std::ptr::from_ref(&ev).cast::<u8>(), size_of::<MetaEvent>())
+        };
+        reservation(&mut data, 0, bytes);
+        reservation(&mut data, rsl_ebpf::ring::DISCARD, b"");
+        let mut ring = event_reader(&data);
+        let dir = f.root.path().join("holds");
+        let away = f.root.path().join("away");
+        f.store.pin_holds(dir.clone(), 19).unwrap();
+        fs::rename(&dir, &away).unwrap();
+        let mut bad = 0;
+        let result = hold_meta(
+            &mut ring,
+            &mut f.store,
+            &mut f.live,
+            &mut f.totals,
+            &mut bad,
+        );
+        assert_eq!(result.unwrap_err().to_string(), "retain held terminal exec");
+        assert_eq!(
+            (ring.published(), ring.position()),
+            (before_exec, before_exec)
+        );
+        assert_eq!((f.totals.skipped, bad), (1, 1));
+        assert!(f.live.held.is_empty());
+
+        fs::rename(&away, &dir).unwrap();
+        assert!(
+            hold_meta(
+                &mut ring,
+                &mut f.store,
+                &mut f.live,
+                &mut f.totals,
+                &mut bad
+            )
+            .unwrap()
+        );
+        assert_eq!(f.live.held.len(), 1);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        assert_eq!((f.totals.skipped, bad), (1, 1));
+        assert_eq!(ring.published(), ring.producer());
+    }
+
+    fn argument_payload(pid: u32, area: &[u8]) -> Vec<u8> {
+        use std::mem::offset_of;
+        use ttx_bpf_event::{ARGS_VERSION, ArgsHeader};
+
+        let mut payload = vec![0; size_of::<ArgsHeader>()];
+        for (at, value) in [
+            (offset_of!(ArgsHeader, version), ARGS_VERSION),
+            (offset_of!(ArgsHeader, len), area.len() as u32),
+            (offset_of!(ArgsHeader, total), area.len() as u32),
+            (offset_of!(ArgsHeader, uid), 1000),
+            (offset_of!(ArgsHeader, tgid), pid),
+            (offset_of!(ArgsHeader, pid), pid),
+        ] {
+            payload[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        for at in [offset_of!(ArgsHeader, ts_ns), offset_of!(ArgsHeader, cid)] {
+            payload[at..at + 8].copy_from_slice(&u64::from(pid).to_ne_bytes());
+        }
+        payload.extend_from_slice(area);
+        payload
+    }
+
+    #[test]
+    fn a_failed_command_write_leaves_only_the_next_arguments_pending() {
+        let mut f = Fixture::new();
+        f.store.record_commands = true;
+        let runs = f.root.path().join("runs");
+        fs::create_dir_all(&runs).unwrap();
+        fs::write(runs.join("1000"), b"block run creation").unwrap();
+
+        let mut data = Vec::new();
+        reservation(&mut data, 0, &argument_payload(7, b"first\0"));
+        let second = data.len() as u64;
+        let payload = argument_payload(8, b"next\0");
+        reservation(&mut data, 0, &payload);
+        let mut ring = event_reader(&data);
+        let error = read_args(
+            Some(&mut ring),
+            &mut f.store,
+            &mut f.live,
+            &mut f.totals,
+            &mut 0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        assert_eq!((ring.published(), ring.position()), (second, second));
+        assert_eq!(ring.read().unwrap().unwrap().data(), payload);
+    }
+
+    #[test]
+    fn a_shorter_command_keeps_none_of_the_previous_arguments() {
+        let mut f = Fixture::new();
+        f.store.record_commands = true;
+        let mut data = Vec::new();
+        reservation(&mut data, 0, &argument_payload(7, b"first\0extra\0"));
+        reservation(&mut data, 0, &argument_payload(8, b"x\0"));
+        let mut ring = event_reader(&data);
+        assert!(
+            read_args(
+                Some(&mut ring),
+                &mut f.store,
+                &mut f.live,
+                &mut f.totals,
+                &mut 0
+            )
+            .unwrap()
+        );
+        assert_eq!(ring.published(), ring.producer());
+        let run = fs::read_dir(f.root.path().join("runs/1000"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let args: Vec<_> = f
+            .frames(&run)
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::Args(args)) => Some(args.argv),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(args, [vec!["first", "extra"], vec!["x"]]);
+    }
+
+    #[test]
+    fn a_command_pass_honors_its_budget_and_cannot_pass_a_busy_record() {
+        let mut f = Fixture::new();
+        let mut bad = 0;
+        let mut data = vec![0; 8 * (DRAIN_BUDGET as usize + 1)];
+        reservation(&mut data, rsl_ebpf::ring::DISCARD, b"");
+        reservation(&mut data, rsl_ebpf::ring::BUSY, b"");
+        let mut ring = event_reader(&data);
+        for count in [u64::from(DRAIN_BUDGET), u64::from(DRAIN_BUDGET) + 1] {
+            assert!(
+                !read_args(
+                    Some(&mut ring),
+                    &mut f.store,
+                    &mut f.live,
+                    &mut f.totals,
+                    &mut bad
+                )
+                .unwrap()
+            );
+            assert_eq!(f.totals.skipped, count);
+        }
+        assert_eq!(ring.published() + 8, ring.producer());
+    }
+
+    #[test]
+    fn legacy_drain_orders_held_events_even_without_arguments() {
+        let mut f = Fixture::new();
+        let mut bad = 0;
+        for (ts_ns, pid) in [(9, 1), (4, 2), (4, 3)] {
+            f.live.held.push_back(MetaEvent {
+                ts_ns,
+                ..event(KIND_RELEASE, pid, 1, 41, "release")
+            });
+        }
+        assert!(read_args(None, &mut f.store, &mut f.live, &mut f.totals, &mut bad).unwrap());
+        assert_eq!(
+            f.live.held.iter().map(|ev| ev.pid).collect::<Vec<_>>(),
+            [2, 3, 1]
+        );
+    }
+
+    #[test]
+    fn an_output_discard_does_not_admit_a_newer_writers_data() {
+        let mut f = Fixture::new();
+        let mut data = Vec::new();
+        reservation(&mut data, rsl_ebpf::ring::DISCARD, b"");
+        let target = data.len() as u64;
+        reservation(&mut data, 0, b"short");
+        let mut ring = event_reader(&data);
+        let mut bad = 0;
+        write_pipe_output(&mut ring, &mut f.store, &mut f.totals, &mut bad, target).unwrap();
+        assert_eq!(ring.published(), target);
+        assert_eq!(f.totals.skipped, 0);
+        let next = ring.producer();
+        write_pipe_output(&mut ring, &mut f.store, &mut f.totals, &mut bad, next).unwrap();
+        assert_eq!(ring.published(), next);
+        assert_eq!(f.totals.skipped, 1);
     }
 
     fn span_terminal(f: &mut Fixture, ts: u64, data: &[u8; 1]) -> PathBuf {

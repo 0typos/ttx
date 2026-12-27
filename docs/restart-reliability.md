@@ -55,13 +55,19 @@ programs, so both versions must agree on shared state in **both** directions.
 The first installation and genuinely incompatible replacements still need
 an idle window.
 
-All mutable maps stay pinned, including the command table, output budgets,
-per-task write state, splice state and privacy tables. The store marker
+Both generations share the pinned command table, output budgets, per-task
+write state, splice state and privacy tables. The store marker
 binds the dispatcher, hook definitions, user slice, event versions, map
 identities and layouts. A task limit change does not resize existing
 privacy maps. On a change to same-width field meanings, lifecycle rules or
 in-flight entry/exit semantics, **bump `ABI` in the live loader**. Layout
 checks alone cannot detect these changes.
+
+Direct mode can pair two programs at each exec, exit and command write.
+They share the per-task `TAKEN` map to suppress duplicates. Live mode has
+one program at each of these events and a private `TAKEN` map per generation.
+Adding a second hook across a switch would let each generation accept the
+same event. It would require shared deduplication state and a new pin layout.
 
 A separate lock serializes staging with startup. Each candidate loses its
 old identity before the first write. It gets a new identity only after
@@ -112,6 +118,22 @@ exec target. Ring capacity, configured limits and loss of metadata still
 bound recovery. A successful test cannot guarantee continuity under
 saturation.
 
+A skipped write can leave every recorded offset contiguous. Under CPU
+contention the byte comparison has caught differences even with 64 clean
+ends. Check `capture.skipped_hooks` in `ttx status --json` alongside
+the loss counters. The count covers the host and cannot identify a
+particular stream. An unavailable count is unknown. In direct mode,
+reattaching a return probe resets its link's missed-instance counter.
+The second write hooks also omit 32-bit calls. In those cases the
+reported count can understate the number of missed events.
+
+The upgrade guest also samples the four stable exec, exit, write and
+writev links before and after each switch, during the rejected load and
+on resumption. It checks that their program IDs stay fixed. Use the
+`TTX-BENCH dispatcher` lines to see which program's `misses` increased.
+These are kernel recursion counters. Zero `runs` and `runtime_ns` can
+also mean the kernel's runtime accounting was off.
+
 To isolate the cost paid by other applications, the same guest alternated
 direct and stable hooks twice with BPF statistics off. Each sample made
 two million one-byte writes to `/dev/null` from an unrelated process.
@@ -121,6 +143,35 @@ one followed command. At one million writes per second that difference
 amounts to roughly 14–17 ms per second. These are guest measurements of
 a tiny syscall. They do not predict whole-application throughput. Keep
 direct hooks where upgrades can wait for idle periods.
+
+### Paired live hooks in a disposable guest
+
+On Linux 7.3.8 x86-64, a two-vCPU guest ran the `beside` workload at a
+fixed pipes level, with no restarts. Three bulk writers ran alongside
+four writers of numbered lines, two using write and two using writev.
+Each boot checked the sinks' line counts, then counted missing and repeated
+identifiers across five rounds of 20,000 lines per writer. The order of
+the three configurations varied across eight boots each.
+
+| Configuration | Missing out of 3,200,000 | Missing per boot | Repeated |
+| --- | ---: | ---: | ---: |
+| Direct, the default | 0 | 0 | 0 |
+| Live ABI 2 | 325,737 | 12,572–77,157 | 0 |
+| Experimental paired dispatchers | 0 | 0 | 0 |
+
+All three used byte-identical collector objects. The experiment routed
+two BTF tracepoints and two return probes through their own dispatchers.
+Both slots shared the task storage map `TAKEN`. The selector proof included
+the four additional targets. In separate four-vCPU guests, all 64 streams
+matched the writers across five switches per boot, four boots at 25 ms
+between writes and four at 3 ms. Each boot also exercised a rejected load.
+
+This is a pressure test, not a prediction of normal loss rates. A skip
+before dispatch cannot be repaired by retrying a tail call. Even paired
+hooks can both miss an event. The experimental pin names conflict with
+rollback requirements. Older releases cannot retire the new links, and
+their selector proof covers a different set of programs. Supporting that
+transition requires an idle migration and a tested path back to ABI 2.
 
 ## Saturation
 
@@ -223,6 +274,14 @@ files. The live-upgrade guest also checks a temporary loss of the selector
 and the exec target table.
 
 ## Deployments that replace hooks
+
+Before removing old pins, the loader binds the candidate's read widths
+and offsets, checks required hook names and section types, and verifies
+the five privacy maps it will retain wherever they already exist. Live
+mode also checks the dispatcher and the target declarations used in its
+fingerprint. A rejected binding leaves the old rings and links in place.
+This check does not make a cold replacement atomic. The kernel can still
+reject map creation, program verification or attachment after unpinning.
 
 The restart guest exercises two commands with three output destinations.
 A change to the object fingerprint or per-destination limit defers the

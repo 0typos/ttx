@@ -11,6 +11,7 @@
 # `ttx shell` runs. scripts/kvm/bench-budget-summary.py makes the table, and holds a run on 2 CPUs
 # and 2048 MiB to the limits it lists.
 set -euo pipefail
+[[ $$ == 1 ]]
 : "${data:?guest store}" "${session:?guest cgroup}"
 reps=${ttx_reps:-3} samples=1200 gap=5000
 mkdir -p "$data"
@@ -68,7 +69,7 @@ recorded() {
 }
 
 cell() {
-    local rep=$1 kind=$2 mode=$3 key pids=() pid
+    local rep=$1 kind=$2 mode=$3 key pids=() pid compare=diff
     key="rep=$rep load=$kind capture=$mode"
     local a="$rep$kind$mode-A" b="$rep$kind$mode-B"
     local shell=()
@@ -87,6 +88,7 @@ cell() {
         local before=${EPOCHREALTIME/./}
         stop
         ready_interval=0.01 start "${options[@]}"
+        compare=diff-restart
         say "$key what=takeover us=$(( ${EPOCHREALTIME/./} - before ))"
     fi
     for pid in "${pids[@]}"; do wait "$pid" || fail "$key: a terminal stopped answering"; done
@@ -100,7 +102,8 @@ cell() {
     [[ $mode == on ]] || return 0
     settle 1
     # The takeover starts a new daemon, so its CPU time counts from there.
-    bpfstat diff /tmp/snap "$daemon" "budget $key" 0 | grep -E 'stat:(byte|meta|args|out|lost)|daemon cpu|on_pty_.* misses=[1-9]' || true
+    bpfstat "$compare" /tmp/snap "$daemon" "budget $key" 0 |
+        grep -E 'stat:(byte|meta|args|out|lost)|daemon cpu|on_pty_.* misses=[1-9]'
     say "$key what=memory $(grep -E '^Rss(Anon|File|Shmem):' "/proc/$daemon/status" | tr -s '\t ' ' ' | tr '\n' ' ')"
     local observed managed soon waited=0
     observed=$(recorded "terminals/*" "$a") managed=$(recorded "owned/*/*" "$b")
@@ -138,7 +141,7 @@ for ((rep=1; rep<=reps; rep++)); do
     say "rep=$rep load=quiet capture=on what=lag us=$(lag "quietlag$rep")"
     say "rep=$rep load=quiet capture=on what=replay $(budget first TTX-BUD-SEED-START -- ttx replay "$seed" || echo failed)"
     for kind in quiet pipes burst find restart; do cell "$rep" "$kind" on; done
-    [[ -z $(grep -a 'panicked' /tmp/daemon.err) ]] || fail "the daemon panicked"
+    unsaid 'panicked'
     capture_off
 done
 say "what=store bytes=$(( $(cat "$data"/terminals/*/*.seg "$data"/owned/*/*/*.seg | wc -c) ))"

@@ -2,12 +2,16 @@
 # fast as they can: the kernel skips a hook that a preempted task on the same CPU is still
 # inside, so each write has two that it skips for different reasons.
 set -euo pipefail
+[[ $$ == 1 ]]
+: "${data:?guest store}" "${session:?guest cgroup}"
 for cpu in /sys/devices/system/cpu/cpu[2-9]; do [[ ! -e $cpu/online ]] || echo 0 >"$cpu/online"; done
 lines=20000 rounds=5 writers=4
 options=(--data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes)
 start "${options[@]}"
 unsaid 'no second hook'
-bpfstat snap /tmp/beside.before "$daemon"
+
+# Only the pinned programs span the restart.
+bpfstat snap /tmp/beside.before 0
 run() { ( echo "$BASHPID" >"$session/cgroup.procs"; setsid -w "$@" 2>/dev/null | wc -l ); }
 for ((i=0; i<3; i++)); do
     run bench blocks 400000000000 65536 >/dev/null &
@@ -36,7 +40,7 @@ for ((round=0; round<rounds; round++)); do
     for pid in "${small[@]}"; do wait "$pid"; done
 done
 settle 1
-bpfstat diff /tmp/beside.before "$daemon" beside 0 >/tmp/beside.diff
+bpfstat diff /tmp/beside.before 0 beside 0 >/tmp/beside.diff
 grep -E ' on_(write|writev|do_writev|ksys_write)' /tmp/beside.diff || true
 grep -qE ' on_ksys_write_r .*misses=[1-9]' /tmp/beside.diff || fail "the kernel skipped no write: nothing was tried"
 wanted=0

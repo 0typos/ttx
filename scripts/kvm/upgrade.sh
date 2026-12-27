@@ -77,7 +77,26 @@ while ! read -r -t 0.025 -N1 <&7; do
 done
 printf 'done-%02d\n' "$1"
 WRITER
+# Stable entry points have the same ELF name at different functions.
+# Read the specific link pins, including while the daemon is down.
+dispatcher_ids=
+dispatchers() {
+    local samples sample id ids=
+    local -A seen=()
+    samples=$(link-stats "$pins"/link-{on_exec,on_exit,on_ksys_write_ret,on_do_writev_ret})
+    while IFS= read -r sample; do
+        printf 'TTX-BENCH dispatcher phase=%s %s\n' "$1" "$sample"
+        [[ $sample =~ ^id=([1-9][0-9]*)[[:space:]] ]] || fail "missing dispatcher at $1"
+        id=${BASH_REMATCH[1]}
+        seen[$id]=1
+        ids+=" $id"
+    done <<<"$samples"
+    ((${#seen[@]} == 4)) || fail "expected four distinct dispatcher IDs at $1"
+    [[ -z $dispatcher_ids || $dispatcher_ids == "$ids" ]] || fail "dispatcher changed at $1"
+    dispatcher_ids=$ids
+}
 skips() {
+    dispatchers "$1"
     ttx status --json | jq -r --arg phase "$1" \
         '"TTX-BENCH upgrade phase=\($phase) skipped_hooks=\(.capture.skipped_hooks // "unknown")"'
 }
@@ -178,14 +197,17 @@ for rep in {1..5}; do
     # A failed start must leave the same handoff consumable by the old binary.
     if ((rep == 2)); then
         stop
+        dispatchers stopped
         if ttxd-rejected "${options[@]}" 2>/tmp/daemon.err; then
             fail 'verifier accepted invalid candidate'
         fi
+        dispatchers rejected
         said 'program on_ksys_write_ret'
         [[ -s $data/clean-stop && -s $data/command-handoff-v1 ]] || fail 'lost handoff on rejection'
         start "${options[@]}"
         said 'Resumed output for 64 of 64'
         unsaid 'switched capture programs'
+        dispatchers resumed
         "$next" "${options[@]}" --stage-upgrade
     fi
     skips "before$rep"

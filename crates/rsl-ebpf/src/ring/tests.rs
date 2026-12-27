@@ -100,6 +100,92 @@ fn refresh_at_the_boundary_and_recheck_each_busy_commit() {
 }
 
 #[test]
+fn discards_and_lookahead_stop_at_the_sampled_producer() {
+    let f = Fixture::new(0, 32);
+    f.put(0, 1, b"a");
+    f.put(16, DISCARD | 1, b"x");
+    let mut r = f.read();
+    let target = r.producer();
+    f.put(32, 1, b"b");
+    f.file
+        .write_all_at(&48usize.to_ne_bytes(), f.page as u64)
+        .unwrap();
+
+    let first = r.read_before(16).unwrap().unwrap();
+    assert!(first.adjacent().unwrap().is_none());
+    first.consume();
+    r.publish();
+    assert!(r.read_before(target).unwrap().is_none());
+    assert_eq!(r.position(), target);
+    assert_eq!(f.consumer(), 16);
+    r.publish();
+    assert_eq!(f.consumer(), 32);
+    assert!(r.read_before(target).unwrap().is_none());
+    assert_eq!(r.read().unwrap().unwrap().data(), b"b");
+}
+
+#[test]
+fn a_snapshot_fences_committed_neighbors_and_retries_busy_records() {
+    let f = Fixture::new(0, 48);
+    f.put(0, DISCARD, b"");
+    f.put(8, BUSY, b"");
+    f.put(24, 1, b"y");
+    f.put(40, 0, b"");
+    let mut r = f.read();
+    assert!(r.read_before(40).unwrap().is_none());
+    r.publish();
+    assert_eq!(f.consumer(), 8);
+    f.put(8, 1, b"x");
+    let first = r.read_before(40).unwrap().unwrap();
+    let second = first.adjacent().unwrap().unwrap();
+    assert_eq!(second.data(), b"y");
+    assert!(second.adjacent().unwrap().is_none());
+    assert!(
+        r.read()
+            .unwrap()
+            .unwrap()
+            .adjacent()
+            .unwrap()
+            .unwrap()
+            .adjacent()
+            .unwrap()
+            .is_some()
+    );
+    second.consume();
+    r.publish();
+    assert_eq!(f.consumer(), 40);
+}
+
+#[test]
+fn a_snapshot_cannot_invent_committed_bytes_or_cut_a_record() {
+    let f = Fixture::new(16, 32);
+    f.put(16, 1, b"a");
+    f.put(32, 1, b"b");
+    let r = f.read();
+    assert_eq!(r.read_before(8).unwrap_err(), Fault::Frontier);
+    assert_eq!(r.read_before(40).unwrap_err(), Fault::Frontier);
+    assert_eq!(r.read_before(25).unwrap_err(), Fault::Alignment);
+    assert_eq!(r.read_before(24).unwrap_err(), Fault::Truncated);
+    assert_eq!(r.position(), 16);
+    r.read_before(32).unwrap().unwrap().consume();
+    assert_eq!(r.read_before(16).unwrap_err(), Fault::Frontier);
+    assert_eq!(f.consumer(), 16);
+}
+
+#[test]
+fn a_snapshot_can_cross_the_native_word_boundary() {
+    let start = usize::MAX - 15;
+    let f = Fixture::new(start, 16);
+    f.put(start, DISCARD | 1, b"x");
+    f.put(0, 1, b"y");
+    let mut r = f.read();
+    assert!(r.read_before(0).unwrap().is_none());
+    r.publish();
+    assert_eq!(f.consumer(), 0);
+    assert_eq!(r.read_before(16).unwrap().unwrap().data(), b"y");
+}
+
+#[test]
 fn discards_break_adjacency_and_empty_records_are_real() {
     let f = Fixture::new(0, 32);
     f.put(0, 0, b"");
@@ -165,6 +251,47 @@ fn invalid_mapping_geometry_is_rejected_before_use() {
             }
         );
     }
+}
+
+#[test]
+fn shared_observers_track_only_publication_and_keep_the_old_map_alive() {
+    let old = Fixture::new(0, 32);
+    old.put(0, 1, b"x");
+    old.put(16, 1, b"y");
+    let mut reader = old.read();
+    let observer = reader.consumer();
+    let copy = observer.clone();
+    assert!(Arc::ptr_eq(&observer.0, &reader.consumer.0));
+    reader.read().unwrap().unwrap().consume();
+    assert_eq!(observer.read(), 0);
+    reader.rewind();
+    assert_eq!(observer.read(), 0);
+    reader.read().unwrap().unwrap().consume();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..256 {
+                assert!(matches!(observer.read(), 0 | 16));
+            }
+        });
+        start.wait();
+        reader.publish();
+    });
+    assert_eq!(copy.read(), 16);
+    reader.read().unwrap().unwrap().consume();
+    drop(reader);
+    drop(old);
+    assert_eq!(observer.read(), 16);
+    drop(observer);
+
+    let replacement = Fixture::new(0, 8);
+    replacement.put(0, DISCARD, b"");
+    let mut other = replacement.read();
+    assert!(other.read().unwrap().is_none());
+    other.publish();
+    assert_eq!(other.consumer().read(), 8);
+    assert_eq!(copy.read(), 16);
 }
 
 #[test]

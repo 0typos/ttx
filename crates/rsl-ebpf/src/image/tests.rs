@@ -25,6 +25,21 @@ fn bpf(extra: (&str, u64, u64)) -> Vec<u8> {
     object(Architecture::Bpf, Endianness::default(), extra)
 }
 
+#[test]
+fn binding_keeps_the_checked_bytes_without_the_symbol_index() {
+    let bytes = bpf(("B", 8, 8));
+    let mut globals = Globals::default();
+    globals.set("A", 1u64).unwrap();
+    let prepared = Image::parse(&bytes).unwrap().bind(&globals).unwrap();
+    assert!(std::ptr::eq(prepared.bytes, bytes.as_slice()));
+
+    let wrong = bpf(("B", 4, 8));
+    assert!(matches!(
+        Image::parse(&wrong).unwrap().bind(&globals),
+        Err(Error::Overlap(..))
+    ));
+}
+
 #[cfg(feature = "btf")]
 #[test]
 fn distinguish_absent_invalid_duplicate_and_wrong_endian_type_sections() {

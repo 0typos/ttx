@@ -3,7 +3,10 @@
 // wakes its reader), and a process's per-thread CPU time and context switches.
 //   bpfstat snap FILE PID                 save the counts now
 //   bpfstat diff FILE PID LABEL BYTES     print what changed since, as TTX-BENCH lines
+//   bpfstat diff-restart FILE PID LABEL BYTES   count a replacement daemon from its start
 #include <dirent.h>
+#include <errno.h>
+#include <limits.h>
 #include <linux/bpf.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -144,31 +147,44 @@ static void irq_work(void) {
 
 static void threads(int pid) {
     char path[128], comm[32], line[256];
+    int leader = -1;
     snprintf(path, sizeof path, "/proc/%d/task", pid);
     DIR *d = opendir(path);
     struct dirent *e;
     while (d && (e = readdir(d))) {
-        if (e->d_name[0] == '.') continue;
+        int tid = atoi(e->d_name);
+        if (tid <= 0) continue;
         uint64_t cpu = 0, vol = 0, invol = 0;
-        snprintf(path, sizeof path, "/proc/%d/task/%s/schedstat", pid, e->d_name);
+        snprintf(path, sizeof path, "/proc/%d/task/%d/schedstat", pid, tid);
         FILE *f = fopen(path, "r");
-        if (f) { if (fscanf(f, "%lu", &cpu) != 1) cpu = 0; fclose(f); }
-        snprintf(path, sizeof path, "/proc/%d/task/%s/comm", pid, e->d_name);
+        if (!f) continue;
+        int sampled = fscanf(f, "%lu", &cpu);
+        fclose(f);
+        if (sampled != 1) continue;
+        snprintf(path, sizeof path, "/proc/%d/task/%d/comm", pid, tid);
         f = fopen(path, "r");
         comm[0] = 0;
         if (f) { if (fgets(comm, sizeof comm, f)) comm[strcspn(comm, "\n")] = 0; fclose(f); }
-        snprintf(path, sizeof path, "/proc/%d/task/%s/status", pid, e->d_name);
+        if (!comm[0]) continue;
+        snprintf(path, sizeof path, "/proc/%d/task/%d/status", pid, tid);
         f = fopen(path, "r");
+        int switches = 0;
         while (f && fgets(line, sizeof line, f)) {
-            sscanf(line, "voluntary_ctxt_switches: %lu", &vol);
-            sscanf(line, "nonvoluntary_ctxt_switches: %lu", &invol);
+            if (sscanf(line, "voluntary_ctxt_switches: %lu", &vol) == 1) switches++;
+            if (sscanf(line, "nonvoluntary_ctxt_switches: %lu", &invol) == 1) switches++;
         }
         if (f) fclose(f);
+        if (switches != 2) continue;
         char key[80];
-        snprintf(key, sizeof key, "thr:%s:%s", e->d_name, comm);
+        snprintf(key, sizeof key, "thr:%d:%s", tid, comm);
+        if (tid == pid) leader = count;
         put(key, cpu, vol, invol);
     }
     if (d) closedir(d);
+    if (leader < 0 || leader >= count) {
+        fprintf(stderr, "missing main thread sample for PID %d\n", pid);
+        exit(2);
+    }
 }
 
 static void collect(int pid) {
@@ -180,15 +196,29 @@ static void collect(int pid) {
 }
 
 int main(int argc, char **argv) {
+    if (argc != 4 && argc != 6) return 1;
+    // PID 0 deliberately samples only kernel counters. A malformed PID
+    // must never silently turn a daemon measurement into a zero.
+    char *end;
+    errno = 0;
+    long value = strtol(argv[3], &end, 10);
+    if (errno || argv[3][0] < '0' || argv[3][0] > '9' || *end || value > INT_MAX ||
+        (value == 0 && strcmp(argv[1], "diff-restart") == 0)) {
+        fprintf(stderr, "invalid PID: %s\n", argv[3]);
+        return 2;
+    }
+    int pid = (int)value;
     if (argc == 4 && strcmp(argv[1], "snap") == 0) {
-        collect(atoi(argv[3]));
+        collect(pid);
         FILE *f = fopen(argv[2], "w");
         if (!f) return 2;
         for (int i = 0; i < count; i++)
             fprintf(f, "%s %lu %lu %lu\n", now[i].key, now[i].a, now[i].b, now[i].c);
         return fclose(f) != 0;
     }
-    if (argc != 6 || strcmp(argv[1], "diff") != 0) return 1;
+    if (argc != 6) return 1;
+    int restart = strcmp(argv[1], "diff-restart") == 0;
+    if (!restart && strcmp(argv[1], "diff") != 0) return 1;
     static struct entry before[512];
     int n = 0;
     FILE *f = fopen(argv[2], "r");
@@ -197,7 +227,7 @@ int main(int argc, char **argv) {
                              &before[n].c) == 4)
         n++;
     fclose(f);
-    collect(atoi(argv[3]));
+    collect(pid);
     const char *label = argv[4];
     double mib = strtod(argv[5], 0) / (1 << 20);
     uint64_t daemon_cpu = 0, daemon_vol = 0;
@@ -205,9 +235,20 @@ int main(int argc, char **argv) {
         struct entry *was = 0;
         for (int j = 0; j < n; j++)
             if (strcmp(before[j].key, now[i].key) == 0) was = &before[j];
+        const char *k = now[i].key;
+        if (strncmp(k, "thr:", 4) == 0) {
+            // Only a deliberate restart resets the main thread's baseline.
+            // The pinned kernel counters still span the entire interval.
+            if (restart) {
+                was = NULL;
+            } else if ((!was && atoi(k + 4) == pid) ||
+                       (was && (now[i].a < was->a || now[i].b < was->b || now[i].c < was->c))) {
+                fprintf(stderr, "missing or backward thread baseline for %s\n", k);
+                return 2;
+            }
+        }
         uint64_t a = now[i].a - (was ? was->a : 0), b = now[i].b - (was ? was->b : 0),
                  c = now[i].c - (was ? was->c : 0);
-        const char *k = now[i].key;
         if (strncmp(k, "prog:", 5) == 0 && (a || c))
             printf("TTX-BENCH %s %s runs=%lu ns_per_run=%lu total_ms=%.1f misses=%lu\n", label,
                    k + 5, a, a ? b / a : 0, b / 1e6, c);
@@ -220,8 +261,9 @@ int main(int argc, char **argv) {
         else if (strncmp(k, "thr:", 4) == 0) {
             daemon_cpu += a;
             daemon_vol += b;
-            if (a > 1000000)
-                printf("TTX-BENCH %s thread %s cpu_ms=%.1f wakeups=%lu preempted=%lu\n", label,
+            // Even a whole burst can take under 1 ms on the capture thread.
+            if (a > 1000000 || atoi(k + 4) == pid)
+                printf("TTX-BENCH %s thread %s cpu_ms=%.3f wakeups=%lu preempted=%lu\n", label,
                        strchr(k + 4, ':') + 1, a / 1e6, b, c);
         }
     }

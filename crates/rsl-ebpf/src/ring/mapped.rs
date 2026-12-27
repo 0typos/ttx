@@ -3,7 +3,8 @@ use crate::mapping::{Mapping, page_size};
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::sync::Arc;
 
 impl Mapping {
     fn cursor(&self) -> &AtomicUsize {
@@ -13,28 +14,47 @@ impl Mapping {
     }
 }
 
-/// An independent, read-only view of a ring position. Does not keep an
-/// event borrowed and never writes to the ring.
 #[derive(Debug)]
-pub struct Cursor(Mapping);
+struct CursorPage {
+    mapping: Mapping,
+}
+
+// SAFETY: This private page exposes only an aligned native atomic word.
+// All readers and the sole writer use atomic access. The last owner
+// unmaps the page only after every observer has gone away.
+unsafe impl Sync for CursorPage {}
+
+/// A read-only view of a ring position. Cloning shares the same page
+/// without borrowing a record or creating another mapping.
+#[derive(Clone, Debug)]
+pub struct Cursor(Arc<CursorPage>);
 
 impl Cursor {
     /// Map just the consumer word.
     ///
     /// # Safety
     /// The descriptor must back a Linux BPF ring or equivalent pages. The
-    /// cursor must remain mapped and only be updated with atomic stores.
+    /// backing storage must stay valid and the cursor must only be updated
+    /// with atomic stores until the final clone is dropped.
     pub unsafe fn map(fd: impl AsFd) -> io::Result<Self> {
         Self::at(fd.as_fd(), 0)
     }
 
     fn at(fd: BorrowedFd<'_>, offset: usize) -> io::Result<Self> {
-        Mapping::new(fd, size_of::<AtomicUsize>(), libc::PROT_READ, offset).map(Self)
+        Mapping::new(fd, size_of::<AtomicUsize>(), libc::PROT_READ, offset).map(Self::new)
+    }
+
+    fn new(mapping: Mapping) -> Self {
+        Self(Arc::new(CursorPage { mapping }))
+    }
+
+    fn word(&self) -> &AtomicUsize {
+        self.0.mapping.cursor()
     }
 
     /// Read the current cursor using acquire ordering.
     pub fn read(&self) -> u64 {
-        self.0.cursor().load(Ordering::Acquire) as u64
+        self.word().load(Ordering::Acquire) as u64
     }
 }
 
@@ -79,8 +99,9 @@ impl Positions {
 /// ```
 #[derive(Debug)]
 pub struct Reader {
-    consumer: Mapping,
+    consumer: Cursor,
     producer: Mapping,
+    data_offset: usize,
     capacity: usize,
     published: usize,
     position: Cell<usize>,
@@ -94,8 +115,10 @@ impl Reader {
     /// `fd` must refer to a non-overwriting BPF ring with the indicated
     /// capacity, or equivalent pages following the Linux reservation and
     /// commit protocol. No other consumer may advance the shared cursor
-    /// or change committed payloads while this reader exists. Do not
-    /// truncate or invalidate the backing storage.
+    /// or change committed payloads while this reader exists. Keep the
+    /// backing storage valid for the reader's lifetime. The consumer
+    /// page must stay valid and atomically updated until all observers
+    /// returned by [consumer](Self::consumer) have also been dropped.
     pub unsafe fn map(fd: impl AsFd, capacity: u32) -> io::Result<Self> {
         let fd = fd.as_fd();
         let page = page_size()?;
@@ -112,8 +135,9 @@ impl Reader {
             return Err(io::Error::new(io::ErrorKind::InvalidData, Fault::Alignment));
         }
         Ok(Self {
-            consumer,
+            consumer: Cursor::new(consumer),
             producer,
+            data_offset: page,
             capacity,
             published,
             position: Cell::new(published),
@@ -123,6 +147,13 @@ impl Reader {
     /// The first byte that may still be replayed after a crash.
     pub fn published(&self) -> u64 {
         self.published as u64
+    }
+
+    /// Observe publication without mapping another page. The observer
+    /// can outlive the reader and sees only shared progress, never local
+    /// consumption or rewind. Clone only when a separate owner needs it.
+    pub fn consumer(&self) -> Cursor {
+        self.consumer.clone()
     }
 
     /// The end of the most recent reservation, potentially still busy.
@@ -136,13 +167,23 @@ impl Reader {
     }
 
     #[inline]
-    fn reservation(&self, at: usize) -> Result<Option<Reservation>, Fault> {
+    fn reservation(&self, at: usize, limit: Option<usize>) -> Result<Option<Reservation>, Fault> {
         let producer = self.producer.cursor().load(Ordering::Acquire);
         if producer.wrapping_sub(self.published) > self.capacity {
             return Err(Fault::Overrun);
         }
-        inspect(self.capacity, at, producer, |offset| {
-            let start = self.consumer.len + offset;
+        let end = limit.unwrap_or(producer);
+        if limit.is_some() {
+            if producer & 7 != 0 {
+                return Err(Fault::Alignment);
+            }
+            let available = producer.wrapping_sub(at);
+            if available > self.capacity || end.wrapping_sub(at) > available {
+                return Err(Fault::Frontier);
+            }
+        }
+        inspect(self.capacity, at, end, |offset| {
+            let start = self.data_offset + offset;
 
             // SAFETY: inspect checked that a full header is available and
             // aligned in the first data mapping. Only validated boundaries
@@ -156,13 +197,33 @@ impl Reader {
     /// records. Returns the same record until consumed or rewound.
     #[inline]
     pub fn read(&self) -> Result<Option<Record<'_>>, Fault> {
+        self.read_to(None)
+    }
+
+    /// Read up to a previously sampled [producer](Self::producer) position.
+    /// Discards and [lookahead](Record::adjacent) respect the same boundary,
+    /// even if more reservations arrive during the pass. A busy reservation
+    /// returns `None` before the boundary. Compare [position](Self::position)
+    /// with `end` to tell whether the pass is complete. Publish discard-only
+    /// progress too.
+    ///
+    /// Supply a snapshot from this reader, still within its unread window.
+    /// A position in the middle of a record fails when that record is reached.
+    #[inline]
+    pub fn read_before(&self, end: u64) -> Result<Option<Record<'_>>, Fault> {
+        self.read_to(Some(usize::try_from(end).map_err(|_| Fault::Frontier)?))
+    }
+
+    #[inline]
+    fn read_to(&self, limit: Option<usize>) -> Result<Option<Record<'_>>, Fault> {
         let mut position = self.position.get();
-        while let Some(reservation) = self.reservation(position)? {
+        while let Some(reservation) = self.reservation(position, limit)? {
             if !reservation.discarded() {
                 return Ok(Some(Record {
                     reader: self,
                     position,
                     reservation,
+                    limit,
                 }));
             }
             position = position.wrapping_add(reservation.stride());
@@ -182,7 +243,7 @@ impl Reader {
     pub fn publish(&mut self) {
         let next = self.position.get();
         if next != self.published {
-            self.consumer.cursor().store(next, Ordering::Release);
+            self.consumer.word().store(next, Ordering::Release);
             self.published = next;
         }
     }
@@ -195,6 +256,7 @@ pub struct Record<'a> {
     reader: &'a Reader,
     position: usize,
     reservation: Reservation,
+    limit: Option<usize>,
 }
 
 impl<'a> Record<'a> {
@@ -207,7 +269,7 @@ impl<'a> Record<'a> {
     #[inline]
     pub fn data(self) -> &'a [u8] {
         let ring = self.reader;
-        let offset = ring.consumer.len + (self.position & (ring.capacity - 1)) + HEADER;
+        let offset = ring.data_offset + (self.position & (ring.capacity - 1)) + HEADER;
 
         // SAFETY: inspect bounded the entire padded reservation by the
         // committed window and capacity. The second view covers a wrap.
@@ -231,12 +293,13 @@ impl<'a> Record<'a> {
         let position = self.end();
         Ok(self
             .reader
-            .reservation(position)?
+            .reservation(position, self.limit)?
             .filter(|r| !r.discarded())
             .map(|reservation| Self {
                 reader: self.reader,
                 position,
                 reservation,
+                limit: self.limit,
             }))
     }
 
@@ -250,30 +313,6 @@ impl<'a> Record<'a> {
             ring.position.set(end);
         }
     }
-}
-
-/// Sample readiness without mapping or consuming a ring. Interruption
-/// conservatively counts as pending work. Closed descriptors are errors.
-pub fn pending(fd: impl AsFd) -> io::Result<bool> {
-    let mut poll = libc::pollfd {
-        fd: fd.as_fd().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-
-    // SAFETY: One live descriptor and pollfd, with a non-blocking timeout.
-    if unsafe { libc::poll(&raw mut poll, 1, 0) } < 0 {
-        let error = io::Error::last_os_error();
-        return if error.kind() == io::ErrorKind::Interrupted {
-            Ok(true)
-        } else {
-            Err(error)
-        };
-    }
-    if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-        return Err(io::Error::other("capture ring poll failed"));
-    }
-    Ok(poll.revents & libc::POLLIN != 0)
 }
 
 #[cfg(test)]

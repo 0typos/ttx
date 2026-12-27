@@ -54,7 +54,7 @@ if [[ -n ${TTX_KVM_PREVIOUS:-} && " ${scenarios[*]} " == *" soak "* ]]; then
     install_program "$work/ttxd-previous"
 fi
 if [[ ${scenarios[*]} == loader ]]; then
-    cp "$bin/ttx-bpf-ebpf" "$root/bin/"
+    cp "$bin/ttx-bpf-ebpf" "$bin/ttx-dispatch" "$root/bin/"
 fi
 if [[ " ${scenarios[*]} " == *" toolkit "* ]]; then
     clang -target bpfel -O2 -g -Wall -Werror -c "$repo/crates/rsl-ebpf/examples/pulse.bpf.c" -o "$root/bin/pulse.o"
@@ -75,6 +75,7 @@ if [[ " ${scenarios[*]} " == *" upgrade "* ]]; then
     : "${TTX_KVM_VARIANTS:?use just kvm-upgrade to build the guest fixtures}"
     install_program "$TTX_KVM_VARIANTS/ttxd-other"
     install_program "$TTX_KVM_VARIANTS/ttxd-rejected"
+    install_program "$TTX_KVM_VARIANTS/link-stats"
 fi
 if [[ " ${scenarios[*]} " =~ " "(upgrade|bench-ebpf)" " ]]; then
     install_program "$(system_tool cmp)"

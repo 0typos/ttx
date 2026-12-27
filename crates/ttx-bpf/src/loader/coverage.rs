@@ -7,7 +7,8 @@ use rsl_ebpf::counters::{missed_by_all, probe};
 use rsl_ebpf::inspect::{Observer, probe_missed};
 
 use super::{
-    LIFETIMES_AGAIN, LoadError, SPLICE_HOOKS, TRACEPOINTS, WRITES, WRITES_AGAIN, link_pin, live,
+    LIFETIMES_AGAIN, LoadError, SPLICE_HOOKS, TRACEPOINTS, WRITES, WRITES_AGAIN, hooks::Links,
+    link_pin, live, write_program,
 };
 
 /// Read by the server beside the capture loop: it holds descriptors of its own.
@@ -59,8 +60,9 @@ impl Coverage {
         })
     }
 
-    /// The programs an earlier daemon left attached: those behind their pinned links.
-    pub(super) fn pinned(dir: &Path) -> Result<Self, LoadError> {
+    /// A takeover at PTYs can raise the level later. Retain the write
+    /// programs even if their links are currently detached.
+    pub(super) fn pinned(dir: &Path, links: &Links) -> Result<Self, LoadError> {
         let attached = |name: &&str| link_pin(dir, name).exists();
         let spliced: Vec<_> = SPLICE_HOOKS
             .iter()
@@ -71,11 +73,21 @@ impl Coverage {
 
         // With stable entry points the pins of the second programs are those of tables.
         let paired = !live::installed(dir);
-        let open =
-            |name| Observer::from_link(link_pin(dir, name)).map_err(|e| LoadError::Link(name, e));
+        let open = |name| {
+            if attached(&name) {
+                Observer::from_link(link_pin(dir, name)).map_err(|e| LoadError::Link(name, e))
+            } else {
+                links.retained_write(dir, name)
+            }
+        };
         let hooks = pairs()
-            .filter(|(first, _)| attached(first))
-            .map(|(first, second)| (first, (paired && attached(&second)).then_some(second)))
+            .filter(|(first, _)| WRITES.contains(first) || attached(first))
+            .map(|(first, second)| {
+                let available = paired
+                    && (attached(&second)
+                        || (WRITES.contains(&first) && write_program(dir, second).exists()));
+                (first, available.then_some(second))
+            })
             .chain(spliced.into_iter().map(|name| (name, None)))
             .map(|(first, second)| Hook::new(first, second, Some(dir), open))
             .collect::<Result<_, _>>()?;
@@ -156,4 +168,59 @@ fn pairs() -> impl Iterator<Item = (&'static str, &'static str)> {
     let first = TRACEPOINTS.iter().map(|&(name, ..)| name).chain(WRITES);
     let second = LIFETIMES_AGAIN.into_iter().chain(WRITES_AGAIN);
     first.zip(second.map(|(name, _)| name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Capture, Level};
+    use std::fs;
+
+    #[test]
+    #[ignore = "requires the two BPF objects and bpffs in an isolated guest"]
+    fn takeover_without_write_links_observes_both_writes_after_raising_the_level() {
+        let object = fs::read(std::env::var_os("TTX_TEST_BPF_OBJECT").unwrap()).unwrap();
+        let front = fs::read(std::env::var_os("TTX_TEST_BPF_DISPATCHER").unwrap()).unwrap();
+        for dispatcher in [None, Some(front.as_slice())] {
+            let pins = tempfile::Builder::new()
+                .prefix("ttx_test_")
+                .tempdir_in("/sys/fs/bpf")
+                .unwrap();
+            let dir = pins.path();
+            let mut first =
+                Capture::install(&object, Some(dir), None, dispatcher, |_| Ok(())).unwrap();
+            first.set_level(Level::Ptys).unwrap();
+            first.finish_writes().unwrap();
+            drop(first);
+            let mut cap = Capture::open(dir).unwrap();
+            let coverage = cap.coverage().unwrap();
+            assert!(WRITES.iter().all(|name| !link_pin(dir, name).exists()));
+
+            cap.set_level(Level::Pipes).unwrap();
+            for (name, (other, _)) in WRITES.into_iter().zip(WRITES_AGAIN) {
+                let id = |name| {
+                    Observer::from_link(link_pin(dir, name))
+                        .unwrap()
+                        .stats()
+                        .unwrap()
+                        .id
+                };
+                let primary = id(name);
+                let hook = coverage
+                    .hooks
+                    .iter()
+                    .find(|h| h.first.stats().unwrap().id == primary)
+                    .unwrap_or_else(|| panic!("unobserved {name}"));
+                let paired = dispatcher.is_none() && link_pin(dir, other).exists();
+                assert_eq!(
+                    hook.second.as_ref().map(|s| s.program.stats().unwrap().id),
+                    paired.then(|| id(other))
+                );
+            }
+            cap.set_level(Level::Ptys).unwrap();
+            cap.finish_writes().unwrap();
+            assert!(WRITES.iter().all(|name| !link_pin(dir, name).exists()));
+            coverage.skipped().unwrap();
+        }
+    }
 }

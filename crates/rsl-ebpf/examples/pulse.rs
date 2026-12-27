@@ -11,9 +11,11 @@ use rsl_ebpf::inspect::{Observer, probe_missed};
 use rsl_ebpf::loader::{ProgramTable, RingMap, counter, take};
 use rsl_ebpf::mapping::Array;
 use rsl_ebpf::program::Hook;
-use rsl_ebpf::ring::{Reader, pending};
+use rsl_ebpf::ring::{Reader, Wakeup, pending, wait};
 use rsl_ebpf::switch::{self, Control, Slot};
 use std::error::Error;
+use std::os::fd::AsFd;
+use std::time::Duration;
 
 const COOKIE: u64 = 0x1234_5678_9abc_def0;
 const CALLS: u64 = 32;
@@ -138,10 +140,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     globals.set("OWNER", tid)?;
     globals.set("NUMBER", libc::SYS_getpid as u32)?;
     globals.set("COOKIE", COOKIE)?;
-    let mut object = image.loader(&globals)?.btf(Some(&btf)).load(&bytes)?;
+    let mut object = image.bind(&globals)?.btf(Some(&btf)).load()?;
     check_array(&mut object)?;
     let counts: PerCpuArray<_, u64> = take(&mut object, "CALLS")?;
     let events: RingMap = take(&mut object, "PULSES")?;
+    let wake = Wakeup::new(events.as_fd())?;
     let mut table: ProgramTable = take(&mut object, "TARGETS")?;
 
     // SAFETY: This new, private map has no other readers.
@@ -193,6 +196,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         drop(pinned.unpin()?);
         assert!(!pin.exists());
         assert_eq!(counter(&counts, 0)? - before, CALLS, "{name}");
+        let [ready] = wait([Some(wake.as_fd())], Duration::from_secs(1))?;
+        assert!(ready && wake.acknowledge()?, "{name} failed to wake");
         assert!(pending(&events)?);
         for _ in 0..CALLS {
             let record = reader.read()?.ok_or("missing pulse")?;

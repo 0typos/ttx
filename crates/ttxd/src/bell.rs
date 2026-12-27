@@ -3,7 +3,7 @@
 //! polling its channels.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{SendError, Sender, SyncSender, TrySendError};
@@ -15,6 +15,12 @@ static SIGNAL_BELL: AtomicI32 = AtomicI32::new(-1);
 /// An eventfd the capture loop polls; ringing it ends the loop's wait.
 #[derive(Clone)]
 pub struct Bell(Arc<OwnedFd>);
+
+impl AsFd for Bell {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
 
 impl Bell {
     /// A quiet bell.
@@ -44,11 +50,6 @@ impl Bell {
                 size_of::<u64>(),
             )
         };
-    }
-
-    /// The descriptor the loop polls.
-    pub fn fd(&self) -> RawFd {
-        self.0.as_raw_fd()
     }
 
     /// Let [`ring_from_signal`] ring this bell, through a descriptor of its own. Once per
@@ -91,46 +92,6 @@ fn ring(fd: RawFd) {
             size_of::<u64>(),
         )
     };
-}
-
-/// Tells the capture loop of the wakeups of a ring it reads on a timer. The ring itself, polled,
-/// would end every wait for as long as it holds anything.
-pub struct Nudge(OwnedFd);
-
-impl Nudge {
-    /// Watch `ring`, which must stay open as long as this does.
-    pub fn new(ring: RawFd) -> io::Result<Self> {
-        // SAFETY: takes no pointers.
-        let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: a fresh descriptor, owned by nothing else.
-        let epoll = unsafe { OwnedFd::from_raw_fd(fd) };
-        let mut event = libc::epoll_event {
-            events: (libc::EPOLLIN | libc::EPOLLET) as u32,
-            u64: 0,
-        };
-        // SAFETY: both descriptors are open, and the event is a local the call only reads.
-        let added =
-            unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, ring, &mut event) };
-        if added < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(epoll))
-    }
-
-    /// The descriptor the loop polls: readable once the ring has woken its readers.
-    pub fn fd(&self) -> RawFd {
-        self.0.as_raw_fd()
-    }
-
-    /// Quiet it until the next wakeup, before the ring is read.
-    pub fn answer(&self) {
-        let mut event = libc::epoll_event { events: 0, u64: 0 };
-        // SAFETY: room for one event, and no wait.
-        unsafe { libc::epoll_wait(self.0.as_raw_fd(), &mut event, 1, 0) };
-    }
 }
 
 /// A channel's sender whose every send rings the capture loop's bell.
@@ -180,32 +141,23 @@ impl<T> Rung<SyncSender<T>> {
 mod tests {
     use super::*;
 
-    /// Whether `fd` would end a wait now.
-    fn readable(fd: RawFd) -> bool {
-        let mut fds = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd and no timeout.
-        unsafe { libc::poll(&raw mut fds, 1, 0) == 1 }
-    }
+    use rsl_ebpf::ring::{Wakeup, pending};
 
-    fn rung(bell: &Bell) -> bool {
-        readable(bell.fd())
+    fn rung(source: &impl AsFd) -> bool {
+        pending(source).expect("poll")
     }
 
     #[test]
-    fn a_nudge_is_told_of_each_wakeup_once_though_the_ring_still_holds_something() {
+    fn each_wakeup_is_seen_once_though_the_ring_still_holds_something() {
         let ring = Bell::new().expect("eventfd");
-        let nudge = Nudge::new(ring.fd()).expect("epoll");
-        assert!(!readable(nudge.fd()), "nothing has happened yet");
+        let wake = Wakeup::new(ring.as_fd()).expect("epoll");
+        assert!(!rung(&wake), "nothing has happened yet");
         ring.ring();
-        assert!(readable(nudge.fd()), "a wakeup must end the loop's wait");
-        nudge.answer();
-        assert!(rung(&ring) && !readable(nudge.fd()), "told once");
+        assert!(rung(&wake), "a wakeup must end the loop's wait");
+        assert!(wake.acknowledge().unwrap());
+        assert!(rung(&ring) && !rung(&wake), "told once");
         ring.ring();
-        assert!(readable(nudge.fd()), "a later wakeup must be told of too");
+        assert!(rung(&wake), "a later wakeup must be told of too");
     }
 
     #[test]

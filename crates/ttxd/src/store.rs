@@ -244,13 +244,10 @@ impl Segment {
     }
 }
 
-/// A restart's duplicates, kept for the byte ring they are of. Opening the
-/// reader and carrying the receipts may happen in either order. Each takes
-/// only its own half, after its fallible work succeeds.
+/// A restart's duplicates, carried into the next journal for this byte map.
 struct Duplicates {
     map: u32,
     receipts: Vec<receipts::Receipt>,
-    positions: Vec<u64>,
 }
 
 /// One output frame's storage, kept across events (see [`Store::bytes_from`]).
@@ -423,16 +420,8 @@ pub struct Store {
     receipts: Option<Receipts>,
     /// The receipts' queue, which every terminal segment's writes to the kernel wait on.
     journal: receipts::Journal,
-    /// The byte ring as read in place, mapped once.
-    byte_ring: Option<receipts::ByteRing>,
-    /// What a restart found on record of the ring's unacknowledged items: their receipts, for
-    /// the new receipts file, and their positions, for the reader to pass over.
+    /// Receipts still to carry after a restart. The reader owns the skip positions.
     replay: Option<Duplicates>,
-    pub meta_positions: Option<receipts::RingPositions>,
-    /// Producer and consumer cursors for the argument ring.
-    pub args_positions: Option<receipts::RingPositions>,
-    /// The output ring's cursors, mapped once.
-    pub out_positions: Option<receipts::RingPositions>,
     byte_map_id: u32,
     /// With the output bytes it alone tells of: the kernel's own are counted from its counters.
     pending_crash: Option<(v1::Frame, u64)>,
@@ -627,11 +616,7 @@ impl Store {
             interrupted: HashSet::new(),
             receipts: None,
             journal: receipts::Journal::default(),
-            byte_ring: None,
             replay: None,
-            meta_positions: None,
-            args_positions: None,
-            out_positions: None,
             byte_map_id: 0,
             pending_crash: None,
             storage_boundary_written: false,
@@ -924,23 +909,6 @@ impl Store {
         Ok(())
     }
 
-    /// How far the metadata ring has been read, once it is mapped.
-    pub fn meta_consumer(&self) -> Option<u64> {
-        self.meta_positions.as_ref().map(|p| p.consumer.read())
-    }
-
-    /// Where the command output ring has been read to.
-    pub fn piped_consumer(&self) -> Option<u64> {
-        self.out_positions.as_ref().map(|p| p.consumer.read())
-    }
-
-    /// The command output ring holds output not read yet.
-    pub fn piped_unread(&self) -> bool {
-        self.out_positions
-            .as_ref()
-            .is_some_and(|p| p.consumer.read() < p.producer.read())
-    }
-
     /// A drain pass begins: the moment terminals written in it are seen at.
     pub fn begin_pass(&mut self) -> Option<v1::Marker> {
         self.pass_began = Instant::now();
@@ -982,68 +950,33 @@ impl Store {
     /// Write output receipts from here, for byte ring `map_id`. A restart's duplicates of that
     /// ring are written into them first.
     pub fn set_receipts(&mut self, mut receipts: Receipts, map_id: u32) -> io::Result<()> {
-        if let Some(replay) = self.replay.as_mut().filter(|r| r.map == map_id) {
+        if let Some(replay) = self.replay.as_ref().filter(|r| r.map == map_id) {
             receipts.carry(&replay.receipts)?;
-            if replay.positions.is_empty() {
-                self.replay = None;
-            } else {
-                replay.receipts = Vec::new();
-            }
+            self.replay = None;
         }
         self.receipts = Some(receipts);
         self.byte_map_id = map_id;
         Ok(())
     }
 
-    /// Keep what a restart's recovery found on record of the ring's unacknowledged items.
-    pub fn replay(&mut self, loss: &mut receipts::Loss) {
-        let receipts = std::mem::take(&mut loss.duplicates);
-        self.replay = loss
-            .map
-            .filter(|_| !receipts.is_empty())
-            .map(|map| Duplicates {
-                map,
-                positions: receipts.iter().map(receipts::Receipt::cursor).collect(),
-                receipts,
-            });
-    }
-
-    /// One reader for this generation. Apply recovered positions only after
-    /// the map opened successfully and only to the map that produced them.
-    pub fn take_byte_ring(
+    /// An unacknowledged item already on disk must be skipped on this
+    /// ring and remain recoverable until the next journal accepts it.
+    pub fn replay(
         &mut self,
-        map_id: u32,
-        open: impl FnOnce() -> io::Result<rsl_ebpf::ring::Reader>,
-    ) -> io::Result<receipts::ByteRing> {
-        if self
-            .byte_ring
-            .as_ref()
-            .is_some_and(|ring| ring.map_id != map_id)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "byte ring changed without reset",
-            ));
+        loss: &mut receipts::Loss,
+        ring: &mut receipts::ByteRing,
+    ) -> io::Result<()> {
+        ring.replay(loss)?;
+        if !loss.duplicates.is_empty() {
+            self.replay = Some(Duplicates {
+                map: ring.map_id,
+                receipts: std::mem::take(&mut loss.duplicates),
+            });
         }
-        if let Some(ring) = self.byte_ring.take() {
-            return Ok(ring);
-        }
-        let reader = open()?;
-        let mut skip = Vec::new();
-        if let Some(replay) = self.replay.as_mut().filter(|r| r.map == map_id) {
-            skip = std::mem::take(&mut replay.positions);
-            if replay.receipts.is_empty() {
-                self.replay = None;
-            }
-        }
-        Ok(receipts::ByteRing::new(map_id, reader, skip))
+        Ok(())
     }
 
-    pub fn put_byte_ring(&mut self, ring: receipts::ByteRing) {
-        self.byte_ring = Some(ring);
-    }
-
-    /// Cursors, replay and loss counters belong to one generation of kernel maps.
+    /// Replay and loss counters belong to one generation of kernel maps.
     pub fn reset_rings(&mut self) {
         // No old tty pointer identifies a terminal on replacement hooks.
         // The same rule table can carry over pending starts without the old pointers.
@@ -1053,11 +986,7 @@ impl Store {
         self.missing_exits = None;
         self.pinned_holds = None;
         self.held_starts.clear();
-        self.byte_ring = None;
         self.replay = None;
-        self.meta_positions = None;
-        self.args_positions = None;
-        self.out_positions = None;
         self.args_lost = None;
         self.out_lost = 0;
     }
@@ -3122,9 +3051,7 @@ mod tests {
         let path = root.path().join("receipts");
         let receipts = Receipts::start(&path, 7, cursor, 0, store.journal()).expect("receipts");
         store.set_receipts(receipts, 7).expect("receipts");
-        let mut ring = store
-            .take_byte_ring(7, || test_reader(&ring_file, page))
-            .expect("ring");
+        let mut ring = receipts::ByteRing::new(7, test_reader(&ring_file, page).expect("ring"));
         let item = ring.next().unwrap().expect("item");
         store.at_ring(item.position());
         store
@@ -3174,34 +3101,23 @@ mod tests {
         store.flush().expect("written");
         let mut loss = receipts::recover(&path, root.path(), 7, 0).expect("recover");
         assert_eq!(loss.duplicates.len(), 1);
-        store.replay(&mut loss);
-        let other = store
-            .take_byte_ring(8, || test_reader(&ring_file, page))
-            .expect("another ring");
+        let mut other = receipts::ByteRing::new(8, test_reader(&ring_file, page).unwrap());
+        let error = store.replay(&mut loss, &mut other).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            loss.duplicates.len(),
+            1,
+            "a failed replay must be retryable"
+        );
         assert_eq!(
             other.next().unwrap().map(|r| r.position()),
             Some(0),
             "not this ring's to skip"
         );
-        store.put_byte_ring(other);
-        let error = store
-            .take_byte_ring(7, || panic!("cannot silently reuse a different map"))
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        drop(
-            store
-                .take_byte_ring(8, || panic!("kept the original reader"))
-                .unwrap(),
-        );
-        assert!(
-            store
-                .take_byte_ring(7, || Err(io::Error::other("map failed")))
-                .is_err()
-        );
-        let ring = store
-            .take_byte_ring(7, || test_reader(&ring_file, page))
-            .expect("its ring");
-        store.put_byte_ring(ring);
+        drop(other);
+        let mut ring = receipts::ByteRing::new(7, test_reader(&ring_file, page).unwrap());
+        store.replay(&mut loss, &mut ring).unwrap();
+        assert_eq!(consumer_of(&ring_file), 0);
 
         // Starting the reader before replacing the journal must leave the
         // duplicate recoverable if we crash again before acknowledgement.
@@ -3217,9 +3133,6 @@ mod tests {
         let another = receipts::recover(&path, root.path(), 7, 0).unwrap();
         assert_eq!(another.duplicates.len(), 1);
         assert_eq!(another.duplicates[0].cursor(), 0);
-        let ring = store
-            .take_byte_ring(7, || panic!("reader already mapped"))
-            .unwrap();
         assert_eq!(ring.next().unwrap().map(|r| r.position()), Some(16));
     }
 

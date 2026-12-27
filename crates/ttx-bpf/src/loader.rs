@@ -20,10 +20,10 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use aya::maps::{Array, HashMap, Map, MapData, MapError, MapInfo, PerCpuArray, RingBuf};
+use aya::maps::{Array, HashMap, Map, MapData, MapError, MapInfo, PerCpuArray};
 use aya::programs::links::{FdLink, PinnedLink};
 use aya::programs::{Program, ProgramError};
-use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
+use aya::{Btf as AyaBtf, Ebpf};
 use rsl_ebpf::globals::{Conflict, Globals};
 use rsl_ebpf::image::{self, Image, Inventory};
 use rsl_ebpf::loader::{RingMap, TakeError, take};
@@ -64,6 +64,8 @@ pub enum LoadError {
     MissingMap(&'static str),
     #[error("map {0} has an unexpected type")]
     WrongMapType(&'static str),
+    #[error("rings {0} and {1} refer to the same kernel map")]
+    RingAlias(&'static str, &'static str),
     #[error("the pin for {0} refers to a map with a different name")]
     WrongMapName(&'static str),
     #[error("invalid capture level in the kernel: {0}")]
@@ -474,9 +476,9 @@ pub struct Capture {
     _ebpf: Option<Ebpf>,
     _dispatch_maps: Vec<Map>,
     bytes: RingMap,
-    meta: RingBuf<MapData>,
-    args: Option<RingBuf<MapData>>,
-    out: Option<RingBuf<MapData>>,
+    meta: RingMap,
+    args: Option<RingMap>,
+    out: Option<RingMap>,
     ends: Option<ends::Ends>,
     dark: Option<HashMap<MapData, u32, u8>>,
     /// Root's rules, by each program file's device and inode number.
@@ -631,6 +633,38 @@ const PINNED_MAPS: [&str; 15] = [
     PRIVACY_STOP_MAP,
 ];
 
+// The replacement inherits these pins. Match the existing maps against
+// the candidate before detaching the old set, even on a partial install.
+const RETAINED_MAPS: [&str; 5] = [
+    UNTRACKED_MAP,
+    PRIVATE_TASKS_MAP,
+    DARK_TASKS_MAP,
+    RULE_TASKS_MAP,
+    PRIVACY_STOP_MAP,
+];
+
+fn check_replacement(dir: &Path, image: &Image<'_>, dispatched: bool) -> Result<(), LoadError> {
+    let mut elf = image.inventory()?;
+    let extra = if dispatched {
+        &live::EXTRA_MAPS[..]
+    } else {
+        &[ENDS_MAP][..]
+    };
+    for name in PINNED_MAPS.into_iter().chain(extra.iter().copied()) {
+        let spec = elf.maps.get(name).ok_or(LoadError::MissingMap(name))?;
+        if RETAINED_MAPS.contains(&name) {
+            let path = dir.join(name);
+            if path
+                .try_exists()
+                .map_err(|e| LoadError::PinDir(path.clone(), e))?
+            {
+                check_layout(&path, name, spec)?;
+            }
+        }
+    }
+    live::check_payload(&mut elf, dispatched)
+}
+
 /// Verify this build's map layout without mapping rings, consuming records
 /// or clearing probe requests. Use only for a matching object fingerprint.
 pub fn check_pinned_maps(dir: &Path, object: &[u8], dispatch: bool) -> Result<(), LoadError> {
@@ -695,7 +729,13 @@ fn kernel_btf() -> Result<Vec<u8>, BtfError> {
 }
 
 impl Loaded {
-    fn new(object: &[u8], pins: Option<&Path>, live: bool) -> Result<Self, LoadError> {
+    fn new(
+        object: &[u8],
+        pins: Option<&Path>,
+        live: bool,
+        before_load: impl FnOnce(&Image<'_>) -> Result<(), LoadError>,
+    ) -> Result<Self, LoadError> {
+        let image = Image::parse(object)?;
         let raw = kernel_btf()?;
         let resolver = KernelBtf::parse(&raw)?;
         let layout = resolver.capture_layout()?;
@@ -776,7 +816,7 @@ impl Loaded {
 
         let kbtf = AyaBtf::parse(&raw, aya::Endianness::default()).map_err(LoadError::KernelBtf)?;
         drop(raw);
-        let mut loader = Image::parse(object)?.loader(&globals)?;
+        let mut loader = image.bind(&globals)?;
         loader.btf(Some(&kbtf));
 
         // The programs' per-task storage, which aya creates but has no userspace type for.
@@ -802,8 +842,13 @@ impl Loaded {
             // Never offered: two builds of such a set run side by side, each with its own.
             loader.map_max_entries(ENDS_MAP, 1);
         }
+
+        // Only a cold replacement retires old pins. Finish all layout
+        // and binding checks while their programs are still running.
+        before_load(&image)?;
+        drop(image);
         Ok(Self {
-            ebpf: loader.load(object)?,
+            ebpf: loader.load()?,
             kbtf,
             reads_files,
             owner,
@@ -860,7 +905,7 @@ impl Capture {
         pins: Option<&Path>,
         policy: Option<&[RuleFile]>,
     ) -> Result<Capture, LoadError> {
-        Self::install(object, pins, policy, None)
+        Self::install(object, pins, policy, None, |_| Ok(()))
     }
 
     fn install(
@@ -868,10 +913,19 @@ impl Capture {
         pins: Option<&Path>,
         policy: Option<&[RuleFile]>,
         dispatcher: Option<&[u8]>,
+        before_load: impl FnOnce(&Image<'_>) -> Result<(), LoadError>,
     ) -> Result<Capture, LoadError> {
-        let mut loaded = Loaded::new(object, pins, dispatcher.is_some())?;
-        let dispatch_maps = if let (Some(dir), Some(dispatcher)) = (pins, dispatcher) {
-            live::install(&mut loaded, dir, dispatcher)?
+        let globals = Globals::default();
+        let front = if let Some(bytes) = dispatcher {
+            let image = Image::parse(bytes)?;
+            live::dispatcher_inventory(&image)?;
+            Some(image.bind(&globals)?)
+        } else {
+            None
+        };
+        let mut loaded = Loaded::new(object, pins, dispatcher.is_some(), before_load)?;
+        let dispatch_maps = if let (Some(dir), Some(front)) = (pins, front) {
+            live::install(&mut loaded, dir, front)?
         } else {
             Vec::new()
         };
@@ -883,6 +937,11 @@ impl Capture {
             splice,
             writes_again,
         } = loaded;
+        let bytes = byte_ring(take_map(&mut ebpf, "BYTES")?)?;
+        let meta = take(&mut ebpf, "META")?;
+        let args = take(&mut ebpf, ARGS_MAP)?;
+        let out = take(&mut ebpf, OUT_MAP)?;
+        distinct_rings(&bytes, &meta, Some(&args), Some(&out))?;
         let mut settings: Array<MapData, u64> = take(&mut ebpf, SETTINGS_MAP)?;
         let mut privacy_stop: Array<MapData, u32> = take(&mut ebpf, PRIVACY_STOP_MAP)?;
 
@@ -967,10 +1026,6 @@ impl Capture {
         if let (Some(dir), Some(_)) = (pins, dispatcher) {
             live::initialize(dir, object_id(object))?;
         }
-        let bytes = byte_ring(take_map(&mut ebpf, "BYTES")?)?;
-        let meta = take(&mut ebpf, "META")?;
-        let args = take(&mut ebpf, ARGS_MAP)?;
-        let out = take(&mut ebpf, OUT_MAP)?;
         let dark = take(&mut ebpf, DARK_TASKS_MAP)?;
         let rule_tasks = take(&mut ebpf, RULE_TASKS_MAP)?;
         let stats = take(&mut ebpf, "STATS")?;
@@ -1180,6 +1235,9 @@ impl Capture {
         let takeover = matches!(mode, Reopen::Takeover { .. });
         let bytes = byte_ring(pinned_map(pins, "BYTES")?)?;
         let meta = typed_pin(pins, "META")?;
+        let args = added_pin(pins, ARGS_MAP, takeover)?;
+        let out = added_pin(pins, OUT_MAP, takeover)?;
+        distinct_rings(&bytes, &meta, args.as_ref(), out.as_ref())?;
         let stats = typed_pin(pins, "STATS")?;
         let untracked = if takeover {
             Some(Untracked(typed_pin(pins, UNTRACKED_MAP)?))
@@ -1200,8 +1258,8 @@ impl Capture {
             _dispatch_maps: Vec::new(),
             bytes,
             meta,
-            args: added_pin(pins, ARGS_MAP, takeover)?,
-            out: added_pin(pins, OUT_MAP, takeover)?,
+            args,
+            out,
             ends: if takeover && !live::installed(pins) && ends_pin(pins).exists() {
                 let map = rsl_ebpf::loader::pinned_map(ends_pin(pins))
                     .map_err(|e| LoadError::Map(ENDS_MAP, e))?;
@@ -1380,6 +1438,9 @@ impl Capture {
 
     /// Replace pinned hooks, preserving the distinction between no policy
     /// and a configured policy as in [`Self::attach_with_policy`].
+    /// An invalid ELF, missing binding or incompatible dispatcher is
+    /// rejected before unpinning. Kernel map creation, verification and
+    /// attachment can still fail after that point.
     pub fn replace_with_policy(
         object: &[u8],
         pins: &Path,
@@ -1409,8 +1470,10 @@ impl Capture {
                 lifecycle.push(PinnedLink::from_pin(path).map_err(|e| LoadError::Link(name, e))?);
             }
         }
-        Self::remove_pins(pins, true)?;
-        let capture = Self::install(object, Some(pins), policy, dispatcher);
+        let capture = Self::install(object, Some(pins), policy, dispatcher, |image| {
+            check_replacement(pins, image, dispatcher.is_some())?;
+            Self::remove_pins(pins, true)
+        });
         drop(lifecycle);
         capture
     }
@@ -1431,11 +1494,7 @@ impl Capture {
             .map(|m| pins.join(m))
             .collect();
         if !keep_untracked {
-            paths.push(pins.join(UNTRACKED_MAP));
-            paths.push(pins.join(PRIVATE_TASKS_MAP));
-            paths.push(pins.join(DARK_TASKS_MAP));
-            paths.push(pins.join(RULE_TASKS_MAP));
-            paths.push(pins.join(PRIVACY_STOP_MAP));
+            paths.extend(RETAINED_MAPS.map(|name| pins.join(name)));
         }
         paths.extend(TASK_HOOKS.iter().map(|(p, _)| link_pin(pins, p)));
         paths.extend(programs().map(|p| link_pin(pins, p)));
@@ -1485,7 +1544,7 @@ impl Capture {
     pub fn coverage(&self) -> Result<Coverage, LoadError> {
         match (&self._ebpf, self.links.pins()) {
             (Some(ebpf), _) => Coverage::loaded(ebpf, &self.spliced, self.links.pins()),
-            (None, Some(dir)) => Coverage::pinned(dir),
+            (None, Some(dir)) => Coverage::pinned(dir, &self.links),
             (None, None) => Err(LoadError::Live("no capture programs are attached")),
         }
     }
@@ -1522,7 +1581,7 @@ impl Capture {
     /// use std::error::Error;
     ///
     /// fn count_one_pass(object: &[u8]) -> Result<usize, Box<dyn Error>> {
-    ///     let mut capture = Capture::attach(object, None)?;
+    ///     let capture = Capture::attach(object, None)?;
     ///
     ///     // SAFETY: This new unpinned capture has no other consumer.
     ///     let mut ring = unsafe { capture.bytes().reader()? };
@@ -1536,8 +1595,8 @@ impl Capture {
     ///     Ok(bytes)
     /// }
     /// ```
-    pub fn bytes(&mut self) -> &mut RingMap {
-        &mut self.bytes
+    pub fn bytes(&self) -> &RingMap {
+        &self.bytes
     }
 
     /// Kernel identity of this byte ring within the current boot.
@@ -1558,14 +1617,15 @@ impl Capture {
             .transpose()
     }
 
-    /// The meta-event ring (exec, exit, handoff).
-    pub fn meta(&mut self) -> &mut RingBuf<MapData> {
-        &mut self.meta
+    /// The meta-event ring (exec, exit, handoff). As with [bytes](Self::bytes),
+    /// the reader must own the consumer, including across pinned handles.
+    pub fn meta(&self) -> &RingMap {
+        &self.meta
     }
 
     /// The ring of what recorded commands write; none on a set pinned before there was one.
-    pub fn out(&mut self) -> Option<&mut RingBuf<MapData>> {
-        self.out.as_mut()
+    pub fn out(&self) -> Option<&RingMap> {
+        self.out.as_ref()
     }
 
     /// A legacy drain can predate process mutes. Leave its pending marks for
@@ -1616,14 +1676,14 @@ impl Capture {
     }
 
     /// The ring of what programs were started with; none on a set pinned before there was one.
-    pub fn args(&mut self) -> Option<&mut RingBuf<MapData>> {
-        self.args.as_mut()
+    pub fn args(&self) -> Option<&RingMap> {
+        self.args.as_ref()
     }
 
     /// The byte ring together with the counters, for a reader that must
     /// consult a counter while it still holds a ring item.
-    pub fn bytes_and_counters(&mut self) -> (&mut RingMap, Counters<'_>) {
-        (&mut self.bytes, Counters(&self.stats))
+    pub fn bytes_and_counters(&self) -> (&RingMap, Counters<'_>) {
+        (&self.bytes, Counters(&self.stats))
     }
 
     pub fn counters(&self) -> Counters<'_> {
@@ -1737,6 +1797,31 @@ fn byte_ring(map: Map) -> Result<RingMap, LoadError> {
         return Err(LoadError::WrongMapType("BYTES"));
     }
     RingMap::try_from(map).map_err(|e| LoadError::Map("BYTES", e))
+}
+
+/// Different pin names can refer to one consumer page, even when the
+/// caller holds the pin lock. Check the actual descriptors before use.
+fn distinct_rings(
+    bytes: &RingMap,
+    meta: &RingMap,
+    args: Option<&RingMap>,
+    out: Option<&RingMap>,
+) -> Result<(), LoadError> {
+    let rings = [
+        ("BYTES", Some(bytes)),
+        ("META", Some(meta)),
+        (ARGS_MAP, args),
+        (OUT_MAP, out),
+    ];
+    for (index, (name, ring)) in rings.iter().copied().enumerate() {
+        let Some(ring) = ring else { continue };
+        for &(other, previous) in &rings[..index] {
+            if previous.is_some_and(|p| p.id() == ring.id()) {
+                return Err(LoadError::RingAlias(other, name));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Best effort: without them an output is kept at the ring's rate, end and all.
@@ -1916,6 +2001,131 @@ mod tests {
                 unsupported && policy.is_some()
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires bpffs and TTX_TEST_BPF_OBJECT in an isolated guest"]
+    fn each_event_ring_has_one_distinct_consumer_even_on_legacy_pins() {
+        let object = fs::read(std::env::var_os("TTX_TEST_BPF_OBJECT").unwrap()).unwrap();
+        let pins = tempfile::Builder::new()
+            .prefix("ttx_test_")
+            .tempdir_in("/sys/fs/bpf")
+            .unwrap();
+        let dir = pins.path();
+        drop(Capture::attach(&object, Some(dir)).unwrap());
+        let names = ["BYTES", "META", ARGS_MAP, OUT_MAP];
+        for (i, &to) in names.iter().enumerate().skip(1) {
+            let path = dir.join(to);
+            let original = MapData::from_pin(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            for &from in &names[..i] {
+                MapData::from_pin(dir.join(from))
+                    .unwrap()
+                    .pin(&path)
+                    .unwrap();
+                assert!(matches!(
+                    Capture::open_for_drain(dir),
+                    Err(LoadError::RingAlias(a, b)) if (a, b) == (from, to)
+                ));
+                fs::remove_file(&path).unwrap();
+            }
+            original.pin(&path).unwrap();
+        }
+
+        // A legacy drain may omit both command rings. A takeover may not.
+        fs::remove_file(dir.join(ARGS_MAP)).unwrap();
+        fs::remove_file(dir.join(OUT_MAP)).unwrap();
+        let old = Capture::open_for_drain(dir).unwrap();
+        assert!(old.args().is_none() && old.out().is_none());
+        assert!(matches!(
+            Capture::open(dir),
+            Err(LoadError::Map(ARGS_MAP, _))
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires both BPF objects and bpffs in an isolated guest"]
+    fn invalid_replacements_preserve_the_running_hooks_and_rings() {
+        fn rename(bytes: &[u8], name: &[u8], prefix: &[u8]) -> Vec<u8> {
+            assert!(prefix.len() <= name.len());
+            let mut other = bytes.to_vec();
+            for (at, part) in bytes.windows(name.len()).enumerate() {
+                if part == name {
+                    other[at..at + prefix.len()].copy_from_slice(prefix);
+                }
+            }
+            other
+        }
+
+        let object = fs::read(std::env::var_os("TTX_TEST_BPF_OBJECT").unwrap()).unwrap();
+        let dispatcher = fs::read(std::env::var_os("TTX_TEST_BPF_DISPATCHER").unwrap()).unwrap();
+        let pins = tempfile::Builder::new()
+            .prefix("ttx_test_")
+            .tempdir_in("/sys/fs/bpf")
+            .unwrap();
+        let dir = pins.path();
+        drop(Capture::attach(&object, Some(dir)).unwrap());
+        let identities = || {
+            let bytes = Capture::pinned_byte_map_id(dir).unwrap();
+            let exec = rsl_ebpf::inspect::Observer::from_link(link_pin(dir, "on_exec")).unwrap();
+            (bytes, exec.stats().unwrap().id)
+        };
+        let original = identities();
+
+        // Reject a malformed dispatcher and a valid ELF for the wrong role.
+        for front in [&[][..], object.as_slice()] {
+            assert!(Capture::replace_with_dispatcher(&object, dir, &[], Some(front)).is_err());
+            assert_eq!(identities(), original);
+        }
+
+        // The dispatcher's empty binding plan cannot satisfy the payload's globals.
+        assert!(matches!(
+            Capture::replace(&dispatcher, dir, &[]),
+            Err(LoadError::Image(image::Error::Missing(_)))
+        ));
+        assert_eq!(identities(), original);
+
+        // These hooks and maps are not in the legacy completeness check.
+        for name in ["on_exec_marks", "on_exec_again"] {
+            let broken = rename(&object, name.as_bytes(), b"X");
+            assert!(matches!(
+                Capture::replace(&broken, dir, &[]),
+                Err(LoadError::MissingProgram(missing)) if missing == name
+            ));
+            assert_eq!(identities(), original);
+        }
+        let broken = rename(&object, b"fexit/begin_new_exec", b"fentry/");
+        assert!(matches!(
+            Capture::replace(&broken, dir, &[]),
+            Err(LoadError::Program(
+                "on_exec_marks",
+                ProgramError::UnexpectedProgramType
+            ))
+        ));
+        assert_eq!(identities(), original);
+        let broken = rename(&object, b"CMD_OF", b"X");
+        assert!(matches!(
+            Capture::replace_with_dispatcher(&broken, dir, &[], Some(&dispatcher)),
+            Err(LoadError::MissingMap("CMD_OF"))
+        ));
+        assert_eq!(identities(), original);
+
+        // A stale map under a preserved name must not retire unrelated pins.
+        let path = dir.join(PRIVACY_STOP_MAP);
+        let stop = MapData::from_pin(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        MapData::from_pin(dir.join(SETTINGS_MAP))
+            .unwrap()
+            .pin(&path)
+            .unwrap();
+        assert!(matches!(
+            Capture::replace(&object, dir, &[]),
+            Err(LoadError::WrongMapName(PRIVACY_STOP_MAP))
+        ));
+        assert_eq!(identities(), original);
+        fs::remove_file(&path).unwrap();
+        stop.pin(&path).unwrap();
+        assert!(Capture::open(dir).is_ok());
     }
 
     #[test]

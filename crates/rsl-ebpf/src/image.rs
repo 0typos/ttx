@@ -1,9 +1,10 @@
-//! Offline inspection of relocatable BPF ELF objects. Check scalar bindings
-//! using a borrowed symbol table without allocating Aya's relocation and
-//! instruction data. Request the full inventory only when needed.
+//! Inspect relocatable BPF ELF objects offline, then bind a loader to the
+//! checked bytes. Only request the full inventory when needed.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::path::Path;
 
 use aya_obj::{EbpfSectionKind, ProgramSection};
 use object::{
@@ -248,11 +249,27 @@ impl<'data> Image<'data> {
         Ok(())
     }
 
-    /// Validate bindings before preparing a loader for these same bytes.
-    /// Every supplied override remains mandatory at relocation time.
-    pub fn loader<'a>(&self, bindings: &'a Globals<'_>) -> Result<aya::EbpfLoader<'a>, Error> {
+    /// Validate the overrides before constructing Aya's loader, which
+    /// reads kernel BTF by default. The symbol index can then be dropped.
+    /// Use [`Self::validate`] alone for offline checks.
+    ///
+    /// ```no_run
+    /// use rsl_ebpf::{globals::Globals, image::Image};
+    /// # fn open(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut globals = Globals::default();
+    /// globals.set("SAMPLE_EVERY", 10u32)?;
+    /// let object = Image::parse(bytes)?.bind(&globals)?.load()?;
+    /// # Ok(()) }
+    /// ```
+    pub fn bind<'config>(
+        &self,
+        bindings: &'config Globals<'_>,
+    ) -> Result<Prepared<'data, 'config>, Error> {
         self.validate(bindings)?;
-        Ok(bindings.loader())
+        Ok(Prepared {
+            bytes: self.bytes,
+            loader: bindings.loader(),
+        })
     }
 
     /// Decode BTF-defined and legacy maps and program section kinds, with
@@ -279,6 +296,57 @@ impl<'data> Image<'data> {
                 })
                 .collect(),
         })
+    }
+}
+
+/// A loader tied to the checked ELF and its required overrides. Reuse it
+/// with different pin paths to load several instances of the same program.
+///
+/// ```compile_fail,E0061
+/// use rsl_ebpf::image::Prepared;
+/// fn substitute(mut checked: Prepared<'_, '_>, other: &[u8]) {
+///     let _ = checked.load(other);
+/// }
+/// ```
+#[must_use]
+pub struct Prepared<'data, 'config> {
+    bytes: &'data [u8],
+    loader: aya::EbpfLoader<'config>,
+}
+
+impl<'config> Prepared<'_, 'config> {
+    /// Select the target kernel BTF for relocations, or disable them with `None`.
+    pub fn btf(&mut self, btf: Option<&'config aya::Btf>) -> &mut Self {
+        self.loader.btf(btf);
+        self
+    }
+
+    /// Permit kernel-only maps that Aya cannot expose as typed maps.
+    pub fn allow_unsupported_maps(&mut self) -> &mut Self {
+        self.loader.allow_unsupported_maps();
+        self
+    }
+
+    /// Override the capacity when creating the specified map.
+    pub fn map_max_entries(&mut self, name: &'config str, entries: u32) -> &mut Self {
+        self.loader.map_max_entries(name, entries);
+        self
+    }
+
+    /// Set the path to create or reuse a pinned map on subsequent loads.
+    pub fn map_pin_path(
+        &mut self,
+        name: &'config str,
+        path: impl Into<Cow<'config, Path>>,
+    ) -> &mut Self {
+        self.loader.map_pin_path(name, path);
+        self
+    }
+
+    /// Load the checked bytes with all bound overrides required. Programs
+    /// remain unattached until the caller installs their hooks.
+    pub fn load(&mut self) -> Result<aya::Ebpf, aya::EbpfError> {
+        self.loader.load(self.bytes)
     }
 }
 

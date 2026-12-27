@@ -109,6 +109,14 @@ pub struct TracingProgram {
     id: u32,
 }
 
+/// Retain telemetry on this verified program without attaching it or
+/// looking it up again. A subsequent attachment uses the same counters.
+impl From<TracingProgram> for Observer {
+    fn from(program: TracingProgram) -> Self {
+        Self(program.fd)
+    }
+}
+
 impl TracingProgram {
     /// Open a program pin and verify its type and identity on the same FD.
     /// Returns None for an incompatible program. A missing pin is an I/O error.

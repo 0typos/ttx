@@ -1,6 +1,7 @@
 # Privileged loader tests. Only the guest has to create and pin maps.
 set -euo pipefail
 export TTX_TEST_BPF_OBJECT=/bin/ttx-bpf-ebpf
+export TTX_TEST_BPF_DISPATCHER=/bin/ttx-dispatch
 loader-tests --ignored --test-threads=1 loader:: || fail "privileged loader tests"
 
 # Repeat fresh attachment with a missing optional field. Inspect the latch

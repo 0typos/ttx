@@ -9,12 +9,12 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+#[cfg(test)]
 use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-pub use rsl_ebpf::ring::Positions as RingPositions;
 use rsl_ebpf::ring::{Cursor, Fault, Reader, Record};
 use ttx_frame::v1::frame::Body;
 use ttx_id::Id;
@@ -25,15 +25,10 @@ const MAGIC: &[u8; 8] = b"TTXRCPT1";
 const HEADER: u64 = 36;
 const RECORD: usize = 60;
 
-/// A receipt writer observes the consumer while the daemon drains the ring.
+#[cfg(test)]
 pub fn cursor(fd: impl AsFd) -> io::Result<Cursor> {
-    // SAFETY: Capture supplies a Linux ring, tests a stable native cursor page.
+    // SAFETY: Tests supply a stable native cursor page.
     unsafe { Cursor::map(fd) }
-}
-
-pub fn ring_positions(fd: impl AsFd) -> io::Result<RingPositions> {
-    // SAFETY: The two cursor pages are stable for the duration of the maps.
-    unsafe { RingPositions::map(fd) }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -429,21 +424,48 @@ pub struct ByteRing {
 }
 
 impl ByteRing {
-    pub fn new(map_id: u32, reader: Reader, mut skip: Vec<u64>) -> Self {
-        skip.sort_unstable();
-        skip.dedup();
+    pub fn new(map_id: u32, reader: Reader) -> Self {
         Self {
             map_id,
             reader,
-            skip,
+            skip: Vec::new(),
         }
+    }
+
+    pub fn published(&self) -> u64 {
+        self.reader.published()
+    }
+
+    pub fn consumer(&self) -> Cursor {
+        self.reader.consumer()
+    }
+
+    /// Install recovered positions before the first read. A reused offset
+    /// in a different map never identifies the same terminal write.
+    pub fn replay(&mut self, loss: &Loss) -> io::Result<()> {
+        if !loss.duplicates.is_empty() && loss.map != Some(self.map_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "receipts belong to another byte ring",
+            ));
+        }
+        self.skip_positions(loss.duplicates.iter().map(Receipt::cursor));
+        Ok(())
+    }
+
+    fn skip_positions(&mut self, positions: impl IntoIterator<Item = u64>) {
+        self.skip.extend(positions);
+        self.skip.sort_unstable();
+        self.skip.dedup();
     }
 
     #[cfg(test)]
     pub fn map(fd: impl AsFd, size: u32, skip: Vec<u64>) -> io::Result<Self> {
         // SAFETY: These test files contain complete, stable synthetic ring pages.
         let reader = unsafe { Reader::map(fd, size) }?;
-        Ok(Self::new(0, reader, skip))
+        let mut ring = Self::new(0, reader);
+        ring.skip_positions(skip);
+        Ok(ring)
     }
 
     #[inline]
@@ -556,7 +578,9 @@ mod tests {
         map.as_file()
             .write_all_at(&96usize.to_ne_bytes(), page as u64)
             .expect("set producer position");
-        let positions = ring_positions(map.as_file()).expect("map cursors");
+        // SAFETY: The fixture provides stable consumer and producer pages.
+        let positions =
+            unsafe { rsl_ebpf::ring::Positions::map(map.as_file()) }.expect("map cursors");
         assert_eq!(positions.consumer.read(), 48);
         assert_eq!(positions.producer.read(), 96);
 

@@ -44,9 +44,15 @@ if [[ -v counters[write_bytes] ]]; then
     (( counters[write_bytes] == 0 )) || fail "a write is limited by its size"
     (( missing == 0 && counters[limit_bytes] == 0 )) || fail "lost, not passed over"
 fi
-settle 1.5
-missing=$(ttx status --json |
-    jq '[.capture.losses[] | select(.cause | startswith("output")) | .bytes // 0] | add // 0')
+
+# The output writer reports after sync. Capture collects its result on
+# a separate one-second tick, so a single sample can still read zero.
+for ((sample=0; sample<12; ++sample)); do
+    settle 0.25
+    missing=$(ttx status --json |
+        jq '[.capture.losses[] | select(.cause | startswith("output")) | .bytes // 0] | add // 0')
+    if (( missing > 0 )); then break; fi
+done
 (( missing > 0 && missing <= 33554432 - 5242880 - 2621440 )) || fail "$missing bytes passed over"
 stop
 gaps=$(gapcheck "$data"/runs/*/*/*.out) || fail "reading recorded gaps: $gaps"

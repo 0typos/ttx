@@ -4,16 +4,16 @@
 //! the output-following write exits, and the exec/exit tracepoints), attaches every
 //! hook, and drains both rings until Ctrl-C, printing a summary and the
 //! kernel counters. This proves the merged multi-program object verifies and
-//! attaches on the real kernel; turning the drain into segment writes is the
-//! next step.
+//! attaches on the real kernel. The daemon handles durable segment writes.
 //!
 //!   sudo ttx-capture
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use rsl_ebpf::ring::Reader;
+use rsl_ebpf::ring::{self, Reader};
 use ttx_bpf::Capture;
 use ttx_bpf_event::{
     ByteHeader, EVENT_VERSION, KIND_EXEC, KIND_EXIT, KIND_HANDOFF, MetaEvent, PTY_TYPE_MASTER,
@@ -50,59 +50,46 @@ struct Totals {
 }
 
 fn main() -> anyhow::Result<()> {
-    let mut cap = Capture::attach(ttx_bpf_object::object(), None)?;
+    let cap = Capture::attach(ttx_bpf_object::object(), None)?;
     install_sigint();
 
-    // SAFETY: This process created the unpinned capture and owns its only reader.
-    let mut bytes = unsafe { cap.bytes().reader() }?;
-    let byte_fd = cap.bytes().as_raw_fd();
-    let meta_fd = cap.meta().as_raw_fd();
-    let mut fds = [
-        libc::pollfd {
-            fd: byte_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: meta_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
+    // SAFETY: This process created the unpinned capture. These are
+    // distinct maps and we own their only consumers.
+    let (mut bytes, mut meta) = unsafe { (cap.bytes().reader()?, cap.meta().reader()?) };
+    let sources = [Some(cap.bytes().as_fd()), Some(cap.meta().as_fd())];
 
     let mut t = Totals::default();
     println!("capturing (pid {}); Ctrl-C to stop", std::process::id());
     while !STOP.load(Ordering::SeqCst) {
-        // SAFETY: fds is a valid, initialised array for the call.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 200) };
-        if ready < 0 {
-            let err = std::io::Error::last_os_error();
+        if let Err(err) = ring::wait(sources, Duration::from_millis(200)) {
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(err.into());
         }
-        drain(&mut cap, &mut bytes, &mut t)?;
+        drain(&mut meta, &mut bytes, &mut t)?;
     }
     // Events emitted since the last pass (the stop signal's own echo and the
     // shell around it) would otherwise be left in the rings and disagree with
     // the kernel counters.
-    drain(&mut cap, &mut bytes, &mut t)?;
+    drain(&mut meta, &mut bytes, &mut t)?;
 
     report(&cap, &t)?;
     Ok(())
 }
 
 /// One bounded pass over both rings.
-fn drain(cap: &mut Capture, bytes: &mut Reader, t: &mut Totals) -> anyhow::Result<()> {
-    // A busy ring must not starve the stop check. Metadata is consumed
-    // on drop. The byte reader below explicitly returns each reservation.
+fn drain(meta: &mut Reader, bytes: &mut Reader, t: &mut Totals) -> anyhow::Result<()> {
+    // A busy ring must not starve the stop check.
     let mut budget = DRAIN_BUDGET;
     while budget > 0
-        && let Some(item) = cap.meta().next()
+        && let Some(item) = meta.read()?
     {
         budget -= 1;
-        let Some(ev) = decode::<MetaEvent>(&item) else {
+        let event = decode::<MetaEvent>(item.data());
+        item.consume();
+        meta.publish();
+        let Some(ev) = event else {
             continue;
         };
         if ev.version != EVENT_VERSION {
@@ -168,6 +155,7 @@ fn drain(cap: &mut Capture, bytes: &mut Reader, t: &mut Totals) -> anyhow::Resul
             _ => {}
         }
     }
+    meta.publish();
     let mut budget = DRAIN_BUDGET;
     while budget > 0
         && let Some(item) = bytes.read()?

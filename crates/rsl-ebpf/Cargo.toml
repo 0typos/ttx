@@ -32,3 +32,7 @@ required-features = ["aya", "btf"]
 [[example]]
 name = "inspect"
 required-features = ["aya"]
+
+[[example]]
+name = "link-stats"
+required-features = ["aya"]

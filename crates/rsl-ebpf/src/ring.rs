@@ -9,7 +9,11 @@ use core::fmt;
 #[cfg(feature = "linux")]
 mod mapped;
 #[cfg(feature = "linux")]
-pub use mapped::{Cursor, Positions, Reader, Record, pending};
+pub use mapped::{Cursor, Positions, Reader, Record};
+#[cfg(feature = "linux")]
+mod ready;
+#[cfg(feature = "linux")]
+pub use ready::{Wakeup, pending, wait};
 
 /// The producer is still writing this reservation.
 pub const BUSY: u32 = 1 << 31;
@@ -30,6 +34,8 @@ pub enum Fault {
     Overrun,
     /// This reservation exceeds the available bytes.
     Truncated,
+    /// A supplied producer snapshot lies outside the unread window.
+    Frontier,
 }
 
 impl fmt::Display for Fault {
@@ -39,6 +45,7 @@ impl fmt::Display for Fault {
             Self::Alignment => "unaligned BPF ring cursor",
             Self::Overrun => "BPF ring cursors exceed capacity",
             Self::Truncated => "BPF record extends past producer",
+            Self::Frontier => "BPF ring snapshot outside unread window",
         })
     }
 }

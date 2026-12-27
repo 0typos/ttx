@@ -3,8 +3,10 @@
 //! two complete sets of targets. Entries 1 and 2 hold their object IDs,
 //! entries 3 and 4 fingerprint the corresponding kernel program IDs.
 
+use aya::maps::MapType;
 use aya_obj::{EbpfSectionKind, ProgramSection};
 use rsl_ebpf::loader::ProgramTable;
+use rsl_ebpf::maps::Layout;
 use rsl_ebpf::switch::{self, Control, Slot};
 
 use super::*;
@@ -33,25 +35,55 @@ pub(super) fn table(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("targets-{name}"))
 }
 
-// (program, kernel function or empty for tracepoints, optional)
-fn hooks() -> impl Iterator<Item = (&'static str, &'static str, bool)> {
+// The first three values and the order in hooks() are part of the live ABI.
+#[derive(Clone, Copy)]
+enum Kind {
+    TracePoint = 0,
+    Entry = 1,
+    Exit = 2,
+    BtfTracePoint = 3, // Direct mode only.
+}
+
+impl Kind {
+    fn require(self, elf: &mut Inventory, name: &'static str) -> Result<(), LoadError> {
+        let section = elf
+            .programs
+            .remove(name)
+            .ok_or(LoadError::MissingProgram(name))?;
+        match (self, section) {
+            (Self::TracePoint, ProgramSection::TracePoint)
+            | (Self::Entry, ProgramSection::FEntry { sleepable: false })
+            | (Self::Exit, ProgramSection::FExit { sleepable: false })
+            | (Self::BtfTracePoint, ProgramSection::BtfTracePoint) => Ok(()),
+            _ => Err(LoadError::Program(
+                name,
+                ProgramError::UnexpectedProgramType,
+            )),
+        }
+    }
+}
+
+// (program, kernel function or empty for tracepoints, optional, section)
+fn hooks() -> impl Iterator<Item = (&'static str, &'static str, bool, Kind)> {
     TRACEPOINTS
         .into_iter()
-        .map(|(name, _, _)| (name, "", false))
+        .map(|(name, _, _)| (name, "", false, Kind::TracePoint))
         .chain(
             FENTRIES
                 .into_iter()
                 .chain(TASK_HOOKS)
-                .chain(FEXITS)
-                .chain([OUTPUT_HOOK, OUTPUT_AGAIN, EXEC_MARKS])
-                .map(|(name, function)| (name, function, false)),
+                .map(|(name, function)| (name, function, false, Kind::Entry)),
         )
-        .chain([(OWNER_HOOK.0, OWNER_HOOK.1, true)])
         .chain(
-            SPLICE_HOOKS
+            FEXITS
                 .into_iter()
-                .flat_map(|(entry, exit, f)| [(entry, f, true), (exit, f, true)]),
+                .chain([OUTPUT_HOOK, OUTPUT_AGAIN, EXEC_MARKS])
+                .map(|(name, function)| (name, function, false, Kind::Exit)),
         )
+        .chain([(OWNER_HOOK.0, OWNER_HOOK.1, true, Kind::Exit)])
+        .chain(SPLICE_HOOKS.into_iter().flat_map(|(entry, exit, f)| {
+            [(entry, f, true, Kind::Entry), (exit, f, true, Kind::Exit)]
+        }))
 }
 
 pub(super) fn pins(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
@@ -59,7 +91,7 @@ pub(super) fn pins(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         .into_iter()
         .chain([ACTIVE])
         .map(|name| dir.join(name))
-        .chain(hooks().map(|(name, _, _)| table(dir, name)))
+        .chain(hooks().map(|(name, ..)| table(dir, name)))
 }
 
 // Recording levels can detach links while another process stages. Program
@@ -116,7 +148,7 @@ impl Control for Active<'_> {
         // Every build must read this proof on another's pins, or it refuses to start on them: a hook
         // added since the first is left out, and the fingerprint tells the two sets apart.
         let added = [OUTPUT_AGAIN.0, NEW_TASK_AGAIN.0, EXEC_MARKS.0];
-        for (name, _, optional) in hooks().filter(|(name, ..)| !added.contains(name)) {
+        for (name, _, optional, _) in hooks().filter(|(name, ..)| !added.contains(name)) {
             if optional && !has_table(dir, name)? {
                 continue;
             }
@@ -138,12 +170,94 @@ pub fn current(dir: &Path) -> Result<u64, LoadError> {
     switch::current(&active(dir)?)
 }
 
+fn check_stop(elf: &Inventory) -> Result<(), LoadError> {
+    let spec = elf
+        .maps
+        .get(PRIVACY_STOP_MAP)
+        .ok_or(LoadError::MissingMap(PRIVACY_STOP_MAP))?;
+    let expected = Layout {
+        kind: MapType::Array as u32,
+        key_size: 4,
+        value_size: 4,
+        max_entries: 1,
+        flags: 0,
+    };
+    if spec.layout != expected {
+        return Err(LoadError::WrongMapType(PRIVACY_STOP_MAP));
+    }
+    Ok(())
+}
+
+/// A live fingerprint includes the section of even an optional target.
+/// A direct install can omit these targets and adds two BTF tracepoints.
+pub(super) fn check_payload(elf: &mut Inventory, dispatched: bool) -> Result<(), LoadError> {
+    check_stop(elf)?;
+    for (name, _, optional, kind) in hooks() {
+        if dispatched || !optional {
+            kind.require(elf, name)?;
+        }
+    }
+    if dispatched {
+        for (name, _) in LIFETIMES_AGAIN.into_iter().chain(WRITES_AGAIN) {
+            elf.programs.remove(name);
+        }
+        if !elf.programs.is_empty() {
+            return Err(LoadError::Live("unrecognized hook"));
+        }
+
+        // TAKEN is private per generation and ENDS is never offered in live mode.
+        for (name, map) in &elf.maps {
+            let name = name.as_str();
+            if map.section != EbpfSectionKind::Rodata
+                && !matches!(name, "TAKEN" | ENDS_MAP)
+                && !PINNED_MAPS.contains(&name)
+                && !EXTRA_MAPS.contains(&name)
+            {
+                return Err(LoadError::Live("unrecognized mutable map"));
+            }
+        }
+    } else {
+        for (name, _) in LIFETIMES_AGAIN {
+            Kind::BtfTracePoint.require(elf, name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Check the dispatcher before removing a single link. A payload object
+/// is also a valid BPF ELF with no required dispatcher overrides.
+pub(super) fn dispatcher_inventory(image: &Image<'_>) -> Result<Inventory, LoadError> {
+    let mut front = image.inventory()?;
+    Kind::TracePoint.require(&mut front, "dispatch_tp")?;
+    Kind::Entry.require(&mut front, "dispatch_entry")?;
+    Kind::Exit.require(&mut front, "dispatch_exit")?;
+    check_stop(&front)?;
+    for (name, kind, value_size, max_entries) in [
+        (ACTIVE, MapType::Array, 8, 5),
+        ("TARGETS", MapType::ProgramArray, 4, 2),
+    ] {
+        let expected = Layout {
+            kind: kind as u32,
+            key_size: 4,
+            value_size,
+            max_entries,
+            flags: 0,
+        };
+        let actual = front.maps.get(name).ok_or(LoadError::MissingMap(name))?;
+        if actual.layout != expected {
+            return Err(LoadError::WrongMapType(name));
+        }
+    }
+    Ok(front)
+}
+
 /// Seal the exact set of kernel maps, ABI, dispatcher and user slice in
 /// the store. Never assume that an existing pin has the ELF's layout.
 pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<String, LoadError> {
     use ttx_bpf_event::{ARGS_VERSION, EVENT_VERSION, OUT_VERSION};
 
     let mut elf = Image::parse(object)?.inventory()?;
+    check_payload(&mut elf, true)?;
     let mut bytes = Vec::new();
     for n in [
         ABI,
@@ -167,36 +281,15 @@ pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<Strin
         bytes.extend(info.id().to_le_bytes());
         bytes.extend(info.max_entries().to_le_bytes());
     }
-    // Not shared by such a set: only one program runs at an event there, so a release starts with
-    // its own empty one. Shared, it would make every release from before it one to drain for.
-    elf.maps.remove("TAKEN");
-    // Never offered in such a set.
-    elf.maps.remove(ENDS_MAP);
-    if elf
-        .maps
-        .values()
-        .any(|map| map.section != EbpfSectionKind::Rodata)
-    {
-        return Err(LoadError::Live("unrecognized mutable map"));
-    }
-    let mut front = Image::parse(dispatcher)?.inventory()?;
+    let mut front = dispatcher_inventory(&Image::parse(dispatcher)?)?;
     let selector = checked_map(&dir.join(ACTIVE), ACTIVE, &mut front)?;
     let table_spec = front
         .maps
         .get("TARGETS")
         .ok_or(LoadError::MissingMap("TARGETS"))?;
     bytes.extend(selector.id().to_le_bytes());
-    for (name, function, optional) in hooks() {
-        let program = elf
-            .programs
-            .remove(name)
-            .ok_or(LoadError::MissingProgram(name))?;
-        bytes.push(match program {
-            ProgramSection::TracePoint => 0,
-            ProgramSection::FEntry { sleepable: false } => 1,
-            ProgramSection::FExit { sleepable: false } => 2,
-            _ => return Err(LoadError::Live("unsupported hook type")),
-        });
+    for (name, function, optional, kind) in hooks() {
+        bytes.push(kind as u8);
         if optional && !has_table(dir, name)? {
             continue;
         }
@@ -208,13 +301,6 @@ pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<Strin
         bytes.extend(function.as_bytes());
         bytes.extend(targets.id().to_le_bytes());
     }
-    // Not part of such a set.
-    for (name, _) in LIFETIMES_AGAIN.into_iter().chain(WRITES_AGAIN) {
-        elf.programs.remove(name);
-    }
-    if !elf.programs.is_empty() {
-        return Err(LoadError::Live("unrecognized hook"));
-    }
     Ok(format!("live-{:016x}", object_id(&bytes)))
 }
 
@@ -224,15 +310,14 @@ pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<Strin
 pub(super) fn install(
     loaded: &mut Loaded,
     dir: &Path,
-    dispatcher: &[u8],
+    mut loader: image::Prepared<'_, '_>,
 ) -> Result<Vec<Map>, LoadError> {
     let mut maps = Vec::new();
-    let mut loader = EbpfLoader::new();
     loader
         .btf(None)
         .map_pin_path(ACTIVE, dir.join(ACTIVE))
         .map_pin_path(PRIVACY_STOP_MAP, dir.join(PRIVACY_STOP_MAP));
-    for (name, function, optional) in hooks() {
+    for (name, function, optional, _) in hooks() {
         if optional && !available(loaded, name) {
             continue;
         }
@@ -244,9 +329,7 @@ pub(super) fn install(
             }
             Err(e) => return Err(e),
         };
-        let mut front = loader
-            .map_pin_path("TARGETS", table(dir, name))
-            .load(dispatcher)?;
+        let mut front = loader.map_pin_path("TARGETS", table(dir, name)).load()?;
         put(dir, name, 0, target)?;
 
         // Relocations use these exact FDs on attach and later reattach.
@@ -297,11 +380,11 @@ pub fn stage(dir: &Path, object: &[u8], dispatcher: &[u8], marker: &str) -> Resu
     }
     switch::stage(&mut active(dir)?, object_id(object), |control, slot| {
         let dir = control.dir;
-        let mut loaded = Loaded::new(object, Some(dir), true)?;
+        let mut loaded = Loaded::new(object, Some(dir), true, |_| Ok(()))?;
         if !loaded.reads_files {
             return Err(LoadError::Live("cannot resolve privacy offsets"));
         }
-        for (name, function, optional) in hooks() {
+        for (name, function, optional, _) in hooks() {
             if optional {
                 if !has_table(dir, name)? {
                     continue;

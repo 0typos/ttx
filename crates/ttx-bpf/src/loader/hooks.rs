@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use aya::Ebpf;
 use aya::programs::{KProbe, ProbeKind};
+use rsl_ebpf::inspect::Observer;
 use rsl_ebpf::program::{Hook, Link, attach_probe, attach_tracing};
 
 mod pinned;
@@ -150,6 +151,33 @@ impl Links {
 
     pub(super) fn attached(&self, name: &str) -> bool {
         self.active.contains_key(name)
+    }
+
+    /// Keep counters for a detached write program without keeping a link
+    /// alive. Use the same target check and cache as a later reattachment.
+    pub(super) fn retained_write(
+        &self,
+        dir: &Path,
+        name: &'static str,
+    ) -> Result<Observer, LoadError> {
+        if WRITES.contains(&name) {
+            return match self.targets.state(dir, name, None)? {
+                pinned::State::Missing(program) => Ok(program.into()),
+                _ => Err(LoadError::Link(
+                    name,
+                    aya::programs::links::LinkError::InvalidLink,
+                )),
+            };
+        }
+        if !WRITES_AGAIN.iter().any(|&(probe, _)| probe == name) || live::installed(dir) {
+            return Err(LoadError::MissingProgram(name));
+        }
+        let probe = KProbe::from_pin(write_program(dir, name), ProbeKind::Return)
+            .map_err(|e| LoadError::Program(name, e))?;
+        probe
+            .fd()
+            .and_then(Observer::new)
+            .map_err(|e| LoadError::Program(name, e))
     }
 
     pub(super) fn attach(

@@ -41,7 +41,7 @@ impl Daemon {
                 let _ = req.done.send(Err(STOPPED.into()));
                 continue;
             }
-            let was = self.run.cap.configured_level()?;
+            let was = self.run.input.cap.configured_level()?;
             let resuming = was == Level::Shells && req.level.is_some_and(|l| l != was);
             if resuming {
                 // Never retire a hold while its old bytes could still be unread.
@@ -59,14 +59,14 @@ impl Daemon {
             }
             let result = req
                 .level
-                .map(|level| self.run.cap.set_level(level))
+                .map(|level| self.run.input.cap.set_level(level))
                 .transpose();
             if resuming {
-                self.run.cap.arm_resume(false)?;
+                self.run.input.cap.arm_resume(false)?;
 
                 // A missing task may still have bytes queued before its exit.
                 // Open any new spans now, but let the ordered exit close them.
-                let held = self.run.cap.rule_tasks()?;
+                let held = self.run.input.cap.rule_tasks()?;
                 restore_exclusions(&mut self.run.store, &held, &mut self.run.totals)
                     .context("recheck terminal exclusions on resume")?;
             }
@@ -76,7 +76,7 @@ impl Daemon {
             let level = if result.is_ok() {
                 req.level.unwrap_or(was)
             } else {
-                self.run.cap.configured_level()?
+                self.run.input.cap.configured_level()?
             };
             if level < was {
                 self.run.finish_lowering(level, &self.health)?;
@@ -116,7 +116,7 @@ impl Daemon {
                 .settings
                 .lock()
                 .map_err(|_| anyhow::anyhow!("settings poisoned"))?;
-            settings.detached = self.run.cap.detached();
+            settings.detached = self.run.input.cap.detached();
             settings.level = level;
             applied?;
             if let Some(input) = input {
@@ -142,10 +142,10 @@ impl Loop {
     fn drain_lowered(&mut self, level: Level) -> anyhow::Result<bool> {
         let pending = self.drain_until(|run, work| {
             if level == Level::Ptys {
-                match &run.store.args_positions {
-                    Some(p) => p.consumer.read() >= p.producer.read(),
-                    None => run.cap.args().is_none(),
-                }
+                run.input
+                    .args
+                    .as_ref()
+                    .is_none_or(|ring| ring.published() == ring.producer())
             } else {
                 work == Drain::Quiet
             }
@@ -188,7 +188,7 @@ impl Loop {
         }
 
         let boundary = monotonic_ns();
-        arm_resume(&mut self.cap, |held| {
+        arm_resume(&mut self.input.cap, |held| {
             self.store.snapshot_resume_holds(held, boundary)?;
             self.store
                 .resume_spans(held, &mut self.totals)
