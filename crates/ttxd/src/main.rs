@@ -3925,7 +3925,7 @@ fn stop_recording_for_privacy(
     store.record_commands = false;
     store.cut_all_observed("host capture stopped after a privacy mark failed");
     if let Some(piped) = store.runs.piped.as_mut() {
-        piped.stop(health::unix_ns(), false);
+        piped.stop(health::unix_ns(), true);
     }
     store.runs.interrupt();
     health.emit(

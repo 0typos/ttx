@@ -164,6 +164,12 @@ jq -e '.restart.resumed == 0 and .restart.offered == 1' <<<"$after" >/dev/null
 if verify_capture "$final" "$after" "$daemon"; then
     fail 'partial command handoff reported as complete'
 fi
+# Its output ends there: the recording says so, and the host's totals count it.
+cut=$(grep -ralF --include='*.out' late-writer "$data/runs")
+gaps=$(gapcheck "$cut") || true
+[[ "$gaps" == *'destinations=1 clean_ends=0' ]] || fail "an output nobody goes on with has no mark: $gaps"
+ttx status --json | jq -e '[.capture.losses[] | select(.cause == "output-end-unknown")][0].count == 1' >/dev/null ||
+    { ttx status --json | jq -c .capture.losses; fail 'an output nobody goes on with is not counted'; }
 stop
 echo TTX-CONTROL-OK
 exit 0

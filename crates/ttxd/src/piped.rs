@@ -84,7 +84,8 @@ pub(crate) struct Piped {
     /// Destinations of which less was kept than is promised.
     pub(crate) short: (u64, u64),
 
-    /// Destinations whose command ended and whose end never came.
+    /// Destinations whose end never came: their command ended without it, or could not be followed
+    /// on.
     pub(crate) unended: (u64, u64),
 }
 
@@ -644,12 +645,11 @@ impl Piped {
     }
 
     /// Nothing more is followed: every destination is finished with what it has, and is not waited
-    /// for. `drained`: the end of each command that is over should have come by now.
-    pub(crate) fn stop(&mut self, now_unix_ns: u64, drained: bool) {
+    /// for. `lost`: nobody asked for that, and what the commands write from here on is a loss.
+    pub(crate) fn stop(&mut self, now_unix_ns: u64, lost: bool) {
         let all: Vec<u64> = self.cmds.keys().copied().collect();
         for cid in all {
-            let ended = drained && self.cmds[&cid].exited.is_some();
-            self.cut(cid, now_unix_ns, ended);
+            self.cut(cid, now_unix_ns, lost);
         }
     }
 
@@ -673,11 +673,11 @@ impl Piped {
         }
     }
 
-    /// Stop following a command, finishing what it has. `ended`: it is over, and the kernel's end
-    /// of what is left should have come.
-    fn cut(&mut self, cid: u64, now_unix_ns: u64, ended: bool) {
+    /// Stop following a command, finishing what it has. `lost`: the kernel's end of what is left
+    /// should have come, or would have.
+    fn cut(&mut self, cid: u64, now_unix_ns: u64, lost: bool) {
         for slot in 0..2 {
-            self.finish(now_unix_ns, cid, slot, None, ended);
+            self.finish(now_unix_ns, cid, slot, None, lost);
         }
         self.take_command(cid);
     }
@@ -911,7 +911,8 @@ impl Piped {
             return false;
         }
         let age = Duration::from_nanos(crate::monotonic_ns().saturating_sub(pending.since_ns));
-        let resume = resume && age < FOLLOW_LIMIT && self.cmds.len() < FOLLOWED;
+        let overdue = age >= FOLLOW_LIMIT;
+        let resume = resume && !overdue && self.cmds.len() < FOLLOWED;
         let mut slots = [None, None];
         for (i, saved) in pending.slots.into_iter().enumerate() {
             let Some(saved) = saved else { continue };
@@ -952,7 +953,7 @@ impl Piped {
             },
         );
         if !resume {
-            self.cut(cid, crate::health::unix_ns(), false);
+            self.cut(cid, crate::health::unix_ns(), !overdue);
             return false;
         }
         self.tgids.insert(tgid, cid);
@@ -1713,8 +1714,8 @@ mod tests {
             assert_eq!(dest.end.unwrap().kind, Kind::Cut);
         }
         assert_eq!(waits(&writer), 0);
-        // Only the head of stderr never came.
-        assert_eq!(writer.short, (1, 4));
+        // Neither is followed to its end, and the head of stderr never came.
+        assert_eq!((writer.unended, writer.short), ((2, 4), (0, 0)));
     }
 
     #[test]

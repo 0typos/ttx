@@ -1684,6 +1684,7 @@ mod tests {
         let kept = piped::read(&piped::path(&dir, 89, 0)).unwrap();
         assert_eq!(kept.text(|_| panic!("unexpected gap")), b"abcdefgh");
         assert_eq!(kept.end.unwrap().kind, Kind::Cut);
+        assert_eq!(runs.piped.as_ref().unwrap().unended, (1, 0));
     }
 
     #[test]
@@ -1776,6 +1777,7 @@ mod tests {
             assert_eq!(p.text(|n| format!("[{n}]").into_bytes()), b"abcd[2]ghij");
             assert_eq!(p.end.unwrap().kind, Kind::End);
             assert!(dir.join(CLOSED).exists());
+            assert_eq!(runs.piped.as_ref().unwrap().unended, (0, 0));
             assert_eq!(
                 frames(&dir)
                     .iter()
@@ -1808,6 +1810,7 @@ mod tests {
             assert_eq!(p.text(|_| panic!("unexpected gap")), b"abcdefgh");
             assert_eq!(p.end.unwrap().kind, Kind::Cut);
             assert!(dir.join(CLOSED).exists());
+            assert_eq!(runs.piped.as_ref().unwrap().unended, (1, 0));
         }
     }
 

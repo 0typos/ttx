@@ -591,7 +591,7 @@ directory. Anyone may read them. Only root is given bytes
 | `commands` | commands without a terminal whose start was not recorded |
 | `output-unfollowed` | commands, or processes they started, whose output was not followed |
 | `output-cut-short` | outputs kept with less than [is promised](guide/guarantees.md) |
-| `output-end-unknown` | outputs whose end never came, so that their last bytes may be missing; an output that could not be followed may be here too |
+| `output-end-unknown` | outputs whose end never came, so that their last bytes may be missing: of commands that ended without it, and of those still running when new kernel programs or another `output_max` took over; an output that could not be followed may be here too |
 | `output-unwritten` | outputs given up because the store could not take them |
 | `run-limit` | command starts and ends left out because a user had too many at once |
 | `scripts` | `ssh` commands not looked at for a script file, or whose script was not kept |
@@ -601,9 +601,10 @@ directory. Anyone may read them. Only root is given bytes
 | `unindexed` | segments a hard limit removed before their text could be searched |
 
 The middle of an output larger than `retention.output_max` is left out on
-purpose and not counted, whether the recorder or the kernel left it out. Nor is anything you mute, pause or delete. Hooks the
-kernel skipped have a line of their own, because what each one lost is not
-known.
+purpose and not counted, whether the recorder or the kernel left it out. Nor
+is anything you mute, pause or delete, or the rest of a command whose output a
+lower capture level stopped. Hooks the kernel skipped have a line of their
+own, because what each one lost is not known.
 
 ### When a limit takes what was promised
 
