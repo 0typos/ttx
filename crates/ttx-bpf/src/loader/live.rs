@@ -232,11 +232,11 @@ pub(super) fn check_payload(elf: &mut Inventory, dispatched: bool) -> Result<(),
             return Err(LoadError::Live("unrecognized hook"));
         }
 
-        // TAKEN is private per generation and ENDS is never offered in live mode.
+        // TAKEN and LAST_CID are private per generation and ENDS is never offered in live mode.
         for (name, map) in &elf.maps {
             let name = name.as_str();
             if map.section != EbpfSectionKind::Rodata
-                && !matches!(name, "TAKEN" | ENDS_MAP)
+                && !matches!(name, "TAKEN" | "LAST_CID" | ENDS_MAP)
                 && !PINNED_MAPS.contains(&name)
                 && !EXTRA_MAPS.contains(&name)
             {

@@ -289,8 +289,8 @@ pub struct ArgsHeader {
     /// The cgroup two levels down (`user-<uid>.slice`): whose login session it ran in, which
     /// a `sudo` inside it does not change.
     pub session_slice: u64,
-    /// This exec's own time again, for telling one command's output from another's: a
-    /// process that goes on to exec another program sends another event with another.
+    /// Which command, for telling one's output from another's: the time of its first exec, or
+    /// barely above it where another command took that id. Never below it, and no two alike.
     pub cid: u64,
     /// Where descriptors 1 and 2 pointed.
     pub stdio: [StdioFact; 2],

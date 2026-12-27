@@ -1614,7 +1614,8 @@ fn none_followed() -> bool {
 
 /// Give a destination its budget, counted live first: a write that can find the budget, through
 /// the [`CMD_OF`] entry published after, finds the count above 0. A key already there (two
-/// commands started in the same nanosecond) is refused, so each budget is counted once.
+/// commands of one id, should [`command_id`] have given up) is refused, so each budget is counted
+/// once.
 #[inline(always)]
 fn add_budget(key: &[u64; 2], budget: &OutBudget) -> bool {
     let Some(live) = OUT_LIVE.get_ptr_mut(0) else {
@@ -2027,7 +2028,8 @@ pub fn on_splice_range_ret(_ctx: FExitContext) -> u32 {
 
 /// Follow what the command just started as `tgid` writes to its standard output and error,
 /// where each is a file, a pipe or a socket; its error only where that is another file.
-/// `cid` is the exec's own stamp, so it also dates the destination's rate budget.
+/// `cid` is the exec's own stamp or barely above it ([`command_id`]), so it also dates the
+/// destination's rate budget.
 #[inline(never)]
 fn follow(tgid: u32, cid: u64, stdio: &[u64; 2]) {
     let zero = unsafe { read_volatile(&ZERO) };
@@ -2043,7 +2045,7 @@ fn follow(tgid: u32, cid: u64, stdio: &[u64; 2]) {
     let budget = OutBudget {
         busy: zero,
         tokens: OUT_BURST,
-        // A new command's id is its start time.
+        // A new command's id is its start time, or barely above it.
         last_ns: cid,
         seen: zero,
         sent: zero,
@@ -2797,6 +2799,36 @@ fn mark_at_exec() {
     }
 }
 
+/// The id last given to a command. Not pinned: ids start from the time, so the programs of an
+/// upgrade begin above every id given before them.
+#[map]
+static LAST_CID: Array<u64> = Array::with_max_entries(1, 0);
+
+/// An id for the command whose exec was stamped `ts_ns`, that no other command has. The stamp alone
+/// is not one: a clock that moves in steps of 10 ns gives two CPUs the same reading so often that
+/// a day of 900,000 commands had 13 pairs with one id, and both of a pair showed one's output.
+#[inline(always)]
+fn command_id(ts_ns: u64) -> u64 {
+    let Some(last) = LAST_CID.get_ptr_mut(0) else {
+        return ts_ns;
+    };
+    // SAFETY: the preallocated slot lives as long as the map.
+    unsafe {
+        let mut seen = read_volatile(last);
+        for _ in 0..CLAIM_TRIES {
+            let id = reads::next_id(seen, ts_ns);
+            let found = cmpxchg(last, seen, id);
+            if found == seen {
+                return id;
+            }
+            seen = found;
+        }
+    }
+
+    // Passed by eight other commands since: the stamp, and a tie is counted as not followed.
+    ts_ns
+}
+
 /// Send what the current process, in a user's session, was just started with.
 fn arguments(ts_ns: u64, info: &TaskInfo, rules: u32) {
     if level() < LEVEL_PIPES {
@@ -2857,7 +2889,7 @@ fn arguments(ts_ns: u64, info: &TaskInfo, rules: u32) {
     // Which command: an exec in place is the command it was, and keeps what it registered.
     let (own, cid) = match unsafe { CMD_OF.get(&tgid) } {
         Some(cmd) if cmd.owner == tgid => (true, cmd.cid),
-        _ => (false, ts_ns),
+        _ => (false, command_id(ts_ns)),
     };
     let m = ArgsMeta {
         cid,

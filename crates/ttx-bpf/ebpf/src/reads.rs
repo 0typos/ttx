@@ -39,6 +39,12 @@ pub(super) fn take_exec(storage: Option<&mut Taken>, exec: Option<u64>) -> bool 
     true
 }
 
+/// The id of a command that began at `now`, where `last` was the id given before it: the time
+/// itself, unless that is taken or passed.
+pub(super) fn next_id(last: u64, now: u64) -> u64 {
+    now.max(last.wrapping_add(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +74,18 @@ mod tests {
                 assert!(!take_exec(Some(&mut task), Some(id)), "duplicate {id}");
             }
         }
+    }
+
+    #[test]
+    fn commands_of_one_clock_reading_get_ids_of_their_own() {
+        // Three CPUs at one reading, one that read the clock before them and came after, and the
+        // clock's next step.
+        let mut last = 0;
+        let ids = [500, 500, 500, 490, 510].map(|now| {
+            last = next_id(last, now);
+            last
+        });
+        assert_eq!(ids, [500, 501, 502, 503, 510]);
     }
 
     #[test]

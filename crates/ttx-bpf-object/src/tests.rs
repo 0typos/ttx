@@ -57,7 +57,7 @@ fn both_program_sets_and_their_shared_map() {
     assert_eq!(capture.programs.len(), 27);
     assert!(capture.programs.contains_key("on_exec"));
     assert!(!capture.programs.contains_key("raise_end"));
-    assert_eq!(capture.maps.len(), 25);
+    assert_eq!(capture.maps.len(), 26);
     assert_eq!(capture.maps["BYTES"].layout.kind, 27);
     assert_eq!(capture.maps["BYTES"].layout.max_entries, 64 << 20);
     for name in ["TAKEN", "OUTPUT_WRITE"] {

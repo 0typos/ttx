@@ -131,8 +131,9 @@ all 90 queued pairs completed in the guest, with a median of 19.5 ms from releas
 capture loop to receiving both replies. The guest also keeps a second link busy past the
 deadline to check that the lower level remains in force and a later retry records output.
 
-- **Count exact.** A budget is inserted with `BPF_NOEXIST`, so a second command started in the
-  same nanosecond is refused, counted as unfollowed, rather than taking the first one's budget.
+- **Count exact.** A budget is inserted with `BPF_NOEXIST`, so a second command of the same id
+  is refused, counted as unfollowed, rather than taking the first one's budget. Two commands
+  started at one clock reading had the same id until P153.
 - **Exits stay ungated.** The splice exits (`splice_read_exit`, `splice_done`) are left without
   the check, so a thread's splice depth is always cleared.
 - **Visible in the bench.** `scripts/kvm/bpfstat.c` prints the count, and
