@@ -67,9 +67,12 @@ Passing this check does not establish runtime compatibility. It excludes
 dynamic register and exit fallbacks, write accounting, enum constants,
 splice sizes and kernel symbols, and the meaning of signed values after
 conversion. The [production loader](../../crates/ttx-bpf/src/loader/layout.rs)
-uses the same RSL reader for offsets, checks those three representations
-and resolves PTY constants from the actual driver members. Aya loads the
-object and attaches the hooks. The remaining E10 shape checks are offline.
+uses the [eBPF toolkit](../../crates/rsl-ebpf/README.md) to check the
+representations of all 56 fields and derives PTY constants from the driver
+members. Required fields must validate. Each optional group succeeds or
+fails as a unit. File rules also require the descriptor group on both
+initial load and pinned takeover. The loader passes validated bindings
+to Aya for relocation and attachment.
 
 ### Updating callers
 

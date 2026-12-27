@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rsl_ebpf::ring::Reader;
 use ttx_bpf::Capture;
 use ttx_bpf_event::{
     ByteHeader, EVENT_VERSION, KIND_EXEC, KIND_EXIT, KIND_HANDOFF, MetaEvent, PTY_TYPE_MASTER,
@@ -52,6 +53,8 @@ fn main() -> anyhow::Result<()> {
     let mut cap = Capture::attach(ttx_bpf_object::object(), None)?;
     install_sigint();
 
+    // SAFETY: This process created the unpinned capture and owns its only reader.
+    let mut bytes = unsafe { cap.bytes().reader() }?;
     let byte_fd = cap.bytes().as_raw_fd();
     let meta_fd = cap.meta().as_raw_fd();
     let mut fds = [
@@ -79,21 +82,21 @@ fn main() -> anyhow::Result<()> {
             }
             return Err(err.into());
         }
-        drain(&mut cap, &mut t);
+        drain(&mut cap, &mut bytes, &mut t)?;
     }
     // Events emitted since the last pass (the stop signal's own echo and the
     // shell around it) would otherwise be left in the rings and disagree with
     // the kernel counters.
-    drain(&mut cap, &mut t);
+    drain(&mut cap, &mut bytes, &mut t)?;
 
     report(&cap, &t)?;
     Ok(())
 }
 
 /// One bounded pass over both rings.
-fn drain(cap: &mut Capture, t: &mut Totals) {
-    // Bounded passes: a busy ring must not starve the stop check. The budget
-    // is checked before taking an item; a taken item is consumed on drop.
+fn drain(cap: &mut Capture, bytes: &mut Reader, t: &mut Totals) -> anyhow::Result<()> {
+    // A busy ring must not starve the stop check. Metadata is consumed
+    // on drop. The byte reader below explicitly returns each reservation.
     let mut budget = DRAIN_BUDGET;
     while budget > 0
         && let Some(item) = cap.meta().next()
@@ -167,10 +170,13 @@ fn drain(cap: &mut Capture, t: &mut Totals) {
     }
     let mut budget = DRAIN_BUDGET;
     while budget > 0
-        && let Some(item) = cap.bytes().next()
+        && let Some(item) = bytes.read()?
     {
         budget -= 1;
-        let Some(h) = decode::<ByteHeader>(&item) else {
+        let header = decode::<ByteHeader>(item.data());
+        item.consume();
+        bytes.publish();
+        let Some(h) = header else {
             continue;
         };
         if h.version != EVENT_VERSION {
@@ -183,6 +189,10 @@ fn drain(cap: &mut Capture, t: &mut Totals) {
         slot.0 += 1;
         slot.1 += u64::from(h.len);
     }
+
+    // Discarded reservations may be the last records in a pass.
+    bytes.publish();
+    Ok(())
 }
 
 fn push_sample(samples: &mut Vec<String>, line: String) {

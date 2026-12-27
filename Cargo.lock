@@ -1340,6 +1340,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsl-ebpf"
+version = "0.1.0"
+dependencies = [
+ "aya",
+ "aya-obj",
+ "btf",
+ "libc",
+ "object",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "rsqlite-vfs"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1938,8 +1951,8 @@ version = "0.1.0"
 dependencies = [
  "aya",
  "aya-obj",
- "btf",
  "libc",
+ "rsl-ebpf",
  "tempfile",
  "thiserror",
  "ttx-bpf-event",
@@ -1955,6 +1968,8 @@ version = "0.1.0"
 dependencies = [
  "aya",
  "aya-build",
+ "rsl-ebpf",
+ "ttx-bpf",
 ]
 
 [[package]]
@@ -1963,6 +1978,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
+ "rsl-ebpf",
  "ttx-bpf",
  "ttx-bpf-event",
  "ttx-bpf-object",
@@ -2051,6 +2067,7 @@ dependencies = [
  "clap",
  "futures-util",
  "libc",
+ "rsl-ebpf",
  "rustix",
  "serde",
  "serde_json",

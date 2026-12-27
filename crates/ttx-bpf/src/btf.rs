@@ -51,7 +51,7 @@ pub enum BtfError {
     NoMember(String, String),
     /// Loader layout check and, when decoding or lookup failed, the reader's cause.
     #[error("{0}")]
-    Layout(String, #[source] Option<rsl_btf::Error>),
+    Layout(String, #[source] Option<rsl_ebpf::btf::Error>),
 }
 
 /// A parsed BTF blob, indexed for struct member lookups only.

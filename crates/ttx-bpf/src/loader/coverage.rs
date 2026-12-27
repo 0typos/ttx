@@ -1,12 +1,11 @@
 //! What the attached hooks leave out without a trace in the recordings, for `ttx status`.
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use aya::Ebpf;
-use aya::programs::links::{FdLink, PinnedLink};
-use aya::programs::{ProgramError, ProgramFd, loaded_programs};
+use aya::programs::ProgramError;
+use rsl_ebpf::counters::{missed_by_all, probe};
+use rsl_ebpf::inspect::{Observer, probe_missed};
 
-use super::hooks::{probe_missed, program_info};
 use super::{
     LIFETIMES_AGAIN, LoadError, SPLICE_HOOKS, TRACEPOINTS, WRITES, WRITES_AGAIN, link_pin, live,
 };
@@ -21,13 +20,13 @@ pub struct Coverage {
 
 /// What runs at one event: one program, or two that the kernel skips for different reasons.
 struct Hook {
-    first: ProgramFd,
+    first: Observer,
 
     second: Option<Second>,
 }
 
 struct Second {
-    program: ProgramFd,
+    program: Observer,
 
     /// The pin of a return probe's link, which counts skips of its own; empty if it has none.
     /// Not held open: the probe would stay attached after a level change.
@@ -45,7 +44,7 @@ impl Coverage {
             ebpf.program(name)
                 .ok_or(LoadError::MissingProgram(name))?
                 .fd()
-                .and_then(|fd| Ok(fd.try_clone()?))
+                .and_then(Observer::new)
                 .map_err(|e| LoadError::Program(name, e))
         };
         let alone = spliced.iter().flat_map(|&(entry, exit)| [entry, exit]);
@@ -72,20 +71,8 @@ impl Coverage {
 
         // With stable entry points the pins of the second programs are those of tables.
         let paired = !live::installed(dir);
-        let programs: Vec<_> = loaded_programs().filter_map(Result::ok).collect();
-        let open = |name| {
-            let id = PinnedLink::from_pin(link_pin(dir, name))
-                .map(FdLink::from)
-                .and_then(|link| link.info())
-                .map_err(|e| LoadError::Link(name, e))?
-                .program_id();
-            programs
-                .iter()
-                .find(|info| info.id() == id)
-                .ok_or(LoadError::MissingProgram(name))?
-                .fd()
-                .map_err(|e| LoadError::Program(name, e))
-        };
+        let open =
+            |name| Observer::from_link(link_pin(dir, name)).map_err(|e| LoadError::Link(name, e));
         let hooks = pairs()
             .filter(|(first, _)| attached(first))
             .map(|(first, second)| (first, (paired && attached(&second)).then_some(second)))
@@ -114,7 +101,7 @@ impl Hook {
         first: &'static str,
         second: Option<&'static str>,
         pins: Option<&Path>,
-        open: impl Fn(&'static str) -> Result<ProgramFd, LoadError>,
+        open: impl Fn(&'static str) -> Result<Observer, LoadError>,
     ) -> Result<Self, LoadError> {
         let second = match second {
             Some(name) => Some(Second {
@@ -135,12 +122,14 @@ impl Hook {
     /// An event is lost only when both programs are skipped at it: at most as often as the one
     /// skipped less.
     fn skipped(&self) -> Result<u64, ProgramError> {
-        let first = program_info(self.first.as_fd())?.recursion_misses;
+        let first = self.first.stats()?.recursion_misses;
         let second = match &self.second {
             Some(second) => second.skipped()?,
             None => None,
         };
-        Ok(second.map_or(first, |second| first.min(second)))
+        missed_by_all([first, second]).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Unsupported, "missing recursion counter").into()
+        })
     }
 }
 
@@ -149,15 +138,14 @@ impl Second {
     /// is not attached. A probe attached again starts at 0, so a level change forgets those of
     /// before it.
     fn skipped(&self) -> Result<Option<u64>, ProgramError> {
-        let missed = match &self.probe {
-            None => Some(0),
-            Some(pin) => probe_missed(pin).ok().flatten(),
-        };
-        let Some(missed) = missed else {
-            return Ok(None);
-        };
-        let program = program_info(self.program.as_fd())?.recursion_misses;
-        Ok(Some(program.saturating_add(missed)))
+        let stats = self.program.stats()?;
+        Ok(match &self.probe {
+            None => stats.recursion_misses,
+            Some(pin) => probe(
+                stats.recursion_misses,
+                probe_missed(pin, stats.id).ok().flatten(),
+            ),
+        })
     }
 }
 

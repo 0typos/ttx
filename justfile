@@ -48,6 +48,7 @@ check-ebpf-repro:
         root="$work/$tree"
         mkdir -p "$root"
         cp -a --parents Cargo.toml Cargo.lock rust-toolchain.toml \
+            crates/rsl-ebpf/{Cargo.toml,src,examples} \
             crates/ttx-bpf{,-object,-event}/{Cargo.toml,src} crates/ttx-bpf-object/build.rs \
             crates/ttx-bpf/ebpf/{.cargo,Cargo.lock,Cargo.toml,src,ttx-bpf-event} "$root/"
         (
@@ -93,13 +94,37 @@ kvm-acceptance *scenarios:
     cargo build --release --locked -p ttxd
     TTX_KVM_BIN="{{bin}}" scripts/kvm/run.sh {{scenarios}}
 
-# Two guest-only variants. Change the wake interval, then request an impossible
-# fexit argument so the verifier rejects a program partway through staging.
+# Independent synthetic observer. No installed daemon or host BPF privileges.
+kvm-toolkit:
+    cargo build --release --locked -p rsl-ebpf --features aya,btf --example pulse
+    TTX_KVM_BIN="{{bin}}" scripts/kvm/run.sh toolkit
+
+# Build the privileged loader tests here and run them only in a fresh guest.
+kvm-loader:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ttx-loader.XXXXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    tests=$(cargo test --locked -p ttx-bpf --lib --no-run --message-format=json |
+        jq -er 'select(.reason == "compiler-artifact" and .target.name == "ttx_bpf" and .profile.test) | .executable')
+    out=$(cargo build --locked -p ttx-bpf-object --message-format=json |
+        jq -er 'select(.reason == "build-script-executed" and (.package_id | contains("ttx-bpf-object"))) | .out_dir')
+    cp "$tests" "$work/loader-tests"
+    cp "$out/ttx-bpf-ebpf" "$work/"
+    TTX_KVM_BIN="$work" scripts/kvm/run.sh loader
+
+# Switch between this build and a previous release or a guest-only variant.
+# Also test a program the verifier rejects partway through staging.
 kvm-upgrade:
     #!/usr/bin/env bash
     set -euo pipefail
     work=$(mktemp -d "${TMPDIR:-/tmp}/ttx-variants.XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
+    if [[ -n ${TTX_KVM_PREVIOUS:-} ]]; then
+        [[ -f $TTX_KVM_PREVIOUS && -x $TTX_KVM_PREVIOUS ]] ||
+            { echo "expected an executable TTX_KVM_PREVIOUS" >&2; exit 2; }
+        cp -- "$TTX_KVM_PREVIOUS" "$work/ttxd-other"
+    fi
     cp -a crates proto Cargo.lock Cargo.toml rust-toolchain.toml "$work/"
     (
         cd "$work"
@@ -107,8 +132,10 @@ kvm-upgrade:
         export CARGO_TARGET_DIR="$work/target"
         src=crates/ttx-bpf/ebpf/src/main.rs
         sed -i 's/const PROCESS_WAKE_NS: u64 = 10_000_000;/const PROCESS_WAKE_NS: u64 = 8_000_000;/' "$src"
-        cargo build --release --locked -p ttxd
-        cp target/release/ttxd ttxd-other
+        if [[ ! -e ttxd-other ]]; then
+            cargo build --release --locked -p ttxd
+            cp target/release/ttxd ttxd-other
+        fi
         sed -i '/^pub fn on_ksys_write_ret(/,+1 s/ctx.arg(3)/ctx.arg(17)/' "$src"
         cargo build --release --locked -p ttxd
         cp target/release/ttxd ttxd-rejected

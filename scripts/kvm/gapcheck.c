@@ -28,10 +28,22 @@ static uint64_t promised(uint64_t from, uint64_t to, uint64_t half, uint64_t see
     return bytes;
 }
 
-/* With --ends HALF, only what is missing of the first and the last HALF bytes of each. */
+static int copy_payload(FILE *input, uint64_t length) {
+    unsigned char buf[8192];
+    while (length) {
+        size_t n = length < sizeof(buf) ? (size_t)length : sizeof(buf);
+        if (fread(buf, 1, n, input) != n || fwrite(buf, 1, n, stdout) != n) return 0;
+        length -= n;
+    }
+    return 1;
+}
+
+/* With --ends HALF, only what is missing of the first and the last HALF bytes of each.
+   With --stream, emit one complete in-order stream for cmp and exit 0 on success. */
 int main(int argc, char **argv) {
     uint64_t missing = 0, finished = 0, written = 0, records = 0, half = UINT64_MAX;
-    int paths = 1;
+    int stream = argc == 3 && !strcmp(argv[1], "--stream");
+    int paths = stream ? 2 : 1;
     if (argc > 2 && !strcmp(argv[1], "--ends")) {
         half = strtoull(argv[2], NULL, 10);
         paths = 3;
@@ -47,8 +59,8 @@ int main(int argc, char **argv) {
         uint64_t left = info.st_size;
 
         // Even the smallest record has a header. Reserve at most one range per header.
-        struct range *ranges = calloc(left / sizeof(header), sizeof(*ranges));
-        if (!ranges) {
+        struct range *ranges = stream ? NULL : calloc(left / sizeof(header), sizeof(*ranges));
+        if (!stream && !ranges) {
             perror("allocating pipe ranges");
             return 1;
         }
@@ -67,11 +79,20 @@ int main(int argc, char **argv) {
                 break;
             }
             if (length > left || offset > UINT64_MAX - length) goto invalid;
-            ranges[count++] = (struct range){offset,offset + length};
-            if (fseek(input, (long)length, SEEK_CUR)) goto invalid;
+            if (stream) {
+                if (offset != written || !copy_payload(input, length)) goto invalid;
+                written += length;
+            } else {
+                ranges[count++] = (struct range){offset,offset + length};
+                if (fseek(input, (long)length, SEEK_CUR)) goto invalid;
+            }
             left -= length;
         }
         fclose(input);
+        if (stream) {
+            if (!finished || seen != written || fflush(stdout)) goto invalid;
+            return 0;
+        }
         qsort(ranges, count, sizeof(*ranges), compare);
         uint64_t at = 0, gaps = 0;
         for (size_t r = 0; r < count; r++) {

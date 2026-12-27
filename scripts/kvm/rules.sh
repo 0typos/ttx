@@ -200,5 +200,34 @@ grep -raqF --include='*.seg' TTX-QUEUED-CONTROL "$data/runs" || fail 'queued com
 ! grep -raqF TTX-ORIGINAL-IMAGE "$data/runs" || fail 'launcher mute missed'
 ! grep -raqF TTX-REPLACED-IMAGE "$data/runs" || fail 'mute lost after reparenting'
 
+# Keep the pinned table, but hide the inode generation field in a guest
+# copy of BTF. Existing function IDs stay usable for write-hook recovery.
+LC_ALL=C sed 's/i_generation/x_generation/g' /sys/kernel/btf/vmlinux >/tmp/layout
+mount --bind /tmp/layout /sys/kernel/btf/vmlinux
+options=(--config /etc/ttx/ttxd.toml --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes)
+: >/etc/ttx/ttxd.toml
+start "${options[@]}"
+said 'taking over pinned programs'
+said 'cannot verify pinned file rules'
+echo TTX-EXPLICITLY-CLEARED >/tmp/cleared
+run /bin/held /tmp/cleared
+settle
+stop
+grep -raqF --include='*.out' TTX-EXPLICITLY-CLEARED "$data/runs" || fail 'stale rule survived removal'
+
+# An unresolved path also produces an empty file list. This policy still
+# requires working field bindings and must latch the privacy stop.
+cat >/etc/ttx/ttxd.toml <<'CONFIG'
+[[rules]]
+on = "run"
+program = ["/bin/missing"]
+no_output = true
+CONFIG
+start "${options[@]}"
+said 'taking over pinned programs'
+said "root's rules cannot be given to the kernel"
+ttx store status --json | jq -e '.level == "shells"' >/dev/null || fail 'missing privacy stop'
+stop
+
 echo TTX-CONTROL-OK
 exit 0

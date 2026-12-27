@@ -523,7 +523,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         rules.resolve();
-        rules.kernel()
+        (!rules.rules.is_empty()).then(|| rules.kernel())
     };
     let (mut cap, took_over) = capture(
         plan,
@@ -532,7 +532,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         &live,
         &receipt_file,
         installed.filter(|_| keep_pinned_evidence),
-        &rule_table,
+        rule_table.as_deref(),
         &health.losses,
     )?;
     health.losses.kernel(&cap);
@@ -560,7 +560,9 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     // ordered against the bytes around it; the server sees a mirror.
     let untracked = cap.take_untracked();
     if let Some(piped) = &mut store.runs.piped {
-        piped.ends = cap.take_ends();
+        // SAFETY: This daemon owns the private capture or retains the
+        // pin lock. The matching programs use the OutEndSlot protocol.
+        piped.ends = unsafe { cap.take_ends() };
     }
     // Typing into a terminal needs the kernel's word on which terminal a
     // descriptor is, and the operator's leave.
@@ -974,9 +976,19 @@ fn apply_rules(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (changed, mut warnings) = rules.resolve();
     if changed || applied.is_err() {
-        *applied = cap
-            .set_rules(&rules.kernel())
-            .map_err(|e| format!("{:#}", anyhow::Error::from(e)));
+        // An empty policy can remove stale pins without a field layout.
+        // Configured paths that did not resolve still need a usable reader.
+        *applied = if rules.rules.is_empty() {
+            cap.clear_rules()
+        } else {
+            cap.set_rules(&rules.kernel())
+        }
+        .map_err(|e| format!("{:#}", anyhow::Error::from(e)));
+        if let Err(why) = applied
+            && rules.rules.is_empty()
+        {
+            warnings.push(format!("cannot clear previous file rules: {why}"));
+        }
     }
     // Unapplied, what root's rules keep out would be recorded: recording stops, as it does when
     // a privacy mark fails.
@@ -2035,7 +2047,7 @@ fn drain(
     if store.out_positions.is_none()
         && let Some(ring) = cap.out()
     {
-        store.out_positions = Some(receipts::RingPositions::map(ring.as_raw_fd())?);
+        store.out_positions = Some(receipts::ring_positions(ring)?);
     }
     let out_target = store
         .out_positions
@@ -2184,7 +2196,7 @@ fn hold_meta(
     bad_version: &mut u64,
 ) -> anyhow::Result<bool> {
     if store.meta_positions.is_none() {
-        store.meta_positions = Some(receipts::RingPositions::map(cap.meta().as_raw_fd())?);
+        store.meta_positions = Some(receipts::ring_positions(cap.meta())?);
     }
     let meta_positions = store.meta_positions.take().expect("metadata cursors");
     let target = meta_positions.producer.read();
@@ -2239,7 +2251,7 @@ fn read_args(
     if store.args_positions.is_none()
         && let Some(ring) = cap.args()
     {
-        store.args_positions = Some(receipts::RingPositions::map(ring.as_raw_fd())?);
+        store.args_positions = Some(receipts::ring_positions(ring)?);
     }
     let args_positions = store.args_positions.take();
     let args_target = args_positions
@@ -2300,6 +2312,14 @@ fn darken_muted(cap: &mut Capture, store: &Store) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn take_byte_ring(cap: &mut Capture, store: &mut Store) -> std::io::Result<receipts::ByteRing> {
+    store.take_byte_ring(cap.byte_map_id(), || {
+        // SAFETY: The daemon owns the consumer lock. The store requests
+        // this mapping only once for the life of the current ring.
+        unsafe { cap.bytes().reader() }
+    })
+}
+
 /// Write the byte ring's terminal writes older than `frontier`, with the held process events
 /// before each. Returns whether bytes remain for another pass.
 fn write_bytes(
@@ -2316,13 +2336,7 @@ fn write_bytes(
     } else {
         DRAIN_BUDGET
     };
-    let mut ring = store
-        .take_byte_ring(
-            cap.bytes().as_raw_fd(),
-            cap.byte_ring_size(),
-            cap.byte_map_id(),
-        )
-        .context("map the byte ring")?;
+    let mut ring = take_byte_ring(cap, store).context("map the byte ring")?;
     let result = write_items(
         &mut ring,
         store,
@@ -2370,17 +2384,18 @@ fn write_items(
     let mut joined = Vec::new();
     let mut pieces = Vec::new();
     while budget > 0
-        && let Some((pos, len)) = ring.next()
+        && let Some(record) = ring.next()?
     {
         budget -= 1;
+        let pos = record.position();
         let Some((h, data)) = header_and_payload::<ByteHeader>(
-            ring.data(pos, len),
+            record.data(),
             EVENT_VERSION,
             |h| (h.version, h.len),
             totals,
             bad_version,
         ) else {
-            ring.consume(pos, len);
+            record.consume();
             continue;
         };
         let uncertain = h.ts_ns <= live.uncertain_through;
@@ -2390,7 +2405,7 @@ fn write_items(
         }
         pieces.clear();
         // Advance over the whole reserved record, but receipt only its payload.
-        let mut last = (pos, len);
+        let mut last = record;
         pieces.push((pos, data.len()));
         let mut written = h;
         if uncertain {
@@ -2413,13 +2428,12 @@ fn write_items(
                     .get(next_idx)
                     .map_or(frontier, |ev| ev.ts_ns.min(frontier))
                     .min(store.exclusion_boundary());
-                let mut at = receipts::ByteRing::after(pos, len);
                 while budget > 0
-                    && let Some(next_len) = ring.peek(at)
-                    && let Some(next) = decode::<ByteHeader>(ring.data(at, next_len))
+                    && let Some(adjacent) = ring.adjacent(last)?
+                    && let Some(next) = decode::<ByteHeader>(adjacent.data())
                     && joinable(&h, &next, until, live.uncertain_through)
-                    && let Some(more) = ring
-                        .data(at, next_len)
+                    && let Some(more) = adjacent
+                        .data()
                         .get(size_of::<ByteHeader>()..size_of::<ByteHeader>() + next.len as usize)
                     && written.len as usize + more.len() <= JOIN_BYTES
                 {
@@ -2436,9 +2450,8 @@ fn write_items(
                     joined.extend_from_slice(more);
                     written.len += next.len;
                     written.total = written.total.saturating_add(next.total);
-                    last = (at, next_len);
-                    pieces.push((at, more.len()));
-                    at = receipts::ByteRing::after(at, next_len);
+                    last = adjacent;
+                    pieces.push((last.position(), more.len()));
                     budget -= 1;
                 }
             }
@@ -2450,7 +2463,7 @@ fn write_items(
             let bytes = if joined.is_empty() { data } else { &joined };
             write_byte(&written, bytes, store, live, totals)?;
         }
-        ring.consume(last.0, last.1);
+        last.consume();
         totals.byte_items += pieces.len() as u64;
         batch += pieces.len() as u32;
         if batch >= RECEIPT_BATCH {
@@ -3672,8 +3685,7 @@ fn recover_receipts(
     if !path.try_exists()? {
         return Ok(receipts::Loss::default());
     }
-    let cursor =
-        receipts::Cursor::map(cap.bytes().as_raw_fd()).context("map old byte ring cursor")?;
+    let cursor = receipts::cursor(cap.bytes()).context("map old byte ring cursor")?;
     let map_id = cap.byte_map_id();
     let mut loss = receipts::recover(path, data_dir, map_id, cursor.read())
         .context("reconcile observed output receipts")?;
@@ -3693,7 +3705,12 @@ fn start_receipts(
     baseline: u64,
 ) -> std::io::Result<()> {
     let map_id = cap.byte_map_id();
-    let cursor = receipts::Cursor::map(cap.bytes().as_raw_fd())?;
+    let cursor = receipts::cursor(cap.bytes())?;
+
+    // Open both mappings before replacing the previous journal. A failed
+    // mapping must leave the evidence for the next restart intact.
+    let ring = take_byte_ring(cap, store)?;
+    store.put_byte_ring(ring);
     let journal = receipts::Receipts::start(path, map_id, cursor, baseline, store.journal())?;
     store.set_receipts(journal, map_id)
 }
@@ -3711,7 +3728,7 @@ fn capture(
     live: &SharedLive,
     receipt_file: &Path,
     installed: Option<Capture>,
-    rules: &[ttx_bpf::loader::RuleFile],
+    policy: Option<&[ttx_bpf::loader::RuleFile]>,
     losses: &losses::Losses,
 ) -> anyhow::Result<(Capture, bool)> {
     let object = ttx_bpf_object::object();
@@ -3722,7 +3739,7 @@ fn capture(
     }) = plan
     else {
         store.forget_all().context("forget bindings")?;
-        let cap = Capture::attach_with_rules(object, None, rules).context("load eBPF object")?;
+        let cap = Capture::attach_with_policy(object, None, policy).context("load eBPF object")?;
         return Ok((cap, false));
     };
     let id_file = data_dir.join(PINNED_OBJECT_ID);
@@ -3820,7 +3837,7 @@ fn capture(
     // From here until the new programs attach nothing is hooked, so a tty
     // object may be released and its address reused unseen.
     store.forget_all().context("forget bindings")?;
-    let cap = Capture::replace_with_dispatcher(object, dir, rules, dispatcher)
+    let cap = Capture::replace_with_policy(object, dir, policy, dispatcher)
         .context("replace and pin eBPF object")?;
     let marker = match dispatcher {
         Some(front) => ttx_bpf::loader::live::fingerprint(dir, object, front)?,
@@ -4722,7 +4739,7 @@ mod tests {
                 .expect("header");
             ring.write_all_at(data, 2 * page + at + 8 + header.len() as u64)
                 .expect("data");
-            at = receipts::ByteRing::after(at, len as usize);
+            at += (8 + u64::from(len)).next_multiple_of(8);
         }
         assert!(at <= size, "the items fit the ring");
         ring.write_all_at(&(at as usize).to_ne_bytes(), page)
@@ -4743,13 +4760,12 @@ mod tests {
         let mut end = [0; ttx_bpf_event::SMALL];
         end[..2].copy_from_slice(b"\r\n");
         let (file, size) = ring_of(&[(item(1, 5), &hello), (item(2, 2), &end)]);
-        let fd = file.as_raw_fd();
-        let mut ring = receipts::ByteRing::map(fd, size, Vec::new()).unwrap();
+        let mut ring = receipts::ByteRing::map(&file, size, Vec::new()).unwrap();
         let path = f.root.path().join("journal");
         let log = receipts::Receipts::start(
             &path,
             7,
-            receipts::Cursor::map(fd).unwrap(),
+            receipts::cursor(&file).unwrap(),
             0,
             f.store.journal(),
         )
@@ -4774,7 +4790,7 @@ mod tests {
             2
         );
         f.store.settle(&mut ring).unwrap();
-        let at = receipts::Cursor::map(fd).unwrap().read();
+        let at = receipts::cursor(&file).unwrap().read();
         assert_eq!(at, 288);
         assert_eq!(
             receipts::recover(&path, f.root.path(), 7, at)
@@ -4797,8 +4813,6 @@ mod tests {
 
     #[test]
     fn a_writers_adjacent_pieces_are_one_frame_split_by_whatever_comes_between() {
-        use std::os::fd::AsRawFd;
-
         let mut f = Fixture::new();
         let piece = |ts_ns, fd| ByteHeader {
             fd,
@@ -4828,7 +4842,7 @@ mod tests {
             ..event(KIND_EXEC, 8, 1, 0, "ls")
         });
         let (file, size) = ring_of(&items);
-        let mut ring = receipts::ByteRing::map(file.as_raw_fd(), size, Vec::new()).expect("ring");
+        let mut ring = receipts::ByteRing::map(&file, size, Vec::new()).expect("ring");
         let mut bad_version = 0;
         let deferred = write_items(
             &mut ring,
@@ -4841,7 +4855,7 @@ mod tests {
         )
         .expect("write");
         assert!(!deferred);
-        assert!(ring.next().is_none(), "every item read");
+        assert!(ring.next().unwrap().is_none(), "every item read");
         let dir = f.root.path().join("terminals");
         let recording = std::fs::read_dir(&dir)
             .expect("terminals")
@@ -4884,7 +4898,6 @@ mod tests {
         items: &[(ByteHeader, &[u8])],
         frontier: u64,
     ) -> (Drained, Fixture) {
-        use std::os::fd::AsRawFd;
         let items: Vec<_> = items
             .iter()
             .map(|&(h, data)| {
@@ -4894,7 +4907,7 @@ mod tests {
             })
             .collect();
         let (file, size) = ring_of(&items);
-        let mut ring = receipts::ByteRing::map(file.as_raw_fd(), size, Vec::new()).expect("ring");
+        let mut ring = receipts::ByteRing::map(&file, size, Vec::new()).expect("ring");
         let deferred = write_items(
             &mut ring,
             &mut f.store,
@@ -4905,7 +4918,7 @@ mod tests {
             DRAIN_BUDGET,
         )
         .expect("write");
-        let left = ring.next();
+        let left = ring.next().unwrap().map(|r| (r.position(), r.data().len()));
         let recording = std::fs::read_dir(f.root.path().join("terminals"))
             .ok()
             .and_then(|mut dirs| dirs.next())

@@ -9,13 +9,13 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::fd::RawFd;
+use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub use rsl_ebpf::ring::Positions as RingPositions;
+use rsl_ebpf::ring::{Cursor, Fault, Reader, Record};
 use ttx_frame::v1::frame::Body;
 use ttx_id::Id;
 use ttx_log::ReadError;
@@ -25,64 +25,15 @@ const MAGIC: &[u8; 8] = b"TTXRCPT1";
 const HEADER: u64 = 36;
 const RECORD: usize = 60;
 
-/// Read-only view of the byte ring's consumer position.
-#[derive(Debug)]
-pub struct Cursor(NonNull<AtomicUsize>);
-
-impl Cursor {
-    pub fn map(fd: RawFd) -> io::Result<Self> {
-        Self::map_at(fd, 0)
-    }
-
-    fn map_at(fd: RawFd, offset: libc::off_t) -> io::Result<Self> {
-        // SAFETY: the first two ring pages hold aligned native cursors.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size_of::<AtomicUsize>(),
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                fd,
-                offset,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(NonNull::new(ptr.cast()).expect("non-null mmap")))
-    }
-
-    pub fn read(&self) -> u64 {
-        // SAFETY: the mapped cursor is live and Aya publishes it atomically.
-        unsafe { self.0.as_ref() }.load(Ordering::Acquire) as u64
-    }
+/// A receipt writer observes the consumer while the daemon drains the ring.
+pub fn cursor(fd: impl AsFd) -> io::Result<Cursor> {
+    // SAFETY: Capture supplies a Linux ring, tests a stable native cursor page.
+    unsafe { Cursor::map(fd) }
 }
 
-#[derive(Debug)]
-pub struct RingPositions {
-    pub consumer: Cursor,
-    pub producer: Cursor,
-}
-
-impl RingPositions {
-    pub fn map(fd: RawFd) -> io::Result<Self> {
-        // SAFETY: sysconf with the Linux page size selector.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page <= 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            consumer: Cursor::map(fd)?,
-            producer: Cursor::map_at(fd, page)?,
-        })
-    }
-}
-
-impl Drop for Cursor {
-    fn drop(&mut self) {
-        // SAFETY: munmap the range owned by this Cursor.
-        unsafe { libc::munmap(self.0.as_ptr().cast(), size_of::<AtomicUsize>()) };
-    }
+pub fn ring_positions(fd: impl AsFd) -> io::Result<RingPositions> {
+    // SAFETY: The two cursor pages are stable for the duration of the maps.
+    unsafe { RingPositions::map(fd) }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -466,170 +417,56 @@ impl Receipts {
     }
 }
 
-/// The byte ring read where the kernel writes it. What is read stays unacknowledged until
-/// [`publish`](Self::publish), so the receipts of a batch are written before the kernel may
-/// reuse its space; aya's reader acknowledges each item as it is dropped.
+/// The only reader of the byte ring. Receipts for a batch must be written
+/// before [`publish`](Self::publish) releases its space back to the kernel.
+#[derive(Debug)]
 pub struct ByteRing {
-    /// The consumer page, written.
-    consumer: NonNull<AtomicUsize>,
-    /// The producer page, then the data pages twice over (a record that wraps reads whole).
-    producer: NonNull<u8>,
-    producer_len: usize,
-    page: usize,
-    mask: u64,
-    /// The next position to read, and the last published.
-    pos: u64,
-    published: u64,
-    /// Positions passed over unread: their output is on record from before a restart.
+    pub map_id: u32,
+    reader: Reader,
+
+    /// Already on record from before a restart, for this map ID only.
     skip: Vec<u64>,
 }
 
-// SAFETY: the mappings are owned by this value; the kernel shares them through atomics.
-unsafe impl Send for ByteRing {}
-
-impl std::fmt::Debug for ByteRing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ByteRing")
-            .field("pos", &self.pos)
-            .field("published", &self.published)
-            .finish_non_exhaustive()
-    }
-}
-
-/// The kernel's record header bits (`BPF_RINGBUF_BUSY_BIT`, `BPF_RINGBUF_DISCARD_BIT`) and
-/// size.
-const RINGBUF_BUSY: u32 = 1 << 31;
-const RINGBUF_DISCARD: u32 = 1 << 30;
-const RINGBUF_HEADER: u64 = 8;
-
 impl ByteRing {
-    /// Map the ring `fd` of `size` data bytes (a power of two), to pass over the positions in
-    /// `skip`.
-    pub fn map(fd: RawFd, size: u32, mut skip: Vec<u64>) -> io::Result<Self> {
+    pub fn new(map_id: u32, reader: Reader, mut skip: Vec<u64>) -> Self {
         skip.sort_unstable();
         skip.dedup();
-        // SAFETY: sysconf with the Linux page size selector.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page <= 0 || !size.is_power_of_two() {
-            return Err(io::Error::other("unexpected ring geometry"));
-        }
-        let page = page as usize;
-        let map = |len, prot, offset| {
-            // SAFETY: a shared mapping of the ring's own pages, unmapped on drop.
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    prot,
-                    libc::MAP_SHARED,
-                    fd,
-                    offset,
-                )
-            };
-            if ptr == libc::MAP_FAILED {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(NonNull::new(ptr.cast::<u8>()).expect("non-null mmap"))
-            }
-        };
-        let consumer = map(page, libc::PROT_READ | libc::PROT_WRITE, 0)?;
-        let producer_len = page + 2 * size as usize;
-        let producer = match map(producer_len, libc::PROT_READ, page as libc::off_t) {
-            Ok(producer) => producer,
-            Err(error) => {
-                // SAFETY: the consumer page mapped just above.
-                unsafe { libc::munmap(consumer.as_ptr().cast(), page) };
-                return Err(error);
-            }
-        };
-        let consumer = consumer.cast::<AtomicUsize>();
-        // SAFETY: the mapped consumer page opens with the kernel's aligned cursor.
-        let pos = unsafe { consumer.as_ref() }.load(Ordering::Acquire) as u64;
-        Ok(Self {
-            consumer,
-            producer,
-            producer_len,
-            page,
-            mask: u64::from(size) - 1,
-            pos,
-            published: pos,
+        Self {
+            map_id,
+            reader,
             skip,
-        })
-    }
-
-    /// The record at `pos`: its header word and length. `None` at the producer, at a record
-    /// still being written, or at one longer than the ring.
-    fn record(&self, pos: u64) -> Option<(u32, usize)> {
-        // SAFETY: the producer page opens with the kernel's aligned cursor.
-        let producer = unsafe { self.producer.cast::<AtomicUsize>().as_ref() };
-        if pos >= producer.load(Ordering::Acquire) as u64 {
-            return None;
         }
-        let at = self.page + (pos & self.mask) as usize;
-        // SAFETY: a record header lies within the first copy of the data pages, aligned.
-        let header = unsafe { self.producer.add(at).cast::<AtomicU32>().as_ref() };
-        let word = header.load(Ordering::Acquire);
-        let len = word & !(RINGBUF_BUSY | RINGBUF_DISCARD);
-        (word & RINGBUF_BUSY == 0 && u64::from(len) <= self.mask).then_some((word, len as usize))
     }
 
-    /// The next item's position and length, past discarded records and positions to skip;
-    /// `None` at the producer or at a record still being written. The same again until
-    /// [`consume`](Self::consume)d.
-    pub fn next(&mut self) -> Option<(u64, usize)> {
-        loop {
-            let (word, len) = self.record(self.pos)?;
-            let pos = self.pos;
-            if word & RINGBUF_DISCARD != 0 || self.skip.binary_search(&pos).is_ok() {
-                self.consume(pos, len);
-                continue;
+    #[cfg(test)]
+    pub fn map(fd: impl AsFd, size: u32, skip: Vec<u64>) -> io::Result<Self> {
+        // SAFETY: These test files contain complete, stable synthetic ring pages.
+        let reader = unsafe { Reader::map(fd, size) }?;
+        Ok(Self::new(0, reader, skip))
+    }
+
+    #[inline]
+    pub fn next(&self) -> Result<Option<Record<'_>>, Fault> {
+        while let Some(record) = self.reader.read()? {
+            if self.skip.binary_search(&record.position()).is_err() {
+                return Ok(Some(record));
             }
-            return Some((pos, len));
+            record.consume();
         }
+        Ok(None)
     }
 
-    /// The item at `pos` after the one being read, if it is whole and one to read: not
-    /// discarded, not passed over. Its length.
-    pub fn peek(&self, pos: u64) -> Option<usize> {
-        let (word, len) = self.record(pos)?;
-        (word & RINGBUF_DISCARD == 0 && self.skip.binary_search(&pos).is_err()).then_some(len)
+    /// Discarded records and positions recovered from disk both end a run.
+    #[inline]
+    pub fn adjacent<'a>(&self, record: Record<'a>) -> Result<Option<Record<'a>>, Fault> {
+        Ok(record
+            .adjacent()?
+            .filter(|r| self.skip.binary_search(&r.position()).is_err()))
     }
 
-    /// Where the record after the one at `pos` of `len` bytes starts.
-    pub fn after(pos: u64, len: usize) -> u64 {
-        pos + (RINGBUF_HEADER + len as u64).next_multiple_of(8)
-    }
-
-    /// The bytes of the item at `pos` of `len` bytes, as [`next`](Self::next) or
-    /// [`peek`](Self::peek) gave them.
-    pub fn data(&self, pos: u64, len: usize) -> &[u8] {
-        let at = self.page + (pos & self.mask) as usize + RINGBUF_HEADER as usize;
-        // SAFETY: the record's data follows its header, whole thanks to the second copy.
-        unsafe { std::slice::from_raw_parts(self.producer.add(at).as_ptr(), len) }
-    }
-
-    /// The item at `pos` of `len` bytes is read; the next starts after it.
-    pub fn consume(&mut self, pos: u64, len: usize) {
-        self.pos = Self::after(pos, len);
-    }
-
-    /// Tell the kernel everything read so far may be overwritten. Their receipts first.
     pub fn publish(&mut self) {
-        if self.pos != self.published {
-            // SAFETY: the mapped consumer page, written only here.
-            unsafe { self.consumer.as_ref() }.store(self.pos as usize, Ordering::Release);
-            self.published = self.pos;
-        }
-    }
-}
-
-impl Drop for ByteRing {
-    fn drop(&mut self) {
-        // SAFETY: munmap the ranges this value mapped.
-        unsafe {
-            libc::munmap(self.consumer.as_ptr().cast(), self.page);
-            libc::munmap(self.producer.as_ptr().cast(), self.producer_len);
-        }
+        self.reader.publish();
     }
 }
 
@@ -697,7 +534,7 @@ fn read_loss(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
+    use rsl_ebpf::ring::{BUSY as RINGBUF_BUSY, DISCARD as RINGBUF_DISCARD};
     use ttx_frame::v1;
 
     #[test]
@@ -719,7 +556,7 @@ mod tests {
         map.as_file()
             .write_all_at(&96usize.to_ne_bytes(), page as u64)
             .expect("set producer position");
-        let positions = RingPositions::map(map.as_file().as_raw_fd()).expect("map cursors");
+        let positions = ring_positions(map.as_file()).expect("map cursors");
         assert_eq!(positions.consumer.read(), 48);
         assert_eq!(positions.producer.read(), 96);
 
@@ -820,7 +657,7 @@ mod tests {
         let path = root.path().join("receipts");
         let ring = tempfile::tempfile().expect("cursor");
         ring.set_len(8).expect("cursor page");
-        let cursor = Cursor::map(ring.as_raw_fd()).expect("cursor");
+        let cursor = cursor(&ring).expect("cursor");
         let journal = Journal::default();
         let mut next = Receipts::start(&path, 3, cursor, 0, &journal).expect("start");
         next.carry(&loss.duplicates).expect("carry");
@@ -856,7 +693,7 @@ mod tests {
         let ring = tempfile::tempfile().expect("cursor");
         ring.set_len(8).expect("cursor page");
         let journal = Journal::default();
-        let cursor = Cursor::map(ring.as_raw_fd()).expect("cursor");
+        let cursor = cursor(&ring).expect("cursor");
         let mut receipts =
             Receipts::start(&root.path().join("receipts"), 3, cursor, 0, &journal).expect("start");
         assert!(receipts.is_settled(), "a fresh window owes no checkpoint");
@@ -901,14 +738,8 @@ mod tests {
         let ring = tempfile::tempfile().expect("cursor");
         ring.set_len(8).expect("cursor page");
         let journal = Journal::default();
-        let mut receipts = Receipts::start(
-            &path,
-            3,
-            Cursor::map(ring.as_raw_fd()).expect("cursor"),
-            0,
-            &journal,
-        )
-        .expect("start");
+        let mut receipts =
+            Receipts::start(&path, 3, cursor(&ring).expect("cursor"), 0, &journal).expect("start");
         let (terminal, segment) = (Id::from_u128(1), Id::from_u128(2));
         receipts.run(&[(0, 77), (88, 74)]);
         receipts.record(terminal, segment, 500, 7).expect("record");
@@ -1003,14 +834,8 @@ mod tests {
         let ring = tempfile::tempfile().expect("cursor");
         ring.set_len(8).expect("cursor page");
         let journal = Journal::default();
-        let mut receipts = Receipts::start(
-            &path,
-            3,
-            Cursor::map(ring.as_raw_fd()).expect("cursor"),
-            0,
-            &journal,
-        )
-        .expect("start");
+        let mut receipts =
+            Receipts::start(&path, 3, cursor(&ring).expect("cursor"), 0, &journal).expect("start");
         for (at, len) in [(0, 5), (16, 7)] {
             receipts.at(at);
             receipts
@@ -1041,46 +866,46 @@ mod tests {
         record(64, 4 | RINGBUF_BUSY, b"");
         ring.write_all_at(&80usize.to_ne_bytes(), page)
             .expect("producer");
-        let mut reader = ByteRing::map(ring.as_raw_fd(), size as u32, vec![32]).expect("map");
+        let mut reader = ByteRing::map(&ring, size as u32, vec![32]).expect("map");
         let consumer = || {
             let mut word = [0; 8];
             ring.read_exact_at(&mut word, 0).expect("consumer");
             usize::from_ne_bytes(word)
         };
-        let (pos, len) = reader.next().expect("first");
-        assert_eq!((pos, reader.data(pos, len)), (0, &b"one"[..]));
-        // What follows, without reading on: the discarded record is no item to join.
-        assert_eq!(reader.peek(ByteRing::after(0, 3)), None);
-        assert_eq!(
-            reader.peek(32),
-            None,
-            "a position to pass over is none either"
+        let first = reader.next().unwrap().expect("first");
+        assert_eq!((first.position(), first.data()), (0, &b"one"[..]));
+        assert!(
+            reader.adjacent(first).unwrap().is_none(),
+            "a discard breaks adjacency"
         );
-        assert_eq!(reader.peek(48), Some(5));
-        assert_eq!(reader.peek(64), None, "a busy record is not whole");
         assert_eq!(
-            reader.next().map(|(pos, _)| pos),
-            Some(0),
+            reader.next().unwrap().unwrap().position(),
+            0,
             "read again until consumed"
         );
-        reader.consume(0, 3);
-        // The discarded record and the skipped position are passed over.
-        let (pos, len) = reader.next().expect("third");
-        assert_eq!((pos, reader.data(pos, len)), (48, &b"three"[..]));
-        reader.consume(48, 5);
-        assert!(reader.next().is_none(), "a busy record stops the read");
+        first.consume();
+
+        // Both the discarded record and the skipped position are passed over.
+        let third = reader.next().unwrap().expect("third");
+        assert_eq!((third.position(), third.data()), (48, &b"three"[..]));
+        assert!(reader.adjacent(third).unwrap().is_none(), "busy");
+        third.consume();
+        assert!(
+            reader.next().unwrap().is_none(),
+            "a busy record stops the read"
+        );
         assert_eq!(consumer(), 0, "nothing acknowledged yet");
         reader.publish();
         assert_eq!(consumer(), 64);
         // Skips in file order, carried ones first, are passed over all the same.
         drop(reader);
         ring.write_all_at(&0usize.to_ne_bytes(), 0).expect("rewind");
-        let mut reader =
-            ByteRing::map(ring.as_raw_fd(), size as u32, vec![48, 32, 48]).expect("map");
-        assert_eq!(reader.next().map(|(pos, _)| pos), Some(0));
-        reader.consume(0, 3);
+        let reader = ByteRing::map(&ring, size as u32, vec![48, 32, 48]).expect("map");
+        let first = reader.next().unwrap().unwrap();
+        assert_eq!(first.position(), 0);
+        first.consume();
         assert!(
-            reader.next().is_none(),
+            reader.next().unwrap().is_none(),
             "32 and 48 passed over, then the busy record"
         );
     }

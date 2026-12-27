@@ -106,17 +106,17 @@ fn reject_unsupported_representations_and_missing_or_conflicting_codes() {
     raw[first] = b'X';
     let error = KernelBtf::parse(&raw).unwrap().read_globals().unwrap_err();
     assert!(error.to_string().contains("TTY_DRIVER_TYPE_PTY"), "{error}");
-    assert_eq!(cause(&error), rsl_btf::Error::Missing);
+    assert_eq!(cause(&error), rsl_ebpf::btf::Error::Missing);
 }
 
-fn cause(error: &crate::BtfError) -> rsl_btf::Error {
+fn cause(error: &crate::BtfError) -> rsl_ebpf::btf::Error {
     *error.source().unwrap().downcast_ref().unwrap()
 }
 
 #[test]
 fn malformed_metadata_and_bitfields_keep_the_reader_error() {
     let err = KernelBtf::parse(&[]).unwrap_err();
-    assert_eq!(cause(&err), rsl_btf::Error::InvalidHeader);
+    assert_eq!(cause(&err), rsl_ebpf::btf::Error::InvalidHeader);
 
     // The final record is task_struct with one member. Give self_exec_id
     // an aligned 32-bit bitfield inside its 64-bit storage.
@@ -126,7 +126,7 @@ fn malformed_metadata_and_bitfields_keep_the_reader_error() {
     task[7] |= 0x80; // kind_flag in btf_type.info
     task[23] = 32; // width in the top byte of btf_member.offset
     let err = KernelBtf::parse(&raw).unwrap().read_globals().unwrap_err();
-    assert_eq!(cause(&err), rsl_btf::Error::Bitfield);
+    assert_eq!(cause(&err), rsl_ebpf::btf::Error::Bitfield);
 }
 
 #[test]
@@ -136,8 +136,9 @@ fn live_kernel_supplies_all_required_globals() {
     }
     let raw = kernel_btf().unwrap();
     let btf = KernelBtf::parse(&raw).unwrap();
-    btf.read_globals().unwrap();
-    for (_, ty, field) in OFFSETS {
-        btf.member_offset(ty, field).unwrap();
+    let resolved = btf.capture_layout().unwrap();
+    for ((global, ty, field), (name, offset)) in OFFSETS.into_iter().zip(resolved.required) {
+        assert_eq!(global, name);
+        assert_eq!(btf.member_offset(ty, field).unwrap(), offset);
     }
 }

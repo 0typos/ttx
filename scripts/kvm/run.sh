@@ -9,7 +9,18 @@ bin=${TTX_KVM_BIN:-$repo/target/release}
 kernel=${TTX_KVM_KERNEL:-/boot/vmlinuz-$(uname -r)}
 scenarios=("$@")
 [[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control privacy devpts queue restart modes containers loss outage short whole ends promise powercut exclusions mix muted skips beside kin held spliced rules levels hooks lowering relays slowfile stuck spools fulldelete)
-for needed in "$bin/ttxd" "$bin/ttx" "$kernel"; do
+programs=("$bin/ttxd" "$bin/ttx")
+if [[ ${scenarios[*]} == loader ]]; then
+    programs=("$bin/loader-tests")
+elif [[ " ${scenarios[*]} " == *" loader "* ]]; then
+    echo "run the isolated loader tests separately with just kvm-loader" >&2
+    exit 2
+elif [[ ${scenarios[*]} == toolkit ]]; then
+    programs=("$bin/examples/pulse")
+elif [[ " ${scenarios[*]} " == *" toolkit "* ]]; then
+    programs+=("$bin/examples/pulse")
+fi
+for needed in "${programs[@]}" "$kernel"; do
     [[ -r "$needed" ]] || { echo "missing $needed" >&2; exit 2; }
 done
 work=$(mktemp -d "${TMPDIR:-/tmp}/ttx-kvm.XXXXXX")
@@ -35,8 +46,19 @@ for tool in bash cat grep mkdir mount script setsid sleep ls head wc tr sed mkfi
     install_program "$(system_tool "$tool")"
 done
 ln -s bash "$root/bin/sh"
-install_program "$bin/ttxd"
-install_program "$bin/ttx"
+for program in "${programs[@]}"; do install_program "$program"; done
+if [[ -n ${TTX_KVM_PREVIOUS:-} && " ${scenarios[*]} " == *" soak "* ]]; then
+    [[ -f $TTX_KVM_PREVIOUS && -x $TTX_KVM_PREVIOUS ]] ||
+        { echo "expected an executable TTX_KVM_PREVIOUS" >&2; exit 2; }
+    cp -- "$TTX_KVM_PREVIOUS" "$work/ttxd-previous"
+    install_program "$work/ttxd-previous"
+fi
+if [[ ${scenarios[*]} == loader ]]; then
+    cp "$bin/ttx-bpf-ebpf" "$root/bin/"
+fi
+if [[ " ${scenarios[*]} " == *" toolkit "* ]]; then
+    clang -target bpfel -O2 -g -Wall -Werror -c "$repo/crates/rsl-ebpf/examples/pulse.bpf.c" -o "$root/bin/pulse.o"
+fi
 if [[ " ${scenarios[*]} " =~ " "(restart|modes|upgrade|control|devpts|privacy|containers|rules|spliced|loss|outage|short|whole|ends|promise|powercut|bench-output)" " ]]; then
     install_program "$(system_tool jq)"
 fi
@@ -53,6 +75,8 @@ if [[ " ${scenarios[*]} " == *" upgrade "* ]]; then
     : "${TTX_KVM_VARIANTS:?use just kvm-upgrade to build the guest fixtures}"
     install_program "$TTX_KVM_VARIANTS/ttxd-other"
     install_program "$TTX_KVM_VARIANTS/ttxd-rejected"
+fi
+if [[ " ${scenarios[*]} " =~ " "(upgrade|bench-ebpf)" " ]]; then
     install_program "$(system_tool cmp)"
 fi
 # The bench scenario profiles the daemon when perf is there.
@@ -144,8 +168,12 @@ for scenario in "${scenarios[@]}"; do
     (cd "$guest" && find . -print0 | cpio --quiet --owner=0:0 --null -o -H newc | gzip -1) >"$work/initramfs.gz"
     # TTX_KVM_CPUS pins the guest to host CPUs (a bench's numbers are steadier).
     : >"$work/$scenario.log"
+    # The promise scenario waits for four one-minute retention passes,
+    # each with its own 90-second deadline, across four daemon starts.
+    seconds=120
+    [[ $scenario != promise ]] || seconds=420
     for ((boot=1; boot<=boots; boot++)); do
-        timeout "${TTX_KVM_TIMEOUT:-120}" ${TTX_KVM_CPUS:+taskset -c "$TTX_KVM_CPUS"} qemu-system-x86_64 -enable-kvm -cpu host -m "${TTX_KVM_MEM:-1536}" -smp "${TTX_KVM_SMP:-4}" -nodefaults \
+        timeout "${TTX_KVM_TIMEOUT:-$seconds}" ${TTX_KVM_CPUS:+taskset -c "$TTX_KVM_CPUS"} qemu-system-x86_64 -enable-kvm -cpu host -m "${TTX_KVM_MEM:-1536}" -smp "${TTX_KVM_SMP:-4}" -nodefaults \
             -serial stdio -display none -nic none -no-reboot -kernel "$kernel" "${disk[@]}" \
             -initrd "$work/initramfs.gz" -append "console=ttyS0 quiet panic=-1 ttx_boot=$boot ttx_boots=$boots ttx_fs=${TTX_KVM_FS:-ext4}${TTX_KVM_REPS:+ ttx_reps=$TTX_KVM_REPS}" \
             </dev/null >>"$work/$scenario.log" 2>&1 || true

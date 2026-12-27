@@ -82,6 +82,7 @@ version = "0.0.0"
 dependencies = [
  "allocation-counter",
  "btf",
+ "rsl-ebpf",
  "tempfile",
  "ttx-bpf",
 ]
@@ -212,6 +213,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
+name = "rsl-ebpf"
+version = "0.1.0"
+dependencies = [
+ "aya",
+ "aya-obj",
+ "btf",
+ "libc",
+ "object",
+ "thiserror",
+]
+
+[[package]]
 name = "rustix"
 version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -280,8 +293,8 @@ version = "0.1.0"
 dependencies = [
  "aya",
  "aya-obj",
- "btf",
  "libc",
+ "rsl-ebpf",
  "thiserror",
  "ttx-bpf-event",
 ]

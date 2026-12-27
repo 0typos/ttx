@@ -17,14 +17,18 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use aya::maps::{Array, HashMap, Map, MapData, MapError, MapInfo, PerCpuArray, RingBuf};
 use aya::programs::links::{FdLink, PinnedLink};
-use aya::programs::{Program, ProgramError, TracePoint};
+use aya::programs::{Program, ProgramError};
 use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
+use rsl_ebpf::globals::{Conflict, Globals};
+use rsl_ebpf::image::{self, Image, Inventory};
+use rsl_ebpf::loader::{RingMap, TakeError, take};
+use rsl_ebpf::maps::{Capacity, Mismatch, Spec};
+use rsl_ebpf::program::Hook;
 
 use crate::btf::{BtfError, VMLINUX_BTF};
 use layout::KernelBtf;
@@ -36,6 +40,7 @@ mod layout;
 pub mod live;
 
 pub use coverage::Coverage;
+pub use layout::CaptureLayout;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -45,6 +50,10 @@ pub enum LoadError {
     KernelBtf(#[source] aya::BtfError),
     #[error("incompatible live capture: {0}")]
     Live(&'static str),
+    #[error(transparent)]
+    Global(#[from] Conflict<'static>),
+    #[error(transparent)]
+    Image(#[from] image::Error),
     #[error("loading the eBPF object")]
     Ebpf(#[from] aya::EbpfError),
     #[error("program {0} missing from the object")]
@@ -71,6 +80,15 @@ pub enum LoadError {
     PinDir(PathBuf, #[source] io::Error),
     #[error("root's rules name {0} files; the kernel's table holds at most {RULE_FILES_MAX}")]
     RulesFull(usize),
+}
+
+impl From<TakeError<'static>> for LoadError {
+    fn from(error: TakeError<'static>) -> Self {
+        match error {
+            TakeError::Missing(name) => Self::MissingMap(name),
+            TakeError::Invalid(name, cause) => Self::Map(name, cause),
+        }
+    }
 }
 
 /// Read-only globals in the eBPF object and the kernel struct member whose
@@ -398,19 +416,35 @@ fn link_pin(dir: &Path, prog: &str) -> PathBuf {
     }
 }
 
+/// An absent policy clears the map. A configured policy must be enforceable
+/// even if none of its paths currently resolves to a file.
+fn checked_rules(reads_files: bool, policy: Option<&[RuleFile]>) -> Result<&[RuleFile], LoadError> {
+    let Some(files) = policy else { return Ok(&[]) };
+    if !reads_files {
+        return Err(BtfError::Layout("cannot verify file rule layout".into(), None).into());
+    }
+    if files.len() > RULE_FILES_MAX {
+        return Err(LoadError::RulesFull(files.len()));
+    }
+    Ok(files)
+}
+
 /// Write the kernel's table of rules to hold `files` alone. Stale entries go first, so the table
-/// never holds more than the cap; a failure empties it.
+/// never holds more than the cap. Report enumeration and removal failures,
+/// and make a best effort to clear a partially written set on insertion failure.
 fn fill_rules(
     map: &mut HashMap<MapData, [u64; 2], [u32; 3]>,
     files: &[RuleFile],
 ) -> Result<(), LoadError> {
-    let stale: Vec<[u64; 2]> = map
+    let keys = map
         .keys()
-        .filter_map(Result::ok)
-        .filter(|key| !files.iter().any(|(f, _)| f == key))
-        .collect();
-    for key in stale {
-        let _ = map.remove(&key);
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| LoadError::Map(RULE_FILES_MAP, e))?;
+    for key in keys {
+        if !files.iter().any(|(f, _)| *f == key) {
+            map.remove(&key)
+                .map_err(|e| LoadError::Map(RULE_FILES_MAP, e))?;
+        }
     }
     let written = files
         .iter()
@@ -439,10 +473,7 @@ pub struct Capture {
     /// owner.
     _ebpf: Option<Ebpf>,
     _dispatch_maps: Vec<Map>,
-    bytes: RingBuf<MapData>,
-    byte_map_id: u32,
-    /// The byte ring's data bytes.
-    byte_ring_size: u32,
+    bytes: RingMap,
     meta: RingBuf<MapData>,
     args: Option<RingBuf<MapData>>,
     out: Option<RingBuf<MapData>>,
@@ -450,6 +481,9 @@ pub struct Capture {
     dark: Option<HashMap<MapData, u32, u8>>,
     /// Root's rules, by each program file's device and inode number.
     rules: Option<HashMap<MapData, [u64; 2], [u32; 3]>>,
+    /// A pinned table can be emptied even when BTF cannot prove the
+    /// installed programs can read the files named in it.
+    reads_files: bool,
     /// The processes root's rules hold, by tgid.
     rule_tasks: Option<HashMap<MapData, u32, u32>>,
     stats: PerCpuArray<MapData, u64>,
@@ -600,7 +634,7 @@ const PINNED_MAPS: [&str; 15] = [
 /// Verify this build's map layout without mapping rings, consuming records
 /// or clearing probe requests. Use only for a matching object fingerprint.
 pub fn check_pinned_maps(dir: &Path, object: &[u8], dispatch: bool) -> Result<(), LoadError> {
-    let mut elf = aya_obj::Object::parse(object).map_err(|_| LoadError::Live("invalid ELF"))?;
+    let mut elf = Image::parse(object)?.inventory()?;
     let extra = dispatch.then_some(live::EXTRA_MAPS).into_iter().flatten();
     for name in PINNED_MAPS.into_iter().chain(extra) {
         checked_map(&dir.join(name), name, &mut elf)?;
@@ -611,29 +645,29 @@ pub fn check_pinned_maps(dir: &Path, object: &[u8], dispatch: bool) -> Result<()
     Ok(())
 }
 
-fn checked_map(
-    pin: &Path,
-    name: &'static str,
-    elf: &mut aya_obj::Object,
-) -> Result<MapInfo, LoadError> {
+fn checked_map(pin: &Path, name: &'static str, elf: &mut Inventory) -> Result<MapInfo, LoadError> {
     let spec = elf.maps.remove(name).ok_or(LoadError::MissingMap(name))?;
+    check_layout(pin, name, &spec)
+}
+
+fn check_layout(pin: &Path, name: &'static str, spec: &image::Map) -> Result<MapInfo, LoadError> {
     let info = MapInfo::from_pin(pin).map_err(|e| LoadError::Map(name, e))?;
-    if info.name() != name.as_bytes() {
-        return Err(LoadError::WrongMapName(name));
-    }
+    let expected = Spec {
+        name: name.as_bytes(),
+        layout: spec.layout,
+    };
 
     // Task tables survive even cold replacement. Only new tables are
     // sized from the kernel task limits in effect at startup.
-    let dynamic = matches!(name, PRIVATE_TASKS_MAP | DARK_TASKS_MAP | RULE_TASKS_MAP);
-    let kind = info.map_type().map_err(|e| LoadError::Map(name, e))?;
-    if kind as u32 != spec.map_type()
-        || info.key_size() != spec.key_size()
-        || info.value_size() != spec.value_size()
-        || info.map_flags() != spec.map_flags()
-        || (!dynamic && info.max_entries() != spec.max_entries())
-    {
-        return Err(LoadError::WrongMapType(name));
-    }
+    let capacity = match name {
+        PRIVATE_TASKS_MAP | DARK_TASKS_MAP | RULE_TASKS_MAP => Capacity::Existing,
+        _ => Capacity::Exact,
+    };
+    let actual = Spec::try_from(&info).map_err(|e| LoadError::Map(name, e))?;
+    expected.check(actual, capacity).map_err(|why| match why {
+        Mismatch::Name => LoadError::WrongMapName(name),
+        _ => LoadError::WrongMapType(name),
+    })?;
     Ok(info)
 }
 
@@ -664,112 +698,93 @@ impl Loaded {
     fn new(object: &[u8], pins: Option<&Path>, live: bool) -> Result<Self, LoadError> {
         let raw = kernel_btf()?;
         let resolver = KernelBtf::parse(&raw)?;
-        let reads = resolver.read_globals()?;
-        let mut offsets = [0u32; OFFSETS.len()];
-        for (slot, (_, st, member)) in offsets.iter_mut().zip(OFFSETS) {
-            *slot = resolver.member_offset(st, member)?;
-        }
+        let layout = resolver.capture_layout()?;
+        let mut globals = Globals::default();
+        globals.extend(layout.reads)?;
+        globals.extend(layout.required)?;
 
-        let kbtf = AyaBtf::parse(&raw, aya::Endianness::default()).map_err(LoadError::KernelBtf)?;
-        let mut loader = EbpfLoader::new();
-        loader.btf(Some(&kbtf));
-        // The programs' per-task storage, which aya creates but has no userspace type for.
-        loader.allow_unsupported_maps();
-        for ((global, _, _), off) in OFFSETS.iter().zip(&offsets) {
-            loader.override_global(global, off, true);
-        }
-        for (global, value) in &reads {
-            loader.override_global(global, value, true);
-        }
         // Tells a write whose entry the kernel skipped from the one before it. Without it the
         // programs go by the buffer and the length alone.
-        let writes_at = resolver
-            .member_offset("task_struct", "ioac")
-            .and_then(|at| Ok(at + resolver.member_offset("task_io_accounting", "syscw")?))
-            .unwrap_or(0);
-        loader.override_global("OFF_TASK_WRITES", &writes_at, true);
-        let exit_group_dead =
-            resolver.member_offset("trace_event_raw_sched_process_exit", "group_dead");
-        let signal_live;
-        if let Ok(offset) = &exit_group_dead {
-            loader.override_global("OFF_EXIT_GROUP_DEAD", offset, true);
-        } else {
-            // signal.live is an atomic_t with its integer counter at byte zero.
-            signal_live = resolver.member_offset("signal_struct", "live")?;
-            loader.override_global("OFF_SIGNAL_LIVE", &signal_live, true);
-        }
-        let owner_offsets = OWNER_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
-        for ((global, _, _), off) in OWNER_OFFSETS.iter().zip(&owner_offsets) {
-            if let Ok(off) = off {
-                loader.override_global(global, off, true);
+        let writes_at = resolver.write_counter().unwrap_or(0);
+        globals.set("OFF_TASK_WRITES", writes_at)?;
+        match resolver.member_offset("trace_event_raw_sched_process_exit", "group_dead") {
+            Ok(offset) if offset != 0 => globals.set("OFF_EXIT_GROUP_DEAD", offset)?,
+            _ => {
+                // signal.live is an atomic_t with its integer counter at byte zero.
+                globals.set(
+                    "OFF_SIGNAL_LIVE",
+                    resolver.member_offset("signal_struct", "live")?,
+                )?;
             }
         }
-        let stdio_offsets = STDIO_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
+        let owner = layout.owner.is_ok();
+        if let Ok(offsets) = layout.owner {
+            globals.extend(offsets)?;
+        }
+
         // The descriptor is checked to be one of the tty written, through the task's table of
         // open files: the registers name the last call the task entered, which an io_uring
         // worker or work run at a call's exit did not make for this write.
-        let frame = SYSCALL_FRAME
-            .filter(|_| stdio_offsets.iter().all(Result::is_ok))
-            .and_then(|SyscallFrame { nr, args, calls }| {
+        let frame = SYSCALL_FRAME.filter(|_| layout.stdio.is_ok()).and_then(
+            |SyscallFrame { nr, args, calls }| {
                 let register = |name| resolver.member_offset("pt_regs", name).ok();
-                let [arg0, arg1, arg2] = args.map(|(name, into)| Some(register(name)? + into));
+                let [arg0, arg1, arg2] = args.map(|(name, into)| register(name)?.checked_add(into));
                 Some((
-                    register(nr)?,
+                    register(nr).filter(|at| *at != 0)?,
                     [arg0?, arg1?, arg2?],
-                    resolver.member_offset("file", "private_data").ok()?,
-                    resolver.member_offset("tty_file_private", "tty").ok()?,
+                    resolver.tty_file()?,
                     calls,
                 ))
-            });
-        if let Some((nr, [arg0, arg1, arg2], private, tty, [write, writev, pwritev2])) = &frame {
-            loader.override_global("OFF_REGS_NR", nr, true);
-            loader.override_global("OFF_REGS_ARG0", arg0, true);
-            loader.override_global("OFF_REGS_ARG1", arg1, true);
-            loader.override_global("OFF_REGS_ARG2", arg2, true);
-            loader.override_global("OFF_FILE_PRIVATE", private, true);
-            loader.override_global("OFF_TFP_TTY", tty, true);
-            loader.override_global("NR_WRITE", write, true);
-            loader.override_global("NR_WRITEV", writev, true);
-            loader.override_global("NR_PWRITEV2", pwritev2, true);
+            },
+        );
+        if let Some((nr, [arg0, arg1, arg2], tty_file, [write, writev, pwritev2])) = frame {
+            globals.extend(tty_file)?;
+            globals.extend([
+                ("OFF_REGS_NR", nr),
+                ("OFF_REGS_ARG0", arg0),
+                ("OFF_REGS_ARG1", arg1),
+                ("OFF_REGS_ARG2", arg2),
+                ("NR_WRITE", write),
+                ("NR_WRITEV", writev),
+                ("NR_PWRITEV2", pwritev2),
+            ])?;
         }
+
         // The programs read a process's file through these: without them no rule can hold one.
-        let rule_offsets = RULE_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
-        let reads_files =
-            stdio_offsets.iter().all(Result::is_ok) && rule_offsets.iter().all(Result::is_ok);
-        if reads_files {
-            for ((global, _, _), off) in RULE_OFFSETS.iter().zip(&rule_offsets) {
-                if let Ok(off) = off {
-                    loader.override_global(global, off, true);
-                }
-            }
+        let reads_files = layout.rules.is_ok();
+        if let Ok(offsets) = layout.rules {
+            globals.extend(offsets)?;
         }
+        if let Ok(offsets) = layout.stdio {
+            globals.extend(offsets)?;
+        }
+        globals.set("USER_SLICE", user_slice_id())?;
+        let splice = layout
+            .splice
+            .map_err(|e| e.to_string())
+            .and_then(|offsets| Ok((offsets, splice_globals(&resolver)?)))
+            .inspect_err(|why| eprintln!("ttxd: what commands splice is not kept: {why}"))
+            .ok();
+        drop(resolver);
+        if let Some((offsets, g)) = &splice {
+            globals.extend(*offsets)?;
+            globals.set("PBUF_SIZE", g.pipe_buffer)?;
+            globals.set("PAGE_STRUCT_SIZE", g.page)?;
+            globals.set("PAGE_OFFSET_BASE_AT", g.direct_at)?;
+            globals.set("VMEMMAP_BASE_AT", g.vmemmap_at)?;
+        }
+
+        let kbtf = AyaBtf::parse(&raw, aya::Endianness::default()).map_err(LoadError::KernelBtf)?;
+        drop(raw);
+        let mut loader = Image::parse(object)?.loader(&globals)?;
+        loader.btf(Some(&kbtf));
+
+        // The programs' per-task storage, which aya creates but has no userspace type for.
+        loader.allow_unsupported_maps();
         let tasks = tasks_max();
         for map in [PRIVATE_TASKS_MAP, DARK_TASKS_MAP, RULE_TASKS_MAP] {
             loader.map_max_entries(map, tasks);
         }
-        if stdio_offsets.iter().all(Result::is_ok) {
-            for ((global, _, _), off) in STDIO_OFFSETS.iter().zip(&stdio_offsets) {
-                if let Ok(off) = off {
-                    loader.override_global(global, off, true);
-                }
-            }
-        }
-        let user_slice = user_slice_id();
-        let splice = splice_globals(&resolver)
-            .inspect_err(|why| eprintln!("ttxd: what commands splice is not kept: {why}"))
-            .ok();
-        drop(resolver);
-        drop(raw);
-        if let Some(g) = &splice {
-            for ((global, _, _), off) in SPLICE_OFFSETS.iter().zip(&g.offsets) {
-                loader.override_global(global, off, true);
-            }
-            loader.override_global("PBUF_SIZE", &g.pipe_buffer, true);
-            loader.override_global("PAGE_STRUCT_SIZE", &g.page, true);
-            loader.override_global("PAGE_OFFSET_BASE_AT", &g.direct_at, true);
-            loader.override_global("VMEMMAP_BASE_AT", &g.vmemmap_at, true);
-        }
-        loader.override_global("USER_SLICE", &user_slice, true);
         if let Some(dir) = pins {
             fs::create_dir_all(dir).map_err(|e| LoadError::PinDir(dir.to_path_buf(), e))?;
             for name in PINNED_MAPS {
@@ -791,10 +806,29 @@ impl Loaded {
             ebpf: loader.load(object)?,
             kbtf,
             reads_files,
-            owner: owner_offsets.into_iter().all(|off| off.is_ok()),
+            owner,
             splice: splice.is_some(),
             writes_again: frame.is_some() && writes_at != 0,
         })
+    }
+}
+
+enum Reopen {
+    Drain,
+    Takeover { reads_files: bool },
+}
+
+impl Reopen {
+    fn takeover(raw: Result<Vec<u8>, BtfError>) -> Self {
+        // The pin exists even if the object could not bind the optional
+        // descriptor and inode fields. Pins cannot outlive this kernel.
+        // Apply the same checks as a fresh load. If the proof is missing,
+        // keep the stop map available so nonempty policy fails closed.
+        let reads_files = raw
+            .and_then(|raw| CaptureLayout::resolve(&raw)?.rules)
+            .inspect_err(|e| eprintln!("ttxd: cannot verify pinned file rules: {e}"))
+            .is_ok();
+        Self::Takeover { reads_files }
     }
 }
 
@@ -805,23 +839,34 @@ impl Capture {
     /// maps already pinned there are reused rather than recreated. `object` is the compiled eBPF
     /// ELF (`ttx-bpf-object` embeds it).
     pub fn attach(object: &[u8], pins: Option<&Path>) -> Result<Capture, LoadError> {
-        Capture::attach_with_rules(object, pins, &[])
+        Self::attach_with_policy(object, pins, None)
     }
 
     /// [`attach`](Self::attach), with root's rules in the kernel's table before any program
-    /// is attached: no exec goes unheld in between.
+    /// is attached. An empty list means no configured policy. Use
+    /// [`Self::attach_with_policy`] when paths can be unresolved.
     pub fn attach_with_rules(
         object: &[u8],
         pins: Option<&Path>,
         rules: &[RuleFile],
     ) -> Result<Capture, LoadError> {
-        Self::install(object, pins, rules, None)
+        Self::attach_with_policy(object, pins, (!rules.is_empty()).then_some(rules))
+    }
+
+    /// Attach with a policy resolved before the first hook. Pass `None` only
+    /// if no rules were configured. `Some(&[])` still requires kernel support.
+    pub fn attach_with_policy(
+        object: &[u8],
+        pins: Option<&Path>,
+        policy: Option<&[RuleFile]>,
+    ) -> Result<Capture, LoadError> {
+        Self::install(object, pins, policy, None)
     }
 
     fn install(
         object: &[u8],
         pins: Option<&Path>,
-        rules: &[RuleFile],
+        policy: Option<&[RuleFile]>,
         dispatcher: Option<&[u8]>,
     ) -> Result<Capture, LoadError> {
         let mut loaded = Loaded::new(object, pins, dispatcher.is_some())?;
@@ -838,24 +883,16 @@ impl Capture {
             splice,
             writes_again,
         } = loaded;
-        let mut settings: Array<MapData, u64> = Array::try_from(take_map(&mut ebpf, SETTINGS_MAP)?)
-            .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;
-        let mut privacy_stop: Array<MapData, u32> =
-            Array::try_from(take_map(&mut ebpf, PRIVACY_STOP_MAP)?)
-                .map_err(|e| LoadError::Map(PRIVACY_STOP_MAP, e))?;
-        // Root's rules are in place before anything is attached. A table that cannot be
-        // written (fill_rules empties it) or read (no file offsets) holds no one: recording is
-        // stopped before the programs attach, as for a failed privacy mark, and the daemon,
-        // setting the table again, says why (rather than exiting and starting again and again).
-        let mut rule_map: HashMap<MapData, [u64; 2], [u32; 3]> =
-            HashMap::try_from(take_map(&mut ebpf, RULE_FILES_MAP)?)
-                .map_err(|e| LoadError::Map(RULE_FILES_MAP, e))?;
-        let filled = if reads_files && rules.len() <= RULE_FILES_MAX {
-            fill_rules(&mut rule_map, rules).is_ok()
-        } else {
-            rules.is_empty()
-        };
-        if !filled {
+        let mut settings: Array<MapData, u64> = take(&mut ebpf, SETTINGS_MAP)?;
+        let mut privacy_stop: Array<MapData, u32> = take(&mut ebpf, PRIVACY_STOP_MAP)?;
+
+        // Latch the stop before attaching any hook if this policy cannot
+        // be enforced. When the daemon reapplies it, it reports the cause.
+        let mut rule_map: HashMap<MapData, [u64; 2], [u32; 3]> = take(&mut ebpf, RULE_FILES_MAP)?;
+        if checked_rules(reads_files, policy)
+            .and_then(|files| fill_rules(&mut rule_map, files))
+            .is_err()
+        {
             privacy_stop
                 .set(0, 1, 0)
                 .map_err(|e| LoadError::Map(PRIVACY_STOP_MAP, e))?;
@@ -865,10 +902,11 @@ impl Capture {
             .set(0, level as u64, 0)
             .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;
 
-        for hook in TRACEPOINTS {
-            attach_tracepoint(&mut ebpf, pins, hook)?;
-        }
         let mut links = hooks::Links::new(pins);
+        for (name, category, event) in TRACEPOINTS {
+            links.load(&mut ebpf, name, Hook::TracePoint { category, event })?;
+        }
+
         // Before the entry of the same write: one with no exit yet would be counted as lost.
         for hook in [OUTPUT_AGAIN, OUTPUT_HOOK, EXEC_MARKS] {
             links.load_exit(&mut ebpf, &kbtf, hook)?;
@@ -881,8 +919,8 @@ impl Capture {
         }
         // A set with stable entry points goes without: its tables have the pins' names.
         if dispatcher.is_none() {
-            for hook in LIFETIMES_AGAIN {
-                links.load_tracepoint(&mut ebpf, &kbtf, hook)?;
+            for (name, event) in LIFETIMES_AGAIN {
+                links.load(&mut ebpf, name, Hook::BtfTracePoint(event, &kbtf))?;
             }
             if writes_again {
                 links.load_writes_again(&mut ebpf);
@@ -929,45 +967,36 @@ impl Capture {
         if let (Some(dir), Some(_)) = (pins, dispatcher) {
             live::initialize(dir, object_id(object))?;
         }
-        let (bytes, byte_map_id, byte_ring_size) = byte_ring(take_map(&mut ebpf, "BYTES")?)?;
-        let meta = ring(&mut ebpf, "META")?;
-        let args = ring(&mut ebpf, ARGS_MAP)?;
-        let out = ring(&mut ebpf, OUT_MAP)?;
-        let dark = HashMap::try_from(take_map(&mut ebpf, DARK_TASKS_MAP)?)
-            .map_err(|e| LoadError::Map(DARK_TASKS_MAP, e))?;
-        let rule_tasks = HashMap::try_from(take_map(&mut ebpf, RULE_TASKS_MAP)?)
-            .map_err(|e| LoadError::Map(RULE_TASKS_MAP, e))?;
-        let stats = PerCpuArray::try_from(take_map(&mut ebpf, "STATS")?)
-            .map_err(|e| LoadError::Map("STATS", e))?;
-        let untracked = HashMap::try_from(take_map(&mut ebpf, "UNTRACKED")?)
-            .map_err(|e| LoadError::Map("UNTRACKED", e))?;
-        let owners = HashMap::try_from(take_map(&mut ebpf, OWNERS_MAP)?)
-            .map_err(|e| LoadError::Map(OWNERS_MAP, e))?;
-        let probe = take_map(&mut ebpf, PROBE_MAP)
-            .ok()
-            .and_then(|map| HashMap::try_from(map).ok());
+        let bytes = byte_ring(take_map(&mut ebpf, "BYTES")?)?;
+        let meta = take(&mut ebpf, "META")?;
+        let args = take(&mut ebpf, ARGS_MAP)?;
+        let out = take(&mut ebpf, OUT_MAP)?;
+        let dark = take(&mut ebpf, DARK_TASKS_MAP)?;
+        let rule_tasks = take(&mut ebpf, RULE_TASKS_MAP)?;
+        let stats = take(&mut ebpf, "STATS")?;
+        let untracked = take(&mut ebpf, "UNTRACKED")?;
+        let owners = take(&mut ebpf, OWNERS_MAP)?;
+        let probe = take(&mut ebpf, PROBE_MAP).ok();
 
         let ends = if dispatcher.is_none() {
             offer_ends(take_map(&mut ebpf, ENDS_MAP)?)
         } else {
             None
         };
-        let out_live = Array::try_from(take_map(&mut ebpf, LIVE_MAP)?)
-            .map_err(|e| LoadError::Map(LIVE_MAP, e))?;
+        let out_live = take(&mut ebpf, LIVE_MAP)?;
         let mut capture = Capture {
             out_live: Some(out_live),
             draining_writes: false,
             _ebpf: Some(ebpf),
             _dispatch_maps: dispatch_maps,
             bytes,
-            byte_map_id,
-            byte_ring_size,
             meta,
             args: Some(args),
             out: Some(out),
             ends,
             dark: Some(dark),
-            rules: reads_files.then_some(rule_map),
+            rules: Some(rule_map),
+            reads_files,
             rule_tasks: Some(rule_tasks),
             stats,
             untracked: Some(Untracked(untracked)),
@@ -1138,17 +1167,18 @@ impl Capture {
     /// Takes over the maps of a set pinned by [`attach`](Self::attach). The
     /// programs stay attached through their pinned links; nothing is loaded.
     pub fn open(pins: &Path) -> Result<Capture, LoadError> {
-        Self::open_pins(pins, true)
+        Self::open_pins(pins, Reopen::takeover(kernel_btf()))
     }
 
     /// A legacy drain can lack newer rings and task maps. Do not open
     /// build-specific control tables (e.g. the old rule-file layout).
     pub fn open_for_drain(pins: &Path) -> Result<Capture, LoadError> {
-        Self::open_pins(pins, false)
+        Self::open_pins(pins, Reopen::Drain)
     }
 
-    fn open_pins(pins: &Path, takeover: bool) -> Result<Capture, LoadError> {
-        let (bytes, byte_map_id, byte_ring_size) = byte_ring(pinned_map(pins, "BYTES")?)?;
+    fn open_pins(pins: &Path, mode: Reopen) -> Result<Capture, LoadError> {
+        let takeover = matches!(mode, Reopen::Takeover { .. });
+        let bytes = byte_ring(pinned_map(pins, "BYTES")?)?;
         let meta = typed_pin(pins, "META")?;
         let stats = typed_pin(pins, "STATS")?;
         let untracked = if takeover {
@@ -1169,14 +1199,11 @@ impl Capture {
             _ebpf: None,
             _dispatch_maps: Vec::new(),
             bytes,
-            byte_map_id,
-            byte_ring_size,
             meta,
             args: added_pin(pins, ARGS_MAP, takeover)?,
             out: added_pin(pins, OUT_MAP, takeover)?,
             ends: if takeover && !live::installed(pins) && ends_pin(pins).exists() {
-                let map = MapData::from_pin(ends_pin(pins))
-                    .and_then(Map::from_map_data)
+                let map = rsl_ebpf::loader::pinned_map(ends_pin(pins))
                     .map_err(|e| LoadError::Map(ENDS_MAP, e))?;
                 offer_ends(map)
             } else {
@@ -1186,6 +1213,7 @@ impl Capture {
             rules: takeover
                 .then(|| typed_pin(pins, RULE_FILES_MAP))
                 .transpose()?,
+            reads_files: matches!(mode, Reopen::Takeover { reads_files: true }),
             rule_tasks: added_pin(pins, RULE_TASKS_MAP, takeover)?,
             stats,
             untracked,
@@ -1334,10 +1362,28 @@ impl Capture {
     }
 
     /// As for [`Self::replace`], optionally installing stable entry points.
+    /// An empty list means no policy. Use [`Self::replace_with_policy`] for
+    /// a configured policy whose paths may all be unresolved.
     pub fn replace_with_dispatcher(
         object: &[u8],
         pins: &Path,
         rules: &[RuleFile],
+        dispatcher: Option<&[u8]>,
+    ) -> Result<Capture, LoadError> {
+        Self::replace_with_policy(
+            object,
+            pins,
+            (!rules.is_empty()).then_some(rules),
+            dispatcher,
+        )
+    }
+
+    /// Replace pinned hooks, preserving the distinction between no policy
+    /// and a configured policy as in [`Self::attach_with_policy`].
+    pub fn replace_with_policy(
+        object: &[u8],
+        pins: &Path,
+        policy: Option<&[RuleFile]>,
         dispatcher: Option<&[u8]>,
     ) -> Result<Capture, LoadError> {
         // Check even a partial set before removing any of its evidence.
@@ -1364,7 +1410,7 @@ impl Capture {
             }
         }
         Self::remove_pins(pins, true)?;
-        let capture = Self::install(object, Some(pins), rules, dispatcher);
+        let capture = Self::install(object, Some(pins), policy, dispatcher);
         drop(lifecycle);
         capture
     }
@@ -1411,7 +1457,12 @@ impl Capture {
     }
 
     /// The ends of commands' outputs, once, for whoever keeps those.
-    pub fn take_ends(&mut self) -> Option<ends::Ends> {
+    ///
+    /// # Safety
+    /// The caller must own the only consumer of these slots, including
+    /// through other descriptors or pins, until the returned ends are dropped.
+    /// The attached programs must uphold the `OutEndSlot` writer protocol.
+    pub unsafe fn take_ends(&mut self) -> Option<ends::Ends> {
         self.ends.take()
     }
 
@@ -1461,19 +1512,42 @@ impl Capture {
             .map_err(|error| LoadError::Map(PRIVACY_STOP_MAP, error))
     }
 
-    /// The byte-event ring (pty_write output and input).
-    pub fn bytes(&mut self) -> &mut RingBuf<MapData> {
+    /// The byte-event ring (pty_write output and input). Retain one
+    /// [`rsl_ebpf::ring::Reader`] across passes. A record's drop does
+    /// nothing. Consume each processed record and publish only after the
+    /// destination has accepted that prefix, including any receipts.
+    ///
+    /// ```no_run
+    /// use ttx_bpf::Capture;
+    /// use std::error::Error;
+    ///
+    /// fn count_one_pass(object: &[u8]) -> Result<usize, Box<dyn Error>> {
+    ///     let mut capture = Capture::attach(object, None)?;
+    ///
+    ///     // SAFETY: This new unpinned capture has no other consumer.
+    ///     let mut ring = unsafe { capture.bytes().reader()? };
+    ///     let mut bytes = 0;
+    ///     for _ in 0..1024 {
+    ///         let Some(record) = ring.read()? else { break };
+    ///         bytes += record.data().len();
+    ///         record.consume();
+    ///     }
+    ///     ring.publish();
+    ///     Ok(bytes)
+    /// }
+    /// ```
+    pub fn bytes(&mut self) -> &mut RingMap {
         &mut self.bytes
     }
 
     /// Kernel identity of this byte ring within the current boot.
     pub fn byte_map_id(&self) -> u32 {
-        self.byte_map_id
+        self.bytes.id()
     }
 
     /// The byte ring's data bytes, for a reader that maps it.
     pub fn byte_ring_size(&self) -> u32 {
-        self.byte_ring_size
+        self.bytes.capacity()
     }
 
     /// Kernel output loss total, if this pinned build counted it.
@@ -1511,16 +1585,24 @@ impl Capture {
 
     /// Hold the processes that exec one of `files` (inode number, rule bits) to its rules from
     /// here: the set is replaced. Processes already held stay so until they exit.
-    /// Whole or not at all: a table that could not be written is emptied (and the caller,
-    /// told, stops recording).
+    /// The caller must stop recording on failure. Even an empty list of
+    /// currently resolved files requires a usable layout if rules exist.
     pub fn set_rules(&mut self, files: &[RuleFile]) -> Result<(), LoadError> {
         let Some(map) = self.rules.as_mut() else {
             return Err(LoadError::MissingMap(RULE_FILES_MAP));
         };
-        if files.len() > RULE_FILES_MAX {
-            return Err(LoadError::RulesFull(files.len()));
-        }
-        fill_rules(map, files)
+        fill_rules(map, checked_rules(self.reads_files, Some(files))?)
+    }
+
+    /// Remove an explicitly empty policy, including stale pins after a
+    /// restart without BTF. Existing process holds and privacy stops remain.
+    /// Use [`Self::set_rules`] when configured paths are only unresolved.
+    pub fn clear_rules(&mut self) -> Result<(), LoadError> {
+        let map = self
+            .rules
+            .as_mut()
+            .ok_or(LoadError::MissingMap(RULE_FILES_MAP))?;
+        fill_rules(map, &[])
     }
 
     /// The processes root's rules hold now, with their bits.
@@ -1540,7 +1622,7 @@ impl Capture {
 
     /// The byte ring together with the counters, for a reader that must
     /// consult a counter while it still holds a ring item.
-    pub fn bytes_and_counters(&mut self) -> (&mut RingBuf<MapData>, Counters<'_>) {
+    pub fn bytes_and_counters(&mut self) -> (&mut RingMap, Counters<'_>) {
         (&mut self.bytes, Counters(&self.stats))
     }
 
@@ -1562,42 +1644,13 @@ pub struct Counters<'a>(&'a PerCpuArray<MapData, u64>);
 impl Counters<'_> {
     /// Sum of a kernel counter across CPUs, capped at `u64::MAX`.
     pub fn stat(&self, index: u32) -> Result<u64, aya::maps::MapError> {
-        let values = self.0.get(&index, 0)?;
-        Ok(values.iter().copied().fold(0, u64::saturating_add))
+        rsl_ebpf::loader::counter(self.0, index)
     }
 }
 
-/// Take a program by name and coerce it to its concrete type.
-fn program<'a, T>(ebpf: &'a mut Ebpf, name: &'static str) -> Result<&'a mut T, LoadError>
-where
-    &'a mut T: TryFrom<&'a mut aya::programs::Program, Error = aya::programs::ProgramError>,
-{
-    let prog = ebpf
-        .program_mut(name)
-        .ok_or(LoadError::MissingProgram(name))?;
-    prog.try_into().map_err(|e| LoadError::Program(name, e))
-}
-
-/// Load, attach, and optionally pin one tracepoint.
-fn attach_tracepoint(
-    ebpf: &mut Ebpf,
-    pins: Option<&Path>,
-    (prog, category, name): (&'static str, &str, &str),
-) -> Result<(), LoadError> {
-    let tp: &mut TracePoint = program(ebpf, prog)?;
-    tp.load().map_err(|e| LoadError::Program(prog, e))?;
-    let id = tp
-        .attach(category, name)
-        .map_err(|e| LoadError::Program(prog, e))?;
-    if let Some(dir) = pins {
-        let link: FdLink = tp
-            .take_link(id)
-            .map_err(|e| LoadError::Program(prog, e))?
-            .try_into()
-            .map_err(|e| LoadError::Link(prog, e))?;
-        pin_link(link, &link_pin(dir, prog))?;
-    }
-    Ok(())
+fn program<'a>(ebpf: &'a mut Ebpf, name: &'static str) -> Result<&'a mut Program, LoadError> {
+    ebpf.program_mut(name)
+        .ok_or(LoadError::MissingProgram(name))
 }
 
 /// The maps an entry leaves a mark in for its exit, by thread; their values are 8 bytes.
@@ -1633,32 +1686,20 @@ fn unload_if_loaded(ebpf: &mut Ebpf, name: &'static str) -> Result<(), LoadError
 
 /// Release a program that could not be installed as part of a splice pair.
 fn unload(ebpf: &mut Ebpf, name: &'static str) -> Result<(), LoadError> {
-    let unloaded = match ebpf.program_mut(name) {
-        Some(Program::TracePoint(p)) => p.unload(),
-        Some(Program::FEntry(p)) => p.unload(),
-        Some(Program::FExit(p)) => p.unload(),
-        Some(Program::KProbe(p)) => p.unload(),
-        _ => return Err(LoadError::MissingProgram(name)),
-    };
-    unloaded.map_err(|e| LoadError::Program(name, e))
+    rsl_ebpf::program::unload(program(ebpf, name)?).map_err(|e| LoadError::Program(name, e))
 }
 
-/// [`SPLICE_OFFSETS`], then the sizes of a pipe buffer and a page's struct and where the
+/// The sizes of a pipe buffer and a page's struct and where the
 /// kernel keeps the direct map's base and the page array's: x86-64 alone, where both are
 /// variables (`CONFIG_RANDOMIZE_MEMORY`) whose addresses root reads in `/proc/kallsyms`.
 fn splice_globals(btf: &KernelBtf<'_>) -> Result<SpliceGlobals, String> {
     if !cfg!(target_arch = "x86_64") {
         return Err("not x86-64".into());
     }
-    let mut offsets = [0u32; SPLICE_OFFSETS.len()];
-    for (slot, (_, ty, field)) in offsets.iter_mut().zip(SPLICE_OFFSETS) {
-        *slot = btf.member_offset(ty, field).map_err(|e| e.to_string())?;
-    }
     let syms = fs::read_to_string("/proc/kallsyms").map_err(|e| format!("/proc/kallsyms: {e}"))?;
     let (direct_at, vmemmap_at) =
         kallsyms(&syms).ok_or("/proc/kallsyms does not show page_offset_base and vmemmap_base")?;
     Ok(SpliceGlobals {
-        offsets,
         pipe_buffer: btf.struct_size("pipe_buffer").map_err(|e| e.to_string())?,
         page: u64::from(btf.struct_size("page").map_err(|e| e.to_string())?),
         direct_at,
@@ -1667,7 +1708,6 @@ fn splice_globals(btf: &KernelBtf<'_>) -> Result<SpliceGlobals, String> {
 }
 
 struct SpliceGlobals {
-    offsets: [u32; SPLICE_OFFSETS.len()],
     pipe_buffer: u32,
     page: u64,
     direct_at: u64,
@@ -1691,18 +1731,12 @@ fn take_map(ebpf: &mut Ebpf, name: &'static str) -> Result<aya::maps::Map, LoadE
     ebpf.take_map(name).ok_or(LoadError::MissingMap(name))
 }
 
-fn ring(ebpf: &mut Ebpf, name: &'static str) -> Result<RingBuf<MapData>, LoadError> {
-    RingBuf::try_from(take_map(ebpf, name)?).map_err(|e| LoadError::Map(name, e))
-}
-
-/// The byte ring, its kernel id, and its data bytes.
-fn byte_ring(map: Map) -> Result<(RingBuf<MapData>, u32, u32), LoadError> {
-    let Map::RingBuf(data) = map else {
+/// Validate before takeover, leaving the single mapping to the consumer.
+fn byte_ring(map: Map) -> Result<RingMap, LoadError> {
+    if !matches!(map, Map::RingBuf(_)) {
         return Err(LoadError::WrongMapType("BYTES"));
-    };
-    let info = data.info().map_err(|e| LoadError::Map("BYTES", e))?;
-    let ring = RingBuf::try_from(Map::RingBuf(data)).map_err(|e| LoadError::Map("BYTES", e))?;
-    Ok((ring, info.id(), info.max_entries()))
+    }
+    RingMap::try_from(map).map_err(|e| LoadError::Map("BYTES", e))
 }
 
 /// Best effort: without them an output is kept at the ring's rate, end and all.
@@ -1711,10 +1745,7 @@ fn offer_ends(map: Map) -> Option<ends::Ends> {
         eprintln!("ttxd: the ends of outputs are not kept apart: not an array");
         return None;
     };
-    data.fd()
-        .as_fd()
-        .try_clone_to_owned()
-        .and_then(ends::Ends::open)
+    ends::Ends::from_map(&data)
         .inspect_err(|e| eprintln!("ttxd: the ends of outputs are not kept apart: {e}"))
         .ok()
 }
@@ -1725,43 +1756,17 @@ fn pin_link(link: FdLink, path: &Path) -> Result<(), LoadError> {
         .map_err(|e| LoadError::Pin(path.to_path_buf(), e))
 }
 
-/// Sample a ring without mapping it or advancing its consumer. An interrupted
-/// poll is inconclusive, so callers must assume work remains.
-pub fn ring_pending(ring: impl AsFd) -> io::Result<bool> {
-    let mut fds = libc::pollfd {
-        fd: ring.as_fd().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-
-    // SAFETY: one valid pollfd and a nonblocking timeout.
-    let result = unsafe { libc::poll(&raw mut fds, 1, 0) };
-    if result >= 0 {
-        if fds.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(io::Error::other("capture ring poll failed"));
-        }
-        Ok(result != 0)
-    } else {
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
-            Ok(true)
-        } else {
-            Err(error)
-        }
-    }
-}
+pub use rsl_ebpf::ring::pending as ring_pending;
 
 fn pinned_map(pins: &Path, name: &'static str) -> Result<Map, LoadError> {
-    MapData::from_pin(pins.join(name))
-        .and_then(Map::from_map_data)
-        .map_err(|error| LoadError::Map(name, error))
+    rsl_ebpf::loader::pinned_map(pins.join(name)).map_err(|error| LoadError::Map(name, error))
 }
 
 fn typed_pin<T: TryFrom<Map, Error = MapError>>(
     pins: &Path,
     name: &'static str,
 ) -> Result<T, LoadError> {
-    T::try_from(pinned_map(pins, name)?).map_err(|e| LoadError::Map(name, e))
+    rsl_ebpf::loader::typed_pin(pins.join(name)).map_err(|e| LoadError::Map(name, e))
 }
 
 /// Only absence on a legacy set is optional. Never report a successful
@@ -1781,6 +1786,28 @@ fn added_pin<T: TryFrom<Map, Error = MapError>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_policy_is_configured_even_when_no_files_resolve() {
+        let files = [([1, 2], [1, 0, 0])];
+        for readable in [true, false] {
+            assert!(checked_rules(readable, None).unwrap().is_empty());
+            for table in [&[][..], &files[..]] {
+                let result = checked_rules(readable, Some(table));
+                if readable {
+                    assert_eq!(result.unwrap(), table);
+                } else {
+                    assert!(matches!(result, Err(LoadError::Btf(_))));
+                }
+            }
+        }
+        let full = vec![files[0]; RULE_FILES_MAX + 1];
+        assert!(checked_rules(true, Some(&full[..RULE_FILES_MAX])).is_ok());
+        assert!(matches!(
+            checked_rules(true, Some(&full)),
+            Err(LoadError::RulesFull(n)) if n == full.len()
+        ));
+    }
 
     #[test]
     fn capture_levels_use_the_configured_names() {
@@ -1875,6 +1902,57 @@ mod tests {
             Capture::open(pins.path()),
             Err(LoadError::WrongMapType("BYTES"))
         ));
+    }
+
+    #[test]
+    #[ignore = "requires TTX_TEST_BPF_OBJECT in an isolated guest"]
+    fn an_unenforceable_policy_stops_capture_before_the_daemon_reapplies_it() {
+        let object = fs::read(std::env::var_os("TTX_TEST_BPF_OBJECT").unwrap()).unwrap();
+        let unsupported = std::env::var_os("TTX_TEST_NO_FILE_LAYOUT").is_some();
+        for policy in [None, Some(&[][..])] {
+            let cap = Capture::attach_with_policy(&object, None, policy).unwrap();
+            assert_eq!(
+                cap.privacy_stopped().unwrap(),
+                unsupported && policy.is_some()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires bpffs and TTX_TEST_BPF_OBJECT in an isolated guest"]
+    fn pinned_rule_table_requires_the_same_field_proof_as_a_fresh_load() {
+        let object = fs::read(std::env::var_os("TTX_TEST_BPF_OBJECT").unwrap()).unwrap();
+        let pins = tempfile::Builder::new()
+            .prefix("ttx_test_")
+            .tempdir_in("/sys/fs/bpf")
+            .unwrap();
+        let dir = pins.path();
+        let mut fresh = Capture::attach(&object, Some(dir)).unwrap();
+        fresh.set_rules(&[]).unwrap();
+        drop(fresh);
+        let files = [([1, 2], [1, 0, 0])];
+
+        // Change only the layout supplied at takeover. A configured but
+        // unresolved policy must not be mistaken for explicit removal.
+        let mut raw = kernel_btf().unwrap();
+        let name = b"i_generation\0";
+        let at = raw.windows(name.len()).position(|s| s == name).unwrap();
+        raw[at] = b'X';
+        assert!(CaptureLayout::resolve(&raw).unwrap().rules.is_err());
+        for btf in [Ok(raw), Err(BtfError::BadMagic(0))] {
+            Capture::open(dir).unwrap().set_rules(&files).unwrap();
+            let mut cap = Capture::open_pins(dir, Reopen::takeover(btf)).unwrap();
+            assert!(cap.set_rules(&files).is_err());
+            assert!(cap.set_rules(&[]).is_err());
+            let map: HashMap<MapData, [u64; 2], [u32; 3]> = typed_pin(dir, RULE_FILES_MAP).unwrap();
+            assert_eq!(map.get(&files[0].0, 0).unwrap(), files[0].1);
+            cap.stop_for_privacy().unwrap();
+            cap.clear_rules().unwrap();
+            assert!(map.iter().next().is_none());
+            assert!(cap.privacy_stopped().unwrap());
+            assert!(cap.set_rules(&files).is_err());
+            assert!(map.iter().next().is_none());
+        }
     }
 
     #[test]

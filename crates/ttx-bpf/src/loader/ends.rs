@@ -6,15 +6,14 @@
 //! owner; [`Ends::take`] changes the owner, then waits until no writer is counted. So one or the
 //! other sees that it came second.
 
-use std::cell::Cell;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::ptr::NonNull;
+use std::os::fd::OwnedFd;
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rsl_ebpf::mapping::{Array, Mapping};
 use ttx_bpf_event::{
     OUT_END_AT, OUT_END_BYTES, OUT_END_CLOSED, OUT_END_FREE, OUT_ENDS, OutEnd, OutEndSlot,
 };
@@ -24,11 +23,11 @@ const LEAVE_WAIT: Duration = Duration::from_millis(20);
 
 /// Every output's end, by its place in the map.
 pub struct Ends {
-    map: OwnedFd,
-    heads: Vec<Shared>,
+    map: Array,
+    heads: Vec<Mapping>,
 
     /// By its place, whose an end was that is closed and that a writer had not left. Zero is none.
-    leaving: [Cell<u64>; OUT_ENDS as usize],
+    leaving: [u64; OUT_ENDS as usize],
 }
 
 /// An end some output has.
@@ -49,48 +48,10 @@ pub struct HeldEnd {
     pub writers: u64,
 }
 
-/// A mapping shared with the programs, gone when dropped.
-struct Shared {
-    at: NonNull<u8>,
-    len: usize,
-}
-
-// SAFETY: a mapping belongs to the process, not to the thread that made it.
-unsafe impl Send for Shared {}
-
-impl Shared {
-    fn map(map: &OwnedFd, offset: usize, len: usize, prot: libc::c_int) -> io::Result<Shared> {
-        let offset = libc::off_t::try_from(offset).map_err(io::Error::other)?;
-        // SAFETY: a new shared mapping of a file's own pages, unmapped on drop.
-        let at = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                prot,
-                libc::MAP_SHARED,
-                map.as_raw_fd(),
-                offset,
-            )
-        };
-        if at == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let at = NonNull::new(at.cast()).expect("a mapping is not at null");
-        Ok(Shared { at, len })
-    }
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        // SAFETY: the mapping made in [`Shared::map`], which nothing borrows any more.
-        unsafe { libc::munmap(self.at.as_ptr().cast(), self.len) };
-    }
-}
-
 /// One field of the [`OutEnd`] that `$head` maps.
 macro_rules! field {
     ($head:expr, $field:ident) => {{
-        let end = $head.at.as_ptr().cast::<OutEnd>();
+        let end = $head.as_ptr().cast::<OutEnd>();
         // SAFETY: the mapping holds an aligned `OutEnd` for as long as `$head` is borrowed, and
         // both sides change it atomically.
         unsafe { AtomicU64::from_ptr(&raw mut (*end).$field) }
@@ -98,17 +59,24 @@ macro_rules! field {
 }
 
 impl Ends {
-    /// The ends in `map`, laid out as the programs' `ENDS` is, offered to the programs from here.
-    pub fn open(map: OwnedFd) -> io::Result<Ends> {
-        let heads = (0..OUT_ENDS as usize)
-            .map(|index| {
-                Shared::map(
-                    &map,
-                    index * size_of::<OutEndSlot>(),
-                    size_of::<OutEnd>(),
-                    libc::PROT_READ | libc::PROT_WRITE,
-                )
-            })
+    /// Open an externally verified descriptor or a compatible test file.
+    ///
+    /// # Safety
+    /// The backing storage must contain exactly `OUT_ENDS` complete, aligned
+    /// `OutEndSlot` values, remain mapped without truncation, and use the
+    /// writer protocol above. No other consumer may reclaim these slots.
+    pub unsafe fn open(map: OwnedFd) -> io::Result<Ends> {
+        Self::from_array(Array::from_fd(map, OUT_ENDS, size_of::<OutEndSlot>())?)
+    }
+
+    /// Validate the actual array before offering any slot to a writer.
+    pub(super) fn from_map(map: &aya::maps::MapData) -> io::Result<Ends> {
+        Self::from_array(Array::from_map(map, OUT_ENDS, size_of::<OutEndSlot>())?)
+    }
+
+    fn from_array(map: Array) -> io::Result<Ends> {
+        let heads = (0..OUT_ENDS)
+            .map(|index| map.read_write(index, 0..size_of::<OutEnd>()))
             .collect::<io::Result<Vec<_>>>()?;
         let ends = Ends {
             map,
@@ -128,7 +96,7 @@ impl Ends {
         for ((index, head), leaving) in (0..).zip(&self.heads).zip(&self.leaving) {
             let writers = field!(head, writers).load(SeqCst);
             let key = match field!(head, owner).load(SeqCst) {
-                OUT_END_CLOSED => leaving.get(),
+                OUT_END_CLOSED => *leaving,
                 OUT_END_FREE => 0,
                 key => key,
             };
@@ -149,14 +117,28 @@ impl Ends {
 
     /// Take the end at `index` from the output `key`, whose later writes go elsewhere. None if it
     /// is not that output's, or a writer stays in it: what it holds can be taken later.
-    pub fn take(&self, index: u32, key: u64) -> Option<TakenEnd<'_>> {
+    ///
+    /// A live guard excludes a scan that might reclaim an abandoned slot.
+    ///
+    /// ```compile_fail
+    /// use ttx_bpf::loader::ends::Ends;
+    /// fn competing_scan(ends: &mut Ends) {
+    ///     let taken = ends.take(0, 42).unwrap();
+    ///     ends.held();
+    ///     drop(taken);
+    /// }
+    /// ```
+    pub fn take(&mut self, index: u32, key: u64) -> Option<TakenEnd<'_>> {
+        if matches!(key, 0 | OUT_END_FREE | OUT_END_CLOSED) {
+            return None;
+        }
         let head = self.heads.get(index as usize)?;
-        let leaving = &self.leaving[index as usize];
-        if leaving.get() != key {
+        let leaving = &mut self.leaving[index as usize];
+        if *leaving != key {
             field!(head, owner)
                 .compare_exchange(key, OUT_END_CLOSED, SeqCst, SeqCst)
                 .ok()?;
-            leaving.set(key);
+            *leaving = key;
         }
         let by = Instant::now() + LEAVE_WAIT;
         while field!(head, writers).load(SeqCst) != 0 {
@@ -165,7 +147,7 @@ impl Ends {
             }
             thread::sleep(Duration::from_micros(50));
         }
-        leaving.set(0);
+        *leaving = 0;
         Some(TakenEnd {
             ends: self,
             index,
@@ -175,7 +157,7 @@ impl Ends {
 }
 
 /// Offer an end that is closed, and that no writer is in.
-fn free(head: &Shared) {
+fn free(head: &Mapping) {
     for word in [
         field!(head, start),
         field!(head, bytes),
@@ -196,7 +178,7 @@ fn free(head: &Shared) {
 pub struct TakenEnd<'a> {
     ends: &'a Ends,
     index: u32,
-    data: Option<Shared>,
+    data: Option<Mapping>,
 }
 
 /// The latest bytes of an output.
@@ -212,7 +194,7 @@ pub struct EndBytes<'a> {
 }
 
 impl TakenEnd<'_> {
-    fn head(&self) -> &Shared {
+    fn head(&self) -> &Mapping {
         &self.ends.heads[self.index as usize]
     }
 
@@ -242,15 +224,14 @@ impl TakenEnd<'_> {
         }
 
         let len = OUT_END_BYTES as usize;
-        let data = Shared::map(
-            &self.ends.map,
-            self.index as usize * size_of::<OutEndSlot>() + OUT_END_AT,
-            len,
-            libc::PROT_READ,
-        )?;
+        let data = self
+            .ends
+            .map
+            .read_only(self.index, OUT_END_AT..OUT_END_AT + len)?;
         let data = self.data.insert(data);
+
         // SAFETY: `len` mapped bytes, borrowed with the end, which no writer is in till it drops.
-        let data = unsafe { slice::from_raw_parts(data.at.as_ptr(), len) };
+        let data = unsafe { slice::from_raw_parts(data.as_ptr(), len) };
         let at = (from % OUT_END_BYTES) as usize;
         let kept = (through - from) as usize;
         let first = kept.min(len - at);
@@ -278,7 +259,9 @@ mod tests {
         let map = tempfile::tempfile().expect("a file");
         map.set_len(u64::from(OUT_ENDS) * size_of::<OutEndSlot>() as u64)
             .expect("its size");
-        Ends::open(map.into()).expect("mapped")
+
+        // SAFETY: Private, zeroed fixture of exactly the layout above.
+        unsafe { Ends::open(map.into()) }.expect("mapped")
     }
 
     /// Give end 1 to [`KEY`], as a writer of `start..through` would.
@@ -293,7 +276,7 @@ mod tests {
     }
 
     /// Where what can be read of end 1 starts, and how long each part is.
-    fn read(ends: &Ends) -> Option<(u64, [usize; 2])> {
+    fn read(ends: &mut Ends) -> Option<(u64, [usize; 2])> {
         let mut taken = ends.take(1, KEY).expect("no writer in it");
         let bytes = taken.bytes().expect("mapped")?;
         Some((bytes.from, bytes.parts.map(<[u8]>::len)))
@@ -301,62 +284,72 @@ mod tests {
 
     #[test]
     fn only_bytes_that_are_whole_are_read() {
-        let ends = ends();
+        let mut ends = ends();
         let size = OUT_END_BYTES;
         let len = OUT_END_BYTES as usize;
 
         claim(&ends, 10, 30);
-        assert_eq!(read(&ends), Some((10, [20, 0])));
+        assert_eq!(read(&mut ends), Some((10, [20, 0])));
 
         // Written over from its start on: the latest are left, in two parts.
         claim(&ends, 10, size + 30);
-        assert_eq!(read(&ends), Some((30, [len - 30, 30])));
+        assert_eq!(read(&mut ends), Some((30, [len - 30, 30])));
 
         // A writer said that what comes before is not whole.
         claim(&ends, 10, size + 30);
         field!(ends.heads[1], valid_from).store(size + 5, SeqCst);
-        assert_eq!(read(&ends), Some((size + 5, [25, 0])));
+        assert_eq!(read(&mut ends), Some((size + 5, [25, 0])));
 
         // A write went elsewhere, a copy failed, or nothing is whole.
         claim(&ends, 10, 30);
         field!(ends.heads[1], bytes).store(19, SeqCst);
-        assert_eq!(read(&ends), None);
+        assert_eq!(read(&mut ends), None);
         claim(&ends, 10, 30);
         field!(ends.heads[1], broken).store(1, SeqCst);
-        assert_eq!(read(&ends), None);
+        assert_eq!(read(&mut ends), None);
         claim(&ends, 10, 30);
         field!(ends.heads[1], valid_from).store(30, SeqCst);
-        assert_eq!(read(&ends), None);
+        assert_eq!(read(&mut ends), None);
+    }
+
+    #[test]
+    fn reserved_keys_cannot_be_taken_or_reopen_a_closed_slot() {
+        let mut ends = ends();
+        for key in [0, OUT_END_FREE, OUT_END_CLOSED] {
+            field!(ends.heads[1], owner).store(key, SeqCst);
+            assert!(ends.take(1, key).is_none());
+            assert_eq!(field!(ends.heads[1], owner).load(SeqCst), key);
+            assert_eq!(field!(ends.heads[1], turn).load(SeqCst), 0);
+        }
     }
 
     #[test]
     fn an_end_is_offered_again_only_once_its_last_writer_left() {
-        let ends = ends();
-        let head = &ends.heads[1];
+        let mut ends = ends();
         claim(&ends, 10, 30);
         assert!(ends.take(1, KEY + 1).is_none());
         assert!(ends.take(OUT_ENDS, KEY).is_none());
 
         // Closed with a writer in it: still its output's, and read once that is out.
-        field!(head, writers).store(1, SeqCst);
+        field!(ends.heads[1], writers).store(1, SeqCst);
         assert!(ends.take(1, KEY).is_none());
         let held: Vec<_> = ends.held().iter().map(|e| (e.key, e.writers)).collect();
         assert_eq!(held, [(KEY, 1)]);
-        assert_eq!(field!(head, owner).load(SeqCst), OUT_END_CLOSED);
-        field!(head, writers).store(0, SeqCst);
-        assert_eq!(read(&ends), Some((10, [20, 0])));
-        assert_eq!(field!(head, owner).load(SeqCst), OUT_END_FREE);
-        assert_eq!(field!(head, turn).load(SeqCst), 1);
+        assert_eq!(field!(ends.heads[1], owner).load(SeqCst), OUT_END_CLOSED);
+        field!(ends.heads[1], writers).store(0, SeqCst);
+        assert_eq!(read(&mut ends), Some((10, [20, 0])));
+        assert_eq!(field!(ends.heads[1], owner).load(SeqCst), OUT_END_FREE);
+        assert_eq!(field!(ends.heads[1], turn).load(SeqCst), 1);
 
         // Left closed by a process that is gone.
-        field!(head, owner).store(OUT_END_CLOSED, SeqCst);
-        field!(head, writers).store(1, SeqCst);
+        field!(ends.heads[1], owner).store(OUT_END_CLOSED, SeqCst);
+        field!(ends.heads[1], writers).store(1, SeqCst);
         assert_eq!(ends.held(), []);
-        assert_eq!(field!(head, owner).load(SeqCst), OUT_END_CLOSED);
-        field!(head, writers).store(0, SeqCst);
+        assert_eq!(field!(ends.heads[1], owner).load(SeqCst), OUT_END_CLOSED);
+        field!(ends.heads[1], writers).store(0, SeqCst);
         assert_eq!(ends.held(), []);
-        assert_eq!(field!(head, owner).load(SeqCst), OUT_END_FREE);
-        assert_eq!(field!(head, turn).load(SeqCst), 2);
-        assert_eq!(field!(head, through).load(SeqCst), 0);
+        assert_eq!(field!(ends.heads[1], owner).load(SeqCst), OUT_END_FREE);
+        assert_eq!(field!(ends.heads[1], turn).load(SeqCst), 2);
+        assert_eq!(field!(ends.heads[1], through).load(SeqCst), 0);
     }
 }

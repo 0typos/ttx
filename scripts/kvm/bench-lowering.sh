@@ -22,18 +22,20 @@ await_marker TTX-GUEST-HOLDING
     printf '%s\n' "$BASHPID" >"$session/cgroup.procs"
     exec setsid bench blocks 230000 1 2>/dev/null
 ) | cat >/dev/null
-: >/run/ttx/stall-second
-: >/run/ttx/stall-third
+[[ -f $pins/link-on_ksys_write_ret ]] || fail 'missing write link before lowering'
 ttx capture level shells --input on >/tmp/level.out 2>&1 &
 setter=$!
 await_marker TTX-GUEST-QUEUED
+: >/run/ttx/gate-drain
 rm /run/ttx/gate
 
-# The first recorder has closed its handles. Losing the dispatch table
-# now stops capture on the next exec, before the setting can be saved.
-await_marker TTX-STOP-STALL
+# Archive writes happen on a worker. Hold the capture thread at its
+# ring poll after detachment, while the setting is still unsaved.
+await_marker TTX-GUEST-DRAINING
+[[ ! -e $pins/link-on_ksys_write_ret ]] || fail 'write link still attached'
 rm "$pins/targets-on_exec"
 cat /dev/null
+rm /run/ttx/gate-drain
 if wait "$setter"; then fail 'reported success despite privacy stop'; fi
 grep -qF 'privacy mark failed' /tmp/level.out || { cat /tmp/level.out; fail 'no privacy warning'; }
 ttx capture level >/tmp/state

@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Opt in with `TTX_KVM_TIMEOUT=180 just kvm-acceptance soak`. Keep the same terminal open across a
 # retention sweep, a killed daemon and takeover. Only the guest writes these files.
+# Set TTX_KVM_PREVIOUS to a compatible ttxd binary to test a cross-build handoff.
 set -euo pipefail
 : "${data:?guest store}"
 options=(--data-dir "$data" --pin-dir /sys/fs/bpf/ttx --indexer /bin/ttx --level pipes)
-start "${options[@]}"
+first=ttxd
+if [[ -x /bin/ttxd-previous ]]; then
+    first=ttxd-previous
+    echo 'TTX-BENCH soak starting previous daemon'
+fi
+guest_ttxd=$first start "${options[@]}"
 
 # Input contains just the batch number. Only captured output can match the search.
 cat >/tmp/write <<'WRITER'

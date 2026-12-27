@@ -450,7 +450,7 @@ impl Piped {
         let half = self.max / 2;
         let key = out_end_key(cid, slot);
         let (Some(ends), Some(dest)) = (
-            &self.ends,
+            &mut self.ends,
             self.cmds
                 .get_mut(&cid)
                 .and_then(|cmd| cmd.slots[usize::from(slot)].as_mut()),
@@ -494,8 +494,8 @@ impl Piped {
     }
 
     /// Give back the kernel's place for the end of an output, with what it holds.
-    fn drop_end(&self, key: u64) {
-        let Some(ends) = &self.ends else {
+    fn drop_end(&mut self, key: u64) {
+        let Some(ends) = &mut self.ends else {
             return;
         };
         for held in ends.held().into_iter().filter(|held| held.key == key) {
@@ -1231,8 +1231,11 @@ mod tests {
             let map = tempfile::tempfile().expect("a file");
             map.set_len(u64::from(OUT_ENDS) * size_of::<OutEndSlot>() as u64)
                 .expect("its size");
-            piped.ends =
-                Some(Ends::open(map.try_clone().expect("held twice").into()).expect("mapped"));
+
+            // SAFETY: The fixture owns the full-sized file. Its only writer
+            // finishes each mock update before handing the slot to Piped.
+            let ends = unsafe { Ends::open(map.try_clone().expect("held twice").into()) };
+            piped.ends = Some(ends.expect("mapped"));
             EndsMap(map)
         }
 

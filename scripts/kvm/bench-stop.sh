@@ -30,10 +30,15 @@ end_time=${EPOCHREALTIME/./}
 
 files=("$data"/runs/*/*/*.out)
 [[ ${#files[@]} == 1 && -f ${files[0]} ]] || { cat /tmp/daemon.err; fail "expected one destination, got ${#files[@]}"; }
-gaps=$(gapcheck "${files[@]}") && fail "$gaps"
+gaps=$(gapcheck --ends 230000 "${files[@]}") && fail "$gaps"
 count=$(grep -cF 'TTX-STOP-STALL' /tmp/daemon.err || true)
 size=$(wc -c <"${files[0]}")
 echo "TTX-BENCH stop us=$((end_time - start_time)) stalls=$count size=$size $gaps"
 [[ $count == 2 ]] || { cat /tmp/daemon.err; fail 'must exercise both stalls'; }
-[[ $gaps == *'bytes=0 destinations=1 clean_ends=1' && $size == $((230000*25+24)) ]] || fail 'incomplete output at shutdown'
+# The archive can combine consecutive one-byte writes. Require exactly
+# 230000 payload bytes, complete coverage and one final clean end.
+[[ $gaps =~ ^TTX-MIX-PIPE-GAPS\ bytes=0\ destinations=1\ clean_ends=1\ written=230000\ records=([0-9]+)$ ]] ||
+    fail 'incomplete output at shutdown'
+records=${BASH_REMATCH[1]}
+((size == 230000 + 24 * (records + 1))) || fail 'unexpected payload size at shutdown'
 echo TTX-CONTROL-OK

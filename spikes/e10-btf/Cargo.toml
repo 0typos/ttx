@@ -13,5 +13,6 @@ btf = { git = "https://github.com/RawSocketLabs/rsl.git", rev = "01082770198db5e
 
 [dev-dependencies]
 allocation-counter = "0.8"
+rsl-ebpf = { path = "../../crates/rsl-ebpf", features = ["btf"] }
 tempfile = "3"
 ttx-bpf = { path = "../../crates/ttx-bpf" }

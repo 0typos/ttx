@@ -1,12 +1,45 @@
 //! Resolve the kernel layout once, before loading any programs or creating pins.
 
-use rsl_btf::{Btf, EnumValue, Enumeration, Field, Member, PointerSize};
+use rsl_ebpf::btf::{Btf, EnumValue, Enumeration, Field, Member, PointerSize};
 
 use crate::BtfError;
 use crate::BtfError::Layout;
 
+mod fields;
+pub(super) use fields::offsets;
+
 #[cfg(test)]
 mod tests;
+
+use super::{OFFSETS, OWNER_OFFSETS, RULE_OFFSETS, SPLICE_OFFSETS, STDIO_OFFSETS};
+
+type Words<const N: usize> = [(&'static str, u32); N];
+
+/// Fixed field bindings of a capture object, independent of privileges,
+/// a mounted bpffs, and the lifetime of the source BTF. Optional groups
+/// retain their diagnostics and never return partial offsets.
+#[derive(Debug)]
+pub struct CaptureLayout {
+    /// Mandatory tty and process offsets.
+    pub required: Words<{ OFFSETS.len() }>,
+    /// Widths and PTY constants for the three variable-width reads.
+    pub reads: Words<6>,
+    /// Descriptor, file, inode and superblock offsets.
+    pub stdio: Result<Words<{ STDIO_OFFSETS.len() }>, BtfError>,
+    /// Additional offsets for file rules. These require working stdio.
+    pub rules: Result<Words<{ RULE_OFFSETS.len() }>, BtfError>,
+    /// Fields for PTY ownership.
+    pub owner: Result<Words<{ OWNER_OFFSETS.len() }>, BtfError>,
+    /// Fixed splice offsets. Actual use also requires kernel address metadata.
+    pub splice: Result<Words<{ SPLICE_OFFSETS.len() }>, BtfError>,
+}
+
+impl CaptureLayout {
+    /// Inspect all 56 fields without loading or attaching a program.
+    pub fn resolve(raw: &[u8]) -> Result<Self, BtfError> {
+        KernelBtf::parse(raw)?.capture_layout()
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct KernelBtf<'a>(Btf<'a>);
@@ -19,6 +52,52 @@ impl<'a> KernelBtf<'a> {
             return Err(Layout("expected little-endian kernel BTF".into(), None));
         }
         Ok(Self(btf.with_pointer_size(PointerSize::Bits64)))
+    }
+
+    pub(super) fn capture_layout(&self) -> Result<CaptureLayout, BtfError> {
+        let mut types = rsl_ebpf::layout::Resolver::new(&self.0);
+        let reads = self.read_globals()?;
+        let required = offsets(&mut types, OFFSETS)?;
+        let stdio = offsets(&mut types, STDIO_OFFSETS);
+        let rules = if stdio.is_ok() {
+            offsets(&mut types, RULE_OFFSETS)
+        } else {
+            Err(Layout(
+                "file rules require the descriptor layout".into(),
+                None,
+            ))
+        };
+        Ok(CaptureLayout {
+            required,
+            reads,
+            stdio,
+            rules,
+            owner: offsets(&mut types, OWNER_OFFSETS),
+            splice: offsets(&mut types, SPLICE_OFFSETS),
+        })
+    }
+
+    /// Byte offset within task_struct, including the checked displacement
+    /// through its actual ioac member. Zero disables this optional counter.
+    pub(super) fn write_counter(&self) -> Option<u32> {
+        self.member("task_struct", "ioac")
+            .ok()?
+            .member("syscw")
+            .ok()?
+            .integer::<u64>()
+            .ok()
+            .map(|field| field.byte_offset())
+    }
+
+    pub(super) fn tty_file(&self) -> Option<[(&'static str, u32); 2]> {
+        offsets(
+            &mut rsl_ebpf::layout::Resolver::new(&self.0),
+            [
+                ("OFF_FILE_PRIVATE", "file", "private_data"),
+                ("OFF_TFP_TTY", "tty_file_private", "tty"),
+            ],
+        )
+        .ok()
     }
 
     fn member(&self, ty: &str, field: &str) -> Result<Member<'_>, BtfError> {

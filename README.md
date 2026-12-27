@@ -91,7 +91,8 @@ ttx had to infer is marked so. [The parts in detail](docs/architecture.md).
 | [Limits](docs/guide/limits.md) | What can it miss or get wrong? |
 
 Reference: [operator manual](docs/operator.md) · [API and `--json`](docs/api.md) ·
-[design decisions](DISCOVERY.md) · [implementation status](IMPLEMENTATION.md)
+[design decisions](DISCOVERY.md) · [implementation status](IMPLEMENTATION.md) ·
+[eBPF toolkit](crates/rsl-ebpf/README.md)
 
 ## Roadmap
 

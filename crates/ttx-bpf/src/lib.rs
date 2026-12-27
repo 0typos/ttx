@@ -6,7 +6,7 @@
 //! drain. [`btf`] provides the standalone owned offset index.
 //!
 //! The compiled object is not built here; a binary includes it and passes the
-//! bytes to [`Capture::load`], so this library builds and tests without the
+//! bytes to [`Capture::attach`], so this library builds and tests without the
 //! BPF toolchain.
 
 pub mod btf;

@@ -64,31 +64,75 @@ unsaid 'mark muted process'
 unsaid 'privacy-stop'
 echo 131072 >/proc/sys/kernel/pid_max
 echo 131072 >/proc/sys/kernel/threads-max
-mkfifo /tmp/end
-exec 7<>/tmp/end
+mkfifo /tmp/end /tmp/filled /tmp/begin
+exec 7<>/tmp/end 5<>/tmp/filled 4<>/tmp/begin
 cat >/tmp/writer <<'WRITER'
 set -euo pipefail
 printf '%0196608d' "$1"
+printf . >&5
+read -r -t 15 -N1 <&4
 i=0
 while ! read -r -t 0.025 -N1 <&7; do
     printf 'line-%02d-%06d\n' "$1" "$((++i))"
 done
 printf 'done-%02d\n' "$1"
 WRITER
+skips() {
+    ttx status --json | jq -r --arg phase "$1" \
+        '"TTX-BENCH upgrade phase=\($phase) skipped_hooks=\(.capture.skipped_hooks // "unknown")"'
+}
+
+sample_writers() {
+    local bytes path
+    sizes=()
+    wc -c /tmp/out-{1..64} >/tmp/sizes
+    while read -r bytes path; do
+        [[ $path == /tmp/out-* ]] || continue
+        sizes+=("$bytes")
+    done </tmp/sizes
+    (("${#sizes[@]}" == 64)) || fail 'incomplete writer sample'
+}
+
+# Sample outside the timed interval. A writer stuck after its preload
+# could otherwise consume the final token and compare equal.
+require_progress() {
+    local attempt n
+    for ((attempt=0; attempt<100; ++attempt)); do
+        sample_writers
+        for ((n=0; n<64; ++n)); do
+            ((sizes[n] > prior[n])) || break
+        done
+        if ((n == 64)); then return; fi
+        sleep 0.01
+    done
+    fail "writer $((n + 1)) made no progress across switch $1"
+}
+
+skips initial
 writers=()
+
+# Preload one at a time. Concurrent large writes can preempt the
+# single live write hook and lose output before the first switch.
 for n in {1..64}; do
     (
         printf '%s\n' "$BASHPID" >"$session/cgroup.procs"
         exec setsid bash /tmp/writer "$n" >"/tmp/out-$n" 2>/dev/null
     ) &
     writers+=("$!")
-    if ((n % 8 == 0)); then sleep 0.04; fi
+    read -r -t 5 -N1 <&5 || fail "writer $n did not fill its stream"
+done
+
+# All 64 write through the switches. Spread their first deadlines.
+for ((i=0; i<64; ++i)); do
+    printf . >&4
+    sleep 0.002
 done
 for ((i=0; i<150; ++i)); do
     paths=("$data"/runs/*/*/*.out)
     if (("${#paths[@]}" == 64)); then break; fi
     settle 0.04
 done
+skips filled
 (("${#paths[@]}" == 64)) || fail "found ${#paths[@]} of 64 streams"
 running=$(ttx store status --json)
 plan() { capture_plan "$running" "$1" "${options[@]}" --live-upgrades; }
@@ -144,6 +188,9 @@ for rep in {1..5}; do
         unsaid 'switched capture programs'
         "$next" "${options[@]}" --stage-upgrade
     fi
+    skips "before$rep"
+    sample_writers
+    prior=("${sizes[@]}")
     before=${EPOCHREALTIME/./}
     stop
     [[ ${stopped:?guest exit status} == 0 ]] || fail "recorder exited $stopped"
@@ -151,6 +198,8 @@ for rep in {1..5}; do
     guest_ttxd=$next
     ready_interval=0.005 start "${options[@]}"
     ready=${EPOCHREALTIME/./}
+    skips "after$rep"
+    require_progress "$rep"
     said 'switched capture programs'
     said 'Resumed output for 64 of 64'
     running=$(ttx store status --json)
@@ -160,6 +209,8 @@ done
 printf '%064d' 0 >&7
 for pid in "${writers[@]}"; do wait "$pid"; done
 settle
+skips finished
+
 # Deliberately remove one program table from this disposable guest after
 # takeover. A missed exec must stop recording, including on other hooks.
 rm "$pins/targets-on_exec"
@@ -171,15 +222,15 @@ done
 stop
 if grep -raqF TTX-HELD-ACROSS-INSTALL "$data/runs"; then fail 'captured a held descendant'; fi
 if grep -raqF TTX-MUTED-ACROSS-INSTALL "$data/runs"; then fail 'captured a muted descendant'; fi
+after=("$data"/runs/*/*/*.out)
+(("${#after[@]}" == 64)) || fail "found ${#after[@]} streams after handoff"
 gaps=$(gapcheck "${paths[@]}") && fail "$gaps"
 [[ $gaps == *'bytes=0 destinations=64 clean_ends=64' ]] || fail "$gaps"
 for n in {1..64}; do
     final=$(printf 'done-%02d' "$n")
     file=$(grep -alF "$final" "${paths[@]}") || fail "missing $final"
-    pattern='line-[0-9]{2}-[0-9]{6}|done-[0-9]{2}'
-    grep -aoE "$pattern" "/tmp/out-$n" >/tmp/expected
-    grep -aoE "$pattern" "$file" >/tmp/actual
-    cmp /tmp/expected /tmp/actual || fail "writer $n changed order or lost or duplicated output"
+    gapcheck --stream "$file" | cmp - "/tmp/out-$n" ||
+        fail "writer $n changed order or lost or duplicated output"
 done
 echo "TTX-BENCH $gaps"
 echo TTX-CONTROL-OK

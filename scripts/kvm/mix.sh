@@ -1,6 +1,6 @@
 # Mixed load: twenty flooding pipes beside an observed and a managed terminal, with one
 # archive write stalled and both kinds of poll interrupted. Terminals lose nothing; pipes report their gaps.
-set -e
+set -euo pipefail
 LD_PRELOAD=/lib64/libttx-stall.so ttxd --data-dir /var/lib/ttx --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes 2>/tmp/daemon.err &
 daemon=$!
 for ((attempt=0; attempt<100; attempt++)); do
@@ -34,7 +34,7 @@ for ((attempt=0; attempt<60; attempt++)); do
     done
     sleep 0.02
 done
-test -n "$recording"
+[[ -n $recording ]] || fail "first observed marker was not stored"
 ttx attach --observed "$recording" >/tmp/viewer.out 2>/tmp/viewer.err &
 viewer=$!
 sleep 0.10
@@ -43,11 +43,11 @@ wait "$observed"
 wait "$managed"
 for pid in "${flood[@]}"; do wait "$pid"; done
 sleep 1
-test ! -e /run/ttx/stall-now
+[[ ! -e /run/ttx/stall-now ]] || fail "archive write never reached the requested stall"
 kill -TERM "$daemon"
 wait "$daemon"
 wait "$viewer" || true
-grep -Eq 'TTX-MIX-OBSERVED-01[0-5][0-9]' /tmp/viewer.out
+grep -Eq 'TTX-MIX-OBSERVED-01[0-5][0-9]' /tmp/viewer.out || fail 'viewer missed late output'
 echo 'TTX-MIX-VIEWER: observed stream delivered late output'
 cat /tmp/observed-latency /tmp/managed-latency
 count_markers() {

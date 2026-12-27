@@ -244,7 +244,9 @@ impl Segment {
     }
 }
 
-/// A restart's duplicates, kept for the byte ring they are of.
+/// A restart's duplicates, kept for the byte ring they are of. Opening the
+/// reader and carrying the receipts may happen in either order. Each takes
+/// only its own half, after its fallible work succeeds.
 struct Duplicates {
     map: u32,
     receipts: Vec<receipts::Receipt>,
@@ -982,7 +984,11 @@ impl Store {
     pub fn set_receipts(&mut self, mut receipts: Receipts, map_id: u32) -> io::Result<()> {
         if let Some(replay) = self.replay.as_mut().filter(|r| r.map == map_id) {
             receipts.carry(&replay.receipts)?;
-            replay.receipts.clear();
+            if replay.positions.is_empty() {
+                self.replay = None;
+            } else {
+                replay.receipts = Vec::new();
+            }
         }
         self.receipts = Some(receipts);
         self.byte_map_id = map_id;
@@ -1002,29 +1008,35 @@ impl Store {
             });
     }
 
-    /// The byte ring `fd` (`size` data bytes, kernel map `map_id`) as read in place: mapped
-    /// once, passing over a restart's duplicates of that ring. Handed back with
-    /// [`put_byte_ring`](Self::put_byte_ring).
+    /// One reader for this generation. Apply recovered positions only after
+    /// the map opened successfully and only to the map that produced them.
     pub fn take_byte_ring(
         &mut self,
-        fd: std::os::fd::RawFd,
-        size: u32,
         map_id: u32,
+        open: impl FnOnce() -> io::Result<rsl_ebpf::ring::Reader>,
     ) -> io::Result<receipts::ByteRing> {
+        if self
+            .byte_ring
+            .as_ref()
+            .is_some_and(|ring| ring.map_id != map_id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "byte ring changed without reset",
+            ));
+        }
         if let Some(ring) = self.byte_ring.take() {
             return Ok(ring);
         }
-        let skip = self
-            .replay
-            .as_ref()
-            .filter(|r| r.map == map_id)
-            .map(|r| r.positions.clone())
-            .unwrap_or_default();
-        let ring = receipts::ByteRing::map(fd, size, skip)?;
-        if self.replay.as_ref().is_some_and(|r| r.map == map_id) {
-            self.replay = None;
+        let reader = open()?;
+        let mut skip = Vec::new();
+        if let Some(replay) = self.replay.as_mut().filter(|r| r.map == map_id) {
+            skip = std::mem::take(&mut replay.positions);
+            if replay.receipts.is_empty() {
+                self.replay = None;
+            }
         }
-        Ok(ring)
+        Ok(receipts::ByteRing::new(map_id, reader, skip))
     }
 
     pub fn put_byte_ring(&mut self, ring: receipts::ByteRing) {
@@ -3089,6 +3101,11 @@ mod tests {
         (ring, page)
     }
 
+    fn test_reader(ring: &std::fs::File, page: u64) -> io::Result<rsl_ebpf::ring::Reader> {
+        // SAFETY: fake_ring wrote a complete ring with no other consumers.
+        unsafe { rsl_ebpf::ring::Reader::map(ring, page as u32) }
+    }
+
     fn consumer_of(ring: &std::fs::File) -> usize {
         use std::os::unix::fs::FileExt;
         let mut word = [0; 8];
@@ -3098,20 +3115,18 @@ mod tests {
 
     #[test]
     fn a_pass_settles_its_receipts_before_the_ring_is_acknowledged() {
-        use std::os::fd::AsRawFd;
-
         let root = tempfile::tempdir().expect("store");
         let mut store = opened(root.path());
         let (ring_file, page) = fake_ring(&[(0, 3)]);
-        let cursor = receipts::Cursor::map(ring_file.as_raw_fd()).expect("cursor");
+        let cursor = receipts::cursor(&ring_file).expect("cursor");
         let path = root.path().join("receipts");
         let receipts = Receipts::start(&path, 7, cursor, 0, store.journal()).expect("receipts");
         store.set_receipts(receipts, 7).expect("receipts");
         let mut ring = store
-            .take_byte_ring(ring_file.as_raw_fd(), page as u32, 7)
+            .take_byte_ring(7, || test_reader(&ring_file, page))
             .expect("ring");
-        let (pos, len) = ring.next().expect("item");
-        store.at_ring(pos);
+        let item = ring.next().unwrap().expect("item");
+        store.at_ring(item.position());
         store
             .bytes(
                 &header(0xabc, 3, PTY_TYPE_SLAVE, 1, 3),
@@ -3119,7 +3134,7 @@ mod tests {
                 &mut Written::default(),
             )
             .expect("output");
-        ring.consume(pos, len);
+        item.consume();
         let empty = fs::metadata(&path).expect("receipts").len();
         assert_eq!(consumer_of(&ring_file), 0);
         store.settle(&mut ring).expect("settle");
@@ -3133,8 +3148,6 @@ mod tests {
 
     #[test]
     fn a_restarts_duplicates_are_passed_over_only_on_their_own_ring() {
-        use std::os::fd::AsRawFd;
-
         let root = tempfile::tempdir().expect("store");
         let mut store = opened(root.path());
         // A crash left the item at 0 written, and its receipt, but not acknowledged.
@@ -3143,7 +3156,7 @@ mod tests {
         let mut first = Receipts::start(
             &path,
             7,
-            receipts::Cursor::map(ring_file.as_raw_fd()).expect("cursor"),
+            receipts::cursor(&ring_file).expect("cursor"),
             0,
             store.journal(),
         )
@@ -3162,19 +3175,52 @@ mod tests {
         let mut loss = receipts::recover(&path, root.path(), 7, 0).expect("recover");
         assert_eq!(loss.duplicates.len(), 1);
         store.replay(&mut loss);
-        let mut other = store
-            .take_byte_ring(ring_file.as_raw_fd(), page as u32, 8)
+        let other = store
+            .take_byte_ring(8, || test_reader(&ring_file, page))
             .expect("another ring");
         assert_eq!(
-            other.next().map(|(pos, _)| pos),
+            other.next().unwrap().map(|r| r.position()),
             Some(0),
             "not this ring's to skip"
         );
-        drop(other);
-        let mut ring = store
-            .take_byte_ring(ring_file.as_raw_fd(), page as u32, 7)
+        store.put_byte_ring(other);
+        let error = store
+            .take_byte_ring(7, || panic!("cannot silently reuse a different map"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        drop(
+            store
+                .take_byte_ring(8, || panic!("kept the original reader"))
+                .unwrap(),
+        );
+        assert!(
+            store
+                .take_byte_ring(7, || Err(io::Error::other("map failed")))
+                .is_err()
+        );
+        let ring = store
+            .take_byte_ring(7, || test_reader(&ring_file, page))
             .expect("its ring");
-        assert_eq!(ring.next().map(|(pos, _)| pos), Some(16));
+        store.put_byte_ring(ring);
+
+        // Starting the reader before replacing the journal must leave the
+        // duplicate recoverable if we crash again before acknowledgement.
+        let next = Receipts::start(
+            &path,
+            7,
+            receipts::cursor(&ring_file).unwrap(),
+            0,
+            store.journal(),
+        )
+        .unwrap();
+        store.set_receipts(next, 7).unwrap();
+        let another = receipts::recover(&path, root.path(), 7, 0).unwrap();
+        assert_eq!(another.duplicates.len(), 1);
+        assert_eq!(another.duplicates[0].cursor(), 0);
+        let ring = store
+            .take_byte_ring(7, || panic!("reader already mapped"))
+            .unwrap();
+        assert_eq!(ring.next().unwrap().map(|r| r.position()), Some(16));
     }
 
     #[test]
@@ -3220,15 +3266,13 @@ mod tests {
 
     #[test]
     fn an_output_frame_reaches_its_file_only_after_its_receipt() {
-        use std::os::fd::AsRawFd;
-
         let root = tempfile::tempdir().expect("store");
         let mut store = opened(root.path());
         let cursor_file = tempfile::tempfile().expect("cursor backing file");
         cursor_file
             .set_len(size_of::<usize>() as u64)
             .expect("cursor size");
-        let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
+        let cursor = receipts::cursor(&cursor_file).expect("mapped cursor");
         let path = root.path().join("receipts");
         let receipts = Receipts::start(&path, 7, cursor, 0, store.journal()).expect("receipts");
         store.set_receipts(receipts, 7).expect("receipts");
@@ -3267,7 +3311,6 @@ mod tests {
 
     #[test]
     fn only_output_gets_a_receipt_and_its_seek_key_is_in_milliseconds() {
-        use std::os::fd::AsRawFd;
         use std::os::unix::fs::FileExt;
 
         let root = tempfile::tempdir().expect("store");
@@ -3285,7 +3328,7 @@ mod tests {
         cursor_file
             .set_len(size_of::<usize>() as u64)
             .expect("cursor size");
-        let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
+        let cursor = receipts::cursor(&cursor_file).expect("mapped cursor");
         let receipts =
             Receipts::start(&root.path().join("receipts"), 7, cursor, 0, store.journal())
                 .expect("receipts");
@@ -4422,7 +4465,6 @@ mod tests {
 
     #[test]
     fn recovery_counts_output_whose_receipt_is_still_pending() {
-        use std::os::fd::AsRawFd;
         use std::os::unix::fs::FileExt;
 
         let root = tempfile::tempdir().expect("store");
@@ -4431,7 +4473,7 @@ mod tests {
         cursor_file
             .set_len(size_of::<usize>() as u64)
             .expect("cursor size");
-        let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
+        let cursor = receipts::cursor(&cursor_file).expect("mapped cursor");
         let receipts =
             Receipts::start(&root.path().join("receipts"), 7, cursor, 0, store.journal())
                 .expect("receipts");
@@ -4473,15 +4515,13 @@ mod tests {
 
     #[test]
     fn an_idle_sync_starts_no_receipt_window_and_output_after_it_does() {
-        use std::os::fd::AsRawFd;
-
         let root = tempfile::tempdir().expect("store");
         let mut store = opened(root.path());
         let cursor_file = tempfile::tempfile().expect("cursor backing file");
         cursor_file
             .set_len(size_of::<usize>() as u64)
             .expect("cursor size");
-        let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
+        let cursor = receipts::cursor(&cursor_file).expect("mapped cursor");
         let path = root.path().join("receipts");
         let receipts = Receipts::start(&path, 7, cursor, 0, store.journal()).expect("receipts");
         store.set_receipts(receipts, 7).expect("receipts");
@@ -4509,15 +4549,13 @@ mod tests {
 
     #[test]
     fn a_discard_gap_never_names_the_window_later_output_is_recorded_in() {
-        use std::os::fd::AsRawFd;
-
         let root = tempfile::tempdir().expect("store");
         let mut store = opened(root.path());
         let cursor_file = tempfile::tempfile().expect("cursor backing file");
         cursor_file
             .set_len(size_of::<usize>() as u64)
             .expect("cursor size");
-        let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
+        let cursor = receipts::cursor(&cursor_file).expect("mapped cursor");
         let path = root.path().join("receipts");
         let receipts = Receipts::start(&path, 7, cursor, 0, store.journal()).expect("receipts");
         store.set_receipts(receipts, 7).expect("receipts");

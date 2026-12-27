@@ -1,6 +1,5 @@
 //! Rounds put on disk by a thread, and what is said of one that failed.
 
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
 
@@ -13,7 +12,7 @@ fn deferring(root: &Path) -> Store {
     cursor_file
         .write_all_at(&64usize.to_ne_bytes(), 0)
         .expect("cursor");
-    let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
+    let cursor = receipts::cursor(&cursor_file).expect("mapped cursor");
     let receipts =
         Receipts::start(&root.join("receipts"), 7, cursor, 0, store.journal()).expect("receipts");
     store.set_receipts(receipts, 7).expect("receipts");

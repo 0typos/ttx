@@ -2,7 +2,9 @@
 
 use btf::{Btf, Error, PointerSize};
 use e10_btf::{Issue, Problem, TtxLayout};
+use rsl_ebpf::layout::Resolver;
 use std::{fs, process::Command};
+use ttx_bpf::loader::CaptureLayout;
 
 const SOURCE: &str = include_str!("layout.c");
 
@@ -74,6 +76,41 @@ fn neither_resolving_nor_reusing_the_layout_allocates() {
 }
 
 #[test]
+fn toolkit_resolves_all_56_without_allocating_even_after_a_full_cache_of_misses() {
+    let raw = fixture("bpfel", &[]);
+    let btf = reader(&raw);
+    let fixture = TtxLayout::resolve(&btf).unwrap();
+    let mut requests = [("", "", ""); 56];
+    let mut expected = [("", 0); 56];
+    let mut n = 0;
+    fixture.for_each_offset(|row, offset| {
+        requests[n] = (row.global, row.owner, row.member);
+        expected[n] = (row.global, offset);
+        n += 1;
+    });
+    assert_eq!(n, 56);
+    let misses: Vec<_> = (0..40).map(|i| format!("absent_{i}")).collect();
+    for fill in [false, true] {
+        let measured = allocation_counter::measure(|| {
+            let mut resolver = Resolver::new(&btf);
+            if fill {
+                for owner in &misses {
+                    assert!(resolver.unique_struct(owner).is_err());
+                }
+            }
+            for _ in 0..2 {
+                let bad = ("BAD", "tty_struct", "no_such_member");
+                let rejected = resolver.offsets([requests[0], bad]).unwrap_err();
+                assert_eq!(rejected.binding, bad);
+                let found = resolver.offsets(std::hint::black_box(requests)).unwrap();
+                assert_eq!(found, expected);
+            }
+        });
+        assert_eq!(measured.count_total, 0);
+    }
+}
+
+#[test]
 fn optional_groups_fail_as_units_and_rules_also_require_stdio() {
     for (edit, global, remaining, availability) in [
         (
@@ -102,7 +139,19 @@ fn optional_groups_fail_as_units_and_rules_also_require_stdio() {
         ),
     ] {
         let mut failures = Vec::new();
-        let layout = TtxLayout::inspect(&reader(&fixture("bpfel", &[edit])), |row, check| {
+        let raw = fixture("bpfel", &[edit]);
+        let shipped = CaptureLayout::resolve(&raw).unwrap();
+        assert_eq!(
+            [
+                shipped.stdio.is_ok(),
+                shipped.splice.is_ok(),
+                shipped.rules.is_ok(),
+                shipped.owner.is_ok()
+            ],
+            availability,
+            "{global}"
+        );
+        let layout = TtxLayout::inspect(&reader(&raw), |row, check| {
             if check.is_err() {
                 failures.push(row.global);
             }
@@ -132,15 +181,35 @@ fn optional_groups_fail_as_units_and_rules_also_require_stdio() {
 
 #[test]
 fn only_the_two_loader_sentinels_disallow_zero() {
-    let layout = resolve(&[
+    let edits = [
         ("struct files_struct *files;", ""),
         (
             "struct task_struct {",
             "struct task_struct { struct files_struct *files;",
         ),
         ("u64 s_magic; u32 s_dev;", "u32 s_dev; u64 s_magic;"),
-    ])
-    .unwrap();
+    ];
+    let shipped = CaptureLayout::resolve(&fixture("bpfel", &edits)).unwrap();
+    assert!(
+        shipped
+            .stdio
+            .unwrap_err()
+            .to_string()
+            .contains("OFF_TASK_FILES")
+    );
+    assert!(shipped.rules.is_err());
+    assert_eq!(shipped.owner.unwrap()[0].1, 0);
+    assert_eq!(shipped.splice.unwrap()[6].1, 0);
+    let shipped = CaptureLayout::resolve(&fixture("bpfel", &edits[2..])).unwrap();
+    assert!(shipped.stdio.is_ok());
+    assert!(
+        shipped
+            .rules
+            .unwrap_err()
+            .to_string()
+            .contains("OFF_SB_DEV")
+    );
+    let layout = resolve(&edits).unwrap();
     assert_eq!(
         rejection(*layout.stdio.as_ref().unwrap_err(), "OFF_TASK_FILES"),
         Problem::ZeroSentinel
@@ -214,6 +283,22 @@ fn every_loader_table_in_order_and_every_offset_agrees_with_ttx() {
             && layout.rules.is_ok()
             && layout.owner.is_ok()
     );
+
+    let shipped = CaptureLayout::resolve(&raw).unwrap();
+    let actual = shipped
+        .required
+        .into_iter()
+        .chain(shipped.stdio.unwrap())
+        .chain(shipped.splice.unwrap())
+        .chain(shipped.rules.unwrap())
+        .chain(shipped.owner.unwrap());
+    let mut expected = Vec::new();
+    layout.for_each_offset(|row, offset| expected.push((row.global, offset)));
+    assert_eq!(expected.len(), 56);
+    assert!(actual.eq(expected));
+    for (name, width) in layout.read_widths() {
+        assert!(shipped.reads.contains(&(name, width as u32)));
+    }
 
     // Four tables are private. Check the declarations in place without adding
     // test-only accessors to the production loader.
@@ -377,6 +462,10 @@ fn cli_reports_widths_and_requires_complete_tables_in_strict_mode() {
 #[test]
 fn short_driver_fields_and_an_old_exec_counter_can_match_the_object() {
     let layout = resolve(LEGACY).unwrap();
+    let shipped = CaptureLayout::resolve(&fixture("bpfel", LEGACY)).unwrap();
+    for (name, width) in layout.read_widths() {
+        assert!(shipped.reads.contains(&(name, width as u32)));
+    }
     assert_eq!(layout.process.numbers.count, 1);
     assert_eq!(layout.tty.kind.read(&(-3_i16).to_le_bytes()), Ok(-3));
     assert_eq!(layout.read_widths().map(|(_, size)| size), [4, 2, 2]);
@@ -424,6 +513,8 @@ fn a_wrong_read_shape_never_degrades_to_an_offset() {
         ),
         ("u32 val; } kuid_t", "int val; } kuid_t", "OFF_CRED_UID"),
     ] {
-        rejection(resolve(&[(before, after)]).unwrap_err(), global);
+        let raw = fixture("bpfel", &[(before, after)]);
+        rejection(TtxLayout::resolve(&reader(&raw)).unwrap_err(), global);
+        assert!(CaptureLayout::resolve(&raw).is_err(), "{global}");
     }
 }

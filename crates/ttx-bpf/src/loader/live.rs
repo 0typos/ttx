@@ -3,8 +3,9 @@
 //! two complete sets of targets. Entries 1 and 2 hold their object IDs,
 //! entries 3 and 4 fingerprint the corresponding kernel program IDs.
 
-use aya::maps::ProgramArray;
-use aya_obj::{EbpfSectionKind, Object, ProgramSection};
+use aya_obj::{EbpfSectionKind, ProgramSection};
+use rsl_ebpf::loader::ProgramTable;
+use rsl_ebpf::switch::{self, Control, Slot};
 
 use super::*;
 
@@ -76,67 +77,65 @@ fn available(loaded: &Loaded, name: &str) -> bool {
     }
 }
 
-fn active(dir: &Path) -> Result<Array<MapData, u64>, LoadError> {
-    Array::try_from(pinned_map(dir, ACTIVE)?).map_err(|e| LoadError::Map(ACTIVE, e))
+struct Active<'a> {
+    dir: &'a Path,
+    state: Array<MapData, u64>,
 }
 
-fn slot(state: &Array<MapData, u64>) -> Result<u32, LoadError> {
-    match state.get(&0, 0).map_err(|e| LoadError::Map(ACTIVE, e))? {
-        n @ 0..=1 => Ok(n as u32),
-        _ => Err(LoadError::Live("invalid active slot")),
+impl From<switch::Fault> for LoadError {
+    fn from(fault: switch::Fault) -> Self {
+        Self::Live(fault.message())
     }
 }
 
-// Aya exposes only writes on ProgramArray. A kernel lookup on this map
-// returns the program ID as u32. Use a read-only view after checking its
-// type and key/value widths. An empty slot must fail the lookup.
-fn targets_id(dir: &Path, index: u32) -> Result<u64, LoadError> {
-    let mut ids = Vec::new();
-    // Every build must read this proof on another's pins, or it refuses to start on them: a hook
-    // added since the first is left out, and the fingerprint tells the two sets apart.
-    let added = [OUTPUT_AGAIN.0, NEW_TASK_AGAIN.0, EXEC_MARKS.0];
-    for (name, _, optional) in hooks().filter(|(name, ..)| !added.contains(name)) {
-        if optional && !has_table(dir, name)? {
-            continue;
+fn active(dir: &Path) -> Result<Active<'_>, LoadError> {
+    Ok(Active {
+        dir,
+        state: typed_pin(dir, ACTIVE)?,
+    })
+}
+
+impl Control for Active<'_> {
+    type Error = LoadError;
+
+    fn read(&self, index: u32) -> Result<u64, LoadError> {
+        self.state
+            .get(&index, 0)
+            .map_err(|e| LoadError::Map(ACTIVE, e))
+    }
+
+    fn write(&mut self, index: u32, value: u64) -> Result<(), LoadError> {
+        self.state
+            .set(index, value, 0)
+            .map_err(|e| LoadError::Map(ACTIVE, e))
+    }
+
+    fn fingerprint(&self, slot: Slot) -> Result<u64, LoadError> {
+        let dir = self.dir;
+        let mut ids = Vec::new();
+        // Every build must read this proof on another's pins, or it refuses to start on them: a hook
+        // added since the first is left out, and the fingerprint tells the two sets apart.
+        let added = [OUTPUT_AGAIN.0, NEW_TASK_AGAIN.0, EXEC_MARKS.0];
+        for (name, _, optional) in hooks().filter(|(name, ..)| !added.contains(name)) {
+            if optional && !has_table(dir, name)? {
+                continue;
+            }
+            let id = ProgramTable::open(table(dir, name))
+                .and_then(|table| table.program_id(slot.index()))
+                .map_err(|e| LoadError::Map(name, e))?;
+            ids.extend(id.to_le_bytes());
         }
-        let map = MapData::from_pin(table(dir, name))
-            .and_then(Map::from_map_data)
-            .map_err(|e| LoadError::Map(name, e))?;
-        let Map::ProgramArray(data) = map else {
-            return Err(LoadError::WrongMapType(name));
-        };
-        let id = Array::<_, u32>::try_from(Map::Array(data))
-            .and_then(|array| array.get(&index, 0))
-            .map_err(|e| LoadError::Map(name, e))?;
-        ids.extend(id.to_le_bytes());
+        Ok(object_id(&ids))
     }
-    Ok(object_id(&ids))
-}
-
-fn identify(dir: &Path, state: &Array<MapData, u64>, index: u32) -> Result<u64, LoadError> {
-    let read = |key| state.get(&key, 0).map_err(|e| LoadError::Map(ACTIVE, e));
-    if read(index + 3)? != targets_id(dir, index)? {
-        return Err(LoadError::Live("program table changed"));
-    }
-    read(index + 1)
-}
-
-fn seal(dir: &Path, state: &mut Array<MapData, u64>, index: u32, id: u64) -> Result<(), LoadError> {
-    let proof = targets_id(dir, index)?;
-    state
-        .set(index + 3, proof, 0)
-        .and_then(|()| state.set(index + 1, id, 0))
-        .map_err(|e| LoadError::Map(ACTIVE, e))
 }
 
 pub(super) fn initialize(dir: &Path, id: u64) -> Result<(), LoadError> {
-    seal(dir, &mut active(dir)?, 0, id)
+    switch::initialize(&mut active(dir)?, id)
 }
 
 /// The kernel is authoritative, including after a crash at the switch.
 pub fn current(dir: &Path) -> Result<u64, LoadError> {
-    let state = active(dir)?;
-    identify(dir, &state, slot(&state)?)
+    switch::current(&active(dir)?)
 }
 
 /// Seal the exact set of kernel maps, ABI, dispatcher and user slice in
@@ -144,7 +143,7 @@ pub fn current(dir: &Path) -> Result<u64, LoadError> {
 pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<String, LoadError> {
     use ttx_bpf_event::{ARGS_VERSION, EVENT_VERSION, OUT_VERSION};
 
-    let mut elf = Object::parse(object).map_err(|_| LoadError::Live("invalid ELF"))?;
+    let mut elf = Image::parse(object)?.inventory()?;
     let mut bytes = Vec::new();
     for n in [
         ABI,
@@ -176,18 +175,23 @@ pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<Strin
     if elf
         .maps
         .values()
-        .any(|map| map.section_kind() != EbpfSectionKind::Rodata)
+        .any(|map| map.section != EbpfSectionKind::Rodata)
     {
         return Err(LoadError::Live("unrecognized mutable map"));
     }
-    let selector = MapInfo::from_pin(dir.join(ACTIVE)).map_err(|e| LoadError::Map(ACTIVE, e))?;
+    let mut front = Image::parse(dispatcher)?.inventory()?;
+    let selector = checked_map(&dir.join(ACTIVE), ACTIVE, &mut front)?;
+    let table_spec = front
+        .maps
+        .get("TARGETS")
+        .ok_or(LoadError::MissingMap("TARGETS"))?;
     bytes.extend(selector.id().to_le_bytes());
     for (name, function, optional) in hooks() {
         let program = elf
             .programs
             .remove(name)
             .ok_or(LoadError::MissingProgram(name))?;
-        bytes.push(match program.section {
+        bytes.push(match program {
             ProgramSection::TracePoint => 0,
             ProgramSection::FEntry { sleepable: false } => 1,
             ProgramSection::FExit { sleepable: false } => 2,
@@ -199,7 +203,7 @@ pub fn fingerprint(dir: &Path, object: &[u8], dispatcher: &[u8]) -> Result<Strin
         if optional {
             bytes.push(u8::from(link_pin(dir, name).exists()));
         }
-        let targets = MapInfo::from_pin(table(dir, name)).map_err(|e| LoadError::Map(name, e))?;
+        let targets = check_layout(&table(dir, name), "TARGETS", table_spec)?;
         bytes.extend(name.as_bytes());
         bytes.extend(function.as_bytes());
         bytes.extend(targets.id().to_le_bytes());
@@ -280,10 +284,8 @@ fn load_target<'a>(
 
 fn put(dir: &Path, name: &'static str, slot: u32, target: &Program) -> Result<(), LoadError> {
     let fd = target.fd().map_err(|e| LoadError::Program(name, e))?;
-    MapData::from_pin(table(dir, name))
-        .and_then(Map::from_map_data)
-        .and_then(ProgramArray::try_from)
-        .and_then(|mut table| table.set(slot, fd, 0))
+    ProgramTable::open(table(dir, name))
+        .and_then(|mut table| table.set(slot, fd))
         .map_err(|e| LoadError::Map(name, e))
 }
 
@@ -293,45 +295,31 @@ pub fn stage(dir: &Path, object: &[u8], dispatcher: &[u8], marker: &str) -> Resu
     if fingerprint(dir, object, dispatcher)? != marker {
         return Err(LoadError::Live("pins changed before staging"));
     }
-    let mut state = active(dir)?;
-    let next = 1 - slot(&state)?;
-    let id = object_id(object);
-    if id != 0 && identify(dir, &state, next).ok() == Some(id) {
-        return Ok(());
-    }
-
-    // Invalidate the previous candidate before touching its first table.
-    state
-        .set(next + 1, 0u64, 0)
-        .map_err(|e| LoadError::Map(ACTIVE, e))?;
-    let mut loaded = Loaded::new(object, Some(dir), true)?;
-    if !loaded.reads_files {
-        return Err(LoadError::Live("cannot resolve privacy offsets"));
-    }
-    for (name, function, optional) in hooks() {
-        if optional {
-            if !has_table(dir, name)? {
-                continue;
-            }
-            if !available(&loaded, name) {
-                return Err(LoadError::Live("cannot resolve installed optional hook"));
-            }
+    switch::stage(&mut active(dir)?, object_id(object), |control, slot| {
+        let dir = control.dir;
+        let mut loaded = Loaded::new(object, Some(dir), true)?;
+        if !loaded.reads_files {
+            return Err(LoadError::Live("cannot resolve privacy offsets"));
         }
-        let (target, _) = load_target(&mut loaded, name, function)?;
-        put(dir, name, next, target)?;
-    }
-    seal(dir, &mut state, next, id)
+        for (name, function, optional) in hooks() {
+            if optional {
+                if !has_table(dir, name)? {
+                    continue;
+                }
+                if !available(&loaded, name) {
+                    return Err(LoadError::Live("cannot resolve installed optional hook"));
+                }
+            }
+            let (target, _) = load_target(&mut loaded, name, function)?;
+            put(dir, name, slot.index(), target)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// With both locks held, change only the selector. The old targets stay
 /// callable for in-flight events and for an immediate rollback.
 pub fn activate(dir: &Path, id: u64) -> Result<(), LoadError> {
-    let mut state = active(dir)?;
-    let next = 1 - slot(&state)?;
-    if identify(dir, &state, next)? != id {
-        return Err(LoadError::Live("staged programs changed"));
-    }
-    state
-        .set(0, u64::from(next), 0)
-        .map_err(|e| LoadError::Map(ACTIVE, e))
+    switch::activate(&mut active(dir)?, id)
 }

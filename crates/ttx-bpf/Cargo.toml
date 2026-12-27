@@ -15,8 +15,8 @@ tempfile = "3"
 
 [dependencies]
 thiserror.workspace = true
+rsl-ebpf = { path = "../rsl-ebpf", features = ["aya", "btf"] }
 ttx-bpf-event = { path = "../ttx-bpf-event" }
 aya = "0.14"
 aya-obj = "0.3"
 libc = "0.2"
-rsl-btf = { package = "btf", git = "https://github.com/RawSocketLabs/rsl.git", rev = "01082770198db5e9a6c636c17a0b2fd521127631" }

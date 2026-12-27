@@ -21,17 +21,66 @@ static _Thread_local int control_bell = -1;
 
 // Hold either the beginning or the middle of a capture pass. Only
 // count RPC wakeups while the main thread cannot service its queues.
-static void control_gate(const char *flag) {
+static void control_gate(const char *flag, const char *message) {
     if (control_bell < 0 || access(flag, F_OK) != 0) return;
     atomic_store(&held_bell, control_bell);
-    const char message[] = "TTX-GUEST-HOLDING\n";
-    syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
+    syscall(SYS_write, STDERR_FILENO, message, strlen(message));
     for (int tick = 0; tick < 800 && access(flag, F_OK) == 0; ++tick)
         delay_ms(5);
     atomic_store(&held_bell, -1);
 }
 
-// Delay pipe archive writes synchronously in the daemon's drain thread.
+// The archive writer uses positioned writes. Older builds use write.
+static void delay_archive(int fd, const void *buffer, size_t length) {
+    if (fd <= STDERR_FILENO) return;
+    int mix = access("/run/ttx/stall-now", F_OK) == 0;
+    if (!mix && access("/run/ttx/stall-second", F_OK) != 0 &&
+        access("/run/ttx/stall-third", F_OK) != 0) return;
+
+    char link[64], path[512];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, path, sizeof(path) - 1);
+    if (n < 4) return;
+    path[n] = '\0';
+    if (strncmp(path, "/var/lib/ttx/runs/", 18) || strcmp(path + n - 4, ".out")) return;
+    if (mix && unlink("/run/ttx/stall-now") == 0) {
+        const char message[] = "TTX-MIX-WRITER-STALL: delaying pipe archive write by 250ms\n";
+        syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
+        delay_ms(250);
+        return;
+    }
+
+    // bench-stop queues one-byte writes. The writer combines consecutive
+    // payloads and can send many records in one pwrite. Pause at the byte
+    // offsets in the second and third batches, whatever the framing.
+    const unsigned char *record = buffer;
+    while (length >= 24 && record[20] == 0) {
+        uint64_t offset;
+        uint32_t size;
+        memcpy(&offset, record + 8, sizeof(offset));
+        memcpy(&size, record + 16, sizeof(size));
+        if (size > length - 24) break;
+        static const uint64_t targets[] = {85000, 150000};
+        static const char *const flags[] = {"/run/ttx/stall-second", "/run/ttx/stall-third"};
+        for (int i = 0; i < 2; ++i) {
+            if (offset <= targets[i] && targets[i] - offset < size && unlink(flags[i]) == 0) {
+                const char message[] = "TTX-STOP-STALL\n";
+                syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
+                delay_ms(90);
+            }
+        }
+        length -= 24 + (size_t)size;
+        record += 24 + (size_t)size;
+    }
+}
+
+ssize_t pwrite64(int fd, const void *buffer, size_t length, off64_t offset) {
+    int saved_errno = errno;
+    delay_archive(fd, buffer, length);
+    errno = saved_errno;
+    return syscall(SYS_pwrite64, fd, buffer, length, offset);
+}
+
 ssize_t write(int fd, const void *buffer, size_t length) {
     int saved_errno = errno;
 
@@ -68,33 +117,7 @@ ssize_t write(int fd, const void *buffer, size_t length) {
         const char message[] = "TTX-GUEST-QUEUED\n";
         syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
     }
-    // bench-stop queues one-byte records. Stall once in the second and
-    // third drain passes, even if one write contains several records.
-    if (fd > STDERR_FILENO && length >= 25 && ((const unsigned char *)buffer)[20] == 0) {
-        uint64_t offset;
-        memcpy(&offset, (const char *)buffer + 8, sizeof(offset));
-        if ((offset >= 85000 && offset < 100000 && unlink("/run/ttx/stall-second") == 0) ||
-            (offset >= 150000 && offset < 165000 && unlink("/run/ttx/stall-third") == 0)) {
-            const char message[] = "TTX-STOP-STALL\n";
-            syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
-            delay_ms(90);
-        }
-    }
-    if (fd > STDERR_FILENO && access("/run/ttx/stall-now", F_OK) == 0) {
-        char link[64], path[512];
-        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
-        ssize_t n = readlink(link, path, sizeof(path) - 1);
-        if (n >= 4) {
-            path[n] = '\0';
-            if (strncmp(path, "/var/lib/ttx/runs/", 18) == 0 &&
-                strcmp(path + n - 4, ".out") == 0 &&
-                unlink("/run/ttx/stall-now") == 0) {
-                const char message[] = "TTX-MIX-WRITER-STALL: delaying pipe archive write by 250ms\n";
-                syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
-                delay_ms(250);
-            }
-        }
-    }
+    delay_archive(fd, buffer, length);
     errno = saved_errno;
     return syscall(SYS_write, fd, buffer, length);
 }
@@ -134,9 +157,10 @@ int fixture_poll(struct pollfd *fds, nfds_t count, int timeout) {
                 if (strstr(path, "bpf-map")) control_bell = fds[2].fd;
             }
         }
-        control_gate("/run/ttx/gate");
+        control_gate("/run/ttx/gate", "TTX-GUEST-HOLDING\n");
     }
     int ring = count == 1 && timeout == 0;
+    if (ring) control_gate("/run/ttx/gate-drain", "TTX-GUEST-DRAINING\n");
     if (ring && test_rollback == 1) {
         const char text[] = "TTX-ROLLBACK-FAULT\n";
         syscall(SYS_write, STDERR_FILENO, text, sizeof(text) - 1);
@@ -170,7 +194,7 @@ int fixture_poll(struct pollfd *fds, nfds_t count, int timeout) {
 int socket(int domain, int type, int protocol) {
     int saved_errno = errno;
     if (domain == AF_NETLINK && protocol == NETLINK_SOCK_DIAG) {
-        control_gate("/run/ttx/gate-scan");
+        control_gate("/run/ttx/gate-scan", "TTX-GUEST-HOLDING\n");
         if (access("/run/ttx/fail-peer-dump", F_OK) == 0) {
             const char message[] = "TTX-GUEST-SOCK-DIAG-FAILED\n";
             syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
