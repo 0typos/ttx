@@ -306,9 +306,18 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         .filter(|dir| opts.live_upgrades || dir.join("ACTIVE").exists())
         .map(deploy::stage_lock)
         .transpose()?;
+    let receipt_files = _pins_lock
+        .as_ref()
+        .map(|pins| ReceiptFiles::of(pins, &data_dir, &boot_id))
+        .transpose()
+        .context("find the output receipts")?;
 
     // A reset that was asked (P77), before anything in the store is opened or read.
     if reset::due(&data_dir) {
+        // They tell of output that is to go.
+        if let Some(files) = &receipt_files {
+            remove_if_there(&files.path).context("remove the output receipts")?;
+        }
         let (gone, left) = reset::wipe(&data_dir).context("reset the store")?;
         eprintln!("ttxd: the store was reset as asked: {gone} entries removed");
         // Said, and gone on from: a daemon that would not start captures nothing.
@@ -447,7 +456,10 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         .transpose()?;
     let clean_file = data_dir.join(CLEAN_STOP);
     let clean = read_counters(&clean_file);
-    let receipt_file = data_dir.join(format!("output-receipts-{boot_id}"));
+    let last_receipts = match &receipt_files {
+        Some(files) => files.last()?,
+        None => None,
+    };
     let mut installed = None;
     if let Some(plan) = &mut plan {
         plan.prepare()?;
@@ -463,7 +475,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             }
             deploy::Pins::Drain(_)
                 if keep_pinned_evidence
-                    || (clean.is_none() && had_store && receipt_file.try_exists()?) =>
+                    || (clean.is_none() && had_store && last_receipts.is_some()) =>
             {
                 Some(Input::open(
                     Capture::open_for_drain(plan.dir).context("open old pinned maps")?,
@@ -511,7 +523,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             eprintln!("ttxd: what the last daemon wrote may not all be on disk: {e}");
         }
         recovered_kernel =
-            end_unclean_run(installed.as_mut(), &receipt_file, &data_dir, &mut store)?;
+            end_unclean_run(installed.as_mut(), last_receipts, &data_dir, &mut store)?;
         // Its gap is on record: no later start counts it.
         health.losses.take(Cause::Crash, &mut store.missed.crash);
         health.losses.keep();
@@ -533,7 +545,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         &data_dir,
         &mut store,
         &live,
-        &receipt_file,
+        receipt_files.as_ref(),
         installed.filter(|_| keep_pinned_evidence),
         rule_table.as_deref(),
         &health.losses,
@@ -804,10 +816,9 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let (mut byte_drops, meta_drops, mut output_drops) =
         resume_drops(cap, &checkpoint_file, clean, took_over, recovered_kernel)?;
     let mut receipts_ready = false;
-    if opts.pin_dir.is_some() {
+    if let Some(files) = &receipt_files {
         stored(&mut store, |s| {
-            start_receipts(&input.bytes, &receipt_file, s, output_drops)
-                .map(|()| receipts_ready = true)
+            start_receipts(&input.bytes, files, s, output_drops).map(|()| receipts_ready = true)
         })?;
     }
     let last_sync = Instant::now();
@@ -901,8 +912,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         output,
         bell,
         privacy_stopped,
-        pinned: opts.pin_dir.is_some(),
-        receipt_file,
+        receipt_files,
         clean_file,
         checkpoint_file,
         byte_drops,
@@ -1087,13 +1097,13 @@ fn raise_fd_limit() {
 /// Close recordings after a crash. Return the pinned byte map's id and the loss counted against it.
 fn end_unclean_run(
     input: Option<&mut Input>,
-    receipt_file: &Path,
+    receipts: Option<&Path>,
     data_dir: &Path,
     store: &mut Store,
 ) -> anyhow::Result<Option<(u32, u64)>> {
     let loss = match input {
         Some(input) => {
-            let mut loss = recover_receipts(input, receipt_file, data_dir)?;
+            let mut loss = recover_receipts(input, receipts, data_dir)?;
             store.replay(&mut loss, &mut input.bytes)?;
             loss
         }
@@ -1166,10 +1176,8 @@ struct Daemon {
     bell: bell::Bell,
     /// Host capture stopped after a privacy mark failed.
     privacy_stopped: bool,
-    /// Programs are pinned, so output receipts are kept.
-    pinned: bool,
-    /// Where output receipts are kept.
-    receipt_file: PathBuf,
+    /// Where output receipts are kept, where programs are pinned.
+    receipt_files: Option<ReceiptFiles>,
     /// Written at a clean stop with the drop counts.
     clean_file: PathBuf,
     /// Written at each sync with the drop counts whose gaps are on disk.
@@ -1786,17 +1794,16 @@ impl Daemon {
                 Err(_) => {}
             }
             if self.run.store.in_outage() {
+                // It may have waited behind the write that failed.
+                self.checkpointed = None;
                 match recover_store(&mut self.run.store, &mut self.run.totals, &self.deleter) {
                     Ok(Some(lost)) => {
-                        if self.pinned && !self.receipts_ready {
+                        if let Some(files) = &self.receipt_files
+                            && !self.receipts_ready
+                        {
                             stored(&mut self.run.store, |s| {
-                                start_receipts(
-                                    &self.run.input.bytes,
-                                    &self.receipt_file,
-                                    s,
-                                    self.output_drops,
-                                )
-                                .map(|()| self.receipts_ready = true)
+                                start_receipts(&self.run.input.bytes, files, s, self.output_drops)
+                                    .map(|()| self.receipts_ready = true)
                             })?;
                         }
                         self.health.emit(
@@ -1818,11 +1825,16 @@ impl Daemon {
                 // The gaps for these counts are written: a kill from here on does not
                 // report them again.
                 let counts = (self.byte_drops, self.run.meta_drops, self.output_drops);
+                if self.run.store.take_unreplaced() {
+                    self.checkpointed = None;
+                }
                 if !self.run.store.in_outage() && self.checkpointed != Some(counts) {
-                    match std::fs::write(
-                        &self.checkpoint_file,
-                        format!("{} {} {}", counts.0, counts.1, counts.2),
-                    ) {
+                    let text = format!("{} {} {}", counts.0, counts.1, counts.2);
+                    let written = self
+                        .run
+                        .store
+                        .write_after(&self.checkpoint_file, text.into_bytes());
+                    match written {
                         Ok(()) => self.checkpointed = Some(counts),
                         Err(error) => {
                             eprintln!("ttxd: write {}: {error}", self.checkpoint_file.display())
@@ -1903,7 +1915,7 @@ impl Daemon {
             &mut self.output_drops,
         )?;
         Ok(
-            if self.pinned
+            if self.receipt_files.is_some()
                 && !cut_short
                 && !self.run.store.in_outage()
                 && !self.run.input.cap.privacy_stopped()?
@@ -3695,16 +3707,57 @@ const CLEAN_STOP: &str = "clean-stop";
 /// finds no clean stop.
 const DROP_CHECKPOINT: &str = "drop-checkpoint";
 
-/// Reconcile the last daemon's receipts before anything drains or unloads
-/// its byte ring.
-fn recover_receipts(input: &Input, path: &Path, data_dir: &Path) -> anyhow::Result<receipts::Loss> {
-    if !path.try_exists()? {
-        return Ok(receipts::Loss::default());
+/// Where the [receipts](receipts) of terminal output are.
+struct ReceiptFiles {
+    /// In memory beside the pin lock, named for the pins and for the store.
+    path: PathBuf,
+
+    /// Where a daemon before that keeps them, in the store. If it is there, that daemon ran last.
+    legacy: PathBuf,
+}
+
+impl ReceiptFiles {
+    fn of(pins: &PinsLock, data_dir: &Path, boot_id: &str) -> std::io::Result<ReceiptFiles> {
+        let store = fs::metadata(data_dir)?;
+        let of_store = format!("{}-{}.receipts", store.dev(), store.ino());
+        Ok(ReceiptFiles {
+            path: pins.holds.with_extension(of_store),
+            legacy: data_dir.join(format!("output-receipts-{boot_id}")),
+        })
     }
+
+    /// The file that the last daemon wrote.
+    fn last(&self) -> std::io::Result<Option<&Path>> {
+        for path in [&self.legacy, &self.path] {
+            if path.try_exists()? {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn remove_if_there(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Reconcile the last daemon's receipts, at `path`, before anything drains or unloads
+/// its byte ring.
+fn recover_receipts(
+    input: &Input,
+    path: Option<&Path>,
+    data_dir: &Path,
+) -> anyhow::Result<receipts::Loss> {
+    let Some(path) = path else {
+        return Ok(receipts::Loss::default());
+    };
     let map_id = input.bytes.map_id;
     let mut loss = receipts::recover(path, data_dir, map_id, input.bytes.published())
         .context("reconcile observed output receipts")?;
-    if loss.window.is_some() {
+    if !loss.windows.is_empty() {
         loss.kernel = input
             .cap
             .output_loss()
@@ -3716,17 +3769,18 @@ fn recover_receipts(input: &Input, path: &Path, data_dir: &Path) -> anyhow::Resu
 
 fn start_receipts(
     bytes: &receipts::ByteRing,
-    path: &Path,
+    files: &ReceiptFiles,
     store: &mut Store,
     baseline: u64,
 ) -> std::io::Result<()> {
     let journal = receipts::Receipts::start(
-        path,
+        &files.path,
         bytes.map_id,
         bytes.consumer(),
         baseline,
         store.journal(),
     )?;
+    remove_if_there(&files.legacy)?;
     store.set_receipts(journal, bytes.map_id)
 }
 
@@ -3741,17 +3795,20 @@ fn capture(
     data_dir: &Path,
     store: &mut Store,
     live: &SharedLive,
-    receipt_file: &Path,
+    receipt_files: Option<&ReceiptFiles>,
     installed: Option<Input>,
     policy: Option<&[ttx_bpf::loader::RuleFile]>,
     losses: &losses::Losses,
 ) -> anyhow::Result<(Input, bool)> {
     let object = ttx_bpf_object::object();
-    let Some(deploy::Plan {
-        dir,
-        action,
-        dispatcher,
-    }) = plan
+    let Some((
+        deploy::Plan {
+            dir,
+            action,
+            dispatcher,
+        },
+        receipt_files,
+    )) = plan.zip(receipt_files)
     else {
         store.forget_all().context("forget bindings")?;
         let cap = Capture::attach_with_policy(object, None, policy).context("load eBPF object")?;
@@ -3782,7 +3839,7 @@ fn capture(
                 .output_loss()
                 .context("read old output loss")?
                 .unwrap_or(0);
-            start_receipts(&old.bytes, receipt_file, store, baseline)
+            start_receipts(&old.bytes, receipt_files, store, baseline)
                 .context("track the old byte ring")?;
             let mut bad_version = 0;
             let mut meta_drops = 0;
@@ -4769,15 +4826,21 @@ mod tests {
         let mut f = Fixture::new();
         let mut ring = receipts::ByteRing::new(7, event_reader(&[0; 16]));
         let dir = f.root.path().join("missing");
-        let path = dir.join("receipts");
-        let err = start_receipts(&ring, &path, &mut f.store, 0).unwrap_err();
+        let files = ReceiptFiles {
+            path: dir.join("receipts"),
+            legacy: f.root.path().join("legacy"),
+        };
+        fs::write(&files.legacy, "an older daemon's").unwrap();
+        let err = start_receipts(&ring, &files, &mut f.store, 0).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(f.store.acknowledged(), None);
+        assert_eq!(files.last().unwrap(), Some(files.legacy.as_path()));
 
         ring.next().unwrap().unwrap().consume();
         ring.publish();
         fs::create_dir(dir).unwrap();
-        start_receipts(&ring, &path, &mut f.store, 0).unwrap();
+        start_receipts(&ring, &files, &mut f.store, 0).unwrap();
+        assert_eq!(files.last().unwrap(), Some(files.path.as_path()));
         assert_eq!(f.store.acknowledged(), Some(8));
         ring.next().unwrap().unwrap().consume();
         assert_eq!(f.store.acknowledged(), Some(8));
@@ -4833,6 +4896,7 @@ mod tests {
         assert_eq!(
             receipts::recover(&path, f.root.path(), 7, at)
                 .unwrap()
+                .windows[0]
                 .bytes,
             0
         );
@@ -4844,6 +4908,7 @@ mod tests {
         assert_eq!(
             receipts::recover(&path, f.root.path(), 7, at)
                 .unwrap()
+                .windows[0]
                 .bytes,
             7
         );

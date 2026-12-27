@@ -5,10 +5,15 @@
 //! told the batch is read ([`ByteRing::publish`]), and before any of its frames reaches the
 //! kernel (the terminal segments' [`ttx_log::Gate`]). A receipt in the file is therefore
 //! never behind its frame, and a frame never reaches the kernel without its receipt.
+//!
+//! The file is in memory (`/run`), and outlives the daemon, not the kernel: writing it never
+//! waits for a disk. It is a line of windows, each begun by a marker that names it. The windows
+//! whose frames are on disk are let go of ([`Receipts::retire`]); those before the last may
+//! still be on their way there.
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 #[cfg(test)]
 use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -16,14 +21,26 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rsl_ebpf::ring::{Cursor, Fault, Reader, Record};
+use rustix::fs::{FallocateFlags, fallocate};
 use ttx_frame::v1::frame::Body;
 use ttx_id::Id;
 use ttx_log::ReadError;
 use ttx_log::tombstone::{expired_marker, is_tombstoned};
 
-const MAGIC: &[u8; 8] = b"TTXRCPT1";
-const HEADER: u64 = 36;
+const MAGIC: &[u8; 8] = b"TTXRCPT2";
+/// The magic, the byte ring's map, the kernel's count of lost output as the file began, and
+/// where its first window begins.
+const HEADER: u64 = 28;
+/// Where the header says that.
+const START: u64 = 20;
 const RECORD: usize = 60;
+
+/// What a daemon before windows were kept beside each other left: one, named in the header after
+/// the map.
+const LEGACY_MAGIC: &[u8; 8] = b"TTXRCPT1";
+
+/// The segment that a window's marker names in place of one.
+const MARKER: u128 = u128::MAX;
 
 #[cfg(test)]
 pub fn cursor(fd: impl AsFd) -> io::Result<Cursor> {
@@ -41,6 +58,22 @@ pub struct Receipt {
 }
 
 impl Receipt {
+    /// What begins `window`.
+    fn marker(window: Id) -> Receipt {
+        Receipt {
+            cursor: 0,
+            terminal: window,
+            segment: Id::from_u128(MARKER),
+            offset: 0,
+            len: 0,
+        }
+    }
+
+    /// The window it begins, where it is a marker.
+    fn begins(&self) -> Option<Id> {
+        (self.segment.as_u128() == MARKER).then_some(self.terminal)
+    }
+
     /// Where the item is in the ring.
     pub fn cursor(&self) -> u64 {
         self.cursor
@@ -62,10 +95,7 @@ impl Receipt {
         let word = |at| u64::from_le_bytes(buf[at..at + 8].try_into().expect("receipt word"));
         let id = |at| Id::from_bytes(buf[at..at + 16].try_into().expect("receipt id"));
         if buf[56..] != ttx_log::crc32c(&buf[..56]).to_le_bytes() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "damaged output receipt",
-            ));
+            return Err(damaged("damaged output receipt"));
         }
         Ok(Self {
             cursor: word(0),
@@ -112,16 +142,35 @@ fn output_is_retained(frame: Option<Result<Vec<u8>, ReadError>>, len: u64) -> io
         Some(Body::Output(output)) if output.data.len() as u64 >= len))
 }
 
-#[derive(Debug, Default)]
-pub struct Loss {
-    pub window: Option<Id>,
+/// The output of one window that is not on record.
+#[derive(Debug)]
+pub struct Lost {
+    pub window: Id,
     pub bytes: u64,
     pub terminals: HashSet<Id>,
+}
+
+impl Lost {
+    pub fn none_in(window: Id) -> Lost {
+        Lost {
+            window,
+            bytes: 0,
+            terminals: HashSet::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Loss {
+    /// The windows of the file, oldest first: none where nothing tells what was lost.
+    pub windows: Vec<Lost>,
+
     /// Receipts of items not yet acknowledged whose output is on record already: replayed,
     /// they are passed over, not written twice. In file order, which a restart's carried
     /// receipts put out of ring order. Written into the next receipts file at its start, so a
     /// crash before they are passed finds them again.
     pub duplicates: Vec<Receipt>,
+
     /// The byte ring the receipts are of, where they were read for a restart.
     pub map: Option<u32>,
     pub kernel: Option<(u32, u64)>,
@@ -138,9 +187,13 @@ struct Queue {
     file: File,
     pending: Vec<Receipt>,
     buf: Vec<u8>,
-    /// A torn receipt could not be cut off: what follows would be read out of step, so
-    /// nothing more is written until a checkpoint truncates the file.
-    torn: bool,
+
+    /// Where the file's first window begins, and its last.
+    start: u64,
+    last: u64,
+
+    /// Where the next receipt goes: after the last whole one.
+    end: u64,
 }
 
 impl Journal {
@@ -176,17 +229,14 @@ impl Journal {
 impl Queue {
     /// Write `receipts` ahead of the queue: output already on record, so not counted lost if
     /// they cannot be written now (they are written again on the next attempt).
-    fn write_first(&mut self, receipts: &[Receipt]) -> io::Result<()> {
-        let queued = std::mem::replace(&mut self.pending, receipts.to_vec());
+    fn write_first(&mut self, receipts: Vec<Receipt>) -> io::Result<()> {
+        let queued = std::mem::replace(&mut self.pending, receipts);
         let result = self.flush();
         self.pending = queued;
         result
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.torn {
-            return Err(io::Error::from_raw_os_error(libc::EIO));
-        }
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -197,27 +247,53 @@ impl Queue {
         }
         let mut written = 0;
         let result = loop {
-            if written == self.buf.len() {
+            let left = &self.buf[written..];
+            if left.is_empty() {
                 break Ok(());
             }
-            match self.file.write(&self.buf[written..]) {
+            match self.file.write_at(left, self.end + written as u64) {
                 Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => written += n,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => break Err(error),
             }
         };
-        self.pending.drain(..written / RECORD);
-        // A torn receipt is cut off, or the next one written would be read out of step.
-        let torn = (written % RECORD) as u64;
-        if torn != 0 {
-            let cut = self.file.stream_position().and_then(|end| {
-                self.file.set_len(end - torn)?;
-                self.file.seek(SeekFrom::Start(end - torn))
-            });
-            self.torn = cut.is_err();
-        }
+        // The next goes over a torn one.
+        let whole = written / RECORD;
+        self.pending.drain(..whole);
+        self.end += (whole * RECORD) as u64;
         result
+    }
+
+    /// Begin `window` with `carried`, ahead of what is queued. Whether it began: an error may
+    /// come after that.
+    fn begin(&mut self, window: Id, carried: &[Receipt]) -> (bool, io::Result<()>) {
+        let at = self.end;
+        let mut first = vec![Receipt::marker(window)];
+        first.extend_from_slice(carried);
+        let result = self.write_first(first);
+        let began = self.end > at;
+        if began {
+            self.last = at;
+        }
+        (began, result)
+    }
+
+    /// Let go of the windows before the last.
+    fn retire(&mut self) -> io::Result<()> {
+        if self.start == self.last {
+            return Ok(());
+        }
+        self.file.write_all_at(&self.last.to_le_bytes(), START)?;
+        // Kept, it would only take memory.
+        let _ = fallocate(
+            &self.file,
+            FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+            self.start,
+            self.last - self.start,
+        );
+        self.start = self.last;
+        Ok(())
     }
 }
 
@@ -240,7 +316,8 @@ pub struct Receipts {
 }
 
 impl Receipts {
-    /// Start a receipts file at `path` for the byte ring `map_id`, queued through `journal`.
+    /// Start a receipts file for the byte ring `map_id`, queued through `journal`, in place of
+    /// what `path` holds.
     pub fn start(
         path: &Path,
         map_id: u32,
@@ -249,30 +326,37 @@ impl Receipts {
         journal: &Journal,
     ) -> io::Result<Self> {
         let window = Id::try_now()?;
-        let mut file = File::options()
+        let new = path.with_extension("new");
+        let file = File::options()
             .create(true)
             .truncate(true)
             .read(true)
             .write(true)
             .mode(0o600)
-            .open(path)?;
+            .open(&new)?;
         let mut header = [0; HEADER as usize];
         header[..8].copy_from_slice(MAGIC);
         header[8..12].copy_from_slice(&map_id.to_le_bytes());
-        header[12..28].copy_from_slice(&window.to_bytes());
-        header[28..].copy_from_slice(&kernel_base.to_le_bytes());
-        file.write_all(&header)?;
+        header[12..20].copy_from_slice(&kernel_base.to_le_bytes());
+        header[START as usize..].copy_from_slice(&HEADER.to_le_bytes());
+        file.write_all_at(&header, 0)?;
+        let mut next = Queue {
+            file,
+            pending: Vec::new(),
+            buf: Vec::new(),
+            start: HEADER,
+            last: HEADER,
+            end: HEADER,
+        };
+        next.begin(window, &[]).1?;
+        fs::rename(&new, path)?;
+
         let mut queue = journal.lock();
         debug_assert!(
             queue.as_ref().is_none_or(|old| old.pending.is_empty()),
             "receipts left queued for the file being replaced"
         );
-        *queue = Some(Queue {
-            file,
-            pending: Vec::new(),
-            buf: Vec::new(),
-            torn: false,
-        });
+        *queue = Some(next);
         drop(queue);
         Ok(Self {
             journal: journal.clone(),
@@ -293,7 +377,7 @@ impl Receipts {
         let mut journal = self.journal.lock();
         journal
             .as_mut()
-            .map_or(Ok(()), |queue| queue.write_first(&self.carried))
+            .map_or(Ok(()), |queue| queue.write_first(self.carried.clone()))
     }
 
     /// The item at ring position `at` is the one being written now.
@@ -364,8 +448,7 @@ impl Receipts {
     }
 
     /// Nothing recorded since the window began, no carried receipt passed by the ring, and
-    /// nothing left queued or torn: a [`checkpoint`](Self::checkpoint) would write the file as
-    /// it is, under a new id only.
+    /// nothing left queued: another window would hold the same, under a new id only.
     pub fn is_settled(&self) -> bool {
         let consumer = self.cursor.read();
         self.last_cursor.is_none()
@@ -377,38 +460,46 @@ impl Receipts {
                 .journal
                 .lock()
                 .as_ref()
-                .is_none_or(|queue| !queue.torn && queue.pending.is_empty())
+                .is_none_or(|queue| queue.pending.is_empty())
     }
 
-    /// Start a new window: what the file held is with the kernel, and is counted by the store until
-    /// it is on disk. Receipts still queued go into it,
-    /// after a restart's duplicates the ring has not passed yet. The window id is written
-    /// after those: cut short, the old window holds only them, which decide what is skipped
-    /// and count no loss.
+    /// Start a new window: the store counts what the last one holds from here on, and has it
+    /// [let go of](Self::retire) once that is on disk. Receipts still queued go into the new
+    /// one, after a restart's duplicates that the ring has not passed yet.
     pub fn checkpoint(&mut self) -> io::Result<()> {
         let consumer = self.cursor.read();
         self.carried.retain(|receipt| receipt.cursor >= consumer);
         let window = Id::try_now()?;
         let mut journal = self.journal.lock();
-        if let Some(queue) = journal.as_mut() {
-            queue.file.set_len(HEADER)?;
-            queue.file.seek(SeekFrom::Start(HEADER))?;
-            queue.torn = false;
-            queue.write_first(&self.carried)?;
-            queue.file.write_all_at(&window.to_bytes(), 12)?;
+        let (began, result) = journal
+            .as_mut()
+            .map_or((true, Ok(())), |queue| queue.begin(window, &self.carried));
+        if began {
+            self.last_cursor = None;
+            self.bytes = 0;
+            self.window = window;
         }
-        self.last_cursor = None;
-        self.bytes = 0;
-        self.window = window;
+        result?;
         journal.as_mut().map_or(Ok(()), Queue::flush)
     }
 
+    /// All windows before this one are on disk, or a gap there tells what they lost.
+    pub fn retire(&self) -> io::Result<()> {
+        self.journal.lock().as_mut().map_or(Ok(()), Queue::retire)
+    }
+
+    /// What of this window's output is not on record.
     pub fn pending_loss(&self, root: &Path) -> io::Result<Loss> {
         let journal = self.journal.lock();
         let Some(queue) = journal.as_ref() else {
             return Ok(Loss::default());
         };
-        read_loss(BufReader::new(&queue.file), root, self.cursor.read(), None)
+        let mut file = &queue.file;
+        file.seek(SeekFrom::Start(queue.last))?;
+        let mut loss = Loss::default();
+        let consumer = self.cursor.read();
+        read_windows(BufReader::new(file), root, consumer, &mut loss)?;
+        Ok(loss)
     }
 }
 
@@ -492,72 +583,132 @@ impl ByteRing {
     }
 }
 
+/// What the receipts at `path` tell of the byte ring `map_id`, read up to `consumer`: nothing
+/// where they are of another, or not there.
 pub fn recover(path: &Path, root: &Path, map_id: u32, consumer: u64) -> io::Result<Loss> {
     match File::open(path) {
-        Ok(file) => read_loss(BufReader::new(file), root, consumer, Some(map_id)),
+        Ok(file) => read_loss(BufReader::new(file), root, consumer, map_id),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Loss::default()),
         Err(error) => Err(error),
     }
 }
 
 fn read_loss(
-    mut fd: impl Read + Seek,
+    mut file: impl Read + Seek,
     root: &Path,
     consumer: u64,
-    map_id: Option<u32>,
+    map_id: u32,
 ) -> io::Result<Loss> {
-    fd.seek(SeekFrom::Start(0))?;
     let mut header = [0; HEADER as usize];
-    match fd.read_exact(&mut header) {
+    match file.read_exact(&mut header) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(Loss::default()),
         Err(error) => return Err(error),
     }
-    if &header[..8] != MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unknown output receipt format",
-        ));
+    let legacy = &header[..8] == LEGACY_MAGIC;
+    if !legacy && &header[..8] != MAGIC {
+        return Err(damaged("unknown output receipt format"));
     }
-    if map_id.is_some_and(|map| header[8..12] != map.to_le_bytes()) {
+    if header[8..12] != map_id.to_le_bytes() {
         return Ok(Loss::default());
     }
+    let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("a word"));
     let mut loss = Loss {
-        map: map_id,
-        window: Some(Id::from_bytes(
-            header[12..28].try_into().expect("receipt window id"),
-        )),
-        kernel_base: u64::from_le_bytes(header[28..].try_into().expect("kernel baseline")),
+        map: Some(map_id),
         ..Loss::default()
     };
+    if legacy {
+        let window = header[12..].try_into().expect("a window's id");
+        let mut base = [0; 8];
+        match file.read_exact(&mut base) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok(Loss::default());
+            }
+            Err(error) => return Err(error),
+        }
+        loss.kernel_base = word(&base);
+        loss.windows.push(Lost::none_in(Id::from_bytes(window)));
+    } else {
+        loss.kernel_base = word(&header[12..20]);
+        file.seek(SeekFrom::Start(word(&header[START as usize..])))?;
+    }
+    read_windows(file, root, consumer, &mut loss)?;
+    Ok(loss)
+}
+
+/// Add to `loss` the receipts that `file` holds from where it is read.
+fn read_windows(
+    mut file: impl Read,
+    root: &Path,
+    consumer: u64,
+    loss: &mut Loss,
+) -> io::Result<()> {
+    // One carried from a restart is in each window that began before the ring passed it.
+    let mut ahead: HashSet<_> = loss.duplicates.iter().map(Receipt::cursor).collect();
     let mut buf = [0; RECORD];
     loop {
-        match fd.read_exact(&mut buf) {
+        match file.read_exact(&mut buf) {
             Ok(()) => {}
             // A trailing partial receipt supplies no count.
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(loss),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(error) => return Err(error),
         }
         let receipt = Receipt::decode(&buf)?;
+        if let Some(window) = receipt.begins() {
+            loss.windows.push(Lost::none_in(window));
+            continue;
+        }
+        let Some(lost) = loss.windows.last_mut() else {
+            return Err(damaged("output receipts of no window"));
+        };
         if receipt.cursor >= consumer {
             // Written, not acknowledged: still in the ring, to be passed over if on record.
-            if receipt.retained(root)? {
+            if !ahead.contains(&receipt.cursor) && receipt.retained(root)? {
+                ahead.insert(receipt.cursor);
                 loss.duplicates.push(receipt);
             }
         } else if !receipt.retained(root)? {
-            loss.bytes = loss.bytes.saturating_add(receipt.len);
+            lost.bytes = lost.bytes.saturating_add(receipt.len);
             if receipt.terminal != Id::from_u128(0) {
-                loss.terminals.insert(receipt.terminal);
+                lost.terminals.insert(receipt.terminal);
             }
         }
     }
 }
 
+fn damaged(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
     use rsl_ebpf::ring::{BUSY as RINGBUF_BUSY, DISCARD as RINGBUF_DISCARD};
     use ttx_frame::v1;
+
+    /// The file that a daemon with the byte ring `map` leaves.
+    fn file_of(map: u32, kernel_base: u64, windows: &[(Id, &[Receipt])]) -> Vec<u8> {
+        let mut file = MAGIC.to_vec();
+        file.extend(map.to_le_bytes());
+        file.extend(kernel_base.to_le_bytes());
+        file.extend(HEADER.to_le_bytes());
+        for (window, receipts) in windows {
+            file.extend(Receipt::marker(*window).encode());
+            file.extend(receipts.iter().flat_map(|receipt| receipt.encode()));
+        }
+        file
+    }
+
+    fn bytes(loss: &Loss) -> u64 {
+        loss.windows.iter().map(|lost| lost.bytes).sum()
+    }
+
+    fn newest(loss: &Loss) -> Option<Id> {
+        loss.windows.last().map(|lost| lost.window)
+    }
 
     #[test]
     fn a_checkpoint_resets_the_receipt_window_and_keeps_both_cursors_distinct() {
@@ -596,7 +747,7 @@ mod tests {
         assert!(receipts.record(terminal, discard, 0, 7).is_err());
         assert_eq!(
             std::fs::metadata(&path).expect("receipt header").len(),
-            HEADER,
+            HEADER + RECORD as u64,
             "queued, not written"
         );
         journal.flush().expect("write the queue");
@@ -606,23 +757,29 @@ mod tests {
         let loss = receipts
             .pending_loss(root.path())
             .expect("count acknowledged discard");
-        assert_eq!(loss.bytes, 7);
-        assert_eq!(loss.window, Some(first_window));
+        assert_eq!((bytes(&loss), newest(&loss)), (7, Some(first_window)));
 
         receipts.checkpoint().expect("checkpoint");
         let second_window = receipts.window();
         assert_ne!(second_window, first_window);
+        let both = recover(&path, root.path(), 17, 120).expect("two windows");
         assert_eq!(
-            std::fs::metadata(&path).expect("receipt header").len(),
-            HEADER
+            both.windows.len(),
+            2,
+            "the first is not known to be on disk"
         );
+        assert_eq!((bytes(&both), newest(&both)), (7, Some(second_window)));
+        receipts.retire().expect("retire");
         receipts
             .record(terminal, discard, 0, 11)
             .expect("record after checkpoint");
         journal.flush().expect("write the queue");
         let recovered = recover(&path, root.path(), 17, 120).expect("restore latest window");
-        assert_eq!(recovered.window, Some(second_window));
-        assert_eq!(recovered.bytes, 11);
+        assert_eq!(recovered.windows.len(), 1);
+        assert_eq!(
+            (bytes(&recovered), newest(&recovered)),
+            (11, Some(second_window))
+        );
 
         let mapped = || {
             std::fs::read_to_string("/proc/self/maps")
@@ -654,27 +811,18 @@ mod tests {
         writer.append(&output).expect("frame");
         let lost = writer.position();
         writer.sync().expect("sync");
-        let mut journal = MAGIC.to_vec();
-        journal.extend(3_u32.to_le_bytes());
-        journal.extend(Id::from_u128(4).to_bytes());
-        journal.extend(0_u64.to_le_bytes());
         // A batch written whole, its first item's frame missing (another terminal's buffer
         // spilled first), and none of it acknowledged.
-        for (cursor, offset) in [(80, lost), (160, kept), (240, kept)] {
-            journal.extend(
-                Receipt {
-                    cursor,
-                    terminal,
-                    segment,
-                    offset,
-                    len: 4,
-                }
-                .encode(),
-            );
-        }
-        let loss =
-            read_loss(io::Cursor::new(&journal), root.path(), 80, Some(3)).expect("receipts");
-        assert_eq!(loss.bytes, 0, "the missing frame is still in the ring");
+        let batch = [(80, lost), (160, kept), (240, kept)].map(|(cursor, offset)| Receipt {
+            cursor,
+            terminal,
+            segment,
+            offset,
+            len: 4,
+        });
+        let journal = file_of(3, 0, &[(Id::from_u128(4), &batch)]);
+        let loss = read_loss(io::Cursor::new(&journal), root.path(), 80, 3).expect("receipts");
+        assert_eq!(bytes(&loss), 0, "the missing frame is still in the ring");
         assert_eq!(positions(&loss), [160, 240]);
 
         // Carried into the next file, they are found again by a restart before they are passed.
@@ -693,22 +841,23 @@ mod tests {
         next.checkpoint().expect("checkpoint");
         let after = recover(&path, root.path(), 3, 80).expect("recover");
         assert_eq!(positions(&after), [160, 240]);
-        assert_ne!(after.window, again.window);
-        assert_eq!(after.window, Some(next.window()));
+        assert_ne!(newest(&after), newest(&again));
+        assert_eq!(newest(&after), Some(next.window()));
         next.at(40);
         next.record(terminal, Id::from_u128(0), 0, 9)
             .expect("a discard");
         journal.flush().expect("written");
         let counted = recover(&path, root.path(), 3, 80).expect("recover");
-        assert_eq!((counted.bytes, counted.window), (9, after.window));
+        assert_eq!((bytes(&counted), newest(&counted)), (9, newest(&after)));
         assert_eq!(positions(&counted), [160, 240]);
         // Once the consumer is past them, the next window leaves them out.
         ring.write_all_at(&250usize.to_ne_bytes(), 0)
             .expect("consumer");
         next.checkpoint().expect("checkpoint");
+        next.retire().expect("retire");
         let past = recover(&path, root.path(), 3, 250).expect("recover");
         assert!(past.duplicates.is_empty());
-        assert_eq!(past.bytes, 0);
+        assert_eq!(bytes(&past), 0);
     }
 
     #[test]
@@ -811,44 +960,27 @@ mod tests {
         writer.append(&joined).expect("frame");
         let missing = writer.position();
         writer.sync().expect("sync");
-        let journal = |offset| {
-            let mut journal = MAGIC.to_vec();
-            journal.extend(3_u32.to_le_bytes());
-            journal.extend(Id::from_u128(4).to_bytes());
-            journal.extend(0_u64.to_le_bytes());
-            for (cursor, len) in [(80, 5), (168, 2)] {
-                journal.extend(
-                    Receipt {
-                        cursor,
-                        terminal,
-                        segment,
-                        offset,
-                        len,
-                    }
-                    .encode(),
-                );
-            }
-            journal
-        };
         let read = |offset, consumer| {
-            read_loss(
-                io::Cursor::new(journal(offset)),
-                root.path(),
-                consumer,
-                Some(3),
-            )
-            .expect("receipts")
+            let pieces = [(80, 5), (168, 2)].map(|(cursor, len)| Receipt {
+                cursor,
+                terminal,
+                segment,
+                offset,
+                len,
+            });
+            let file = file_of(3, 0, &[(Id::from_u128(4), &pieces)]);
+            read_loss(io::Cursor::new(file), root.path(), consumer, 3).expect("receipts")
         };
         // On record and unacknowledged: both pieces are passed over on replay.
         let kept_ahead = read(kept, 80);
         assert_eq!(
-            (positions(&kept_ahead), kept_ahead.bytes),
+            (positions(&kept_ahead), bytes(&kept_ahead)),
             (vec![80, 168], 0)
         );
         // Acknowledged and on record: nothing lost.
-        assert_eq!(read(kept, 200).bytes, 0);
+        assert_eq!(bytes(&read(kept, 200)), 0);
         // Acknowledged and missing: every piece's bytes are lost.
-        assert_eq!(read(missing, 200).bytes, 7);
+        assert_eq!(bytes(&read(missing, 200)), 7);
     }
 
     #[test]
@@ -868,7 +1000,8 @@ mod tests {
         }
         assert_eq!(journal.discard_pending(), 12);
         journal.flush().expect("nothing left");
-        assert_eq!(std::fs::metadata(&path).expect("receipts").len(), HEADER);
+        let left = std::fs::metadata(&path).expect("receipts").len();
+        assert_eq!(left, HEADER + RECORD as u64);
     }
 
     #[test]
@@ -937,28 +1070,20 @@ mod tests {
     #[test]
     fn a_discard_receipt_counts_only_after_the_ring_acknowledges_it() {
         let root = tempfile::tempdir().expect("store");
-        let saved = Id::from_u128(1);
         let terminal = Id::from_u128(2);
-        let mut journal = MAGIC.to_vec();
-        journal.extend(9_u32.to_le_bytes());
-        journal.extend(saved.to_bytes());
-        journal.extend(0_u64.to_le_bytes());
-        journal.extend(
-            Receipt {
-                cursor: 128,
-                terminal,
-                segment: Id::from_u128(0),
-                offset: 0,
-                len: 21,
-            }
-            .encode(),
-        );
-        let read = |pos| {
-            read_loss(io::Cursor::new(&journal), root.path(), pos, Some(9)).expect("receipts")
+        let discard = Receipt {
+            cursor: 128,
+            terminal,
+            segment: Id::from_u128(0),
+            offset: 0,
+            len: 21,
         };
-        assert_eq!(read(128).bytes, 0);
-        assert_eq!(read(208).bytes, 21);
-        assert_eq!(read(208).terminals, HashSet::from([terminal]));
+        let journal = file_of(9, 0, &[(Id::from_u128(1), &[discard])]);
+        let read =
+            |pos| read_loss(io::Cursor::new(&journal), root.path(), pos, 9).expect("receipts");
+        assert_eq!(bytes(&read(128)), 0);
+        assert_eq!(bytes(&read(208)), 21);
+        assert_eq!(read(208).windows[0].terminals, HashSet::from([terminal]));
     }
 
     #[test]
@@ -1011,39 +1136,39 @@ mod tests {
             .expect("wrong stream")
         );
 
-        let mut journal = MAGIC.to_vec();
-        journal.extend(11_u32.to_le_bytes());
-        journal.extend(window.to_bytes());
-        journal.extend(50_u64.to_le_bytes());
-        for (cursor, offset) in [(0, first), (80, missing), (160, second)] {
-            journal.extend(
-                Receipt {
-                    cursor,
-                    terminal,
-                    segment,
-                    offset,
-                    len: 4,
-                }
-                .encode(),
-            );
-        }
+        let of = [(0, first), (80, missing), (160, second)].map(|(cursor, offset)| Receipt {
+            cursor,
+            offset,
+            ..receipt
+        });
+        let mut journal = file_of(11, 50, &[(window, &of)]);
         journal.extend([13, 14]); // Interrupted before the final receipt completed.
+
+        // A daemon before windows were kept named its one in the header.
+        let mut legacy = LEGACY_MAGIC.to_vec();
+        legacy.extend(11_u32.to_le_bytes());
+        legacy.extend(window.to_bytes());
+        legacy.extend(50_u64.to_le_bytes());
+        legacy.extend(&journal[HEADER as usize + RECORD..]);
         let read = |map, consumer| {
-            read_loss(io::Cursor::new(&journal), root.path(), consumer, Some(map)).expect("recover")
+            let [now, before] = [&journal, &legacy].map(|file| {
+                read_loss(io::Cursor::new(file), root.path(), consumer, map).expect("recover")
+            });
+            assert_eq!(format!("{now:?}"), format!("{before:?}"));
+            now
         };
         let loss = read(11, 160);
-        assert_eq!(loss.window, Some(window));
+        assert_eq!((bytes(&loss), newest(&loss)), (4, Some(window)));
         assert_eq!(loss.kernel_base, 50);
-        assert_eq!(loss.bytes, 4);
-        assert_eq!(loss.terminals, HashSet::from([terminal]));
+        assert_eq!(loss.windows[0].terminals, HashSet::from([terminal]));
         assert_eq!(positions(&loss), [160]);
         assert_eq!(
-            read(11, 80).bytes,
+            bytes(&read(11, 80)),
             0,
             "the ring still has the missing frame"
         );
         assert_eq!(
-            read(12, 160).window,
+            newest(&read(12, 160)),
             None,
             "another ring has unrelated offsets"
         );
@@ -1051,12 +1176,35 @@ mod tests {
         std::fs::write(expired_marker(&path), b"retention").expect("mark expired");
         std::fs::remove_file(&path).expect("evict");
         let loss = read(11, 160);
-        assert_eq!(loss.bytes, 0);
+        assert_eq!(bytes(&loss), 0);
         assert_eq!(
             positions(&loss),
             [160],
             "intentional removal must stay removed"
         );
+    }
+
+    #[test]
+    fn a_receipt_half_written_is_written_over_by_those_after_it() {
+        let root = tempfile::tempdir().expect("store");
+        let path = root.path().join("receipts");
+        let ring = tempfile::tempfile().expect("cursor");
+        ring.set_len(8).expect("cursor page");
+        let journal = Journal::default();
+        let mut receipts =
+            Receipts::start(&path, 3, cursor(&ring).expect("cursor"), 0, &journal).expect("start");
+        // What a write that found no room for all of it leaves.
+        let file = File::options().append(true).open(&path).expect("receipts");
+        (&file).write_all(&[0xab; RECORD / 2]).expect("half");
+        for (at, len) in [(8, 5), (16, 7)] {
+            receipts.at(at);
+            receipts
+                .record(Id::from_u128(1), Id::from_u128(0), 0, len)
+                .expect("record");
+        }
+        journal.flush().expect("written");
+        let loss = recover(&path, root.path(), 3, 24).expect("recover");
+        assert_eq!(bytes(&loss), 12);
     }
 
     #[test]
@@ -1072,7 +1220,7 @@ mod tests {
         let path = root.path().join("terminals");
         let journal = path.join("receipts");
         assert!(!receipt.retained(root.path()).expect("missing segment"));
-        assert_eq!(recover(&journal, root.path(), 1, 0).unwrap().window, None);
+        assert_eq!(newest(&recover(&journal, root.path(), 1, 0).unwrap()), None);
 
         std::fs::write(&path, b"not a directory").expect("block path traversal");
         assert_eq!(
@@ -1107,7 +1255,7 @@ mod tests {
         let root = tempfile::tempdir().expect("store");
         let truncated = io::Cursor::new(MAGIC);
         assert_eq!(
-            read_loss(truncated, root.path(), 0, None).unwrap().window,
+            newest(&read_loss(truncated, root.path(), 0, 0).unwrap()),
             None
         );
 
@@ -1116,7 +1264,7 @@ mod tests {
         for prefix in [Vec::new(), header] {
             let file = FaultAfter(io::Cursor::new(prefix));
             assert_eq!(
-                read_loss(file, root.path(), 0, None).unwrap_err().kind(),
+                read_loss(file, root.path(), 0, 0).unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied
             );
         }

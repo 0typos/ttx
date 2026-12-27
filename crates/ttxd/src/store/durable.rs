@@ -1,18 +1,21 @@
-//! When what the store wrote is on disk. Each second it is flushed and handed over as a round:
-//! capture goes on while a thread waits for the disk ([`Syncer`]). One round runs at a time, and
-//! what it holds counts as kept only once it ended well.
+//! When what the store wrote is on disk. A thread writes it ([`Scribe`]), and each second it is
+//! flushed and handed over as a round to another, which syncs it ([`Syncer`]): capture goes on
+//! while both wait for the disk. One round runs at a time, and what it holds counts as kept only
+//! once it ended well.
 
 use std::collections::HashSet;
+use std::fs;
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ttx_frame::v1;
 use ttx_id::Id;
-use ttx_log::tombstone;
+use ttx_log::{Queue, tombstone};
 
 use super::{IDLE_CLOSE, Status, Store};
-use crate::disk::{Filesystem, Round, Syncer};
+use crate::disk::{Filesystem, Round, Scribe, Syncer};
 use crate::receipts::Receipts;
 
 /// Files that may wait for the next round: past it capture waits for the disk, or a flood of
@@ -73,6 +76,9 @@ pub(super) struct Durable {
     /// Runs the rounds. Without it each is run where it is collected.
     syncer: Option<Syncer>,
 
+    /// Writes the segments. Without it each is written where it is appended to.
+    scribe: Option<Scribe>,
+
     /// For the rounds run here.
     filesystem: Option<Filesystem>,
 
@@ -86,6 +92,11 @@ impl Durable {
             window: Window::since(began),
             ..Durable::default()
         }
+    }
+
+    /// What segments are written through, where another thread writes them.
+    pub(super) fn queue(&self) -> Option<&Arc<Queue>> {
+        self.scribe.as_ref().map(Scribe::queue)
     }
 }
 
@@ -105,11 +116,59 @@ impl Store {
                  can lose commands on a slow one"
             ),
         }
+        match Scribe::start() {
+            Ok(scribe) => {
+                self.host.inner.set_queue(scribe.queue());
+                self.runs.queue = Some(Arc::clone(scribe.queue()));
+                self.durable.scribe = Some(scribe);
+            }
+            Err(e) => eprintln!(
+                "ttxd: no thread to write the recordings ({e}): capture writes them itself, and \
+                 can lose output on a slow disk"
+            ),
+        }
+    }
+
+    /// Have the small file at `path` hold `bytes`, once all recorded before is written: a daemon
+    /// killed before that finds what it held.
+    pub(crate) fn write_after(&self, path: &Path, bytes: Vec<u8>) -> io::Result<()> {
+        match self.durable.queue() {
+            Some(queue) => queue.replace(path, bytes),
+            None => fs::write(path, bytes),
+        }
+    }
+
+    /// Whether a file that [`write_after`](Self::write_after) was to replace still holds what it
+    /// held: it is to be asked for again.
+    pub(crate) fn take_unreplaced(&self) -> bool {
+        self.durable
+            .queue()
+            .is_some_and(|queue| queue.take_unreplaced())
+    }
+
+    /// Wait until all recorded before is with the kernel: it outlives this process then.
+    pub(super) fn settle_writes(&self) -> io::Result<()> {
+        self.durable
+            .queue()
+            .map_or(Ok(()), |queue| queue.settle(queue.mark()))
+    }
+
+    /// Wait for what is queued, and forget a write that failed: an outage tells of it.
+    pub(super) fn reset_writes(&self) {
+        if let Some(queue) = self.durable.queue() {
+            queue.reset();
+        }
     }
 
     #[cfg(test)]
     pub(super) fn hooks(&self) -> Arc<crate::disk::Hooks> {
         Arc::clone(&self.durable.syncer.as_ref().expect("deferring").hooks)
+    }
+
+    /// Those of the thread that writes.
+    #[cfg(test)]
+    pub(super) fn write_hooks(&self) -> Arc<crate::disk::Hooks> {
+        Arc::clone(&self.durable.scribe.as_ref().expect("deferring").hooks)
     }
 
     /// All recorded before this is on disk: none is while the store fails.
@@ -270,6 +329,8 @@ impl Store {
     fn take_round(&mut self) -> Round {
         let mut round = std::mem::take(&mut self.durable.round);
         round.absorb(std::mem::take(&mut self.runs.round));
+        let queue = self.durable.queue();
+        round.queued = queue.map(|queue| (Arc::clone(queue), queue.mark()));
         round
     }
 
@@ -290,16 +351,20 @@ impl Store {
 
     /// Count what the round of `window` held, now that it ended with `result`.
     fn settle_window(&mut self, window: Window, result: io::Result<()>) -> io::Result<()> {
-        if result.is_ok() {
-            self.missed.uncertain.0 += window.discarded.0;
-            self.missed.uncertain.1 += window.discarded.1;
-        } else {
+        if result.is_err() {
             self.durable.failed = Some(match self.durable.failed.take() {
                 Some(earlier) => earlier.and(window),
                 None => window,
             });
+            return result;
         }
-        result
+        self.missed.uncertain.0 += window.discarded.0;
+        self.missed.uncertain.1 += window.discarded.1;
+        match &self.receipts {
+            // Receipts of a round that failed stay until an outage has told of it.
+            Some(receipts) if self.durable.failed.is_none() => receipts.retire(),
+            _ => Ok(()),
+        }
     }
 
     /// A recording deleted while open is not written to again: its tty's next bytes start

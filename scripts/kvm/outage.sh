@@ -49,8 +49,9 @@ for seg in "$data"/terminals/*/*.seg; do
     for n in $(ttx debug dump "$seg" 2>/dev/null | sed -n 's/.* tr\[[0-9]*\] fd 1 \([0-9]*\) bytes .*/\1/p'); do held=$((held + n)); done
 done
 echo "TTX-BENCH outage written=65536 held=$held lost=$lost"
-# The prompts shown meanwhile are counted too.
-((held > 0 && held + lost >= 65536 && held + lost < 65536 + 256)) || { cat /tmp/status; fail 'status does not count what the full disk took'; }
+# All that was written since the disk last had everything counts as lost, though some of it got
+# there: the prompts and echoes of that time too.
+((held > 0 && held + lost >= 65536 && lost < 65536 + 4096)) || { cat /tmp/status; fail 'status does not count what the full disk took'; }
 echo TTXRECOVEREDVISIBLE >/tmp/plain
 a 'cat /tmp/plain'
 a 'exit'

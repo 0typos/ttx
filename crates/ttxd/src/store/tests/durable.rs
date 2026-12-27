@@ -87,12 +87,46 @@ fn a_round_refused_outside_a_pass_counts_what_its_receipts_tell_of() {
     // Nothing syncs a pipe.
     let (pipe, _writer) = io::pipe().expect("pipe");
     let pipe = fs::File::from(std::os::fd::OwnedFd::from(pipe));
-    store.durable.round.files.push(pipe);
+    store.durable.round.files.push(pipe.into());
     store.enter_outage();
     assert_eq!(store.missed.storage, (0, 5));
     store.try_recover(&mut w).expect("recover");
     assert_eq!(store.missed.storage, (0, 5));
     assert_eq!(lost_in(&all_host(root.path())), [Some(5)]);
+}
+
+#[test]
+fn receipts_are_kept_until_what_they_are_of_is_on_disk_or_told_of() {
+    let root = tempfile::tempdir().expect("store");
+    let mut store = deferring(root.path());
+    let mut w = Written::default();
+    let windows = || {
+        receipts::recover(&root.path().join("receipts"), root.path(), 7, 64)
+            .expect("receipts")
+            .windows
+            .len()
+    };
+    let hooks = store.hooks();
+    let disk = hooks.slow.lock().expect("disk");
+    wrote_at(&mut store, 8, 1, b"a", &mut w);
+    store.pass().expect("handed over");
+    assert_eq!(windows(), 2, "one is on its way to the disk");
+    drop(disk);
+    store.end_round(true).expect("on disk");
+    assert_eq!(windows(), 1);
+
+    // A round that goes well after one that failed says nothing of that one.
+    hooks.fails.store(true, Ordering::Relaxed);
+    wrote_at(&mut store, 16, 1, b"b", &mut w);
+    store.pass().expect("handed over");
+    store.end_round(true).expect_err("refused");
+    hooks.fails.store(false, Ordering::Relaxed);
+    wrote_at(&mut store, 24, 1, b"c", &mut w);
+    store.sync().expect("on disk");
+    assert_eq!(windows(), 3);
+    store.enter_outage();
+    store.try_recover(&mut w).expect("recover");
+    assert_eq!(windows(), 1, "the gap of the outage tells of it");
 }
 
 fn all_host(root: &Path) -> Vec<v1::Frame> {
@@ -118,6 +152,7 @@ fn capture_goes_on_while_the_disk_does_not_answer() {
         .expect("command");
     store.pass().expect("the last round still runs");
 
+    store.settle_writes().expect("written");
     let dir = root.path().join("terminals").join(id.to_string());
     let written = all_frames(&dir)
         .into_iter()
@@ -154,4 +189,209 @@ fn a_flood_of_ended_terminals_holds_few_files() {
     }
     store.sync().expect("on disk");
     assert_eq!(terminal_dirs(root.path()).len(), 199);
+}
+
+#[test]
+fn a_write_the_disk_refused_is_told_of_once_with_all_queued_behind_it() {
+    let root = tempfile::tempdir().expect("store");
+    let mut store = deferring(root.path());
+    let mut w = Written::default();
+    let whole = wrote_at(&mut store, 8, 1, b"abc", &mut w);
+    store.sync().expect("on disk");
+
+    let hooks = store.write_hooks();
+    let disk = hooks.slow.lock().expect("disk");
+    hooks.fails.store(true, Ordering::Relaxed);
+    let cut = wrote_at(&mut store, 16, 1, b"defg", &mut w);
+    assert_eq!(cut, whole);
+    store.flush().expect("queued");
+    let behind = wrote_at(&mut store, 24, 2, b"hi", &mut w);
+    store.pass().expect("queued and handed over");
+    drop(disk);
+    let e = store.sync().expect_err("the write's failure");
+    assert!(storage_trouble(&e), "{e}");
+    store.enter_outage();
+    assert_eq!(store.missed.storage, (0, 6), "not what was on disk before");
+
+    // A disk that refuses the first try to go on is asked again.
+    store.try_recover(&mut w).expect_err("still full");
+    assert!(store.in_outage());
+    hooks.fails.store(false, Ordering::Relaxed);
+    assert_eq!(store.try_recover(&mut w).expect("recover"), Some(0));
+    assert_eq!(store.missed.storage, (0, 6));
+    assert_eq!(lost_in(&all_host(root.path())), [Some(6)]);
+    let dir = |id: Id| root.path().join("terminals").join(id.to_string());
+    let output = |frames: &[v1::Frame]| {
+        let output = frames.iter();
+        output
+            .filter(|frame| matches!(frame.body, Some(Body::Output(_))))
+            .count()
+    };
+    let frames = all_frames(&dir(whole));
+    assert_eq!((output(&frames), lost_in(&frames)), (1, vec![Some(6)]));
+    assert_eq!(output(&all_frames(&dir(behind))), 0);
+
+    // What is recorded from here on is whole.
+    let after = wrote_at(&mut store, 32, 3, b"later", &mut w);
+    store.sync().expect("on disk");
+    assert_eq!(output(&all_frames(&dir(after))), 1);
+    assert_eq!(store.missed.storage, (0, 6));
+}
+
+#[test]
+fn a_recording_that_ended_counts_as_open_until_its_last_frame_is_written() {
+    let root = tempfile::tempdir().expect("store");
+    let mut store = deferring(root.path());
+    let mut w = Written::default();
+    let open = store.open_ids();
+    let is_open = |id: Id| open.lock().expect("open").contains(&id);
+    let hooks = store.write_hooks();
+    let disk = hooks.slow.lock().expect("disk");
+    let id = wrote_at(&mut store, 8, 1, b"a", &mut w);
+    store.publish_open();
+    store.meta(&release(1, 1), &mut w).expect("release");
+    store.publish_open();
+    assert!(is_open(id), "its last frames wait");
+    store.publish_open();
+    assert!(is_open(id));
+    drop(disk);
+    store.settle_writes().expect("written");
+    store.publish_open();
+    assert!(!is_open(id));
+}
+
+#[test]
+fn a_store_dropped_writes_what_waits() {
+    let root = tempfile::tempdir().expect("store");
+    let mut store = deferring(root.path());
+    let mut w = Written::default();
+    let counts = root.path().join("counts");
+    let id = wrote_at(&mut store, 8, 1, b"a", &mut w);
+    store
+        .write_after(&counts, b"1 2 3".to_vec())
+        .expect("queued");
+    drop(store);
+    let frames = all_frames(&root.path().join("terminals").join(id.to_string()));
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame.body, Some(Body::Output(_))))
+    );
+    assert_eq!(fs::read(counts).expect("counts"), b"1 2 3");
+}
+
+/// What a daemon killed with writes in its queue leaves: the receipts tell of all of them, in
+/// whichever window they were.
+#[test]
+fn output_still_queued_when_the_daemon_is_killed_is_counted_lost() {
+    let root = tempfile::tempdir().expect("store");
+    let mut store = deferring(root.path());
+    let mut w = Written::default();
+    let first = wrote_at(&mut store, 8, 1, b"abc", &mut w);
+    store.sync().expect("on disk");
+    let hooks = store.write_hooks();
+    let disk = hooks.slow.lock().expect("disk");
+    wrote_at(&mut store, 16, 1, b"defg", &mut w);
+    store.pass().expect("handed over");
+    wrote_at(&mut store, 24, 2, b"hi", &mut w);
+    store.flush().expect("queued");
+
+    let recovered = receipts::recover(&root.path().join("receipts"), root.path(), 7, 64);
+    let loss = recovered.expect("receipts");
+    let mut lost: Vec<_> = loss.windows.iter().map(|lost| lost.bytes).collect();
+    lost.sort_unstable();
+    assert_eq!(lost, [2, 4]);
+    assert!(
+        loss.windows
+            .iter()
+            .any(|lost| lost.terminals.contains(&first))
+    );
+
+    drop(disk);
+    store.settle_writes().expect("written");
+    let loss = receipts::recover(&root.path().join("receipts"), root.path(), 7, 64);
+    let bytes: u64 = loss
+        .expect("receipts")
+        .windows
+        .iter()
+        .map(|lost| lost.bytes)
+        .sum();
+    assert_eq!(bytes, 0, "it outlives the daemon now");
+}
+
+#[test]
+fn a_run_is_closed_only_once_its_last_frame_is_written() {
+    let root = tempfile::tempdir().expect("store");
+    let mut store = deferring(root.path());
+    store.record_commands = true;
+    let mut w = Written::default();
+    let hooks = store.write_hooks();
+    let disk = hooks.slow.lock().expect("disk");
+    store
+        .args(&command(7, 0), b"true", false, &mut w)
+        .expect("command");
+    store.runs.interrupt();
+    store.pass().expect("handed over");
+    let closed = || {
+        let runs = fs::read_dir(root.path().join("runs").join("1000")).expect("runs");
+        let runs = runs.map(|run| run.expect("run").path());
+        runs.filter(|run| run.join(ttx_log::tombstone::RUN_CLOSED).exists())
+            .count()
+    };
+    assert_eq!(closed(), 0);
+    drop(disk);
+    store.sync().expect("on disk");
+    assert_eq!(closed(), 1);
+}
+
+#[test]
+fn a_store_whose_writer_died_says_so_and_waits_for_nothing() {
+    let root = tempfile::tempdir().expect("store");
+    let mut store = deferring(root.path());
+    let mut w = Written::default();
+    let hooks = store.write_hooks();
+    let poison = std::thread::spawn(move || {
+        let _disk = hooks.slow.lock().expect("disk");
+        panic!("the writer finds this lock poisoned, and panics too");
+    });
+    poison.join().expect_err("a panic");
+    wrote_at(&mut store, 8, 1, b"a", &mut w);
+    let e = store.sync().expect_err("nobody writes");
+    assert!(
+        !storage_trouble(&e),
+        "no end of an outage would come of it: {e}"
+    );
+}
+
+/// Killed between the gap of an outage and new receipts, the next start finds the old ones:
+/// the gap tells of all their windows, also where a gap of discards named the last already.
+#[test]
+fn a_kill_as_an_outage_ends_counts_nothing_again() {
+    let root = tempfile::tempdir().expect("store");
+    let mut store = deferring(root.path());
+    let mut w = Written::default();
+    let hooks = store.hooks();
+    hooks.fails.store(true, Ordering::Relaxed);
+    wrote_at(&mut store, 8, 1, b"abc", &mut w);
+    store.pass().expect("handed over");
+    store.at_ring(12);
+    store.discard_uncertain_output(9, 13).expect("discarded");
+    store.sync().expect_err("refused");
+    hooks.fails.store(false, Ordering::Relaxed);
+    store.enter_outage();
+    let old = root.path().join("old receipts");
+    fs::copy(root.path().join("receipts"), &old).expect("as a kill leaves them");
+    store.try_recover(&mut w).expect("recover");
+    let told = format!("{:?}", store.missed);
+    drop(store);
+
+    // What was read back may as well have been lost with the cache.
+    let mut loss = receipts::recover(&old, root.path(), 7, 64).expect("receipts");
+    assert!(loss.windows.len() > 1);
+    for lost in &mut loss.windows {
+        lost.bytes = 5;
+    }
+    let mut store = opened(root.path());
+    store.end_unclean(loss).expect("a start");
+    assert_eq!(store.missed.crash.1, 0, "after {told}");
 }

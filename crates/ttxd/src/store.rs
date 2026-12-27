@@ -38,13 +38,15 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tonic::Status;
 use ttx_bpf_event::{ByteHeader, ECHO, ICANON, MetaEvent, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
-use ttx_log::Rotating;
+use ttx_log::queue::Mark;
+use ttx_log::{Handle, Queue, Rotating};
 
 use crate::aside::Shortly;
 use crate::receipts::{self, Receipts};
@@ -141,8 +143,9 @@ struct Segment {
 }
 
 impl Segment {
-    fn open(dir: &Path) -> io::Result<Segment> {
-        let mut inner = Rotating::open(dir)?;
+    /// A new segment in `dir`, written through `queue` if there is one.
+    fn open(queue: Option<&Arc<Queue>>, dir: &Path) -> io::Result<Segment> {
+        let mut inner = Rotating::open_through(queue, dir)?;
         inner.leave_syncs();
         Ok(Segment {
             inner,
@@ -153,8 +156,12 @@ impl Segment {
     }
 
     /// A new segment of the observed terminal recorded in `dir`, stating `relays`.
-    fn of_terminal(dir: &Path, relays: Option<&v1::Relays>) -> io::Result<Segment> {
-        let mut segment = Segment::open(dir)?;
+    fn of_terminal(
+        queue: Option<&Arc<Queue>>,
+        dir: &Path,
+        relays: Option<&v1::Relays>,
+    ) -> io::Result<Segment> {
+        let mut segment = Segment::open(queue, dir)?;
         segment.relays = relays.cloned();
         Ok(segment)
     }
@@ -238,7 +245,7 @@ impl Segment {
     }
 
     /// Flush it, and add to `files` what is to be put on disk of it.
-    fn hand_over(&mut self, files: &mut Vec<File>) -> io::Result<()> {
+    fn hand_over(&mut self, files: &mut Vec<Handle>) -> io::Result<()> {
         injected()?;
         self.inner.hand_over(files)
     }
@@ -412,6 +419,8 @@ pub struct Store {
     open_ids: std::sync::Arc<std::sync::Mutex<HashSet<Id>>>,
     /// Whether `terminals` or `known` changed since the last `publish_open`.
     open_dirty: bool,
+    /// Recordings that ended, whose last frames were queued before this and are not all written.
+    closing: HashMap<Id, Mark>,
     /// Storage failing: since when, and how many records were dropped.
     /// Nothing is written meanwhile; the host's gap, synced, ends it.
     outage: Option<(v1::Time, u64, u64)>,
@@ -433,6 +442,7 @@ pub struct Store {
     committed_discard: Option<Id>,
     legacy_metadata: bool,
 
+    /// Behind all that holds segments: as they are dropped, what they still hold is written.
     durable: durable::Durable,
 
     /// Terminals first seen since the drain loop last asked.
@@ -572,7 +582,7 @@ impl Store {
         // segments, the only ones whose bindings can still hold.
         let host_dir = root.join("host").join(&boot_id);
         let known = bindings(&host_dir, &boot_id);
-        let host = Segment::open(&host_dir)?;
+        let host = Segment::open(None, &host_dir)?;
         let runs = crate::runs::Runs::new(root, boot_id.clone());
         let durable = durable::Durable::since(clock.current());
         Ok(Store {
@@ -608,6 +618,7 @@ impl Store {
             ownerless: known.keys().copied().collect(),
             open_ids: Default::default(),
             open_dirty: true,
+            closing: HashMap::new(),
             observed: HashMap::new(),
             observed_drops: (0, 0),
             scratch: OutputScratch::default(),
@@ -707,6 +718,8 @@ impl Store {
             // Receipts the syncs above could not write: their output waited behind them.
             let unwritten = self.journal.discard_pending();
             self.lost_output(usize::try_from(unwritten).unwrap_or(usize::MAX));
+            // Last: until here a write that failed keeps those behind it from the disk.
+            self.reset_writes();
         }
     }
 
@@ -751,26 +764,30 @@ impl Store {
         if self.storage_boundary_written {
             return self.finish_outage(lost);
         }
+        // The last try may have failed there.
+        self.reset_writes();
         self.host.sync()?;
         self.persist_pending_crash()?;
         let buffered = if let Some(r) = &self.receipts {
             let id = r.window();
-            let window = id.to_bytes();
             let host = self.root.join("host").join(&self.boot_id);
             let reported = self.committed_discard == Some(id)
-                || replay(&host, &self.boot_id, false, Some(&window), None)
-                    .is_some_and(|scan| scan.discard_committed);
+                || replay(&host, &self.boot_id, false, &[id], None)
+                    .is_some_and(|scan| !scan.discarded.is_empty());
             if reported {
                 // Their own gap can be read back, though something after it failed.
                 self.count_discards();
-                receipts::Loss::default()
+                None
             } else {
-                r.pending_loss(&self.root)?
+                r.pending_loss(&self.root)?.windows.pop()
             }
         } else {
-            receipts::Loss::default()
+            None
         };
-        self.interrupted.extend(buffered.terminals);
+        let (window, buffered) = buffered.map_or((None, 0), |lost| {
+            self.interrupted.extend(lost.terminals);
+            (Some(lost.window.to_bytes()), lost.bytes)
+        });
         self.interrupted
             .extend(self.discard_terminals.iter().copied());
         let now = self.clock.current();
@@ -788,19 +805,16 @@ impl Store {
         if let Some(Body::Gap(g)) = &mut terminal_gap.body {
             g.lost_output_bytes = Some(
                 bytes
-                    .saturating_add(buffered.bytes)
+                    .saturating_add(buffered)
                     .saturating_add(without_receipts),
             );
-            if let Some(window) = buffered.window {
-                g.crash_window = window.to_bytes().to_vec();
+            if let Some(window) = window {
+                g.crash_window = window.to_vec();
             }
         }
         while let Some(&id) = self.interrupted.iter().next() {
             let dir = self.root.join("terminals").join(id.to_string());
-            if !buffered
-                .window
-                .is_some_and(|window| newest_has_crash_boundary(&dir, &window.to_bytes()))
-            {
+            if !window.is_some_and(|window| newest_has_crash_boundary(&dir, &window)) {
                 self.record_boundary(id, &terminal_gap)?;
             }
             self.interrupted.remove(&id);
@@ -808,12 +822,17 @@ impl Store {
         let mut host_gap = terminal_gap;
         if let Some(Body::Gap(g)) = &mut host_gap.body {
             g.reason = STORAGE_GAP.into();
+            // It tells of the windows before this one too, also where the discards' own gap
+            // named this one already.
+            if let Some(receipts) = &self.receipts {
+                g.crash_window = receipts.window().to_bytes().to_vec();
+            }
         }
         self.host.append(&host_gap)?;
         self.host.sync()?;
         self.storage_boundary_written = true;
         // Discards no gap told of yet are in this one: they count as storage's, and only so.
-        self.missed.storage.1 += buffered.bytes + without_receipts;
+        self.missed.storage.1 += buffered + without_receipts;
         self.discarded_output = 0;
         self.discarded_writes = 0;
         self.discard_terminals.clear();
@@ -824,6 +843,8 @@ impl Store {
     fn finish_outage(&mut self, lost: u64) -> io::Result<Option<u64>> {
         if let Some(receipts) = self.receipts.as_mut() {
             receipts.checkpoint()?;
+            // The gap tells of all before.
+            receipts.retire()?;
         }
         self.begin_window();
         self.outage = None;
@@ -831,14 +852,14 @@ impl Store {
     }
 
     /// Close pre-crash recordings explicitly without reusing their tty bindings.
-    pub fn end_unclean(&mut self, mut loss: receipts::Loss) -> io::Result<Option<u64>> {
+    pub fn end_unclean(&mut self, loss: receipts::Loss) -> io::Result<Option<u64>> {
         let host = self.root.join("host").join(&self.boot_id);
-        let window = loss.window.map(Id::to_bytes);
+        let windows: Vec<_> = loss.windows.iter().map(|lost| lost.window).collect();
         let report = replay(
             &host,
             &self.boot_id,
             false,
-            window.as_ref(),
+            &windows,
             loss.kernel.map(|k| k.0),
         )
         .unwrap_or_default();
@@ -850,37 +871,42 @@ impl Store {
         self.interrupted
             .extend(report.bindings.into_values().map(|k| k.id));
         self.forget_all()?;
-        if report.committed {
+        let last = windows.len().checked_sub(1);
+        if last.is_some() && report.told == last {
             self.interrupted.clear();
             return Ok(loss
                 .kernel
                 .map(|_| report.kernel_output.max(loss.kernel_base)));
         }
-        if report.discard_committed {
-            loss.bytes = 0;
-            loss.terminals.clear();
+        let mut lost_bytes = 0_u64;
+        for (n, lost) in loss.windows.into_iter().enumerate() {
+            // The gap of an outage tells of the windows before the one that it names too.
+            let told = report.told.is_some_and(|told| n <= told) || report.discarded.contains(&n);
+            if !told {
+                lost_bytes = lost_bytes.saturating_add(lost.bytes);
+                self.interrupted.extend(lost.terminals);
+            }
         }
-        self.interrupted.extend(loss.terminals);
-        let reason = if loss.window.is_some() {
+        let reason = if last.is_some() {
             COUNTED_CRASH
         } else {
             UNCLEAN_GAP
         };
         let mut frame = recovery_gap(self.clock.current(), None, 0, reason);
         if let Some(Body::Gap(g)) = &mut frame.body
-            && let Some(window) = window
+            && let Some(window) = windows.last()
         {
-            g.crash_window = window.to_vec();
-            g.lost_output_bytes = Some(loss.bytes);
+            g.crash_window = window.to_bytes().to_vec();
+            g.lost_output_bytes = Some(lost_bytes);
             if let Some((map_id, output_end)) = loss.kernel {
                 g.kernel_byte_map = map_id;
                 g.kernel_output_total = output_end;
-                g.lost_output_bytes = Some(loss.bytes.saturating_add(
+                g.lost_output_bytes = Some(lost_bytes.saturating_add(
                     output_end.saturating_sub(report.kernel_output.max(loss.kernel_base)),
                 ));
             }
         }
-        self.pending_crash = Some((frame, loss.bytes));
+        self.pending_crash = Some((frame, lost_bytes));
         self.persist_pending_crash()?;
         Ok(loss.kernel.map(|k| k.1))
     }
@@ -1072,7 +1098,7 @@ impl Store {
         if !dir.is_dir() || ttx_log::tombstone::is_tombstoned(&dir) {
             return Ok(None);
         }
-        let mut segment = Segment::of_terminal(&dir, self.relays.as_ref())?;
+        let mut segment = Segment::of_terminal(self.durable.queue(), &dir, self.relays.as_ref())?;
         segment.append(frame)?;
         Ok(Some(segment))
     }
@@ -1345,7 +1371,8 @@ impl Store {
             })),
         })?;
         w.frames += 1;
-        terminal.segment.inner.flush()
+        terminal.segment.inner.flush()?;
+        self.settle_writes()
     }
 
     /// Whether the recording open on `tty` began without its shell's environment and is due
@@ -1859,21 +1886,28 @@ impl Store {
 
     /// Bring the shared set of writable recordings up to date.
     pub fn publish_open(&mut self) {
-        if !self.open_dirty {
+        let queue = self.durable.queue();
+        let written = |mark: &Mark| queue.is_none_or(|queue| queue.is_past(*mark));
+        if !self.open_dirty && !self.closing.values().any(written) {
             return;
         }
         self.open_dirty = false;
+        let open = self.terminals.values().map(|t| t.binding.id);
+        let open: HashSet<Id> = open.chain(self.known.values().map(|k| k.id)).collect();
         let mut guard = self
             .open_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.clear();
-        guard.extend(
-            self.terminals
-                .values()
-                .map(|t| t.binding.id)
-                .chain(self.known.values().map(|k| k.id)),
-        );
+        if let Some(queue) = queue {
+            let mark = queue.mark();
+            for id in guard.difference(&open) {
+                self.closing.entry(*id).or_insert(mark);
+            }
+            self.closing
+                .retain(|id, mark| !open.contains(id) && !written(mark));
+        }
+        *guard = open;
+        guard.extend(self.closing.keys());
     }
 
     /// Let readers see what has been captured, without waiting for the disk:
@@ -2000,7 +2034,8 @@ impl Store {
                         .filter(|id| ttx_frame::valid_container(id))
                         .map(str::to_owned)
                 };
-                let mut segment = Segment::of_terminal(&dir, self.relays.as_ref())?;
+                let mut segment =
+                    Segment::of_terminal(self.durable.queue(), &dir, self.relays.as_ref())?;
                 segment.inner.set_gate(self.journal.gate());
                 let binding = binding(id, first_bound_ns);
                 self.host.append(&frame(binding))?;
@@ -2088,7 +2123,7 @@ fn recorded_container(dir: &Path) -> Option<String> {
 /// a terminal id. A lost terminal frame costs a fresh id, but a lost release
 /// would resume a wrong one, so anything unreadable voids the whole replay.
 fn bindings(host: &Path, boot_id: &str) -> HashMap<u64, Known> {
-    replay(host, boot_id, true, None, None)
+    replay(host, boot_id, true, &[], None)
         .unwrap_or_default()
         .bindings
 }
@@ -2102,8 +2137,13 @@ const COUNTED_CRASH: &str = "unclean daemon stop (measured output loss)";
 #[derive(Default)]
 struct Replay {
     bindings: HashMap<u64, Known>,
-    committed: bool,
-    discard_committed: bool,
+
+    /// Of the receipt windows asked about, the last that the gap of a crash or an outage names.
+    told: Option<usize>,
+
+    /// Those whose loss a gap of discarded output tells of.
+    discarded: HashSet<usize>,
+
     kernel_output: u64,
 }
 
@@ -2198,7 +2238,7 @@ struct Replaying<'a> {
     events: Vec<(u64, u64, Option<Known>)>,
     complete: bool,
     boot_id: &'a str,
-    window: Option<&'a [u8; 16]>,
+    windows: &'a [Id],
     map_id: Option<u32>,
 }
 
@@ -2206,7 +2246,12 @@ impl Replaying<'_> {
     /// Take in one frame; none where it lacks what every frame of the daemon's has, which
     /// ends the replay with no answer.
     fn frame(&mut self, frame: v1::Frame) -> Option<()> {
-        let (window, map_id) = (self.window, self.map_id);
+        let (windows, map_id) = (self.windows, self.map_id);
+        let named = |gap: &v1::Gap| {
+            windows
+                .iter()
+                .position(|window| gap.crash_window == window.to_bytes())
+        };
         let at = frame.time?.mono_ns;
         if let Some(Body::Gap(gap)) = &frame.body
             && map_id == Some(gap.kernel_byte_map)
@@ -2232,7 +2277,7 @@ impl Replaying<'_> {
             Some(Body::Gap(g))
                 if matches!(g.reason.as_str(), UNCLEAN_GAP | COUNTED_CRASH | STORAGE_GAP) =>
             {
-                self.replay.committed |= window.is_some_and(|window| g.crash_window == window);
+                self.replay.told = self.replay.told.max(named(&g));
                 self.events.clear();
                 self.complete = true;
             }
@@ -2240,8 +2285,7 @@ impl Replaying<'_> {
                 self.events.push((at, 0, None));
             }
             Some(Body::Gap(g)) if g.reason == ttx_frame::OUTPUT_DISCARD_REASON => {
-                self.replay.discard_committed |=
-                    window.is_some_and(|window| g.crash_window == window);
+                self.replay.discarded.extend(named(&g));
             }
             _ => {}
         }
@@ -2253,7 +2297,7 @@ fn replay(
     host: &Path,
     boot_id: &str,
     require_complete: bool,
-    window: Option<&[u8; 16]>,
+    windows: &[Id],
     map_id: Option<u32>,
 ) -> Option<Replay> {
     let Ok(entries) = fs::read_dir(host) else {
@@ -2274,7 +2318,7 @@ fn replay(
         events: Vec::new(),
         complete: true,
         boot_id,
-        window,
+        windows,
         map_id,
     };
     // Every segment but the newest is finished: none is written again once the next is
@@ -3378,7 +3422,7 @@ mod tests {
     fn container_restore_rejects_invalid_expired_or_unreadable_evidence() {
         let label = format!("docker:{}", "2".repeat(64));
         let write = |dir: &Path, reason: &str| {
-            let mut segment = Segment::open(dir).unwrap();
+            let mut segment = Segment::open(None, dir).unwrap();
             segment
                 .leader_marker(
                     Clock::now().current(),
@@ -4111,7 +4155,10 @@ mod tests {
 
         store
             .end_unclean(receipts::Loss {
-                terminals: HashSet::from([absent, deleted]),
+                windows: vec![receipts::Lost {
+                    terminals: HashSet::from([absent, deleted]),
+                    ..receipts::Lost::none_in(Id::from_u128(3))
+                }],
                 ..receipts::Loss::default()
             })
             .expect("recover");
@@ -4141,8 +4188,10 @@ mod tests {
 
         let window = Id::from_u128(2);
         let loss = || receipts::Loss {
-            window: Some(window),
-            bytes: 21,
+            windows: vec![receipts::Lost {
+                bytes: 21,
+                ..receipts::Lost::none_in(window)
+            }],
             kernel: Some((7, 165)),
             kernel_base: 110,
             ..Default::default()
@@ -4181,7 +4230,7 @@ mod tests {
         let later = Id::from_u128(3);
         store
             .end_unclean(receipts::Loss {
-                window: Some(later),
+                windows: vec![receipts::Lost::none_in(later)],
                 ..Default::default()
             })
             .expect("a later crash");
@@ -4193,6 +4242,30 @@ mod tests {
                 .count()
         };
         assert_eq!((boundaries(window), boundaries(later)), (1, 1));
+    }
+
+    #[test]
+    fn a_crash_counts_the_windows_that_no_gap_tells_of() {
+        let root = tempfile::tempdir().expect("store");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let windows = |asked: &[(u128, u64)]| receipts::Loss {
+            windows: asked
+                .iter()
+                .map(|&(window, bytes)| receipts::Lost {
+                    bytes,
+                    ..receipts::Lost::none_in(Id::from_u128(window))
+                })
+                .collect(),
+            ..receipts::Loss::default()
+        };
+        store.end_unclean(windows(&[(1, 3), (2, 5)])).expect("both");
+        assert_eq!(store.missed.crash, (1, 8));
+        // The gap names the second, and tells of the first with it.
+        let later = [(1, 3), (2, 5), (3, 7), (4, 0)];
+        store.end_unclean(windows(&later)).expect("the later ones");
+        assert_eq!(store.missed.crash, (2, 15));
+        store.end_unclean(windows(&later)).expect("all told");
+        assert_eq!(store.missed.crash, (2, 15));
     }
 
     #[test]
@@ -4348,7 +4421,7 @@ mod tests {
     #[test]
     fn a_segments_seek_keys_are_in_milliseconds() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut segment = Segment::open(dir.path()).expect("segment");
+        let mut segment = Segment::open(None, dir.path()).expect("segment");
         let frame = |unix_ns: u64, reason: String| v1::Frame {
             time: Some(v1::Time {
                 mono_ns: unix_ns,
@@ -4441,7 +4514,9 @@ mod tests {
         let window = || {
             receipts::recover(&path, root.path(), 7, 0)
                 .expect("recover")
-                .window
+                .windows
+                .pop()
+                .map(|lost| lost.window)
         };
         store.sync().expect("sync");
         let idle = window();
@@ -4486,8 +4561,8 @@ mod tests {
             .collect();
         let current = receipts::recover(&path, root.path(), 7, 0)
             .expect("recover")
-            .window
-            .expect("a window");
+            .windows[0]
+            .window;
         assert_eq!(reported.len(), 1, "the discard has one gap");
         assert_ne!(
             reported[0],
@@ -4512,8 +4587,10 @@ mod tests {
             .expect("boundary");
         store
             .end_unclean(receipts::Loss {
-                window: Some(window),
-                terminals: HashSet::from([recording]),
+                windows: vec![receipts::Lost {
+                    terminals: HashSet::from([recording]),
+                    ..receipts::Lost::none_in(window)
+                }],
                 ..receipts::Loss::default()
             })
             .expect("recover");
@@ -4543,8 +4620,10 @@ mod tests {
             let mut store = opened(root.path());
             store
                 .end_unclean(receipts::Loss {
-                    window: Some(window),
-                    bytes: 21,
+                    windows: vec![receipts::Lost {
+                        bytes: 21,
+                        ..receipts::Lost::none_in(window)
+                    }],
                     ..receipts::Loss::default()
                 })
                 .expect("recover");
@@ -5021,6 +5100,7 @@ mod tests {
     fn a_replay_reads_the_same_from_the_frames_kept_beside_finished_segments() {
         let host = tempfile::tempdir().expect("tempdir");
         let window = [7u8; 16];
+        let asked = [Id::from_u128(6), Id::from_bytes(window)];
         let at = |mono_ns| {
             Some(v1::Time {
                 mono_ns,
@@ -5089,15 +5169,15 @@ mod tests {
             ],
         );
         segment(3, &[terminal(70, "boot", 5, 0xe), passed_over(71)]);
-        let read = |window: Option<&[u8; 16]>, map_id| {
-            let r = replay(host.path(), "boot", true, window, map_id).expect("replay");
+        let read = |windows: &[Id], map_id| {
+            let r = replay(host.path(), "boot", true, windows, map_id).expect("replay");
             let mut bound: Vec<_> = r.bindings.into_iter().collect();
             bound.sort_by_key(|(ptr, _)| *ptr);
-            (bound, r.committed, r.discard_committed, r.kernel_output)
+            (bound, r.told, r.discarded, r.kernel_output)
         };
         let sidecar = |segment: &Path| segment.with_extension("bind");
         assert!(!sidecar(&first).exists());
-        let cold = [read(None, None), read(Some(&window), Some(5))];
+        let cold = [read(&[], None), read(&asked, Some(5))];
         assert_eq!(
             cold[0].0,
             [0xd, 0xe].map(|ptr: u64| {
@@ -5114,7 +5194,8 @@ mod tests {
                 )
             })
         );
-        assert_eq!((cold[1].1, cold[1].2, cold[1].3), (true, true, 45));
+        assert_eq!((cold[1].1, cold[1].3), (Some(1), 45));
+        assert_eq!(cold[1].2, HashSet::from([1]));
         // The finished segments now have their frames beside them; the newest never does.
         assert!(sidecar(&first).is_file() && sidecar(&second).is_file());
         assert!(
@@ -5123,7 +5204,7 @@ mod tests {
                 .join(format!("{}.bind", Id::from_u128(3)))
                 .exists()
         );
-        let warm = || [read(None, None), read(Some(&window), Some(5))];
+        let warm = || [read(&[], None), read(&asked, Some(5))];
         // Read from them: the segments themselves may be unreadable now.
         let whole = fs::read(&first).expect("first");
         let mut torn = whole.clone();
@@ -5210,8 +5291,8 @@ mod tests {
         fs::write(&torn, bytes).expect("tear");
         segment(3, &[&timed]);
         for _ in 0..2 {
-            assert!(replay(host.path(), "boot", true, None, None).is_none());
-            assert!(replay(host.path(), "boot", false, None, None).is_some());
+            assert!(replay(host.path(), "boot", true, &[], None).is_none());
+            assert!(replay(host.path(), "boot", false, &[], None).is_some());
             assert!(!undecodable.with_extension("bind").exists());
             assert!(!torn.with_extension("bind").exists());
         }

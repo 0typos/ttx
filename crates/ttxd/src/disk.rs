@@ -1,5 +1,6 @@
-//! Puts what was recorded on disk. Capture writes its files and hands them over, a round of them
-//! at a time, to a thread that waits for the disk in its place.
+//! Puts what was recorded on disk. Capture queues what it writes to its files for one thread, and
+//! hands them over, a round of them at a time, to another that syncs them: both wait for the disk
+//! in its place.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -9,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvError, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, TryLockError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
-use ttx_log::{piped, tombstone, unsearchable};
+use ttx_log::queue::Mark;
+use ttx_log::{Handle, Queue, piped, tombstone, unsearchable};
 
 use crate::runs::CLOSED;
 
@@ -28,6 +30,9 @@ pub(crate) enum Target<'a> {
     /// What was written to a file.
     File(&'a File),
 
+    /// What was written to a segment.
+    Segment(&'a Handle),
+
     /// All of a file or directory made or changed, its times and names too.
     Made(&'a File),
 
@@ -39,6 +44,7 @@ impl Target<'_> {
     fn sync(&self) -> io::Result<()> {
         let dir = match self {
             Target::File(file) => return file.sync_data(),
+            Target::Segment(file) => return file.sync_data(),
             Target::Made(file) => return file.sync_all(),
             Target::Ends(dir) => dir,
         };
@@ -76,6 +82,7 @@ impl Filesystem {
     fn holds(&self, target: &Target<'_>) -> bool {
         let meta = match target {
             Target::File(file) | Target::Made(file) => file.metadata(),
+            Target::Segment(file) => file.metadata(),
             Target::Ends(dir) => fs::symlink_metadata(dir),
         };
         meta.is_ok_and(|meta| meta.dev() == self.device)
@@ -174,10 +181,13 @@ impl Seal {
 /// found by a search, the files, and then the markers of the runs that ended.
 #[derive(Default)]
 pub(crate) struct Round {
+    /// The queue its files are written through, and how far that is to have come first.
+    pub(crate) queued: Option<(Arc<Queue>, Mark)>,
+
     /// Recordings whose note of unsearchable commands has new lines.
     pub(crate) notes: HashSet<PathBuf>,
 
-    pub(crate) files: Vec<File>,
+    pub(crate) files: Vec<Handle>,
     pub(crate) seals: Vec<Seal>,
 }
 
@@ -192,11 +202,12 @@ impl Round {
         self.seals.extend(other.seals);
     }
 
-    /// Put it on disk. What stays in it is owed at the next: notes the disk refused, with the
-    /// files behind them, and seals. Files the disk refused do not stay: the kernel says once
-    /// that it lost what was written to one, and a later sync of it would seem to succeed. After
-    /// an error no run is sealed until the next round, which seals those whose files it refused
-    /// too: nothing more is written to them, and what they lost is told of as an outage.
+    /// Put it on disk, once all of it is written. What stays in it is owed at the next: notes the
+    /// disk refused, with the files behind them, and seals. Files the disk refused do not stay:
+    /// the kernel says once that it lost what was written to one, and a later sync of it would
+    /// seem to succeed. After an error no run is sealed until the next round, which seals those
+    /// whose files it refused too: nothing more is written to them, and what they lost is told of
+    /// as an outage.
     ///
     /// `deletions` is the lock that a deletion holds, for a thread that runs beside them. While
     /// one does, the seals wait: a marker made in a directory being removed would stop that.
@@ -208,6 +219,15 @@ impl Round {
         // Writeback may still make a frame durable before its note: the frame says it is
         // unsearchable itself, except an exec in place's first, whose command only the note
         // hides until the frame that marks it is read.
+        let written = match self.queued.take() {
+            Some((queue, mark)) => queue.settle(mark),
+            None => Ok(()),
+        };
+        if written.is_err() {
+            self.files.clear();
+            return written;
+        }
+
         let mut refused = None;
         for dir in std::mem::take(&mut self.notes) {
             if let Err(e) = unsearchable::sync(&dir) {
@@ -220,7 +240,7 @@ impl Round {
         }
 
         let files = std::mem::take(&mut self.files);
-        let targets: Vec<_> = files.iter().map(Target::File).collect();
+        let targets: Vec<_> = files.iter().map(Target::Segment).collect();
         put(&targets, filesystem)
             .into_iter()
             .collect::<io::Result<()>>()?;
@@ -259,6 +279,72 @@ impl Round {
                 self.seals.push(seal);
             }
         }
+    }
+}
+
+/// The thread that writes what capture queues. Dropped, it first writes what waits.
+pub(crate) struct Scribe {
+    queue: Arc<Queue>,
+    thread: Option<JoinHandle<()>>,
+
+    #[cfg(test)]
+    pub(crate) hooks: Arc<Hooks>,
+}
+
+/// Bytes that may wait to be written: past them capture waits for the disk itself.
+const QUEUED: usize = 64 << 20;
+
+impl Scribe {
+    pub(crate) fn start() -> io::Result<Scribe> {
+        let queue = Arc::new(Queue::new(QUEUED));
+        let jobs = Gone(Arc::clone(&queue));
+        #[cfg(test)]
+        let hooks = Arc::new(Hooks::default());
+        #[cfg(test)]
+        let seen = Arc::clone(&hooks);
+        let thread = thread::Builder::new()
+            .name("ttxd-write".into())
+            .spawn(move || {
+                while let Some(job) = jobs.0.next() {
+                    #[cfg(test)]
+                    if seen.fails() {
+                        jobs.0
+                            .done(job, Err(io::Error::from_raw_os_error(libc::ENOSPC)));
+                        continue;
+                    }
+                    let result = job.run();
+                    jobs.0.done(job, result);
+                }
+            })?;
+        Ok(Scribe {
+            queue,
+            thread: Some(thread),
+            #[cfg(test)]
+            hooks,
+        })
+    }
+
+    pub(crate) fn queue(&self) -> &Arc<Queue> {
+        &self.queue
+    }
+}
+
+impl Drop for Scribe {
+    fn drop(&mut self) {
+        self.queue.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Tells a queue that nobody does its jobs any more, however that came: whoever waits for one is
+/// told, not left waiting.
+struct Gone(Arc<Queue>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.0.abandon();
     }
 }
 
@@ -402,8 +488,9 @@ mod tests {
         std::os::unix::fs::symlink(&note, &note).expect("a note that does not open");
         let mut round = Round {
             notes: HashSet::from([run.clone()]),
-            files: vec![tempfile::tempfile().expect("file")],
+            files: vec![tempfile::tempfile().expect("file").into()],
             seals: vec![Seal::now(run.clone())],
+            ..Round::default()
         };
         round.run(None, None).expect_err("refused");
         assert!(!run.join(CLOSED).exists());

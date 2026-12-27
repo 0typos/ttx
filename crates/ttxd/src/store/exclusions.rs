@@ -446,7 +446,11 @@ impl Store {
             (
                 id,
                 index,
-                idle.insert(Segment::of_terminal(&dir, self.relays.as_ref())?),
+                idle.insert(Segment::of_terminal(
+                    self.durable.queue(),
+                    &dir,
+                    self.relays.as_ref(),
+                )?),
             )
         };
         let frame = v1::Frame {

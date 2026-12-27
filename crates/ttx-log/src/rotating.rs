@@ -7,7 +7,7 @@
 //! still buffered when the write failed are lost with the torn one; the
 //! caller learns only of the append that failed.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::ops::RangeInclusive;
 use std::panic::{RefUnwindSafe, UnwindSafe};
@@ -17,7 +17,7 @@ use std::sync::Arc;
 use ttx_id::Id;
 
 use crate::tombstone::is_tombstoned;
-use crate::{Gate, IndexWriter, Writer};
+use crate::{Gate, Handle, IndexWriter, Queue, Writer};
 
 /// The canonical ID shared by a segment and its sidecars.
 pub fn segment_id(path: &Path) -> Option<Id> {
@@ -117,12 +117,23 @@ type SegmentOpener = Box<
     dyn FnMut(Id) -> io::Result<(Writer, IndexWriter)> + Send + Sync + UnwindSafe + RefUnwindSafe,
 >;
 
+/// Where a log's segments come from.
+enum Segments {
+    /// Files in this directory, which is made if needed.
+    In(PathBuf),
+
+    Opened(SegmentOpener),
+}
+
 /// Reports the durable data and index lengths for one segment.
 type SyncObserver = Box<dyn FnMut(Id, u64, u64) + Send + Sync + UnwindSafe + RefUnwindSafe>;
 
 pub struct Rotating {
-    opener: SegmentOpener,
+    segments: Segments,
     synced: Option<SyncObserver>,
+    /// What writes them, where the caller does not wait for that: see [`Queue`]. With it, how
+    /// many failures it had when this log last looked.
+    queue: Option<(Arc<Queue>, u64)>,
     /// What each segment's writes to the kernel wait on: see [`Gate`].
     gate: Option<Gate>,
     /// `None` after a failed write or rotation: the next append starts a
@@ -138,34 +149,36 @@ pub struct Rotating {
 
     /// Files of full segments that wait for [`hand_over`](Self::hand_over), where the caller
     /// syncs. `None` syncs a segment as it fills.
-    full: Option<Vec<File>>,
+    full: Option<Vec<Handle>>,
 }
 
 impl Rotating {
     /// Start a new segment in `dir`, creating the directory if needed.
     pub fn open(dir: &Path) -> io::Result<Rotating> {
+        Self::open_through(None, dir)
+    }
+
+    /// [`open`](Self::open) it, its segments made and written by `queue` if there is one.
+    pub fn open_through(queue: Option<&Arc<Queue>>, dir: &Path) -> io::Result<Rotating> {
         // Seeded from the segments already there, so a restart after the
         // clock stepped back still sorts after them, old-spelled ones (a directory never
         // migrated) too.
-        let last_id = fs::read_dir(dir)
+        // What waits is asked first: made in between, a segment is seen twice and not missed.
+        let unmade = queue.map_or_else(Vec::new, |queue| queue.unmade(dir));
+        let made = fs::read_dir(dir).into_iter().flatten();
+        let made = made.filter_map(|entry| Some(entry.ok()?.path()));
+        let last_id = unmade
             .into_iter()
-            .flatten()
-            .filter_map(|e| {
-                let name = e.ok()?.file_name();
-                let stem = name.to_str()?;
+            .chain(made)
+            .filter_map(|path| {
+                let stem = path.file_name()?.to_str()?;
                 let stem = stem
                     .strip_suffix(".seg")
                     .or_else(|| stem.strip_suffix(".expired"))?;
                 stem.parse::<Id>().ok().or_else(|| Id::from_legacy(stem))
             })
             .max();
-        let dir = dir.to_path_buf();
-        Self::open_with(last_id, move |id| {
-            fs::create_dir_all(&dir)?;
-            let writer = Writer::create(&dir.join(format!("{id}.seg")), id)?;
-            let index = IndexWriter::create(&dir.join(format!("{id}.idx")))?;
-            Ok((writer, index))
-        })
+        Self::begin(Segments::In(dir.to_path_buf()), queue.cloned(), last_id)
     }
 
     /// Start a log whose segment writers are obtained through `opener`.
@@ -179,9 +192,18 @@ impl Rotating {
         + RefUnwindSafe
         + 'static,
     ) -> io::Result<Rotating> {
+        Self::begin(Segments::Opened(Box::new(opener)), None, last_id)
+    }
+
+    fn begin(
+        segments: Segments,
+        queue: Option<Arc<Queue>>,
+        last_id: Option<Id>,
+    ) -> io::Result<Rotating> {
         let mut r = Rotating {
-            opener: Box::new(opener),
+            segments,
             synced: None,
+            queue: queue.map(|queue| (Arc::clone(&queue), queue.epoch())),
             gate: None,
             open: None,
             last_id,
@@ -209,6 +231,27 @@ impl Rotating {
         self.gate = Some(gate);
     }
 
+    /// Write through `queue` from here on.
+    pub fn set_queue(&mut self, queue: &Arc<Queue>) {
+        if let Some((writer, index)) = self.open.as_mut() {
+            writer.file.get_mut().set_queue(queue);
+            index.set_queue(queue);
+        }
+        self.queue = Some((Arc::clone(queue), queue.epoch()));
+    }
+
+    /// Let go of the segments that a write queued before may be missing from.
+    fn drop_cut(&mut self) {
+        let Some((queue, seen)) = &mut self.queue else {
+            return;
+        };
+        let epoch = queue.epoch();
+        if std::mem::replace(seen, epoch) != epoch {
+            self.open = None;
+            self.full.iter_mut().for_each(Vec::clear);
+        }
+    }
+
     /// Never sync on its own: the caller takes what is to be synced, full segments too, with
     /// [`hand_over`](Self::hand_over).
     pub fn leave_syncs(&mut self) {
@@ -228,7 +271,17 @@ impl Rotating {
             _ => now,
         };
         self.last_id = Some(id);
-        let (mut writer, index) = (self.opener)(id)?;
+        let (mut writer, index) = match &mut self.segments {
+            Segments::In(dir) => {
+                fs::create_dir_all(&*dir)?;
+                let queue = self.queue.as_ref().map(|(queue, _)| queue);
+                let segment = dir.join(format!("{id}.seg"));
+                let writer = Writer::create_through(queue, &segment, id)?;
+                let index = IndexWriter::create_through(queue, &segment.with_extension("idx"))?;
+                (writer, index)
+            }
+            Segments::Opened(opener) => opener(id)?,
+        };
         if let Some(gate) = &self.gate {
             writer.set_gate(Arc::clone(gate));
         }
@@ -253,6 +306,7 @@ impl Rotating {
         payload: &[u8],
         before: impl FnOnce(Id, u64) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.drop_cut();
         if self.open.is_none() {
             self.start()?;
         }
@@ -306,6 +360,11 @@ impl Rotating {
     }
 
     pub fn sync(&mut self) -> io::Result<()> {
+        self.drop_cut();
+        // All that was queued before is with the kernel then: the full ones too.
+        if let Some((queue, _)) = &self.queue {
+            queue.settle(queue.mark())?;
+        }
         let mut waiting = Ok(());
         for full in self.full.iter_mut().flat_map(std::mem::take) {
             waiting = waiting.and(full.sync_data());
@@ -332,6 +391,7 @@ impl Rotating {
 
     /// Make the segment readable without syncing it or its seek index.
     pub fn flush(&mut self) -> io::Result<()> {
+        self.drop_cut();
         let Some((writer, _)) = self.open.as_mut() else {
             return Ok(());
         };
@@ -351,14 +411,15 @@ impl Rotating {
     /// Flush the segment and its seek index, and add to `files` each file that has something to
     /// put on disk. The caller syncs them, and [`abandon`](Self::abandon)s the segment if that
     /// fails.
-    pub fn hand_over(&mut self, files: &mut Vec<File>) -> io::Result<()> {
+    pub fn hand_over(&mut self, files: &mut Vec<Handle>) -> io::Result<()> {
+        self.drop_cut();
         if let Some(full) = &mut self.full {
             files.append(full);
         }
         self.hand_over_open(files)
     }
 
-    fn hand_over_open(&mut self, files: &mut Vec<File>) -> io::Result<()> {
+    fn hand_over_open(&mut self, files: &mut Vec<Handle>) -> io::Result<()> {
         let Some((writer, index)) = self.open.as_mut() else {
             return Ok(());
         };

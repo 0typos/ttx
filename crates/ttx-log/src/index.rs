@@ -13,10 +13,12 @@
 //! checkpoints fall back to an earlier offset, never a wrong one. Keys pushed
 //! by the writer must be non-decreasing.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
+use crate::queue::{Handle, Queue, Sink};
 use crate::{HEADER_LEN, ReadError, fresh_file};
 
 const IDX_MAGIC: &[u8; 6] = b"TTXIDX";
@@ -44,20 +46,29 @@ fn check_header(header: &[u8]) -> Result<(), ReadError> {
 /// segment.
 #[derive(Debug)]
 pub struct IndexWriter {
-    file: File,
+    file: Sink,
 
     /// The header or checkpoints not written yet.
     pending: Vec<u8>,
-
-    /// Written to since the last successful [`sync`](Self::sync).
-    unsynced: bool,
 }
 
 impl IndexWriter {
     /// Creates a new index sidecar. Fails if it already exists.
     pub fn create(path: &Path) -> io::Result<IndexWriter> {
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        Ok(Self::start(file))
+        Self::create_through(None, path)
+    }
+
+    /// [`create`](Self::create) it through `queue`, if there is one.
+    pub(crate) fn create_through(
+        queue: Option<&Arc<Queue>>,
+        path: &Path,
+    ) -> io::Result<IndexWriter> {
+        Ok(Self::start(Sink::create(path, queue)?))
+    }
+
+    /// Write through `queue` from here on.
+    pub(crate) fn set_queue(&mut self, queue: &Arc<Queue>) {
+        self.file.set_queue(queue);
     }
 
     /// Start a seek index in a fresh, writable regular file.
@@ -67,22 +78,23 @@ impl IndexWriter {
 
         // Nothing is written yet, and one that cannot be is refused now.
         let _ = file.write(&[])?;
-        Ok(Self::start(file))
+        Ok(Self::start(Sink::new(file)))
     }
 
     /// A writer at the start of `file`, whose header is still to be written.
-    fn start(file: File) -> IndexWriter {
+    fn start(file: Sink) -> IndexWriter {
         IndexWriter {
             file,
             pending: Self::header().to_vec(),
-            unsynced: true,
         }
     }
 
     /// Write out what waits.
     fn flush(&mut self) -> io::Result<()> {
-        self.file.write_all(&self.pending)?;
-        self.pending.clear();
+        if !self.pending.is_empty() {
+            self.file.write_all(&self.pending)?;
+            self.pending.clear();
+        }
         Ok(())
     }
 
@@ -98,7 +110,6 @@ impl IndexWriter {
     /// `offset` in the segment. `offset` is the writer's
     /// [`position`](crate::Writer::position) taken before that frame's append.
     pub fn push(&mut self, key: u64, offset: u64) -> io::Result<()> {
-        self.unsynced = true;
         self.pending.extend(key.to_le_bytes());
         self.pending.extend(offset.to_le_bytes());
         Ok(())
@@ -108,17 +119,13 @@ impl IndexWriter {
     /// since the last sync.
     pub fn sync(&mut self) -> io::Result<()> {
         self.flush()?;
-        if self.unsynced {
-            self.file.sync_data()?;
-            self.unsynced = false;
-        }
-        Ok(())
+        self.file.sync()
     }
 
     /// Flush, and leave the sync to the caller, as [`Writer::hand_over`](crate::Writer::hand_over).
-    pub fn hand_over(&mut self) -> io::Result<Option<File>> {
+    pub fn hand_over(&mut self) -> io::Result<Option<Handle>> {
         self.flush()?;
-        crate::hand_over(&self.file, &mut self.unsynced)
+        Ok(self.file.hand_over())
     }
 
     /// Length of the index currently visible through its descriptor.

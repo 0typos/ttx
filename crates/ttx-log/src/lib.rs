@@ -21,22 +21,24 @@ pub mod migrate;
 pub mod origin;
 pub mod packs;
 pub mod piped;
+pub mod queue;
 pub mod removals;
 mod rotating;
 mod sealed;
 pub mod tombstone;
 pub mod unsearchable;
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
+use queue::Sink;
 use ttx_id::Id;
 
 pub use crc32c::crc32c;
 pub use index::{Index, IndexWriter};
+pub use queue::{Gate, Handle, Queue};
 pub use rotating::{Rotating, parse_segment_selection, retained_segments, segment_id};
 pub use sealed::{Sealing, lease as read_lease, logical_len, unseal, unwritten};
 
@@ -63,49 +65,9 @@ pub enum ReadError {
     Oversized { offset: u64, length: u32 },
 }
 
-/// Run before any of a segment's bytes reach the kernel: a buffer spilled, a flush, a sync, a
-/// writer dropped. An error fails that write. The daemon writes the receipts of the output
-/// buffered here first.
-pub type Gate = Arc<dyn Fn() -> io::Result<()> + Send + Sync + UnwindSafe + RefUnwindSafe>;
-
-/// A segment's file, behind its [`Gate`] if it has one.
-struct Gated {
-    file: File,
-    gate: Option<Gate>,
-}
-
-impl Write for Gated {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(gate) = &self.gate {
-            gate()?;
-        }
-        self.file.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-/// Another handle on a flushed `file`, for a sync elsewhere, if it has anything `unsynced`.
-fn hand_over(file: &File, unsynced: &mut bool) -> io::Result<Option<File>> {
-    if !*unsynced {
-        return Ok(None);
-    }
-    let handle = file.try_clone().ok();
-    // Without a handle to spare it is synced here.
-    if handle.is_none() {
-        file.sync_data()?;
-    }
-    *unsynced = false;
-    Ok(handle)
-}
-
 pub struct Writer {
-    file: BufWriter<Gated>,
+    file: BufWriter<Sink>,
     position: u64,
-    /// Written to since the last successful [`sync`](Self::sync).
-    unsynced: bool,
 }
 
 impl std::fmt::Debug for Writer {
@@ -120,13 +82,17 @@ impl Writer {
     /// Creates a new segment for `stream`. Fails if the file already exists,
     /// because segments are never rewritten.
     pub fn create(path: &Path, stream: Id) -> io::Result<Writer> {
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        let mut file = BufWriter::new(Gated { file, gate: None });
+        Self::create_through(None, path, stream)
+    }
+
+    /// [`create`](Self::create) it through `queue`, if there is one. It is refused by the queue
+    /// then, later, if it exists.
+    fn create_through(queue: Option<&Arc<Queue>>, path: &Path, stream: Id) -> io::Result<Writer> {
+        let mut file = BufWriter::new(Sink::create(path, queue)?);
         file.write_all(&Self::header(stream))?;
         Ok(Writer {
             file,
             position: HEADER_LEN,
-            unsynced: true,
         })
     }
 
@@ -136,15 +102,14 @@ impl Writer {
         let mut file = fresh_file(file)?;
         file.write_all(&Self::header(stream))?;
         Ok(Writer {
-            file: BufWriter::new(Gated { file, gate: None }),
+            file: BufWriter::new(Sink::new(file)),
             position: HEADER_LEN,
-            unsynced: true,
         })
     }
 
     /// Put this segment's writes to the kernel behind `gate`, from its next one.
     pub fn set_gate(&mut self, gate: Gate) {
-        self.file.get_mut().gate = Some(gate);
+        self.file.get_mut().set_gate(gate);
     }
 
     /// The header bytes shared by named and descriptor-backed segments.
@@ -163,7 +128,6 @@ impl Writer {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "frame exceeds size limit")
             })?;
-        self.unsynced = true;
         self.file.write_all(&len.to_le_bytes())?;
         self.file.write_all(&crc32c(payload).to_le_bytes())?;
         self.file.write_all(payload)?;
@@ -182,23 +146,20 @@ impl Writer {
     /// last sync is nothing to persist: an idle segment costs no disk flush.
     pub fn sync(&mut self) -> io::Result<()> {
         self.flush()?;
-        if self.unsynced {
-            self.file.get_ref().file.sync_data()?;
-            self.unsynced = false;
-        }
-        Ok(())
+        self.file.get_mut().sync()
     }
 
-    /// Publish buffered frames to the kernel without a disk sync.
+    /// Publish buffered frames to the kernel, or to the queue it writes through, without a disk
+    /// sync.
     pub fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
     }
 
     /// Flush, and leave the sync to the caller: the file, if it has anything to put on disk.
     /// Whoever syncs it is told of a failed write, and nobody after.
-    pub fn hand_over(&mut self) -> io::Result<Option<File>> {
+    pub fn hand_over(&mut self) -> io::Result<Option<Handle>> {
         self.flush()?;
-        hand_over(&self.file.get_ref().file, &mut self.unsynced)
+        Ok(self.file.get_mut().hand_over())
     }
 }
 

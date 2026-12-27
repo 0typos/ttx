@@ -24,13 +24,14 @@ use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ttx_bpf_event::{ArgsHeader, RULE_NO_OUTPUT, RULE_NOT_SEARCHABLE, STDIO_APPEND, StdioFact};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::tombstone::RUN_LAUNCHER as LAUNCHER;
-use ttx_log::{Rotating, tombstone};
+use ttx_log::{Handle, Queue, Rotating, tombstone};
 
 use crate::aside::Shortly;
 use crate::disk::{self, Seal};
@@ -110,7 +111,7 @@ struct Run {
 
 impl Run {
     /// Flush its segment, and add to `files` what is to be put on disk of it.
-    fn hand_over(&mut self, files: &mut Vec<fs::File>) -> io::Result<()> {
+    fn hand_over(&mut self, files: &mut Vec<Handle>) -> io::Result<()> {
         if let Some(segment) = &mut self.segment {
             segment.hand_over(files)?;
         }
@@ -151,6 +152,9 @@ pub(crate) struct Runs {
     /// The store takes the round and puts it on disk. Otherwise it is done here, at once for a
     /// marker.
     pub(crate) deferred: bool,
+
+    /// What the segments are written through, where another thread writes them.
+    pub(crate) queue: Option<Arc<Queue>>,
 
     /// Where login users' session cgroups are, and the users found there by cgroup id.
     slices_root: PathBuf,
@@ -357,6 +361,7 @@ impl Runs {
             interrupted: false,
             round: disk::Round::default(),
             deferred: false,
+            queue: None,
             slices_root: PathBuf::from("/sys/fs/cgroup/user.slice"),
             slices: HashMap::new(),
             piped: None,
@@ -556,7 +561,7 @@ impl Runs {
                     .flatten(),
             })),
         };
-        let at = append(run, &frame)?;
+        let at = append(self.queue.as_ref(), run, &frame)?;
         if direct {
             run.last_direct_ns = run.last_direct_ns.max(h.ts_ns);
         }
@@ -702,6 +707,7 @@ impl Runs {
             ..origin
         });
         append(
+            self.queue.as_ref(),
             &mut run,
             &v1::Frame {
                 time: Some(time),
@@ -799,6 +805,7 @@ impl Runs {
             return Ok(0);
         };
         append(
+            self.queue.as_ref(),
             run,
             &v1::Frame {
                 time: Some(time),
@@ -830,6 +837,7 @@ impl Runs {
             && !tombstone::is_tombstoned(&run.dir)
         {
             append(
+                self.queue.as_ref(),
                 run,
                 &v1::Frame {
                     time: Some(time),
@@ -1120,13 +1128,17 @@ fn forget_packed(
 }
 
 /// Append `frame` to the run's segment. Returns where it went.
-fn append(run: &mut Run, frame: &v1::Frame) -> io::Result<ttx_log::unsearchable::At> {
+fn append(
+    queue: Option<&Arc<Queue>>,
+    run: &mut Run,
+    frame: &v1::Frame,
+) -> io::Result<ttx_log::unsearchable::At> {
     let payload = ttx_frame::encode(frame);
     let mut at = None;
     let segment = match &mut run.segment {
         Some(segment) => segment,
         None => {
-            let mut segment = Rotating::open(&run.dir)?;
+            let mut segment = Rotating::open_through(queue, &run.dir)?;
             segment.leave_syncs();
             run.segment.insert(segment)
         }
@@ -2521,7 +2533,7 @@ mod tests {
                 })),
             };
             bytes += ttx_frame::encode(&frame).len() as u64;
-            append(&mut run, &frame).expect("append");
+            append(None, &mut run, &frame).expect("append");
         }
         assert_eq!(run.bytes, bytes);
         run.hand_over(&mut Vec::new()).expect("flush");
