@@ -1,10 +1,9 @@
 //! Kernel-facing pieces of ttx: BTF offset resolution and the eBPF loader.
 //!
-//! [`btf`] resolves kernel struct field offsets from the running kernel's
-//! BTF, the runtime substitute for the CO-RE relocations Rust BPF objects do
-//! not carry. [`loader`] loads the compiled eBPF object, patches those
-//! offsets into its globals, attaches the validated hook set, and hands back
-//! the ring buffers and counters to drain.
+//! [`loader`] resolves offsets, variable read widths and PTY codes from
+//! the running kernel's BTF, patches the compiled object's globals, attaches
+//! the validated hook set, and hands back the ring buffers and counters to
+//! drain. [`btf`] provides the standalone owned offset index.
 //!
 //! The compiled object is not built here; a binary includes it and passes the
 //! bytes to [`Capture::load`], so this library builds and tests without the
@@ -12,6 +11,11 @@
 
 pub mod btf;
 pub mod loader;
+
+// Exercise the object's decisions on the host without loading a kernel program.
+#[cfg(test)]
+#[path = "../ebpf/src/reads.rs"]
+mod reads;
 
 pub use btf::{Btf, BtfError};
 pub use loader::{Capture, Level, LoadError, Probe, Untracked};

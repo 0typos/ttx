@@ -68,7 +68,7 @@ impl std::error::Error for Issue {
     }
 }
 
-/// A scalar for which the current object reads only part of the declared storage.
+/// One field read only in part by the original E10 object at `e5bd4f06`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NarrowRead {
     pub global: &'static str,
@@ -90,8 +90,8 @@ pub struct TtxLayout {
 
 impl TtxLayout {
     /// Emit metadata in table declaration order after the BTF is gone.
-    /// Skip incomplete optional groups. For the consumer's scalar widths
-    /// see [`Self::narrower_reads`].
+    /// Skip incomplete optional groups. See [`Self::read_widths`] for the three
+    /// variable-width reads.
     pub fn for_each_offset(&self, mut emit: impl FnMut(&'static Row, u32)) {
         self.tty.emit(&mut emit);
         self.process.emit(&mut emit);
@@ -109,31 +109,43 @@ impl TtxLayout {
         }
     }
 
-    /// Report narrower reads separately from successful layout resolution.
-    /// No implicit truncation or assumption about which end of the field is read.
+    /// Expected size globals in bytes, independently derived from the checked fields.
+    pub fn read_widths(&self) -> [(&'static str, usize); 3] {
+        fn width<T>(_: Field<T>) -> usize {
+            size_of::<T>()
+        }
+        let driver = |field| match field {
+            Driver::Short(f) => width(f),
+            Driver::Enum(f) => width(f),
+        };
+        let exec = match self.process.exec_id {
+            ExecId::U32(f) => width(f),
+            ExecId::U64(f) => width(f),
+        };
+        [
+            ("TASK_EXEC_ID_SIZE", exec),
+            ("DRV_TYPE_SIZE", driver(self.tty.kind)),
+            ("DRV_SUBTYPE_SIZE", driver(self.tty.subtype)),
+        ]
+    }
+
+    /// Reproduce the original E10 comparison against the fixed 2/2/4-byte
+    /// reads at `e5bd4f06`. For the current loader use [`Self::read_widths`].
     pub fn narrower_reads(&self) -> impl Iterator<Item = NarrowRead> {
-        fn check<T>(global: &'static str, _: Field<T>, read_bytes: usize) -> Option<NarrowRead> {
-            let field_bytes = size_of::<T>();
+        let [(_, exec), (_, kind), (_, subtype)] = self.read_widths();
+        [
+            (Tty::OFF_DRV_SUBTYPE.global, 2, subtype),
+            (Tty::OFF_DRV_TYPE.global, 2, kind),
+            (Process::OFF_TASK_EXEC_ID.global, 4, exec),
+        ]
+        .into_iter()
+        .filter_map(|(global, read_bytes, field_bytes)| {
             (read_bytes < field_bytes).then_some(NarrowRead {
                 global,
                 read_bytes,
                 field_bytes,
             })
-        }
-        let driver = |global, field| match field {
-            Driver::Short(f) => check(global, f, 2),
-            Driver::Enum(f) => check(global, f, 2),
-        };
-        [
-            driver(Tty::OFF_DRV_SUBTYPE.global, self.tty.subtype),
-            driver(Tty::OFF_DRV_TYPE.global, self.tty.kind),
-            match self.process.exec_id {
-                ExecId::U32(f) => check(Process::OFF_TASK_EXEC_ID.global, f, 4),
-                ExecId::U64(f) => check(Process::OFF_TASK_EXEC_ID.global, f, 4),
-            },
-        ]
-        .into_iter()
-        .flatten()
+        })
     }
 
     /// Resolve once, requiring an explicit 64-bit pointer ABI.

@@ -58,15 +58,29 @@ cargo run --release --locked -- /sys/kernel/btf/vmlinux
 
 Stdout is TSV with table, global, owner.member and byte offset or error.
 Normal mode fails on an invalid section or required group. After the
-required group resolves, stderr reports unavailable extensions and
-`narrower_reads()` compares the three variable-width scalar reads in the
-[current object source](../../crates/ttx-bpf/ebpf/src/main.rs). Add
-`--strict` before the file to require all 56 fields and no narrower read.
+required group resolves, stderr reports unavailable extensions and the
+three expected size globals in bytes from `read_widths()`. Add
+`--strict` before the file to require all 56 checked fields. Unknown
+driver and exec counter representations fail even in normal mode.
 
 Passing this check does not establish runtime compatibility. It excludes
 dynamic register and exit fallbacks, write accounting, enum constants,
 splice sizes and kernel symbols, and the meaning of signed values after
-conversion. Aya and the production reader are unchanged.
+conversion. The [production loader](../../crates/ttx-bpf/src/loader/layout.rs)
+uses the same RSL reader for offsets, checks those three representations
+and resolves PTY constants from the actual driver members. Aya loads the
+object and attaches the hooks. The remaining E10 shape checks are offline.
+
+### Updating callers
+
+Use `layout.read_widths()` for the three size globals. The original
+`layout.narrower_reads()` remains available to reproduce the fixed-width
+comparison at `e5bd4f06`. The CLI's strict mode now accepts both supported
+widths of each field. Its TSV format is unchanged.
+
+Exhaustive matches on `ttx_bpf::BtfError` need a `BtfError::Layout(context, cause)`
+arm for loader failures. The optional cause preserves the reader's error.
+The standalone owned index still uses its original errors.
 
 ## Snapshot results
 
@@ -81,12 +95,19 @@ The other four resolved all 56 offsets, also matching ttx's existing reader.
 | 5.11 arm64 | signed 16-bit integers | u64 | one upid |
 | 7.3.6, 7.3.8 and 7.3.9 x86-64 | unsigned 32-bit enums | u64 | flexible upid array |
 
-The current object reads two bytes per driver field and four for the exec
-ID. All four complete snapshots therefore fail strict mode. Matching byte
-offsets alone would miss this. The experiment does not establish whether
-the narrower reads affect observed behavior.
+At `e5bd4f06` the object read two bytes per driver field and four for the
+exec ID. All four complete snapshots failed the original width check.
+The loader now selects 2/2/8 bytes on the 5.11 snapshot and 4/4/8 on the
+7.3 snapshots. Legacy shorts use the historical PTY code 4. The 7.3
+enums supply code 3. The object translates the two sides to stable event
+codes after comparing the full values. Only a repeated, successfully read
+exec ID suppresses the second callback. An unreadable ID or unavailable
+task storage can admit both callbacks.
 
 ## Cost of 56 fields
+
+The `current_*` labels in the original experiment refer to the standalone
+owned offset index. The measurements below predate loader integration.
 
 On the same Linux 7.3.8 x86-64 host, CPU 18 of a Threadripper 7970X,
 performance governor, Rust 1.100.0. Use a trusted little-endian section
@@ -113,7 +134,7 @@ for name, values in groups.items():
 "$bin/allocations" "$raw"
 ```
 
-| 7.3.8 host BTF | Current offsets | Typed adapter |
+| 7.3.8 host BTF | Owned offset index | Typed adapter |
 | --- | ---: | ---: |
 | Parse, resolve and drop reader, ms | 8.32 [7.84–8.38] | 1.85 [1.85–1.97] |
 | Resolve on a parsed reader, µs | 2.62 [2.48–2.63] | 11.06 [10.80–11.53] |

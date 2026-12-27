@@ -5,7 +5,7 @@ typedef unsigned long long u64;
 struct winsize { unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel; };
 struct ktermios { u32 padding, c_lflag; };
 enum tty_driver_type { TTY_DRIVER_TYPE_PTY = 4 };
-enum tty_driver_subtype { SUBTYPE = 1 };
+enum tty_driver_subtype { PTY_TYPE_MASTER = 1, PTY_TYPE_SLAVE = 2 };
 struct tty_driver {
     enum tty_driver_type type;
     enum tty_driver_subtype subtype;

@@ -13,10 +13,12 @@
 //!                                    and error it was started with; each has a second program
 //!                                    (kretprobe)
 //!
-//! Struct field offsets are resolved from the running kernel's BTF by
+//! Struct field offsets, variable read widths and PTY codes are resolved from BTF by
 //! userspace and patched into the globals below; Rust BPF objects carry no
 //! CO-RE relocations. The syscall `sys_enter_*` tracepoints are deliberately
 //! not used: their BPF programs skip most calls on this kernel (E2).
+
+mod reads;
 
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
@@ -37,6 +39,7 @@ use aya_ebpf::{
         BtfTracePointContext, FEntryContext, FExitContext, RetProbeContext, TracePointContext,
     },
 };
+use reads::Taken;
 use ttx_bpf_event::{
     ARGS_LARGE, ARGS_VERSION, ArgsEvent, BULK, ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY,
     KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, OUT_END,
@@ -59,6 +62,10 @@ static OFF_TTY_DRIVER: u32 = 0;
 static OFF_DRV_SUBTYPE: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_DRV_TYPE: u32 = 0;
+#[unsafe(no_mangle)]
+static DRV_TYPE_SIZE: u32 = 0;
+#[unsafe(no_mangle)]
+static DRV_SUBTYPE_SIZE: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_TTY_LINK: u32 = 0;
 #[unsafe(no_mangle)]
@@ -193,13 +200,32 @@ static OFF_TASK_WRITES: u32 = 0;
 /// `task_struct.self_exec_id`, raised by each exec before its tracepoint.
 #[unsafe(no_mangle)]
 static OFF_TASK_EXEC_ID: u32 = 0;
+#[unsafe(no_mangle)]
+static TASK_EXEC_ID_SIZE: u32 = 0;
 
 /// Index into `signal_struct.pids[]` (enum pid_type).
 const PIDTYPE_PGID: usize = 2;
 const PIDTYPE_SID: usize = 3;
 
+fn patched(global: &u32) -> u32 {
+    // SAFETY: the loader patches these aligned globals before the program runs.
+    unsafe { read_volatile(global) }
+}
+
 fn off(global: &u32) -> usize {
-    unsafe { read_volatile(global) as usize }
+    patched(global) as usize
+}
+
+/// Read a scalar where a fault must stay distinct from every valid value.
+fn kread_opt<T: Copy>(base: *const u8, offset: usize) -> Option<T> {
+    if base.is_null() {
+        return None;
+    }
+
+    let address = base.wrapping_add(offset).cast::<T>();
+
+    // SAFETY: the helper checks the address. Callers read integers with no invalid bit patterns.
+    unsafe { bpf_probe_read_kernel(address) }.ok()
 }
 
 /// Read a kernel value at `base + offset`, or `default` on fault.
@@ -207,7 +233,9 @@ fn kread<T: Copy>(base: *const u8, offset: usize, default: T) -> T {
     if base.is_null() {
         return default;
     }
-    // The probe helper checks the kernel address before reading it.
+
+    // Keep the direct Result path. Converting the winsize pair through Option
+    // makes LLVM use an uninitialized register on the helper's error path.
     let address = base.wrapping_add(offset).cast::<T>();
     unsafe { bpf_probe_read_kernel(address) }.unwrap_or(default)
 }
@@ -232,9 +260,13 @@ fn signal_pid_nr(signal: *const u8, which: usize) -> u32 {
     kread(pid, off(&OFF_PID_NUMBERS) + off(&OFF_UPID_NR), 0u32)
 }
 
-/// `tty_driver.type` of the pty driver.
+/// Kernel codes, translated to the event ABI in `pty`.
 #[unsafe(no_mangle)]
-static TTY_DRIVER_TYPE_PTY: u16 = 4;
+static TTY_DRIVER_TYPE_PTY: u32 = 0;
+#[unsafe(no_mangle)]
+static PTY_MASTER_CODE: u32 = 0;
+#[unsafe(no_mangle)]
+static PTY_SLAVE_CODE: u32 = 0;
 
 #[unsafe(no_mangle)]
 static OFF_DENTRY_INODE: u32 = 0;
@@ -304,15 +336,27 @@ struct Pty {
     slave: *const u8,
 }
 
+/// Adjacent shorts on older kernels, separate 32-bit enums on newer ones.
+/// Each helper call has a constant size the verifier can check.
+fn driver_value(driver: *const u8, offset: &u32, size: &u32) -> Option<u32> {
+    match patched(size) {
+        2 => kread_opt::<i16>(driver, off(offset)).and_then(|n| u32::try_from(n).ok()),
+        4 => kread_opt(driver, off(offset)),
+        _ => None,
+    }
+}
+
 fn pty(tty: *const u8) -> Pty {
     let driver = kptr(tty, &OFF_TTY_DRIVER);
-    if kread(driver, off(&OFF_DRV_TYPE), 0u16) != unsafe { read_volatile(&TTY_DRIVER_TYPE_PTY) } {
+    let kind = driver_value(driver, &OFF_DRV_TYPE, &DRV_TYPE_SIZE);
+    if kind != Some(patched(&TTY_DRIVER_TYPE_PTY)) {
         return Pty {
             subtype: 0,
             slave: tty,
         };
     }
-    let subtype: u16 = kread(driver, off(&OFF_DRV_SUBTYPE), 0);
+    let value = driver_value(driver, &OFF_DRV_SUBTYPE, &DRV_SUBTYPE_SIZE);
+    let subtype = reads::pty_side(value, patched(&PTY_MASTER_CODE), patched(&PTY_SLAVE_CODE));
     let slave = if subtype == PTY_TYPE_MASTER {
         kptr(tty, &OFF_TTY_LINK)
     } else {
@@ -1170,21 +1214,6 @@ extern "C" fn write_piece(_: u32, pieces: &mut Pieces) -> i64 {
     i64::from(pieces.here == 0)
 }
 
-/// What of the current task one of two programs has taken: the kernel skips either now and then,
-/// so both run at the event, and the first does the work.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Taken {
-    /// [`calls_finished`] at the last write taken.
-    write: u64,
-
-    /// `self_exec_id` of the last exec taken.
-    exec: u32,
-
-    /// 1 once its exit is.
-    exit: u32,
-}
-
 /// Filled where a followed command writes, and at every exec and process exit.
 #[unsafe(link_section = ".maps")]
 #[unsafe(no_mangle)]
@@ -1217,11 +1246,14 @@ fn take_write(program: Program) -> bool {
 /// other did, both do: the daemon takes the second for an exec in place.
 #[inline(always)]
 fn take_exec() -> bool {
-    let exec: u32 = kread(current_task(), off(&OFF_TASK_EXEC_ID), 0);
-    match taken() {
-        Some(taken) => core::mem::replace(&mut taken.exec, exec) != exec,
-        None => true,
-    }
+    let task = current_task();
+    let offset = off(&OFF_TASK_EXEC_ID);
+    let exec = match patched(&TASK_EXEC_ID_SIZE) {
+        4 => kread_opt::<u32>(task, offset).map(u64::from),
+        8 => kread_opt::<u64>(task, offset),
+        _ => None,
+    };
+    reads::take_exec(taken(), exec)
 }
 
 /// Whether this program is to handle the exit of the current thread, its group's last. Where the

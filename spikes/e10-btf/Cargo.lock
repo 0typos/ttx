@@ -280,6 +280,7 @@ version = "0.1.0"
 dependencies = [
  "aya",
  "aya-obj",
+ "btf",
  "libc",
  "thiserror",
  "ttx-bpf-event",

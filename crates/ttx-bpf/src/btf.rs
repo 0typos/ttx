@@ -1,13 +1,6 @@
-//! Minimal BTF reader: the byte offset of a named member in a named struct,
-//! read from `/sys/kernel/btf/vmlinux`. This is the runtime substitute for
-//! compile-time CO-RE field relocations, which Rust-built BPF objects do not
-//! carry, and which aya's BTF API does not expose as member offsets.
-//!
-//! Only what ttx needs is parsed: struct member offsets and the PTY type.
-//! Every other type
-//! kind is skipped by its encoded length so the type section can be walked.
-//! A missing struct or member is an error the loader turns into a startup
-//! self-test failure, not a silent wrong read.
+//! Owned index of little-endian BTF struct sizes and member offsets.
+//! The [loader](crate::loader) uses a borrowed reader to check field
+//! representations and resolve the constants of each member's own enum.
 
 use std::collections::HashMap;
 use std::io;
@@ -56,6 +49,9 @@ pub enum BtfError {
     NoStruct(String),
     #[error("{0}.{1} not in BTF")]
     NoMember(String, String),
+    /// Loader layout check and, when decoding or lookup failed, the reader's cause.
+    #[error("{0}")]
+    Layout(String, #[source] Option<rsl_btf::Error>),
 }
 
 /// A parsed BTF blob, indexed for struct member lookups only.
@@ -66,7 +62,6 @@ pub struct Btf {
     members: HashMap<u32, Vec<(String, u32, u32)>>,
     /// (struct type id) -> its size in bytes.
     sizes: HashMap<u32, u32>,
-    tty_driver_pty_type: u16,
 }
 
 /// Read one little-endian word at a checked byte offset.
@@ -110,11 +105,6 @@ impl Btf {
         let types = section(raw, hdr_len, 8)?;
         let strings = section(raw, hdr_len, 16)?;
         index_types(types, strings)
-    }
-
-    /// Driver type for PTYs, including kernels that expose it as an enum.
-    pub(crate) fn tty_driver_pty_type(&self) -> u16 {
-        self.tty_driver_pty_type
     }
 
     /// Byte offset of `member` within `struct_name`.
@@ -163,15 +153,13 @@ fn string_at(strings: &[u8], off: u32) -> &str {
     std::str::from_utf8(&rest[..end]).unwrap_or("")
 }
 
-/// Walk the type section, collecting struct members and the PTY driver enum.
+/// Walk the type section, collecting struct members.
 fn index_types(types: &[u8], strings: &[u8]) -> Result<Btf, BtfError> {
     let mut at = 0usize;
     let mut btf = Btf {
         structs: HashMap::new(),
         members: HashMap::new(),
         sizes: HashMap::new(),
-        // Before tty_driver_type became an enum, PTY was the macro 0x0004.
-        tty_driver_pty_type: 4,
     };
     // Type ids count from 1, in the order the types are laid out.
     let mut id = 0u32;
@@ -225,15 +213,6 @@ fn index_types(types: &[u8], strings: &[u8]) -> Result<Btf, BtfError> {
                 btf.sizes.insert(id, size);
             }
             btf.members.insert(id, members);
-        } else if kind == KIND_ENUM && string_at(strings, name_off) == "tty_driver_type" {
-            for i in 0..vlen {
-                let entry = at + 8 * i;
-                let name = string_at(strings, u32_at(types, entry)?);
-                if name == "TTY_DRIVER_TYPE_PTY" {
-                    btf.tty_driver_pty_type = u32_at(types, entry + 4)? as u16;
-                    break;
-                }
-            }
         }
         at += extra;
     }
@@ -329,7 +308,6 @@ mod tests {
         assert_eq!(btf.member_offset("myst", "index").unwrap(), 4);
         assert_eq!(btf.member_offset("myst", "driver").unwrap(), 16);
         assert_eq!(btf.struct_size("myst").unwrap(), 24);
-        assert_eq!(btf.tty_driver_pty_type(), 4);
     }
 
     #[test]
@@ -415,27 +393,6 @@ mod tests {
         assert_eq!(
             btf.member_offset("large", "field").expect("large offset"),
             1 << 21
-        );
-    }
-
-    #[test]
-    fn the_kernel_enum_supplies_the_pty_driver_type() {
-        let strings = b"\0tty_driver_type\0TTY_DRIVER_TYPE_PTY\0other\0first\0";
-        let mut words: [u32; 9] = [1, (KIND_ENUM << 24) | 3, 4, 43, 2, 37, 7, 17, 3];
-        let types: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-        assert_eq!(
-            index_types(&types, strings)
-                .expect("enum")
-                .tty_driver_pty_type(),
-            3
-        );
-        words[0] = 37;
-        let types: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-        assert_eq!(
-            index_types(&types, strings)
-                .expect("unrelated enum")
-                .tty_driver_pty_type(),
-            4
         );
     }
 

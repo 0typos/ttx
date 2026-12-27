@@ -42,10 +42,10 @@ pub const LARGE: usize = 4096;
 pub const BULK: usize = 65536;
 pub const MAX_CHUNKS: u32 = 2;
 
-/// `tty_driver.subtype` for the pty driver: which side of the pair was
-/// written. Master means input the shell will read; slave means output the
-/// emulator will read.
+/// Stable event codes for the side written, translated from the kernel's
+/// `tty_driver.subtype`. Master means input the shell will read.
 pub const PTY_TYPE_MASTER: u16 = 1;
+/// Slave means output the emulator will read.
 pub const PTY_TYPE_SLAVE: u16 = 2;
 
 /// `c_lflag` bits (asm-generic termbits; the same on x86 and arm64).

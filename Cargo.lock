@@ -281,6 +281,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "btf"
+version = "0.1.0"
+source = "git+https://github.com/RawSocketLabs/rsl.git?rev=01082770198db5e9a6c636c17a0b2fd521127631#01082770198db5e9a6c636c17a0b2fd521127631"
+
+[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1933,6 +1938,7 @@ version = "0.1.0"
 dependencies = [
  "aya",
  "aya-obj",
+ "btf",
  "libc",
  "tempfile",
  "thiserror",

@@ -66,6 +66,7 @@ fn neither_resolving_nor_reusing_the_layout_allocates() {
             black_box(&layout).for_each_offset(|row, offset| {
                 black_box((row.global, offset));
             });
+            black_box(layout.read_widths());
             black_box(layout.narrower_reads().count());
         });
         assert_eq!(measured.count_total, 0);
@@ -294,16 +295,24 @@ fn layouts_outlive_the_bytes_and_use_the_target_order_and_full_width() {
             id.to_le_bytes()
         });
         assert_eq!(exec.read(&task), Ok(id));
-        let widths: Vec<_> = layout
+        assert_eq!(
+            layout.read_widths(),
+            [
+                ("TASK_EXEC_ID_SIZE", 8),
+                ("DRV_TYPE_SIZE", 4),
+                ("DRV_SUBTYPE_SIZE", 4),
+            ]
+        );
+        let legacy: Vec<_> = layout
             .narrower_reads()
             .map(|v| (v.global, v.read_bytes, v.field_bytes))
             .collect();
         assert_eq!(
-            widths,
+            legacy,
             [
                 ("OFF_DRV_SUBTYPE", 2, 4),
                 ("OFF_DRV_TYPE", 2, 4),
-                ("OFF_TASK_EXEC_ID", 4, 8)
+                ("OFF_TASK_EXEC_ID", 4, 8),
             ]
         );
     }
@@ -317,7 +326,7 @@ const LEGACY: &[(&str, &str)] = &[
 ];
 
 #[test]
-fn cli_distinguishes_resolution_from_full_width_reads() {
+fn cli_reports_widths_and_requires_complete_tables_in_strict_mode() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("fixture.btf");
     let run = |strict: bool| {
@@ -333,11 +342,19 @@ fn cli_distinguishes_resolution_from_full_width_reads() {
     let audit = run(false);
     let strict = run(true);
     assert!(audit.status.success());
-    assert!(!strict.status.success());
+    assert!(strict.status.success());
     assert_eq!(audit.stdout, strict.stdout);
-    assert!(
-        String::from_utf8_lossy(&strict.stderr).contains("OFF_TASK_EXEC_ID reads 4 of 8 bytes")
-    );
+    let diagnostics = String::from_utf8_lossy(&strict.stderr);
+    for width in [
+        "TASK_EXEC_ID_SIZE=8",
+        "DRV_TYPE_SIZE=4",
+        "DRV_SUBTYPE_SIZE=4",
+    ] {
+        assert!(
+            diagnostics.lines().any(|line| line == width),
+            "{diagnostics}"
+        );
+    }
 
     fs::write(&file, fixture("bpfeb", LEGACY)).unwrap();
     assert!(run(true).status.success());
@@ -362,6 +379,7 @@ fn short_driver_fields_and_an_old_exec_counter_can_match_the_object() {
     let layout = resolve(LEGACY).unwrap();
     assert_eq!(layout.process.numbers.count, 1);
     assert_eq!(layout.tty.kind.read(&(-3_i16).to_le_bytes()), Ok(-3));
+    assert_eq!(layout.read_widths().map(|(_, size)| size), [4, 2, 2]);
     assert_eq!(layout.narrower_reads().count(), 0);
 }
 

@@ -29,7 +29,7 @@ fn main() {
             count += 1;
         });
         assert_eq!(count, 56);
-        black_box(layout.narrower_reads().count());
+        black_box(layout.read_widths());
     });
     for (stage, stats) in [
         ("current_parse", current),

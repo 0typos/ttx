@@ -1,9 +1,9 @@
 //! Load the observed-capture eBPF object, attach the validated hook set, and
 //! expose the ring buffers and counters.
 //!
-//! The offsets the programs read from kernel structs are resolved here from
-//! BTF and patched into the object's read-only globals before load
-//! ([`crate::btf`]). Two ways to get a [`Capture`]:
+//! Field offsets, variable read widths and PTY codes are resolved from BTF
+//! and patched into the object's read-only globals before load. Two ways
+//! to get a [`Capture`]:
 //!
 //! - [`Capture::attach`] loads and attaches fresh. With a pin directory on
 //!   bpffs it pins every map and link there, so the programs and rings
@@ -16,7 +16,7 @@
 //! caller records it outside bpffs, which holds only BPF objects.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -26,18 +26,20 @@ use aya::programs::links::{FdLink, PinnedLink};
 use aya::programs::{Program, ProgramError, TracePoint};
 use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
 
-use crate::btf::{Btf, BtfError};
+use crate::btf::{BtfError, VMLINUX_BTF};
+use layout::KernelBtf;
 
 mod coverage;
 pub mod ends;
 mod hooks;
+mod layout;
 pub mod live;
 
 pub use coverage::Coverage;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
-    #[error("resolving kernel struct offsets from BTF")]
+    #[error("resolving kernel field layouts from BTF")]
     Btf(#[from] BtfError),
     #[error("reading kernel BTF for the loader")]
     KernelBtf(#[source] aya::BtfError),
@@ -648,21 +650,36 @@ struct Loaded {
     writes_again: bool,
 }
 
+/// Bound the read at the borrowed reader's input limit plus one byte, so
+/// oversize sections fail instead of being silently truncated.
+fn kernel_btf() -> Result<Vec<u8>, BtfError> {
+    const LIMIT: u64 = 32 * 1024 * 1024 + 1;
+    let file = fs::File::open(VMLINUX_BTF)?;
+    let mut bytes = Vec::with_capacity(file.metadata()?.len().min(LIMIT) as usize);
+    file.take(LIMIT).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 impl Loaded {
     fn new(object: &[u8], pins: Option<&Path>, live: bool) -> Result<Self, LoadError> {
-        let resolver = Btf::from_sys_fs()?;
+        let raw = kernel_btf()?;
+        let resolver = KernelBtf::parse(&raw)?;
+        let reads = resolver.read_globals()?;
         let mut offsets = [0u32; OFFSETS.len()];
         for (slot, (_, st, member)) in offsets.iter_mut().zip(OFFSETS) {
             *slot = resolver.member_offset(st, member)?;
         }
 
-        let kbtf = AyaBtf::from_sys_fs().map_err(LoadError::KernelBtf)?;
+        let kbtf = AyaBtf::parse(&raw, aya::Endianness::default()).map_err(LoadError::KernelBtf)?;
         let mut loader = EbpfLoader::new();
         loader.btf(Some(&kbtf));
         // The programs' per-task storage, which aya creates but has no userspace type for.
         loader.allow_unsupported_maps();
         for ((global, _, _), off) in OFFSETS.iter().zip(&offsets) {
             loader.override_global(global, off, true);
+        }
+        for (global, value) in &reads {
+            loader.override_global(global, value, true);
         }
         // Tells a write whose entry the kernel skipped from the one before it. Without it the
         // programs go by the buffer and the length alone.
@@ -741,6 +758,8 @@ impl Loaded {
         let splice = splice_globals(&resolver)
             .inspect_err(|why| eprintln!("ttxd: what commands splice is not kept: {why}"))
             .ok();
+        drop(resolver);
+        drop(raw);
         if let Some(g) = &splice {
             for ((global, _, _), off) in SPLICE_OFFSETS.iter().zip(&g.offsets) {
                 loader.override_global(global, off, true);
@@ -751,8 +770,6 @@ impl Loaded {
             loader.override_global("VMEMMAP_BASE_AT", &g.vmemmap_at, true);
         }
         loader.override_global("USER_SLICE", &user_slice, true);
-        let pty_type = resolver.tty_driver_pty_type();
-        loader.override_global("TTY_DRIVER_TYPE_PTY", &pty_type, true);
         if let Some(dir) = pins {
             fs::create_dir_all(dir).map_err(|e| LoadError::PinDir(dir.to_path_buf(), e))?;
             for name in PINNED_MAPS {
@@ -1629,7 +1646,7 @@ fn unload(ebpf: &mut Ebpf, name: &'static str) -> Result<(), LoadError> {
 /// [`SPLICE_OFFSETS`], then the sizes of a pipe buffer and a page's struct and where the
 /// kernel keeps the direct map's base and the page array's: x86-64 alone, where both are
 /// variables (`CONFIG_RANDOMIZE_MEMORY`) whose addresses root reads in `/proc/kallsyms`.
-fn splice_globals(btf: &Btf) -> Result<SpliceGlobals, String> {
+fn splice_globals(btf: &KernelBtf<'_>) -> Result<SpliceGlobals, String> {
     if !cfg!(target_arch = "x86_64") {
         return Err("not x86-64".into());
     }

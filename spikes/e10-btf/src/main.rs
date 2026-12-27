@@ -62,15 +62,10 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
             report(group, issue);
         }
     }
-    let mut narrow = 0;
-    for read in layout.narrower_reads() {
-        narrow += 1;
-        eprintln!(
-            "{} reads {} of {} bytes",
-            read.global, read.read_bytes, read.field_bytes
-        );
+    for (global, bytes) in layout.read_widths() {
+        eprintln!("{global}={bytes}");
     }
-    Ok(if strict && (resolved != 56 || narrow != 0) {
+    Ok(if strict && resolved != 56 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
