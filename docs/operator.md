@@ -594,7 +594,7 @@ directory. Anyone may read them. Only root is given bytes
 | `output-end-unknown` | outputs whose end never came, so that their last bytes may be missing: of commands that ended without it, and of those still running when new kernel programs or another `output_max` took over; an output that could not be followed may be here too |
 | `output-unwritten` | outputs given up because the store could not take them |
 | `run-limit` | command starts and ends left out because a user had too many at once |
-| `scripts` | `ssh` commands not looked at for a script file, or whose script was not kept |
+| `scripts` | `ssh` commands not looked at for a script file, as those that started more than a second before the recorder was back, or whose script was not kept |
 | `storage` | records dropped while the store's disk was full or failing |
 | `crash` | times the daemon ended without a clean stop, a power cut among them |
 | `takeover-cut` | times a deployment unloaded busy kernel programs with records still unread |

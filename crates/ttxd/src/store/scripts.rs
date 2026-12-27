@@ -9,6 +9,7 @@ use ttx_log::tombstone::is_tombstoned;
 
 use super::{Store, Written, comm};
 use crate::live::{self, Live};
+use crate::monotonic_ns;
 use crate::script::{Place, Started};
 
 impl Store {
@@ -18,12 +19,13 @@ impl Store {
             return;
         };
         if ev.kind == KIND_EXEC && comm(&ev.comm) == "ssh" && ev.ret & RULE_NO_OUTPUT as i64 == 0 {
-            scripts.note(Started {
+            let started = Started {
                 tgid: ev.tgid,
                 uid: ev.uid,
                 ts_ns: ev.ts_ns,
                 tty_ptr: ev.tty_ptr,
-            });
+            };
+            scripts.note(started, monotonic_ns());
         }
     }
 

@@ -101,9 +101,12 @@ impl Scripts {
         })
     }
 
-    /// Note a command to look at when the pass has applied everything before it.
-    pub(crate) fn note(&mut self, started: Started) {
-        if self.started.len() < MAX_WAITING {
+    /// Note a command to look at when the pass has applied everything before it. One that
+    /// started too long before `now`, as after a restart, takes no room from the others.
+    pub(crate) fn note(&mut self, started: Started, now: u64) {
+        if !is_recent(started.ts_ns, now) {
+            self.missed.0 += 1;
+        } else if self.started.len() < MAX_WAITING {
             self.started.push(started);
         } else {
             self.full();
@@ -252,7 +255,12 @@ pub(crate) fn is_the_one(ts_ns: u64, start: u64) -> bool {
     let asleep = live::clock_ns(libc::CLOCK_BOOTTIME).saturating_sub(monotonic);
 
     // Starts are told in ticks, rounded down.
-    start <= crate::mute::ticks(ts_ns + asleep) && monotonic.saturating_sub(ts_ns) < MAX_AGE_NS
+    start <= crate::mute::ticks(ts_ns + asleep) && is_recent(ts_ns, monotonic)
+}
+
+/// Whether what started at `ts_ns` is still looked at `now`, both on the monotonic clock.
+fn is_recent(ts_ns: u64, now: u64) -> bool {
+    now.saturating_sub(ts_ns) < MAX_AGE_NS
 }
 
 /// What `/proc/<pid>/fdinfo/<fd>` says of a descriptor.
@@ -451,6 +459,23 @@ mod tests {
         // A comma stands for a space within one argument.
         let words: Vec<String> = line.split(' ').map(|w| w.replace(',', " ")).collect();
         sends_script(&words.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn commands_that_waited_too_long_are_counted_and_take_no_room() {
+        let mut scripts = Scripts::start().expect("threads");
+        let started = |ts_ns| Started {
+            tgid: 1,
+            uid: 0,
+            ts_ns,
+            tty_ptr: 0,
+        };
+        for _ in 0..MAX_WAITING + 4 {
+            scripts.note(started(5), 5 + MAX_AGE_NS);
+        }
+        scripts.note(started(6), 5 + MAX_AGE_NS);
+        assert_eq!(scripts.take().len(), 1);
+        assert_eq!(scripts.missed.0, MAX_WAITING as u64 + 4);
     }
 
     #[test]
