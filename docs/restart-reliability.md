@@ -170,8 +170,17 @@ This is a pressure test, not a prediction of normal loss rates. A skip
 before dispatch cannot be repaired by retrying a tail call. Even paired
 hooks can both miss an event. The experimental pin names conflict with
 rollback requirements. Older releases cannot retire the new links, and
-their selector proof covers a different set of programs. Supporting that
-transition requires an idle migration and a tested path back to ABI 2.
+their selector proof covers a different set of programs.
+
+A separate guest tested a round trip between ABI 2 and experimental ABI 3
+through direct mode. Each daemon rejected the other's selector. A command
+queued after preflight deferred each transition and drained on the old
+hooks. At idle, the installed daemon removed its own stable hooks before
+the other build installed its set. The five privacy maps kept their pins,
+all three test streams matched their sinks and the original pin names
+returned on rollback. This required two controlled replacements in each
+direction. It does not establish continuity for a writer arriving during
+either replacement. ABI 3 remains a guest experiment.
 
 ## Saturation
 
@@ -282,6 +291,14 @@ mode also checks the dispatcher and the target declarations used in its
 fingerprint. A rejected binding leaves the old rings and links in place.
 This check does not make a cold replacement atomic. The kernel can still
 reject map creation, program verification or attachment after unpinning.
+
+When retiring a live installation, the loader keeps every installed
+dispatcher target table open until the replacement attempt finishes.
+An observer can still hold a link after its pin disappears. Closing the
+last userspace reference to its table can clear the targets and cause
+that dispatcher to trigger the shared privacy stop. The loader releases
+its old privacy links before the tables. A link held beyond replacement
+can still trip the stop. The loader never clears a latched stop.
 
 The restart guest exercises two commands with three output destinations.
 A change to the object fingerprint or per-destination limit defers the

@@ -14,14 +14,19 @@ for mode in direct stable; do
     if [[ $mode == direct ]]; then
         old=("${direct[@]}")
         new=("${stable[@]}")
+        reason='install stable capture hooks'
+        level=pipes
     else
         old=("${stable[@]}")
         new=(--level ptys)
+        reason='remove stable capture hooks'
+        level=ptys
     fi
     start "${base[@]}" "${old[@]}"
     running=$(ttx store status --json)
     stop
-    jq -e '.replacement != null and (.defer | not)' <<<"$(plan "${new[@]}")" >/dev/null
+    jq -e --arg reason "$reason" '.replacement == $reason and (.defer | not)' \
+        <<<"$(plan "${new[@]}")" >/dev/null
 
     if [[ $mode == direct ]]; then
         echo TTXQUEUEDWORK >/tmp/queued
@@ -60,9 +65,13 @@ for mode in direct stable; do
         grep -raqF --include='*.seg' TTXARGSONLY "$data/runs" || fail 'missing command arguments'
     fi
     after=$(plan "${new[@]}")
-    jq -e '(.defer | not) and .queued_commands == false and .replacement != null' <<<"$after" >/dev/null
+    jq -e --arg reason "$reason" '(.defer | not) and .queued_commands == false and .replacement == $reason' \
+        <<<"$after" >/dev/null
     start "${base[@]}" "${new[@]}"
     said 'draining and replacing'
+    unsaid 'privacy-stop'
+    ttx store status --json | jq -e --arg level "$level" '.level == $level' >/dev/null ||
+        fail "expected $level after replacing $mode hooks"
     stop
 done
 echo TTX-CONTROL-OK

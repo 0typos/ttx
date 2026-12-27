@@ -654,10 +654,7 @@ fn check_replacement(dir: &Path, image: &Image<'_>, dispatched: bool) -> Result<
         let spec = elf.maps.get(name).ok_or(LoadError::MissingMap(name))?;
         if RETAINED_MAPS.contains(&name) {
             let path = dir.join(name);
-            if path
-                .try_exists()
-                .map_err(|e| LoadError::PinDir(path.clone(), e))?
-            {
+            if pin_exists(&path)? {
                 check_layout(&path, name, spec)?;
             }
         }
@@ -1305,10 +1302,7 @@ impl Capture {
     /// held processes are tracked. Older installations may have no table.
     pub fn pinned_rule_map_id(pins: &Path) -> Result<Option<u32>, LoadError> {
         let path = pins.join(RULE_TASKS_MAP);
-        if !path
-            .try_exists()
-            .map_err(|e| LoadError::PinDir(path.clone(), e))?
-        {
+        if !pin_exists(&path)? {
             return Ok(None);
         }
         aya::maps::MapInfo::from_pin(path)
@@ -1350,7 +1344,7 @@ impl Capture {
     /// A running hook can still have private terminals in an unpinned map.
     pub fn pinned_untracked(pins: &Path) -> Result<Option<Untracked>, LoadError> {
         let path = pins.join(UNTRACKED_MAP);
-        if !path.try_exists().map_err(|e| LoadError::PinDir(path, e))? {
+        if !pin_exists(&path)? {
             for name in [
                 PROBE_MAP,
                 PRIVATE_TASKS_MAP,
@@ -1359,7 +1353,7 @@ impl Capture {
                 RULE_TASKS_MAP,
             ] {
                 let path = pins.join(name);
-                if path.try_exists().map_err(|e| LoadError::PinDir(path, e))? {
+                if pin_exists(&path)? {
                     return Err(LoadError::MissingMap(UNTRACKED_MAP));
                 }
             }
@@ -1449,33 +1443,27 @@ impl Capture {
     ) -> Result<Capture, LoadError> {
         // Check even a partial set before removing any of its evidence.
         Self::pinned_untracked(pins)?;
+        let _retiring = Self::hold_for_replacement(pins)?;
+        Self::install(object, Some(pins), policy, dispatcher, |image| {
+            check_replacement(pins, image, dispatcher.is_some())?;
+            Self::remove_pins(pins, true)
+        })
+    }
 
-        // Keep inheriting privacy and retiring released keys while the
-        // old programs are unpinned and their replacements attach.
-        let mut tables = Vec::new();
+    /// Keep the old privacy hooks and dispatch targets until installation
+    /// returns. Drop the links before the tables they call through.
+    fn hold_for_replacement(pins: &Path) -> Result<(Vec<PinnedLink>, Vec<MapData>), LoadError> {
+        let tables = live::retiring_tables(pins)?;
         let mut lifecycle = Vec::new();
-
-        // Exec also marks held programs and their descendants. Keep the
-        // old rules effective until the new exec hook is attached.
         let marking = TASK_HOOKS.map(|(name, _)| name);
         let first = ["on_exec", EXEC_MARKS.0, "on_ctty", "on_release"];
         for name in first.into_iter().chain(marking) {
             let path = link_pin(pins, name);
-            if path.exists() {
-                // Removing the last userspace reference empties a program array.
-                let table = live::table(pins, name);
-                if table.exists() {
-                    tables.push(MapData::from_pin(table).map_err(|e| LoadError::Map(name, e))?);
-                }
+            if pin_exists(&path)? {
                 lifecycle.push(PinnedLink::from_pin(path).map_err(|e| LoadError::Link(name, e))?);
             }
         }
-        let capture = Self::install(object, Some(pins), policy, dispatcher, |image| {
-            check_replacement(pins, image, dispatcher.is_some())?;
-            Self::remove_pins(pins, true)
-        });
-        drop(lifecycle);
-        capture
+        Ok((lifecycle, tables))
     }
 
     fn remove_pins(pins: &Path, keep_untracked: bool) -> Result<(), LoadError> {
@@ -1835,6 +1823,12 @@ fn offer_ends(map: Map) -> Option<ends::Ends> {
         .ok()
 }
 
+/// Only a missing pin may be skipped when taking over an existing set.
+fn pin_exists(path: &Path) -> Result<bool, LoadError> {
+    path.try_exists()
+        .map_err(|e| LoadError::PinDir(path.to_owned(), e))
+}
+
 fn pin_link(link: FdLink, path: &Path) -> Result<(), LoadError> {
     link.pin(path)
         .map(|_| ())
@@ -1862,7 +1856,7 @@ fn added_pin<T: TryFrom<Map, Error = MapError>>(
     required: bool,
 ) -> Result<Option<T>, LoadError> {
     let path = pins.join(name);
-    if !required && !path.try_exists().map_err(|e| LoadError::PinDir(path, e))? {
+    if !required && !pin_exists(&path)? {
         return Ok(None);
     }
     typed_pin(pins, name).map(Some)
@@ -1870,6 +1864,9 @@ fn added_pin<T: TryFrom<Map, Error = MapError>>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
     use super::*;
 
     #[test]
@@ -2045,6 +2042,71 @@ mod tests {
 
     #[test]
     #[ignore = "requires both BPF objects and bpffs in an isolated guest"]
+    fn retiring_dispatchers_keep_their_targets_until_replacement() {
+        let object = fs::read(std::env::var_os("TTX_TEST_BPF_OBJECT").unwrap()).unwrap();
+        let dispatcher = fs::read(std::env::var_os("TTX_TEST_BPF_DISPATCHER").unwrap()).unwrap();
+        let pins = tempfile::Builder::new()
+            .prefix("ttx_test_")
+            .tempdir_in("/sys/fs/bpf")
+            .unwrap();
+        let dir = pins.path();
+        drop(Capture::replace_with_dispatcher(&object, dir, &[], Some(&dispatcher)).unwrap());
+        let stop: Array<MapData, u32> = typed_pin(dir, PRIVACY_STOP_MAP).unwrap();
+        assert_eq!(stop.get(&0, 0).unwrap(), 0);
+
+        // An existing target that cannot be opened must abort before unpinning.
+        let ring = Capture::pinned_byte_map_id(dir).unwrap();
+        let table = live::table(dir, "on_exit");
+        let saved = dir.join("saved");
+        fs::rename(&table, &saved).unwrap();
+        fs::create_dir(&table).unwrap();
+        assert!(matches!(
+            Capture::replace(&object, dir, &[]),
+            Err(LoadError::Map("on_exit", _))
+        ));
+        assert_eq!(Capture::pinned_byte_map_id(dir).unwrap(), ring);
+        fs::remove_dir(&table).unwrap();
+        fs::rename(saved, &table).unwrap();
+
+        let installed: BTreeSet<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|pin| pin.file_name().as_encoded_bytes().starts_with(b"targets-"))
+            .map(|pin| MapInfo::from_pin(pin.path()).unwrap().id())
+            .collect();
+        let held = |tables: &[MapData]| -> BTreeSet<_> {
+            tables.iter().map(|map| map.info().unwrap().id()).collect()
+        };
+        assert_eq!(
+            held(&Capture::hold_for_replacement(dir).unwrap().1),
+            installed
+        );
+
+        // Older releases removed the selector before the tables. A retry
+        // after interruption must keep the remaining targets alive too.
+        fs::remove_file(dir.join("ACTIVE")).unwrap();
+
+        // A link observer can outlive its pin. Force an exit during the
+        // overlap, without the original loader's map handles keeping it safe.
+        let exit = PinnedLink::from_pin(link_pin(dir, "on_exit")).unwrap();
+        let retiring = Capture::hold_for_replacement(dir).unwrap();
+        Capture::remove_pins(dir, true).unwrap();
+        assert!(!table.try_exists().unwrap());
+        assert_eq!(held(&retiring.1), installed);
+        assert!(
+            Command::new("/bin/bash")
+                .args(["-c", "exit 0"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        drop(exit);
+        drop(retiring);
+        assert_eq!(stop.get(&0, 0).unwrap(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires both BPF objects and bpffs in an isolated guest"]
     fn invalid_replacements_preserve_the_running_hooks_and_rings() {
         fn rename(bytes: &[u8], name: &[u8], prefix: &[u8]) -> Vec<u8> {
             assert!(prefix.len() <= name.len());
@@ -2065,6 +2127,7 @@ mod tests {
             .unwrap();
         let dir = pins.path();
         drop(Capture::attach(&object, Some(dir)).unwrap());
+        assert!(live::retiring_tables(dir).unwrap().is_empty());
         let identities = || {
             let bytes = Capture::pinned_byte_map_id(dir).unwrap();
             let exec = rsl_ebpf::inspect::Observer::from_link(link_pin(dir, "on_exec")).unwrap();

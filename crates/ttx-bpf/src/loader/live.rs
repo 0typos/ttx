@@ -86,19 +86,46 @@ fn hooks() -> impl Iterator<Item = (&'static str, &'static str, bool, Kind)> {
         }))
 }
 
+fn tables(dir: &Path) -> impl Iterator<Item = (&'static str, PathBuf)> + '_ {
+    hooks().map(|(name, ..)| (name, table(dir, name)))
+}
+
+// Even an unpinned link can run until its last observer releases it.
+// Closing the last userspace reference clears a program array's targets.
+pub(super) fn retiring_tables(dir: &Path) -> Result<Vec<MapData>, LoadError> {
+    let dispatched = pin_exists(&dir.join(ACTIVE))?;
+    let mut held = Vec::new();
+    for (name, path) in tables(dir) {
+        if !pin_exists(&path)? {
+            continue;
+        }
+        let map = MapData::from_pin(path).map_err(|e| LoadError::Map(name, e))?;
+
+        // Older releases unpinned ACTIVE first. Distinguish leftover
+        // targets from direct mode's links, programs and ends map.
+        if !dispatched {
+            let info = map.info().map_err(|e| LoadError::Map(name, e))?;
+            if info.name() != b"TARGETS" || info.map_type().ok() != Some(MapType::ProgramArray) {
+                continue;
+            }
+        }
+        held.push(map);
+    }
+    Ok(held)
+}
+
 pub(super) fn pins(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     EXTRA_MAPS
         .into_iter()
-        .chain([ACTIVE])
         .map(|name| dir.join(name))
-        .chain(hooks().map(|(name, ..)| table(dir, name)))
+        .chain(tables(dir).map(|(_, path)| path))
+        .chain([dir.join(ACTIVE)])
 }
 
 // Recording levels can detach links while another process stages. Program
 // tables are stable for the lifetime of this install, even while detached.
 fn has_table(dir: &Path, name: &str) -> Result<bool, LoadError> {
-    let path = table(dir, name);
-    path.try_exists().map_err(|e| LoadError::PinDir(path, e))
+    pin_exists(&table(dir, name))
 }
 
 fn available(loaded: &Loaded, name: &str) -> bool {
