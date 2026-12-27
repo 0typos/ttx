@@ -1283,8 +1283,8 @@ async function saveConfig(set, restart = false) {
     await api("/api/config", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ set, restart, confirm: restart ? "restart" : undefined }) });
     label("config-status", restart ? "The daemon is restarting. This page reads its configuration again in a few seconds." : "Saved for the next start. Restart the daemon to apply it.");
-    // A restarting daemon answers again within seconds.
-    if (restart) for (const wait of [4000, 10000]) setTimeout(loadConfig, wait);
+    // A restarting daemon answers again within seconds, on a slow disk after ten and more.
+    if (restart) for (const wait of [4000, 10000, 20000]) setTimeout(loadConfig, wait);
     else await loadConfig();
   } catch (error) {
     if (error.status === 401) return lock("The session expired. Sign in again.");

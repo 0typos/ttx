@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ttx_frame::v1;
 use ttx_id::Id;
@@ -16,12 +16,16 @@ use ttx_log::{Queue, tombstone};
 
 use super::{IDLE_CLOSE, Status, Store};
 use crate::disk::{Filesystem, Round, Scribe, Syncer};
+use crate::piped::Piped;
 use crate::receipts::Receipts;
 
 /// Files that may wait for the next round: past it capture waits for the disk, or a flood of
 /// terminals or runs would use every descriptor the daemon may have. A pass adds those that are
 /// open.
 pub(super) const WAITING: usize = if cfg!(test) { 64 } else { 4096 };
+
+/// Bytes of commands' output that may wait for a stop's last sync.
+const OUTPUT_LEFT: u64 = 1 << 20;
 
 /// What a round holds, to be counted once it is known how that went.
 #[derive(Default)]
@@ -181,6 +185,30 @@ impl Store {
         (!self.in_outage()).then_some(oldest.began.unix_ns / 1_000_000)
     }
 
+    /// Before a stop, begin a round as soon as the disk is done with the last, beside those of
+    /// [`pass`](Self::pass) and without what is done each second there. True once a last
+    /// [`sync`](Self::sync) has little to wait for: what was recorded within `left`, and
+    /// [`OUTPUT_LEFT`] of commands' output. An error is of either round.
+    pub(crate) fn catch_up(&mut self, left: Duration) -> io::Result<bool> {
+        if self.durable.syncer.is_none() {
+            return Ok(true);
+        }
+        if !self.end_round(false)? {
+            return Ok(false);
+        }
+        let now = self.clock.current();
+        let since = self.durable.window.began.mono_ns;
+        let age = Duration::from_nanos(now.mono_ns.saturating_sub(since));
+        if age <= left {
+            let output = self.runs.piped.as_ref().map_or(0, Piped::waiting);
+            return Ok(output <= OUTPUT_LEFT);
+        }
+        self.collect()?;
+        self.runs.hand_over()?;
+        self.begin_round(now)?;
+        Ok(false)
+    }
+
     /// Files of `recordings` were handed over for the next round.
     pub(super) fn leave(&mut self, recordings: impl IntoIterator<Item = Id>) -> io::Result<()> {
         self.durable.window.recordings.extend(recordings);
@@ -205,6 +233,12 @@ impl Store {
         }
         let began = self.clock.current();
         self.collect()?;
+        self.runs.sync()?;
+        self.begin_round(began)
+    }
+
+    /// Hand over what was collected, all of it recorded before `began`.
+    fn begin_round(&mut self, began: v1::Time) -> io::Result<()> {
         let round = self.take_round();
         let window = std::mem::replace(&mut self.durable.window, Window::since(began));
         match &self.durable.syncer {
@@ -222,6 +256,7 @@ impl Store {
         self.end_round(true)?;
         let began = self.clock.current();
         self.collect()?;
+        self.runs.sync()?;
         self.run_here()?;
         self.durable.window.began = began;
         Ok(())
@@ -252,7 +287,7 @@ impl Store {
         self.durable.window = Window::since(self.clock.current());
     }
 
-    /// Flush everything into the round, and close terminals idle past [`IDLE_CLOSE`].
+    /// Flush all but the commands into the round, and close terminals idle past [`IDLE_CLOSE`].
     fn collect(&mut self) -> io::Result<()> {
         self.observed.retain(|_, fanout| fanout.has_viewers());
         self.forget_deleted();
@@ -280,8 +315,7 @@ impl Store {
         let discarded = self.persist_discards()?;
         // After the terminals' frames that it speaks of.
         self.host.hand_over(&mut self.durable.round.files)?;
-        self.turn_window(discarded)?;
-        self.runs.sync()
+        self.turn_window(discarded)
     }
 
     /// The receipts so far are of bytes in the round, which a daemon killed from here on leaves

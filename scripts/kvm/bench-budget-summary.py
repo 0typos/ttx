@@ -81,7 +81,7 @@ for line in open(sys.argv[1], errors="replace"):
     elif where.get("what") == "query":
         rows[cell]["search p50 ms"].append(values["p50"] / 1e3)
         rows[cell]["search p95 ms"].append(values["p95"] / 1e3)
-    elif where.get("what") in ("lag", "catchup", "takeover", "replay"):
+    elif where.get("what") in ("lag", "catchup", "takeover", "stop", "replay"):
         found = values.get("us", 120e6)
         rows[cell][where["what"] + " ms"].append(found / 1e3)
     elif where.get("what") == "recorded":

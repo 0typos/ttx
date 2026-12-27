@@ -85,11 +85,23 @@ cell() {
         say "$key what=query $(cat /tmp/query)"
     elif [[ $kind == restart ]]; then
         settle 2
-        local before=${EPOCHREALTIME/./}
-        stop
+        local before=${EPOCHREALTIME/./} ended unread i
+        kill "$daemon"
+        for ((i = 0; i < 6000; i++)); do
+            grep -qF 'ttxd: stopped' /tmp/daemon.err && break
+            sleep 0.005
+        done
+        ended=${EPOCHREALTIME/./}
+        wait "$daemon"
+        # Told to stop, the daemon goes on recording while the disk catches up. What counts is how
+        # long nobody reads: its last sync, and until the next one is ready. An older one says
+        # nothing of it, and reads nothing from the start of its stop.
+        unread=$(grep -aoE 'last sync [0-9]+' /tmp/daemon.err) || unread=$(( (ended - before) / 1000 ))
+        unread=${unread##* }
         ready_interval=0.01 start "${options[@]}"
         compare=diff-restart
-        say "$key what=takeover us=$(( ${EPOCHREALTIME/./} - before ))"
+        say "$key what=takeover us=$(( ${EPOCHREALTIME/./} - ended + unread * 1000 ))"
+        say "$key what=stop us=$(( ended - before )) unread_ms=$unread"
     fi
     for pid in "${pids[@]}"; do wait "$pid" || fail "$key: a terminal stopped answering"; done
     load_end

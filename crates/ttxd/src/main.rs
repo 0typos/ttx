@@ -110,6 +110,13 @@ const STORAGE_RETELL: Duration = Duration::from_secs(600);
 const RETRY_RESUME: Duration = Duration::from_secs(1);
 /// How long a stop keeps draining rings that stay busy.
 const STOP_DRAIN: Duration = Duration::from_secs(5);
+/// How long the daemon goes on recording once told to stop, for the disk to catch up: from its
+/// last sync on nobody reads the kernel's buffers, and a slow disk can take seconds for one.
+const STOP_CATCH_UP: Duration = Duration::from_secs(10);
+/// What that last sync may have left to do: what was recorded within this time.
+const STOP_LEFT: Duration = Duration::from_millis(300);
+/// How often the daemon looks meanwhile whether the disk is done with a round, to begin the next.
+const STOP_LOOK_EVERY: Duration = Duration::from_millis(20);
 /// How often root's rules' paths are resolved again: an upgrade puts another file at one.
 const RULES_EVERY: Duration = Duration::from_secs(60);
 /// And at most this often when their directories change.
@@ -135,9 +142,17 @@ fn main() -> anyhow::Result<()> {
     if opts.view {
         return view(opts);
     }
+    let data_dir = opts.data_dir.clone();
     let mut daemon = start(opts)?;
     while !STOP.load(Ordering::SeqCst) && !reset::ASKED.load(Ordering::SeqCst) {
         daemon.pass()?;
+    }
+
+    // A reset removes what would be waited for. The stop is as clean where the wait failed.
+    if !reset::due(&data_dir)
+        && let Err(e) = daemon.catch_up()
+    {
+        eprintln!("ttxd: recording on before the stop: {e:#}");
     }
     let stopped = daemon.stop();
     // Told to stop as well, the daemon stops: a reset or a rebuild of the index that was
@@ -920,6 +935,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         checkpointed: None,
         receipts_ready,
         last_sync,
+        stopping: false,
         last_flush,
         spoken: false,
         paced: false,
@@ -1192,6 +1208,8 @@ struct Daemon {
     receipts_ready: bool,
     /// When the store was last synced.
     last_sync: Instant,
+    /// Told to stop, the daemon records on until the disk has caught up.
+    stopping: bool,
     /// When the store was last flushed.
     last_flush: Instant,
     /// Frames may be waiting in the daemon: look again soon whatever the rings say.
@@ -1471,8 +1489,13 @@ impl Daemon {
         } else {
             RULES_EVERY
         };
+        let sync = if self.stopping {
+            STOP_LOOK_EVERY
+        } else {
+            SYNC_EVERY.saturating_sub(self.last_sync.elapsed())
+        };
         next_wait(Waits {
-            sync: SYNC_EVERY.saturating_sub(self.last_sync.elapsed()),
+            sync,
             soon: self.spoken || self.pending || self.typed,
             processes: self.process_seen.elapsed() < PROCESS_RECENT,
             // shortcut: command output is looked for on a timer at pipes, as before, and for
@@ -1931,6 +1954,27 @@ impl Daemon {
         )
     }
 
+    /// Told to stop, go on recording until little is left that is not on disk, within
+    /// [`STOP_CATCH_UP`]. In an outage there is nothing to wait for.
+    fn catch_up(&mut self) -> anyhow::Result<()> {
+        self.stopping = true;
+        let deadline = Instant::now() + STOP_CATCH_UP;
+        while Instant::now() < deadline && !self.run.store.in_outage() {
+            let mut caught_up = false;
+            stored(&mut self.run.store, |store| {
+                caught_up = store.catch_up(STOP_LEFT)?;
+                Ok(())
+            })
+            .context("sync before the stop")?;
+            self.tell_storage();
+            if caught_up {
+                break;
+            }
+            self.pass()?;
+        }
+        Ok(())
+    }
+
     /// Drain what the rings hold, within [`STOP_DRAIN`], sync, and write the clean-stop counts
     /// unless the store is failing or capture was cut short.
     fn stop(mut self) -> anyhow::Result<()> {
@@ -1947,6 +1991,7 @@ impl Daemon {
             eprintln!("ttxd: command drain timed out: exited commands may have incomplete output");
         }
         let cut_short = pending == Some(Drain::TerminalPending);
+        let last_read = Instant::now();
 
         // Unreadable evidence rules out a handoff. Still retire a stale
         // checkpoint and sync the output already drained before returning.
@@ -1987,14 +2032,15 @@ impl Daemon {
             .with_context(|| format!("write {}", self.clean_file.display()))?;
         }
         eprintln!(
-            "ttxd: stopped; {} frames, {} terminals ({} resumed), {} skipped, byte drops {}, meta drops {}, bad version {}",
+            "ttxd: stopped; {} frames, {} terminals ({} resumed), {} skipped, byte drops {}, meta drops {}, bad version {}, last sync {} ms",
             self.run.totals.frames,
             self.run.totals.terminals_seen,
             self.run.totals.terminals_resumed,
             self.run.totals.skipped,
             self.byte_drops,
             self.run.meta_drops,
-            self.run.bad_version
+            self.run.bad_version,
+            last_read.elapsed().as_millis()
         );
         Ok(())
     }

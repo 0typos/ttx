@@ -804,9 +804,9 @@ win over the file and the flags at a start; **Unset** leaves a key to the file a
 flags again. No setting that names a program root runs or a directory root writes can be
 set from the page: those are the file's. Nothing takes effect before a restart, and
 **Restart the daemon**, once `restart` is typed, stops the daemon as on a signal and starts
-it again in place by the same flags (about two seconds without capture). A configuration
-that would not read is refused before anything is saved or stopped, and the daemon is left
-running. So is a restart while a user's recording directory does not answer, since the daemon
+it again in place by the same flags (about two seconds without capture; on a slow disk it
+first records on for up to ten seconds). A configuration that would not read is refused
+before anything is saved or stopped, and the daemon is left running. So is a restart while a user's recording directory does not answer, since the daemon
 could not start again until it did; the refusal names the user. That settings were saved and a restart asked is in the daemon's journal, as root's:
 which sign-in asked is not recorded. A lower `retention.output_cap` expires each user's oldest
 kept command output past it at the first retention pass after the restart, and a lower

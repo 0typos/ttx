@@ -561,6 +561,11 @@ impl Piped {
         wrote
     }
 
+    /// Bytes of output that are not with the kernel yet.
+    pub(crate) fn waiting(&self) -> u64 {
+        self.writer.held.load(Ordering::Relaxed)
+    }
+
     /// Runs that more is to be written to.
     pub(crate) fn active_dirs(&self) -> impl Iterator<Item = &Path> {
         self.cmds

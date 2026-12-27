@@ -999,6 +999,11 @@ impl Runs {
     /// The second's work, and put what is written on disk, or in the round for the store to.
     pub(crate) fn sync(&mut self) -> io::Result<()> {
         self.pass()?;
+        self.hand_over()
+    }
+
+    /// Put what is written on disk, or in the round for the store to.
+    pub(crate) fn hand_over(&mut self) -> io::Result<()> {
         let draining = self.draining.values_mut().map(|(_, run)| run);
         for run in self.open.values_mut().chain(draining) {
             run.hand_over(&mut self.round.files)?;

@@ -395,3 +395,64 @@ fn a_kill_as_an_outage_ends_counts_nothing_again() {
     store.end_unclean(loss).expect("a start");
     assert_eq!(store.missed.crash.1, 0, "after {told}");
 }
+
+#[test]
+fn a_stop_goes_on_recording_until_the_disk_has_caught_up() {
+    let root = tempfile::tempdir().expect("store");
+    let mut store = deferring(root.path());
+    let mut w = Written::default();
+    let any_age = Duration::MAX;
+    let hooks = store.hooks();
+    let disk = hooks.slow.lock().expect("disk");
+    wrote_at(&mut store, 8, 1, b"abcde", &mut w);
+    store.pass().expect("handed over");
+    let later = store.clock.current().unix_ns / 1_000_000;
+    wrote_at(&mut store, 16, 1, b"fg", &mut w);
+    assert!(!store.catch_up(any_age).expect("the disk is at it"));
+
+    // What was recorded during that round goes in one of its own.
+    drop(disk);
+    while store.synced_ms().expect("no outage") <= later {
+        assert!(!store.catch_up(Duration::ZERO).expect("rounds"));
+        std::thread::yield_now();
+    }
+    while !store.catch_up(any_age).expect("on disk") {
+        std::thread::yield_now();
+    }
+
+    hooks.fails.store(true, Ordering::Relaxed);
+    wrote_at(&mut store, 24, 1, b"hi", &mut w);
+    let refused = loop {
+        match store.catch_up(Duration::ZERO) {
+            Ok(_) => std::thread::yield_now(),
+            Err(e) => break e,
+        }
+    };
+    assert!(storage_trouble(&refused));
+}
+
+#[test]
+fn the_rounds_before_a_stop_leave_out_what_is_done_each_second() {
+    let root = tempfile::tempdir().expect("store");
+    let mut store = deferring(root.path());
+    store.record_commands = true;
+    let mut w = Written::default();
+    let mut launch = |store: &mut Store, n: u32| {
+        let launched = ttx_bpf_event::ArgsHeader {
+            ppid: 1000 + n,
+            parent_start_ns: u64::from(n),
+            ..command(100 + n, 0)
+        };
+        store
+            .args(&launched, b"true", false, &mut w)
+            .expect("command");
+        let runs = fs::read_dir(root.path().join("runs").join("1000"));
+        runs.expect("runs").count()
+    };
+    // A user's launchers past so many in a second share one run.
+    let shared = (1..=20).map(|n| launch(&mut store, n)).last();
+    store.catch_up(Duration::ZERO).expect("a round");
+    assert_eq!(Some(launch(&mut store, 21)), shared);
+    store.pass().expect("the second's work");
+    assert!(Some(launch(&mut store, 22)) > shared);
+}
